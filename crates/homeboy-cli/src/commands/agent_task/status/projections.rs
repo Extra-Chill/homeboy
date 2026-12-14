@@ -17,7 +17,7 @@ pub(crate) fn bounded_cancel_report(value: Value) -> Value {
         .filter(|run_id| run_id.len() <= COMPACT_TEXT_LIMIT)
         .unwrap_or("<oversized-run-id>");
     let status_command = format!("homeboy agent-task status {}", posix_quote_arg(run_id));
-    let projection = json!({
+    let mut projection = json!({
         "schema": homeboy_control_plane_contract::CONTROL_PLANE_ACTION_ACKNOWLEDGEMENT_SCHEMA,
         "presentation": "bounded_operator_projection",
         "run": {
@@ -40,6 +40,26 @@ pub(crate) fn bounded_cancel_report(value: Value) -> Value {
             "lossless_output": "--output <path>",
         },
     });
+    for field in ["cook_id", "cook_stopped"] {
+        if let Some(detail) = cancellation.get(field) {
+            projection["cancellation"][field] = bounded_value(detail);
+        }
+    }
+    if let Some(attempts) = cancellation["cascaded_attempts"].as_array() {
+        projection["cancellation"]["cascaded_attempts_omitted"] = json!(attempts.len());
+        let mut retained = Vec::new();
+        for attempt in attempts {
+            retained.push(bounded_value(attempt));
+            projection["cancellation"]["cascaded_attempts"] = json!(retained);
+            if serialized_len(&projection) > CANCEL_PROJECTION_BYTE_LIMIT {
+                retained.pop();
+                projection["cancellation"]["cascaded_attempts"] = json!(retained);
+                break;
+            }
+        }
+        projection["cancellation"]["cascaded_attempts_omitted"] =
+            json!(attempts.len() - retained.len());
+    }
     let projection = homeboy::core::redaction::RedactionPolicy::default().redact_json(&projection);
     if serialized_len(&projection) <= CANCEL_PROJECTION_BYTE_LIMIT {
         projection

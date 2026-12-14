@@ -13557,10 +13557,13 @@ fn operator_attempt_cancel_preserves_earlier_candidate_for_recovery() {
         let cancelled = service
             .execute_action(&RunId::new(&later.run_id).unwrap(), &request)
             .unwrap();
-        assert_eq!(
-            cancelled.message.as_deref(),
-            Some("attempt cancelled; mission continues")
-        );
+        assert_eq!(cancelled.result.data["cook_id"], cook.as_str());
+        assert_eq!(cancelled.result.data["cook_stopped"], false);
+        assert!(cancelled
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("does not automatically retry"));
         assert!(store
             .read_cook_index(cook)
             .unwrap()

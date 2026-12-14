@@ -2023,9 +2023,22 @@ impl OrchestrationService<LifecycleStoreLookup> {
             action_name(request.action),
             request.idempotency_key
         );
-        if request.action == ControlPlaneAction::Cancel
-            && action_unavailability(&record, request.action, false).is_none()
-        {
+        let mut cascade = None;
+        if request.action == ControlPlaneAction::Cancel {
+            let members = crate::agent_task_lifecycle::cook_member_ids_in_store(
+                &self.lookup.store,
+                requested_id.as_str(),
+            );
+            let active = members
+                .iter()
+                .filter_map(|id| self.lookup.store.read_record(id).ok())
+                .filter(|run| {
+                    !run.state().is_terminal()
+                        || crate::agent_task_lifecycle::CookRunState::of(run).live_owner
+                        || !run.owned_gate_jobs.is_empty()
+                })
+                .map(|run| CancellationAttempt::capture(&self.lookup.store, run))
+                .collect::<Vec<_>>();
             // When the caller targets the Cook ID, the mission fence stops its
             // loop from admitting another attempt. Write it before the terminal check:
             // a candidate-recoverable attempt is terminal, yet its Cook loop is
@@ -2042,8 +2055,23 @@ impl OrchestrationService<LifecycleStoreLookup> {
                     .and_then(Value::as_str),
             )
             .map_err(map_lifecycle_error)?;
+            if !members.is_empty() {
+                let mut errors = crate::agent_task_lifecycle::stop_cook_processes_in_store(
+                    &self.lookup.store,
+                    requested_id.as_str(),
+                );
+                errors.extend(
+                    crate::agent_task_lifecycle::cancel_other_cook_members_in_store(
+                        &self.lookup.store,
+                        requested_id.as_str(),
+                        &resolved,
+                        request.parameters.data["reason"].as_str(),
+                    ),
+                );
+                cascade = Some((active, errors));
+            }
         }
-        let (outcome, resource, result, message) = if let Some(reason) =
+        let (outcome, resource, mut result, mut message) = if let Some(reason) =
             action_unavailability(&record, request.action, fenced)
         {
             (
@@ -2432,6 +2460,101 @@ impl OrchestrationService<LifecycleStoreLookup> {
                 }
             }
         };
+        if request.action == ControlPlaneAction::Cancel {
+            if let Some((active, errors)) = cascade {
+                let mut receipt =
+                    serde_json::from_value::<ControlPlaneCancelResult>(result.data.clone())
+                        .unwrap_or_else(|_| {
+                            cancel_result_for_record(&record, Duration::ZERO, 0, message.clone())
+                        });
+                receipt.cook_id = Some(requested_id.to_string());
+                receipt.cook_stopped = Some(true);
+                receipt.cascaded_attempts = active
+                    .into_iter()
+                    .map(|attempt| attempt.observe(self, &errors))
+                    .collect();
+                if receipt
+                    .cascaded_attempts
+                    .iter()
+                    .any(|attempt| !attempt.pending.is_empty())
+                    || !errors.is_empty()
+                {
+                    receipt.disposition = ControlPlaneCancelDisposition::Requested;
+                    receipt.terminal = false;
+                }
+                let mut summary = if receipt.terminal {
+                    format!("cancelled cook {requested_id} (mission fenced; existing candidates preserved)")
+                } else {
+                    format!("cancellation requested for Cook {requested_id} (mission fenced)")
+                };
+                for attempt in &receipt.cascaded_attempts {
+                    use std::fmt::Write;
+                    let verb = if attempt.pending.is_empty() {
+                        if attempt.state == "cancelled" {
+                            "stopped"
+                        } else {
+                            "settled"
+                        }
+                    } else {
+                        "not confirmed stopped"
+                    };
+                    let _ = write!(
+                        summary,
+                        "; {verb} {} (phase {}, runner {} job {})",
+                        attempt.run_id,
+                        attempt.phase.as_deref().unwrap_or("unknown"),
+                        attempt.runner_id.as_deref().unwrap_or("none"),
+                        attempt.runner_job_id.as_deref().unwrap_or("none")
+                    );
+                    for pending in &attempt.pending {
+                        let _ = write!(summary, ": {pending}");
+                    }
+                }
+                if !receipt.terminal {
+                    if let Some(detail) = &message {
+                        summary.push_str("; ");
+                        summary.push_str(detail);
+                    }
+                }
+                result = cancel_result_payload(receipt);
+                message = Some(summary);
+            } else if let Some(cook_id) = record.metadata["cook_id"]
+                .as_str()
+                .filter(|id| *id != record.run_id)
+            {
+                let stopped = cook_cancellation_fence(&self.lookup.store, &record).is_some();
+                let current = self
+                    .lookup
+                    .store
+                    .read_record(&record.run_id)
+                    .map_err(map_lifecycle_error)?;
+                let pending =
+                    crate::agent_task_lifecycle::stop_owned_gate_jobs(&self.lookup.store, &current);
+                let scope = if stopped {
+                    "Cook is already stopped; no retry"
+                } else {
+                    "Cook is not stopped; operator cancellation does not automatically retry this attempt"
+                };
+                message = Some(format!(
+                    "{}; Cook {cook_id}: {scope}",
+                    message.as_deref().unwrap_or("attempt cancellation")
+                ));
+                if let Ok(mut receipt) =
+                    serde_json::from_value::<ControlPlaneCancelResult>(result.data.clone())
+                {
+                    receipt.cook_id = Some(cook_id.into());
+                    receipt.cook_stopped = Some(stopped);
+                    if !pending.is_empty() {
+                        let detail = pending.join("; ");
+                        message = message.map(|message| format!("{message}; {detail}"));
+                        receipt.observation_error = Some(detail);
+                        receipt.disposition = ControlPlaneCancelDisposition::Requested;
+                        receipt.terminal = false;
+                    }
+                    result = cancel_result_payload(receipt);
+                }
+            }
+        }
         let result = ControlPlaneActionAcknowledgement {
             schema: CONTROL_PLANE_ACTION_ACKNOWLEDGEMENT_SCHEMA.to_string(),
             acknowledgement,
@@ -2733,12 +2856,15 @@ fn prepare_targeted_cancellation(
     actor: &str,
     reason: Option<&str>,
 ) -> homeboy_core::error::Result<()> {
-    crate::agent_task_lifecycle::fence_cook_mission_as_in_store(
-        store,
-        requested_id,
-        actor,
-        reason,
-    )?;
+    if store.cook_index_exists(requested_id) {
+        crate::agent_task_lifecycle::persist_cook_cancellation_fence(
+            store,
+            requested_id,
+            actor,
+            reason,
+        )?;
+        return Ok(());
+    }
     if requested_id != record.run_id {
         return Ok(());
     }
@@ -3686,6 +3812,128 @@ impl OrchestrationService<LifecycleStoreLookup> {
     }
 }
 
+struct CancellationAttempt {
+    run_id: String,
+    phase: Option<String>,
+    runner_id: Option<String>,
+    runner_job_id: Option<String>,
+}
+
+impl CancellationAttempt {
+    fn capture(store: &AgentTaskLifecycleStore, record: AgentTaskRunRecord) -> Self {
+        let phase =
+            crate::agent_task_service::cook_timeline_phase_in_store(store, &record, Utc::now())
+                .map(|phase| phase.step)
+                .or_else(|| {
+                    record
+                        .metadata
+                        .pointer("/promotion_progress/phase")
+                        .or_else(|| record.metadata.pointer("/cook_progress/phase"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+        let gate_job = record
+            .metadata
+            .pointer("/promotion_progress/runner_job_id")
+            .and_then(Value::as_str)
+            .and_then(|id| record.owned_gate_jobs.get_key_value(id))
+            .or_else(|| {
+                (record.owned_gate_jobs.len() == 1)
+                    .then(|| record.owned_gate_jobs.first_key_value())
+                    .flatten()
+            });
+        Self {
+            phase,
+            runner_id: gate_job
+                .map(|(_, job)| job.runner_id.clone())
+                .or_else(|| record.runner_id().map(str::to_owned)),
+            runner_job_id: gate_job
+                .map(|(id, _)| id.clone())
+                .or_else(|| record.runner_job_id().map(str::to_owned)),
+            run_id: record.run_id,
+        }
+    }
+
+    fn observe(
+        self,
+        service: &OrchestrationService<LifecycleStoreLookup>,
+        errors: &std::collections::BTreeMap<String, homeboy_core::Error>,
+    ) -> homeboy_control_plane_contract::ControlPlaneCascadedAttempt {
+        let mut pending = Vec::new();
+        if let Some(error) = errors.get(&self.run_id) {
+            pending.push(redacted_bounded(&error.attributed_message(), MESSAGE_BOUND));
+        }
+        let mut state = String::from("unknown");
+        match service.lookup.store.read_record(&self.run_id) {
+            Ok(record) => {
+                let (record, result) = if record.state().is_terminal() || !pending.is_empty() {
+                    let result = cancel_result_for_record(&record, Duration::ZERO, 0, None);
+                    (record, result)
+                } else {
+                    service.converge_cancellation(&record)
+                };
+                state = serde_json::to_value(record.state())
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or(state);
+                if !result.terminal {
+                    pending.push(
+                        result
+                            .observation_error
+                            .unwrap_or_else(|| "attempt is still active".into()),
+                    );
+                }
+                let mut pids =
+                    crate::agent_task_lifecycle::run_owner::surviving_run_processes(&record)
+                        .into_iter()
+                        .map(|(pid, _)| pid)
+                        .collect::<Vec<_>>();
+                if let Some(survivors) = record
+                    .metadata
+                    .pointer("/live_cancellation/surviving_pids")
+                    .and_then(Value::as_array)
+                {
+                    pids.extend(
+                        survivors
+                            .iter()
+                            .filter_map(|pid| pid.as_u64().and_then(|pid| u32::try_from(pid).ok())),
+                    );
+                }
+                pids.sort_unstable();
+                pids.dedup();
+                if !pids.is_empty() {
+                    pending.push(format!("surviving process IDs: {pids:?}"));
+                }
+                if record
+                    .cook_continuation_work()
+                    .is_some_and(|work| work.live_claim())
+                {
+                    pending.push("continuation worker is still active".into());
+                }
+                pending.extend(
+                    crate::agent_task_lifecycle::stop_owned_gate_jobs(
+                        &service.lookup.store,
+                        &record,
+                    )
+                    .into_iter()
+                    .map(|detail| redacted_bounded(&detail, MESSAGE_BOUND)),
+                );
+            }
+            Err(error) => {
+                pending.push(redacted_bounded(&error.attributed_message(), MESSAGE_BOUND))
+            }
+        }
+        homeboy_control_plane_contract::ControlPlaneCascadedAttempt {
+            run_id: self.run_id,
+            phase: self.phase,
+            runner_id: self.runner_id,
+            runner_job_id: self.runner_job_id,
+            state,
+            pending,
+        }
+    }
+}
+
 fn cancel_result_for_record(
     record: &AgentTaskRunRecord,
     waited: Duration,
@@ -3785,6 +4033,9 @@ fn cancel_result_for_record(
         poll_count,
         observation_error,
         preserved_candidates: Vec::new(),
+        cook_id: None,
+        cook_stopped: None,
+        cascaded_attempts: Vec::new(),
     }
 }
 
@@ -9524,10 +9775,13 @@ mod tests {
                 assert_eq!(cancelled.result.data["disposition"], "cancelled");
                 assert_eq!(cancelled.result.data["terminal"], true);
                 if target_attempt {
-                    assert_eq!(
-                        cancelled.message.as_deref(),
-                        Some("attempt cancelled; mission continues")
-                    );
+                    assert_eq!(cancelled.result.data["cook_id"], cook_id.as_str());
+                    assert_eq!(cancelled.result.data["cook_stopped"], false);
+                    assert!(cancelled
+                        .message
+                        .as_deref()
+                        .unwrap()
+                        .contains("does not automatically retry"));
                     assert!(store
                         .read_cook_index(&cook_id)
                         .unwrap()

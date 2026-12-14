@@ -330,6 +330,9 @@ pub struct AgentTaskRunRecord {
     /// set only by the typed gate-replacement transition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gate_replacement: Option<super::GateReplacement>,
+    /// Accepted Lab gate jobs that can outlive their controller worker.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) owned_gate_jobs: std::collections::BTreeMap<String, OwnedGateJob>,
     /// Controller-owned progress for an externally prepared candidate being
     /// verified against this durable cook run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -692,6 +695,12 @@ pub struct AgentTaskCookIndexAttempt {
     pub recorded_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct OwnedGateJob {
+    pub runner_id: String,
+    pub child_run_id: String,
+}
+
 fn is_zero_revision(revision: &u64) -> bool {
     *revision == 0
 }
@@ -811,6 +820,7 @@ impl AgentTaskRunRecord {
             lab_preacceptance: None,
             admission_wait_takeover: None,
             gate_replacement: None,
+            owned_gate_jobs: Default::default(),
             candidate_adoption: None,
             landing_events: Vec::new(),
             adoption_run_id: None,

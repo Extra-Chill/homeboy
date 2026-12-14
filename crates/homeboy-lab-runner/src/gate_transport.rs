@@ -744,6 +744,7 @@ fn materialize_gate_workspace(
     path: &Path,
     run_id: &str,
     options: crate::RunnerWorkspaceSyncOptions,
+    control: &crate::WorkspaceControl,
 ) -> Result<GateWorkspace> {
     let (sync, _) = crate::sync_workspace(
         runner_id,
@@ -752,7 +753,7 @@ fn materialize_gate_workspace(
             run_isolation_token: Some(run_id.to_string()),
             ..options
         },
-        &crate::WorkspaceControl::default(),
+        control,
     )?;
     Ok(owned_gate_workspace(
         runner_id,
@@ -797,9 +798,10 @@ fn materialize_gate_candidate(
     request: &LabGateRequest,
     cwd: &Path,
     run_id: &str,
+    control: &crate::WorkspaceControl,
 ) -> Result<GateWorkspace> {
     let phase = gate_materialize_phase(request);
-    if let Some(sync) = crate::workspace::sync_gate_tree(request, cwd, run_id, phase)? {
+    if let Some(sync) = crate::workspace::sync_gate_tree(request, cwd, run_id, phase, control)? {
         return Ok(owned_gate_workspace(&request.runner_id, sync, phase));
     }
     let mut timer = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
@@ -819,11 +821,17 @@ fn materialize_gate_candidate(
                 .map(str::to_owned),
                 ..Default::default()
             },
+            control,
         )
     })
 }
 
-fn materialize_gate_resources(runner_id: &str, path: &Path, run_id: &str) -> Result<GateWorkspace> {
+fn materialize_gate_resources(
+    runner_id: &str,
+    path: &Path,
+    run_id: &str,
+    control: &crate::WorkspaceControl,
+) -> Result<GateWorkspace> {
     materialize_gate_workspace(
         runner_id,
         path,
@@ -833,6 +841,7 @@ fn materialize_gate_resources(runner_id: &str, path: &Path, run_id: &str) -> Res
             exact_snapshot: true,
             ..Default::default()
         },
+        control,
     )
 }
 
@@ -1168,8 +1177,19 @@ fn execute_owned(
     std::fs::write(resource_root.join("resources.json"), b"{}")
         .map_err(|error| Error::internal_io(error.to_string(), None))?;
     let mut resources = sealed.inputs;
+    let cancelled = supervision.map(|policy| policy.is_cancelled.clone());
+    let control = crate::WorkspaceControl::default().with_checkpoint_observer(std::sync::Arc::new(move || {
+        if cancelled.as_ref().is_some_and(|cancelled| cancelled())
+            || homeboy_core::foreground_wait::stop_requested().is_some()
+        {
+            return Err(Error::new(homeboy_core::ErrorCode::InternalUnexpected,
+                "Lab gate materialization cancelled",
+                serde_json::json!({"gate_disposition": "cancelled", "stage": "materialization"})));
+        }
+        Ok(())
+    }));
     let mut snapshot_workspace =
-        materialize_gate_resources(&request.runner_id, &resource_root, run_id)?;
+        materialize_gate_resources(&request.runner_id, &resource_root, run_id, &control)?;
     snapshot_workspace.cleanup_phase = format!("{phase}.cleanup");
     let snapshot = snapshot_workspace.sync.clone();
     for resource in &mut resources {
@@ -1187,7 +1207,7 @@ fn execute_owned(
             .to_string();
     }
     resource_timing.complete(false);
-    let mut candidate_workspace = materialize_gate_candidate(request, cwd, run_id)?;
+    let mut candidate_workspace = materialize_gate_candidate(request, cwd, run_id, &control)?;
     let candidate = candidate_workspace.sync.clone();
     let binary = runner.settings.homeboy_path.as_deref().ok_or_else(|| {
         Error::invalid_argument(
@@ -1319,6 +1339,7 @@ fn execute_owned(
     // The start fence is not written here: the daemon may queue this job for
     // capacity, and a queued job has started nothing. It is written once the
     // daemon admits the job (see `on_status` below, #18042).
+    control.checkpoint()?;
     let output = match crate::exec_request(execution) {
         Ok((output, _)) => output,
         Err(error) => {
@@ -1327,6 +1348,18 @@ fn execute_owned(
             if let Some(job) =
                 crate::lab::offload::accepted_runner_job_id(&request.runner_id, run_id)
             {
+                let _ = homeboy_agents::agent_task_gate::execution_start::owned_job_submitted(
+                    &request.runner_id,
+                    &job.id,
+                    run_id,
+                );
+                if gate_stop_requested(supervision) {
+                    let _ = crate::runner_job_cancel(
+                        &request.runner_id,
+                        &job.id,
+                        "gate cancelled during submission",
+                    );
+                }
                 if !request.preflight_only {
                     // Best effort: recovery can still read this job's start.
                     if let Ok(submission) = submission(None) {
@@ -1358,21 +1391,30 @@ fn execute_owned(
     // controller that dies before its next poll leaves recovery the job whose
     // daemon start record stands in for the fence (#18709). A job that cannot
     // be recorded is withdrawn rather than left to start untracked.
-    if !request.preflight_only {
-        if let Err(error) = submission(output.mirror_run_id.as_deref()).and_then(|submission| {
+    let tracked = homeboy_agents::agent_task_gate::execution_start::owned_job_submitted(
+        &request.runner_id,
+        job_id,
+        run_id,
+    );
+    let tracked = tracked.and_then(|()| {
+        if request.preflight_only {
+            return Ok(());
+        }
+        submission(output.mirror_run_id.as_deref()).and_then(|submission| {
             homeboy_agents::agent_task_gate::execution_start::job_submitted(
                 &request.runner_id,
                 job_id,
                 &submission,
             )
-        }) {
-            let _ = crate::runner_job_cancel(
-                &request.runner_id,
-                job_id,
-                "gate controller could not record the submitted job",
-            );
-            return Err(gate_observation_error(error, job_id));
-        }
+        })
+    });
+    if let Err(error) = tracked {
+        let _ = crate::runner_job_cancel(
+            &request.runner_id,
+            job_id,
+            "gate controller could not record the submitted job",
+        );
+        return Err(gate_observation_error(error, job_id));
     }
     let last_heartbeat = std::cell::Cell::new(None::<std::time::Instant>);
     let heartbeat_error = std::cell::RefCell::new(None);
@@ -1395,6 +1437,11 @@ fn execute_owned(
                 workspace.admitted(&observed_id, job.daemon_lease_id.as_deref());
             }
             let record_replacement = || -> Result<()> {
+                homeboy_agents::agent_task_gate::execution_start::owned_job_submitted(
+                    &request.runner_id,
+                    &observed_id,
+                    run_id,
+                )?;
                 homeboy_agents::agent_task_lifecycle::record_runner_exec_job_identity(
                     run_id,
                     &request.runner_id,
