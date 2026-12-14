@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.554.10] - 2026-12-14
+
+### Fixed
+- wait for rebound Cook attempts to publish
+
 ## [0.554.9] - 2026-12-14
 
 ### Fixed
