@@ -284,6 +284,18 @@ impl PhaseTimer {
         self.record(id, PhaseStatus::Ok, Some(duration));
     }
 
+    /// Record successful work and usage measured outside this timer.
+    pub fn record_ok_with_usage(
+        &mut self,
+        id: impl Into<String>,
+        duration: Duration,
+        usage: ResourceUsage,
+    ) {
+        let mut span = PhaseSpan::new(id, PhaseStatus::Ok, Some(duration));
+        span.usage = Some(usage);
+        self.record_span(span, Some(duration));
+    }
+
     /// Record a phase that ran but failed. The duration is still captured so a
     /// regression on the error path is attributable.
     pub fn record_failed(&mut self, id: impl Into<String>, duration: Duration) {

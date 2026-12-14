@@ -180,7 +180,7 @@ fn gate_failing_before_job_admission_releases_its_workspace() {
 }
 
 #[test]
-fn baseline_and_two_gates_reuse_one_base_and_refuse_drift() {
+fn gates_compact_the_cache_and_reuse_a_verified_base_with_private_history() {
     crate::test_support::with_isolated_home(|_| {
         let runner_root = tempfile::tempdir().unwrap();
         let controller = tempfile::tempdir().unwrap();
@@ -219,13 +219,28 @@ fn baseline_and_two_gates_reuse_one_base_and_refuse_drift() {
         let spans = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let captured = spans.clone();
         let previous = replace_sink(Some(std::sync::Arc::new(move |span| {
-            captured.lock().unwrap().push(span.id.clone());
+            captured.lock().unwrap().push(span.clone());
         })));
-        let run = |request: &LabGateRequest, cache_state| {
+        let run = |request: &LabGateRequest, cache_state, unrelated: Option<&str>| {
             let workspace = materialize_gate_candidate(request, repo, RUN_ID).unwrap();
             assert_eq!(workspace.sync.workspace_cleanliness, cache_state);
             let remote = Path::new(&workspace.sync.remote_path);
             request.verify_materialized_candidate(remote).unwrap();
+            let remote_git = |args: &[&str]| homeboy_core::git::run_git_trimmed(remote, args);
+            assert_eq!(remote_git(&["merge-base", &base, "HEAD"]).unwrap(), base);
+            assert!(remote_git(&["fsck", "--connectivity-only"]).is_ok());
+            assert!(!remote.join(".git/objects/info/alternates").exists());
+            if let Some(unrelated) = unrelated {
+                assert!(remote_git(&["cat-file", "-e", unrelated]).is_err());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                for entry in fs::read_dir(remote.join(".git/objects/pack")).unwrap() {
+                    assert_eq!(entry.unwrap().metadata().unwrap().nlink(), 1);
+                }
+                assert_eq!(fs::metadata(remote.join("content")).unwrap().nlink(), 1);
+            }
             assert!(std::process::Command::new(&request.argv[0])
                 .args(&request.argv[1..])
                 .current_dir(remote)
@@ -236,28 +251,87 @@ fn baseline_and_two_gates_reuse_one_base_and_refuse_drift() {
             fs::write(remote.join("content"), "gate wrote here").unwrap();
             fs::write(remote.join("ignored"), "gate cache").unwrap();
         };
-        run(&request(0, "baseline"), "gate_base_created");
+        run(&request(0, "baseline"), "gate_base_created", None);
+        let cache_root = runner_root
+            .path()
+            .join("_lab_workspaces/.homeboy-git-cache");
+        let cache = fs::read_dir(&cache_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "git"))
+            .unwrap();
+        let cache_git = |args: &[&str]| homeboy_test_support::git::run(&cache, args);
+        let pack_count = || {
+            fs::read_dir(cache.join("objects/pack"))
+                .unwrap()
+                .filter(|entry| {
+                    entry
+                        .as_ref()
+                        .unwrap()
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext == "pack")
+                })
+                .count()
+        };
+        // Accumulate unrelated packs as an older runner could have done.
+        let other = tempfile::tempdir().unwrap();
+        let other_git = |args: &[&str]| homeboy_test_support::git::run(other.path(), args);
+        other_git(&["init", "-q"]);
+        other_git(&["config", "user.name", "Homeboy Test"]);
+        other_git(&["config", "user.email", "test@homeboy.invalid"]);
+        for version in 0..4 {
+            fs::write(other.path().join("unrelated"), version.to_string()).unwrap();
+            other_git(&["add", "unrelated"]);
+            other_git(&["commit", "-qm", "unrelated"]);
+            cache_git(&[
+                "-c",
+                "fetch.unpackLimit=1",
+                "fetch",
+                "--no-auto-maintenance",
+                other.path().to_str().unwrap(),
+                "HEAD:refs/homeboy/unrelated",
+            ]);
+        }
+        let unrelated =
+            homeboy_core::git::run_git_trimmed(other.path(), &["rev-parse", "HEAD"]).unwrap();
+        cache_git(&["update-ref", "-d", "refs/homeboy/unrelated"]);
+        assert!(pack_count() >= 4);
+
         fs::write(repo.join("content"), "candidate").unwrap();
         git(&["commit", "-qam", "candidate commit"]);
         fs::remove_file(repo.join("deleted")).unwrap();
         fs::write(repo.join("added"), [0, 1, 2]).unwrap();
-        run(&request(1, "candidate"), "gate_base_reused");
-        run(&request(2, "candidate"), "gate_base_reused");
+        run(
+            &request(1, "candidate"),
+            "gate_base_reused",
+            Some(&unrelated),
+        );
+        assert_eq!(pack_count(), 1);
+        // Compaction cannot break a later thin bundle relying on a formerly
+        // advertised prerequisite, even when its ref is gone.
+        cache_git(&["cat-file", "-e", &unrelated]);
+        run(
+            &request(2, "candidate"),
+            "gate_base_reused",
+            Some(&unrelated),
+        );
         replace_sink(previous);
         let spans = spans.lock().unwrap();
         for phase in ["transfer", "checkout", "cleanup"] {
             let id = format!("gate.lab.materialize.{phase}");
-            assert_eq!(spans.iter().filter(|span| **span == id).count(), 3, "{id}");
+            assert_eq!(spans.iter().filter(|span| span.id == id).count(), 3, "{id}");
+        }
+        for span in spans
+            .iter()
+            .filter(|span| span.id == "gate.lab.materialize.checkout")
+        {
+            let usage = span.usage.as_ref().unwrap();
+            assert_eq!(usage.source, "gate_checkout_logical_copy");
+            assert!(usage.io_write_bytes.unwrap() > 8);
         }
 
-        let cache = runner_root
-            .path()
-            .join("_lab_workspaces/.homeboy-git-cache");
-        let cached_base = fs::read_dir(cache)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| path.extension().is_some_and(|ext| ext == "gate-base"))
-            .unwrap();
+        let cached_base = cache.with_extension("gate-base");
         for file in ["ignored", "content"] {
             fs::write(cached_base.join(file), "mutation").unwrap();
             let error = materialize_gate_candidate(&request(3, "candidate"), repo, RUN_ID)

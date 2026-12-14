@@ -9,8 +9,9 @@ use super::protocol_controller::invoke;
 use super::*;
 use homeboy_agents::agent_task_gate::placement::LabGateRequest;
 use homeboy_agents::agent_task_promotion::AgentTaskPromotionCandidate;
-use homeboy_engine_primitives::phase_timing::PhaseTimer;
+use homeboy_engine_primitives::phase_timing::{PhaseTimer, ResourceUsage};
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::process::Command;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -25,6 +26,8 @@ pub(super) struct GateTree {
 pub(super) struct GateCheckout {
     base_created: bool,
     checkout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copied_bytes: Option<u64>,
 }
 
 impl GateTree {
@@ -494,10 +497,24 @@ pub(crate) fn sync_gate_tree(
             serde_json::from_value(response["gate_checkouts"][0].clone()).map_err(io)?;
         // Attribute the runner work within the enclosing round trip using
         // elapsed time, not timestamps from a potentially skewed clock.
-        PhaseTimer::current().record_ok(
-            format!("{phase}.checkout"),
-            Duration::from_millis(checkout.checkout_ms),
-        );
+        let duration = Duration::from_millis(checkout.checkout_ms);
+        let id = format!("{phase}.checkout");
+        let mut timer = PhaseTimer::current();
+        if let Some(bytes) = checkout.copied_bytes {
+            timer.record_ok_with_usage(
+                id,
+                duration,
+                ResourceUsage {
+                    wall_ms: checkout.checkout_ms,
+                    io_write_bytes: Some(bytes),
+                    source: "gate_checkout_logical_copy".into(),
+                    estimated: true,
+                    ..Default::default()
+                },
+            );
+        } else {
+            timer.record_ok(id, duration);
+        }
         Ok(checkout)
     })();
     transfer.complete(checkout.is_err());
@@ -557,6 +574,97 @@ fn copy_tree(from: &Path, to: &Path, control: &WorkspaceControl) -> Result<()> {
     )
 }
 
+/// Compact an accumulated cache (including caches from older runners) without
+/// rewriting its large history pack on every small candidate fetch.
+fn compact_object_cache(cache: &Path, control: &WorkspaceControl) -> Result<()> {
+    const PACK_THRESHOLD: usize = 4;
+    let mut packs = 0;
+    let (mut largest, mut second_largest) = (0, 0);
+    for entry in fs::read_dir(cache.join("objects/pack")).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        if entry.path().extension().is_some_and(|ext| ext == "pack") {
+            packs += 1;
+            let bytes = entry.metadata().map_err(io)?.len();
+            second_largest = second_largest.max(bytes.min(largest));
+            largest = largest.max(bytes);
+        }
+    }
+    // Two similarly sized packs can be repeated full closures even below
+    // the fragmentation threshold. Leave small incremental packs alone.
+    if packs >= PACK_THRESHOLD || (packs >= 2 && second_largest >= largest.div_ceil(2)) {
+        // A controller can already be preparing a thin bundle against a
+        // commit advertised before this lock was acquired. Deduplicate
+        // without pruning such objects when the gate tip has moved.
+        control.read_git_evidence(
+            cache,
+            &[
+                "repack",
+                "-a",
+                "-d",
+                "-q",
+                "--keep-unreachable",
+                "--window=0",
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Write the full closure of the pinned head (including its base ancestry),
+/// but not other cached histories. Reuse compression without sharing files or
+/// teaching the job about the cache. Writing the indexed pack directly also
+/// avoids transferring it through upload-pack and indexing it a second time.
+fn write_private_objects(
+    cache: &Path,
+    source: &Path,
+    head: &str,
+    control: &WorkspaceControl,
+) -> Result<u64> {
+    let mut revisions = crate::staging_temp::file().map_err(io)?;
+    writeln!(revisions, "{head}").map_err(io)?;
+    let packs = fs::canonicalize(source.join(".git/objects/pack")).map_err(io)?;
+    let prefix = packs.join("pack");
+    let action = "pack private gate objects";
+    child_output(
+        control.output_with_stdin(
+            &mut homeboy_core::git::git_command(
+                cache,
+                &[
+                    "pack-objects",
+                    "--quiet",
+                    "--revs",
+                    "--window=0",
+                    "--delta-base-offset",
+                    prefix
+                        .to_str()
+                        .ok_or_else(|| io("invalid gate pack path"))?,
+                ],
+                &[],
+            ),
+            revisions.reopen().map_err(io)?,
+            action,
+        )?,
+        action,
+    )?;
+    logical_file_bytes(&packs, control)
+}
+
+// Count apparent file lengths, not physical writes: cp may reflink the base.
+fn logical_file_bytes(path: &Path, control: &WorkspaceControl) -> Result<u64> {
+    let mut bytes = 0;
+    for entry in fs::read_dir(path).map_err(io)? {
+        control.checkpoint()?;
+        let entry = entry.map_err(io)?;
+        let metadata = entry.metadata().map_err(io)?;
+        if metadata.is_dir() {
+            bytes += logical_file_bytes(&entry.path(), control)?;
+        } else if metadata.is_file() {
+            bytes += metadata.len();
+        }
+    }
+    Ok(bytes)
+}
+
 pub(super) fn assemble(
     input: &Path,
     index: usize,
@@ -581,9 +689,8 @@ pub(super) fn assemble(
         control.read_git_evidence(
             cache,
             &[
-                "-c",
-                "gc.auto=0",
                 "fetch",
+                "--no-auto-maintenance",
                 "--no-tags",
                 "--no-write-fetch-head",
                 bundle.to_str().ok_or_else(|| io("invalid bundle path"))?,
@@ -594,6 +701,10 @@ pub(super) fn assemble(
     if available_commits(&root.summary.object_cache, gate, control).len() != gate.commits().len() {
         return Err(io("gate Git cache lost required commits"));
     }
+    if cache.join("objects/info/alternates").exists() {
+        return Err(io("gate object cache must not have alternates"));
+    }
+    compact_object_cache(cache, control)?;
     let source = directory.join("source");
     // Keep one base per repository. Its name is stable across baseline and
     // candidate passes; the index and HEAD prove which base it actually holds.
@@ -638,7 +749,10 @@ pub(super) fn assemble(
     // Never run Git using metadata from a reused checkout (hooks, excludes,
     // config, alternates, refs, or stat cache).
     fs::remove_dir_all(source.join(".git")).map_err(io)?;
+    let base_bytes = logical_file_bytes(&source, control)?;
     git(&source, &["init", "-q"])?;
+    let object_bytes = write_private_objects(cache, &source, &gate.head, control)?;
+    drop(lock);
     // Force fresh hashing, including ignored/untracked entries. This also
     // detects same-size edits whose mtime was restored.
     git(&source, &["add", "-f", "-A"])?;
@@ -647,18 +761,6 @@ pub(super) fn assemble(
     {
         return Err(io("dirty or mutated cached gate base; refusing reuse"));
     }
-    // Use private object files, never alternates or hard links that a gate
-    // could mutate. Reflink-capable runners do not copy unchanged extents.
-    fs::remove_dir_all(source.join(".git/objects")).map_err(io)?;
-    copy_tree(
-        &cache.join("objects"),
-        &source.join(".git/objects"),
-        control,
-    )?;
-    if source.join(".git/objects/info/alternates").exists() {
-        return Err(io("gate object cache must not have alternates"));
-    }
-    drop(lock);
     fs::write(source.join(".git/HEAD"), format!("{}\n", gate.head)).map_err(io)?;
     git(&source, &["remote", "add", "origin", &gate.origin])?;
     let patch = directory.join("candidate.patch");
@@ -679,5 +781,6 @@ pub(super) fn assemble(
     Ok(GateCheckout {
         base_created,
         checkout_ms: started.elapsed().as_millis() as u64,
+        copied_bytes: Some(base_bytes + object_bytes),
     })
 }
