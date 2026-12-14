@@ -164,6 +164,7 @@ pub(crate) fn sync_gate_tree(
                 &PlanRequest {
                     lab_contract_version: CONTRACT,
                     roots: vec![summary.clone()],
+                    cook_probe: None,
                 },
             )?;
             Ok(Some((scratch, summary, gate)))
@@ -238,6 +239,7 @@ pub(crate) fn sync_gate_tree(
         )?;
         child_output(output, "build gate Git bundle")?;
         Ok(Some(GitInstall {
+            from_cache: false,
             head: gate.head.clone(),
             branch: None,
             remote_url: gate.origin.clone(),

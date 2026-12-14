@@ -22,11 +22,11 @@ pub(super) fn sync_workspace_batch_in_roots(
     requests: Vec<(RunnerWorkspaceSyncOptions, Vec<String>)>,
     control: &WorkspaceControl,
 ) -> Result<Vec<RunnerWorkspaceSyncOutput>> {
-    // A blob that went bad between plan and commit was dropped by the runner
-    // before anything was published; one fresh plan re-sends it.
-    match sync_workspace_batch_once(roots, runner, requests.clone(), control) {
+    // Commit can detect a missing blob or Git cache entry before publish.
+    // One fresh plan repairs blobs; the retry sends self-contained Git data.
+    match sync_workspace_batch_once(roots, runner, requests.clone(), control, true) {
         Err(error) if refetchable(&error) => {
-            sync_workspace_batch_once(roots, runner, requests, control)
+            sync_workspace_batch_once(roots, runner, requests, control, false)
         }
         result => result,
     }
@@ -46,6 +46,7 @@ fn sync_workspace_batch_once(
     runner: &Runner,
     requests: Vec<(RunnerWorkspaceSyncOptions, Vec<String>)>,
     control: &WorkspaceControl,
+    reuse_cached_git: bool,
 ) -> Result<Vec<RunnerWorkspaceSyncOutput>> {
     control.stage("scanning");
     control.checkpoint()?;
@@ -314,6 +315,7 @@ fn sync_workspace_batch_once(
     let plan = PlanRequest {
         lab_contract_version: CONTRACT,
         roots: summaries,
+        cook_probe: None,
     };
     write_json(&transfer.path().join("plan.json"), &plan)?;
     control.stage("planning on runner");
@@ -403,6 +405,7 @@ fn sync_workspace_batch_once(
     )?);
     control.checkpoint()?;
     control.stage("preparing Git bundles");
+    let mut bundle_bytes = 0u64;
     for (index, ((head, remote_url), root)) in git_sources
         .into_iter()
         .zip(commit_roots.iter_mut())
@@ -416,6 +419,38 @@ fn sync_workspace_batch_once(
             options.changed_since_base.as_deref(),
             &options.git_fetch_refs,
         );
+        let cached = response
+            .tips
+            .get(index)
+            .ok_or_else(|| io("plan root count mismatch"))?;
+        let branch = control
+            .read_git_evidence(local_path, &["symbolic-ref", "--short", "HEAD"])
+            .ok();
+        if reuse_cached_git
+            && response.cached_git_install_supported
+            && cached.contains(&head)
+            && super::super::git::source_refs_covered_by_head(
+                local_path,
+                &head,
+                &refs[1..],
+                control,
+            )
+        {
+            root.install_git = Some(GitInstall {
+                head,
+                branch,
+                remote_url,
+                sha256: String::new(),
+                from_cache: true,
+                prerequisites: Vec::new(),
+                retain: Vec::new(),
+            });
+            outputs[index]
+                .materialization_plan
+                .actual_materialization_mode = Some("runner_object_cache".into());
+            root.metadata.actual_materialization_mode = Some("runner_object_cache".into());
+            continue;
+        }
         super::super::git::validate_controller_git_bundle_source(local_path, control)?;
         homeboy_engine_primitives::phase_timing::PhaseTimer::current()
             .time::<_, homeboy_core::Error>(
@@ -426,14 +461,17 @@ fn sync_workspace_batch_once(
                     )
                 },
             )?;
-        let cached = response
-            .tips
-            .get(index)
-            .ok_or_else(|| io("plan root count mismatch"))?;
         let prerequisites = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
             .time::<_, homeboy_core::Error>(
             "stage.lab.source_materialization.delta_computation",
-            || super::super::git::bundle_prerequisites(local_path, &head, cached, control),
+            || {
+                let tips = if reuse_cached_git {
+                    cached.as_slice()
+                } else {
+                    &[]
+                };
+                super::super::git::bundle_prerequisites(local_path, &head, tips, control)
+            },
         )?;
         let bundle = transfer
             .path()
@@ -460,10 +498,13 @@ fn sync_workspace_batch_once(
             || super::super::snapshot::snapshot_file_sha256(&bundle, control),
         )?;
         let retain = super::super::git::bundled_ref_commits(local_path, &refs, control)?;
-        let branch = control
-            .read_git_evidence(local_path, &["symbolic-ref", "--short", "HEAD"])
-            .ok();
+        bundle_bytes = bundle_bytes.saturating_add(
+            fs::metadata(&bundle)
+                .materialization("metadata", &bundle, "controller")?
+                .len(),
+        );
         root.install_git = Some(GitInstall {
+            from_cache: false,
             head: head.clone(),
             branch,
             remote_url,
@@ -494,6 +535,7 @@ fn sync_workspace_batch_once(
         "transferring 0/{:.2} MB",
         missing_bytes as f64 / 1_000_000.0
     ));
+    let transfer_started = Instant::now();
     let committed = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
         .time::<_, homeboy_core::Error>("stage.lab.source_materialization.commit", || {
             homeboy_engine_primitives::phase_timing::PhaseTimer::current()
@@ -516,6 +558,13 @@ fn sync_workspace_batch_once(
             });
             error
         })?;
+    if bundle_bytes > 0 {
+        super::super::git::record_bundle_throughput(
+            runner,
+            bundle_bytes.saturating_add(missing_bytes),
+            transfer_started.elapsed(),
+        );
+    }
     control.checkpoint()?;
     for (index, output) in outputs.iter_mut().enumerate() {
         if let Some(value) = committed

@@ -26,6 +26,19 @@ envelope; progress events go to stderr. The preview fields (`resolved.*`,
 `replay_argv`) are under `data`. Use `--human` for the text summary or
 `--output <path>` to also write the JSON envelope to a file.
 
+When a Lab runner is selected for consideration, preview includes its Git
+materialization estimate in `data.resolved.placement.materialization_estimate`.
+The plan-only probe checks the runner's object cache and whether origin advertises
+the exact base to that runner. The estimated bundle or delta size uses Git's
+on-disk object sizes, and the time uses the runner's last observed large-bundle
+transfer-and-apply rate (or 1 MB/s until measured). An advertised base is not a
+reason to omit the controller upload for a controller-routed checkout.
+
+For an unpinned `--placement auto` Cook, an estimated upload over 180 seconds
+prefers local execution when host policy and capacity permit it. Otherwise Cook
+refuses with the estimated cost; pass `--placement lab` to accept the transfer.
+Preview never stages a Lab checkout or hydrates dependencies.
+
 `--verify` is not required to preview. If a finalizing Cook would be refused
 because it has no qualifying gate, `data.resolved.gates.missing_gate_warning`
 explains what to add before running it for real.
@@ -42,6 +55,8 @@ result in `resolved.gates.base_check` (or as a list with `--human`). It uses the
 selected gate placement and an isolated base checkout, admits no Cook, and
 exits nonzero if any gate does not pass. Like Cook admission, it excludes repro
 and bench gates; private commands and output follow the gate visibility policy.
+Both explicit base-check flags defer runner-backed gates to live Cook rather
+than staging a Lab workspace from preview.
 A live Cook stops as `baseline_red` when its pinned base fails a gate, before
 starting the provider or creating a pending native task worktree.
 

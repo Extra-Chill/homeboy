@@ -29,6 +29,7 @@ pub(crate) use sync::workspace_resource_lifecycle;
 pub(crate) use sync::write_runner_state_file;
 #[cfg(test)]
 pub(crate) use sync::INVOCATIONS;
+pub use sync::{estimate_cook_materialization, CookMaterializationEstimate};
 pub use sync::{
     hydrate_prepared_workspace_source_snapshot, list_workspaces, prune_workspaces,
     reap_run_workspace, resolve_workspace_ref, verify_workspace_ref_hydration_source,

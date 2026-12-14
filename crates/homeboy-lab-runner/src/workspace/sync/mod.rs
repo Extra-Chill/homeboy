@@ -61,6 +61,8 @@ use sha2::Digest;
 #[cfg(test)]
 mod blob_tests;
 pub(super) mod blobs;
+mod cook_cost;
+pub use cook_cost::{estimate_cook_materialization, CookMaterializationEstimate};
 mod gate_tree;
 #[cfg(test)]
 mod materialization_failure_tests;

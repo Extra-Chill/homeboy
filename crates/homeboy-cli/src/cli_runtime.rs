@@ -2197,7 +2197,7 @@ pub(crate) fn execution_step_cook_preflight(
             return Err(error);
         }
     }
-    let result = preflight::resolve_parsed_command_preflight(
+    let mut result = preflight::resolve_with_local_execution_policy(
         argv.to_vec(),
         input,
         preflight::ParsedCommandPolicySnapshot {
@@ -2217,6 +2217,13 @@ pub(crate) fn execution_step_cook_preflight(
             }),
             auto_local_capacity_fallback: false,
         },
+        host_placement_denial(cli).as_ref(),
+    )?;
+    use crate::commands::agent_task::cook_materialization;
+    cook_materialization::apply_live_budget(
+        cli,
+        &mut result,
+        cook_materialization::observe_local_admission,
     )?;
     if cli.placement == crate::cli_surface::Placement::Lab && result.placement.runner.is_none() {
         let mut error = crate::core::Error::validation_invalid_argument(
@@ -3233,8 +3240,7 @@ fn preflight_hot_command_with_input(
             }
             resource_policy_context.auto_placement_reconnect = auto_placement_reconnect_diagnostic;
             let selected_runner_id = resource_policy_context.runner_selection.runner_id.clone();
-            resource_policy::capture_context(resource_policy_context.clone());
-            let result =
+            let mut result =
                 match crate::core::parsed_command_preflight::resolve_with_local_execution_policy(
                     normalized_args.to_vec(),
                     preflight_input.clone(),
@@ -3289,6 +3295,26 @@ fn preflight_hot_command_with_input(
                         return Some(2);
                     }
                 };
+            let local = crate::core::parsed_command_preflight::evaluate_resource_admission(
+                &result.input.resource_admission,
+                resource_policy::resource_admission_evidence(&resources),
+            );
+            if let Err(error) = crate::commands::agent_task::cook_materialization::apply_live_budget(
+                cli,
+                &mut result,
+                || local,
+            ) {
+                output_runtime::emit_json_result_for_identity(
+                    Err(error),
+                    output_file,
+                    2,
+                    command_identity,
+                );
+                return Some(2);
+            }
+            if let Some(context) = result.resource_policy.clone() {
+                resource_policy::capture_context(context);
+            }
             crate::core::parsed_command_preflight::capture_result(result);
             if let Some(warning) = warning.as_ref() {
                 if let Some(mut err) = resource_policy::non_interactive_preflight_error(
@@ -3388,7 +3414,8 @@ fn reconnect_disconnected_auto_lab(
         crate::runner::auto_placement_reconnect::AutoPlacementReconnect,
     ),
 ) -> Option<crate::runner::auto_placement_reconnect::AutoPlacementReconnect> {
-    if cli.runner.is_some()
+    if resource_policy::is_cook_preview(&cli.command)
+        || cli.runner.is_some()
         || !matches!(cli.placement, crate::cli_surface::Placement::Auto)
         || !lab_readiness.as_ref().is_some_and(|readiness| {
             readiness.state == crate::runner::runners::LabRunnerReadinessState::Disconnected

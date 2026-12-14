@@ -93,6 +93,55 @@ fn fixture(transport: &Path, destination: &Path) -> CommitRequest {
 }
 
 #[test]
+fn snapshot_git_installs_cached_head_without_a_bundle() {
+    let root = tempfile::tempdir().unwrap();
+    let incoming = tempfile::tempdir_in(root.path()).unwrap();
+    let destination = root.path().join("workspace");
+    let cache = root.path().join("cache.git");
+    fs::create_dir(&cache).unwrap();
+    let git = |args: &[&str]| {
+        homeboy_core::git::run_git(&cache, args, "prepare cached Git fixture").unwrap()
+    };
+    git(&["init", "--bare"]);
+    let tree = git(&["mktree"]);
+    let head = git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.test",
+        "commit-tree",
+        tree.trim(),
+        "-m",
+        "base",
+    ]);
+    let head = head.trim();
+    git(&["update-ref", &format!("refs/homeboy/{head}"), head]);
+
+    let mut request = fixture(incoming.path(), &destination);
+    request.roots[0].summary.object_cache = cache.display().to_string();
+    request.roots[0].metadata.source_commit = Some(head.into());
+    request.roots[0].install_git = Some(GitInstall {
+        head: head.into(),
+        branch: None,
+        remote_url: "https://example.invalid/repo.git".into(),
+        sha256: String::new(),
+        from_cache: true,
+        prerequisites: Vec::new(),
+        retain: Vec::new(),
+    });
+    write_json(&incoming.path().join("commit.json"), &request).unwrap();
+    materialization_commit(incoming.path()).unwrap();
+    assert_eq!(
+        homeboy_core::git::run_git_trimmed(&destination, &["rev-parse", "HEAD"]).unwrap(),
+        head
+    );
+    assert_eq!(
+        fs::read(destination.join("file")).unwrap(),
+        b"exact\0bytes\xff"
+    );
+}
+
+#[test]
 fn fresh_materializations_do_not_share_mutable_inodes() {
     let root = tempfile::tempdir().unwrap();
     let mut destinations = Vec::new();
@@ -244,6 +293,7 @@ fn plan_capacity_response_includes_aggregate_requirements() {
     let request = PlanRequest {
         lab_contract_version: commit.lab_contract_version,
         roots: commit.roots.into_iter().map(|root| root.summary).collect(),
+        cook_probe: None,
     };
     write_json(&incoming.path().join("plan.json"), &request).unwrap();
     let response: PlanResponse =
@@ -363,6 +413,7 @@ fn failed_git_metadata_install_names_the_action_and_exit_status() {
     let mut request = fixture(incoming.path(), &destination);
     request.roots[0].summary.object_cache = root.path().join("cache").display().to_string();
     request.roots[0].install_git = Some(GitInstall {
+        from_cache: false,
         head: "0123456789abcdef0123456789abcdef01234567".into(),
         branch: None,
         remote_url: "https://example.invalid/repo.git".into(),

@@ -817,6 +817,13 @@ impl VerifyGateOptions {
         preflight::preflight_verify_gate_options(root.as_deref().unwrap_or(workspace), self)
     }
 
+    /// Whether any declared gate would need a Lab execution view.
+    pub fn uses_lab_preflight(&self) -> Result<bool> {
+        Ok(preflight::gate_preflight_placements(self)?
+            .iter()
+            .any(Option::is_some))
+    }
+
     /// Check that every executable the declared gates invoke resolves on the
     /// gate PATH, without running anything. Part of [`Self::preflight`]; Cook
     /// preview runs it separately because it defers executing gate probes.
