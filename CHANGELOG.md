@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.554.9] - 2026-12-14
+
+### Fixed
+- treat failing repro gates as candidate failures
+
 ## [0.554.8] - 2026-12-13
 
 ### Fixed
