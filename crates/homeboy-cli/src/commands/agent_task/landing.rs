@@ -8,6 +8,7 @@ mod observations;
 mod repair;
 use behind::BehindLanding;
 use clap::Args;
+use homeboy::agents::agent_task_lifecycle::{CookRunPhase, CookRunState};
 use homeboy::core::{Error, Result};
 use observations::{base_check_passed, observation_failures};
 use repair::{repair, Repair};
@@ -151,6 +152,8 @@ impl Child {
     }
 }
 
+const AWAITING_COOK_PUBLICATION: &str = "awaiting Cook publication for the PR head";
+
 /// The unfinished state an action leaves a child in: a requested repair is
 /// `repair_requested` until its Cook updates the PR; anything else waits on
 /// GitHub (checks, a rerun, a base update or a merge).
@@ -165,16 +168,13 @@ fn observed_state(event: &Value) -> (&'static str, String) {
                 .unwrap_or("Cook repair requested")
                 .into(),
         ),
-        _ if detail["reason"] == "Cook repair already queued" => {
-            ("repair_requested", "Cook repair already queued".into())
-        }
-        _ => (
-            "waiting",
-            detail["reason"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("awaiting the result of `{action}`")),
-        ),
+        _ => match detail["reason"].as_str() {
+            Some(reason @ ("Cook repair already queued" | AWAITING_COOK_PUBLICATION)) => {
+                ("repair_requested", reason.into())
+            }
+            Some(reason) => ("waiting", reason.into()),
+            None => ("waiting", format!("awaiting the result of `{action}`")),
+        },
     }
 }
 
@@ -379,11 +379,25 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
     }
     child.rebind(selected.run_id)?;
     let record = homeboy::agents::agent_task_lifecycle::exact_record(&child.run)?;
-    let publication = publication_sha(&record.metadata).ok_or_else(|| {
-        Error::internal_unexpected(format!(
-            "head mismatch: PR head {sha}; Cook has no verified pushed publication SHA or gated candidate"
-        ))
-    })?;
+    let pushed = pushed_publication_sha(&record.metadata);
+    if pushed != Some(sha) {
+        let state = CookRunState::of(&record);
+        // Provider execution can finish before its live controller publishes.
+        if state.is_provisional() || (state.phase == CookRunPhase::Succeeded && state.live_owner) {
+            return child.record(
+                "waiting",
+                json!({"reason": AWAITING_COOK_PUBLICATION, "sha": sha}),
+            );
+        }
+    }
+    let publication = pushed
+        .map(str::to_string)
+        .or_else(|| gated_candidate_sha(&record.metadata))
+        .ok_or_else(|| {
+            Error::internal_unexpected(
+                "Cook has no verified pushed publication SHA or gated candidate",
+            )
+        })?;
     if pr["mergeStateStatus"] == "UNKNOWN" {
         return child.record(
             "waiting",
@@ -613,10 +627,8 @@ fn compare_base(repo: &str, pr: &Value, head: &str) -> Result<(String, bool)> {
     }
 }
 
-/// The commit the PR head must descend from. Prefer the explicit post-push
-/// identity (older receipts retain the remote read-back). A Cook an operator
-/// published itself has no proof; its gated candidate is the publication.
-fn publication_sha(metadata: &Value) -> Option<String> {
+/// The explicit post-push identity (older receipts retain the remote read-back).
+fn pushed_publication_sha(metadata: &Value) -> Option<&str> {
     let proof = &metadata["cook_delivery"]["artifacts"]["finalization"]["publication_proof"];
     [
         "/publication_sha",
@@ -630,12 +642,14 @@ fn publication_sha(metadata: &Value) -> Option<String> {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
     })
-    .map(str::to_string)
-    .or_else(|| {
-        homeboy::agents::agent_task_service::CookDelivery::from_run_metadata(metadata)?
-            .gated_candidate_sha()
-            .map(str::to_string)
-    })
+}
+
+/// An operator-published Cook has no push proof; once settled, its gated
+/// candidate is the publication identity.
+fn gated_candidate_sha(metadata: &Value) -> Option<String> {
+    homeboy::agents::agent_task_service::CookDelivery::from_run_metadata(metadata)?
+        .gated_candidate_sha()
+        .map(str::to_string)
 }
 
 fn parents(commit: &Value) -> Vec<&str> {
@@ -967,9 +981,13 @@ esac
         let pushed =
             gated_cook(json!({"binding": {"candidate_sha": "cand", "remote_sha": "pushed"}}));
         let operator_published = gated_cook(Value::Null);
-        assert_eq!(publication_sha(&json!({})), None);
-        for (cook, publication) in [(&pushed, "pushed"), (&operator_published, "cand")] {
-            assert_eq!(publication_sha(cook).as_deref(), Some(publication));
+        assert_eq!(pushed_publication_sha(&pushed), Some("pushed"));
+        assert_eq!(pushed_publication_sha(&operator_published), None);
+        assert_eq!(
+            gated_candidate_sha(&operator_published).as_deref(),
+            Some("cand")
+        );
+        for publication in ["pushed", "cand"] {
             let merge = format!("{publication}-merged");
             for (head, lands) in [
                 (publication, true),

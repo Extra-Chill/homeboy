@@ -224,8 +224,8 @@ mod tests {
     use serde_json::json;
 
     /// A PR whose only red check fails on the PR and has no base baseline.
-    /// `head` and `behind` files drive the forge; `update-branch` merges the
-    /// base into the publication the way GitHub does.
+    /// `head`, `behind`, and `green` files drive the forge; `update-branch`
+    /// merges the base into the publication the way GitHub does.
     const FORGE: &str = r#"#!/bin/sh
 set -eu
 cd "${SHIP_FORGE_DIR:?}"
@@ -234,7 +234,14 @@ case "$1 $2" in
     if [ "$5" = state ] && [ -f refuse-continuation ]; then
       printf '{"state":"FIXTURE_REFUSAL"}'; exit 0
     fi
-    printf '{"state":"OPEN","isDraft":false,"headRefName":"cook","headRefOid":"%s","baseRefName":"main","mergeStateStatus":"UNSTABLE","statusCheckRollup":[{"name":"php","status":"COMPLETED","conclusion":"FAILURE"}]}' "$(cat head)" ;;
+    if [ -f merged-pr ]; then
+      printf '{"state":"MERGED"}'; exit 0
+    fi
+    mergeable=UNSTABLE conclusion=FAILURE
+    if [ -f green ]; then mergeable=CLEAN conclusion=SUCCESS; fi
+    printf '{"state":"OPEN","isDraft":false,"headRefName":"cook","headRefOid":"%s","baseRefName":"main","mergeStateStatus":"%s","statusCheckRollup":[{"name":"php","status":"COMPLETED","conclusion":"%s"}]}' "$(cat head)" "$mergeable" "$conclusion" ;;
+  'pr merge') [ "$5" = --match-head-commit ] && [ "$6" = "$(cat head)" ] && touch merged-pr ;;
+  'api -X') [ "$3" = DELETE ] && [ "$4" = repos/o/r/git/refs/heads/cook ] ;;
   'pr update-branch') echo merged > head; echo 0 > behind; echo update >> actions ;;
   'pr diff') echo src/lib.php ;;
   'run view') [ "$4" = 77 ] && printf 'php\ttest\tok 1 parses\nphp\ttest\tthe worst step grew the heap by 14.24 x the source bytes, above the 12.5 x bound\n' ;;
@@ -451,6 +458,86 @@ esac
                 blocker.contains(key) && blocker.contains(reason),
                 "{blocker}"
             );
+        });
+    }
+
+    #[test]
+    fn ship_waits_for_rebound_cook_to_publish() {
+        use clap::{Args, FromArgMatches};
+        use homeboy_lifecycle_contract::RunExecutionState;
+
+        crate::test_support::with_isolated_home(|home| {
+            let root = home.path();
+            homeboy_test_support::write_executable(root.join("gh"), FORGE, 0o755).unwrap();
+            std::fs::write(root.join("head"), "pub\n").unwrap();
+            std::fs::write(root.join("behind"), "0\n").unwrap();
+            let _forge = EnvVarGuard::set("SHIP_FORGE_DIR", root.display().to_string());
+            let _path = EnvVarGuard::set("PATH", format!("{}:/usr/bin:/bin", root.display()));
+            let store = lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+            let url = "https://github.com/o/r/pull/1";
+            let args = ShipArgs::from_arg_matches(
+                &ShipArgs::augment_args(clap::Command::new("ship"))
+                    .try_get_matches_from(["ship", "--child", url])
+                    .unwrap(),
+            )
+            .unwrap();
+            attempt(&store, 1, "run-1");
+            published_candidate(&store, "run-1");
+            lifecycle::rewrite_record_for_test("run-1", |record| {
+                record.metadata["cook_delivery"] =
+                    gated_cook(json!({"publication_sha": "pub"}))["cook_delivery"].take();
+            })
+            .unwrap();
+            let mut child = Child {
+                cook: "cook".into(),
+                url: url.into(),
+                repo: "o/r".into(),
+                run: "run-1".into(),
+                events: Vec::new(),
+                bound_at: 0,
+                reason: None,
+                merged: false,
+                observed: ("waiting", String::new()),
+                timed_out: false,
+                queue_feedback: record_feedback,
+            };
+            advance(&mut child, &args, true, 1).unwrap();
+            assert_eq!(child.count("repair"), 1);
+
+            attempt(&store, 2, "run-2");
+            lifecycle::rewrite_record_for_test("run-1", |record| {
+                record.metadata["superseded_by_run_id"] = json!("run-2");
+            })
+            .unwrap();
+            lifecycle::rewrite_record_for_test("run-2", |record| {
+                record.set_state_for_test(RunExecutionState::Running);
+            })
+            .unwrap();
+            // Even a green check rollup for the old head cannot land it now.
+            std::fs::write(root.join("green"), "").unwrap();
+            for _ in 0..2 {
+                advance(&mut child, &args, true, 1).unwrap();
+                assert_eq!(child.run, "run-2");
+                assert_eq!(child.state().0, "repair_requested");
+                assert!(!root.join("merged-pr").exists());
+            }
+            assert_eq!(child.count("rebound"), 1);
+
+            lifecycle::rewrite_record_for_test("run-2", |record| {
+                record.metadata["cook_delivery"] =
+                    gated_cook(json!({"publication_sha": "repaired"}))["cook_delivery"].take();
+            })
+            .unwrap();
+            // GitHub can still show the old SHA while the Cook is in flight.
+            advance(&mut child, &args, true, 1).unwrap();
+            assert_eq!(child.state().0, "repair_requested");
+            assert!(!root.join("merged-pr").exists());
+
+            std::fs::write(root.join("head"), "repaired\n").unwrap();
+            advance(&mut child, &args, true, 1).unwrap();
+            advance(&mut child, &args, true, 1).unwrap();
+            assert_eq!(child.state(), ("merged", None));
+            assert_eq!(child.count("repair"), 1);
         });
     }
 

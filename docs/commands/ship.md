@@ -56,8 +56,10 @@ A recreated commit with the same tree and parents is equivalent. Subsequent
 first-parent commits must be merges whose other parents are ancestors of the
 current base, or full SHAs explicitly trusted with repeatable
 `--allow-operator-commit SHA`. Author names and commit messages never grant trust.
-Unapproved commits, a Cook with neither a publication receipt nor a gated candidate, and unrelated heads produce a
-`blocked` event naming the mismatch instead of polling until the deadline.
+After rebinding to an in-flight repair attempt, Ship waits under the same
+observation deadline for its publication and for GitHub to report the matching
+head. Once the attempt is terminal, a missing publication and gated candidate,
+or a head that fails the lineage rules above, blocks the child.
 
 Every observation that waits records a durable `waiting` event with its reason,
 including pending checks, missing required checks and previously queued repairs.
@@ -88,7 +90,7 @@ reports `state` and an `operator_reason` naming why it is not merged:
 |---|---|
 | `merged` | The PR merged. |
 | `waiting` | Waiting on GitHub (checks, a rerun, a base update or a merge) or on an earlier child in the ordered queue. |
-| `repair_requested` | Repair feedback is queued on the child's Cook. |
+| `repair_requested` | Repair feedback is queued on the child's Cook, or Ship is waiting for the in-flight attempt's publication to match the PR head. |
 | `blocked` | A real block: exhausted budget, head mismatch, missing Cook publication, closed PR or a failed remote command. |
 
 When the observation deadline expires, unfinished children keep their last
