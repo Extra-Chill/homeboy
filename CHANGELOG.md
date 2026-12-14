@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.554.12] - 2026-12-14
+
+### Fixed
+- compact gate Git caches and pack only pinned history
+- seed missing gate commits from origin on the runner
+- reuse frozen provider evidence after concurrent publish
+
 ## [0.554.11] - 2026-12-14
 
 ### Fixed
