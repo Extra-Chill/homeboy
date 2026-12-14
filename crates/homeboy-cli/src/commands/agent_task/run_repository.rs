@@ -1166,7 +1166,7 @@ pub(super) fn fresh_derived_cook_branch(
     Err(homeboy::core::Error::validation_invalid_argument(
         "to_worktree",
         format!(
-            "every derived destination for `{base}` from generation {first} to {last} is retired; to rework an existing branch pass its PR as --task-url https://github.com/<owner>/<repo>/pull/<n>, or pass --to-worktree and --head explicitly"
+            "every derived destination for `{base}` from generation {first} to {last} is already occupied; pass a fresh --head to choose another destination"
         ),
         Some(base.to_string()),
         None,

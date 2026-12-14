@@ -156,7 +156,7 @@ fn branch_generation(base: &str, branch: &str) -> Option<u32> {
 /// Preserve candidate history by routing it through PR rework, never reset it.
 pub fn require_issue_destination_without_pr(path: &Path, branch: &str) -> Result<()> {
     match pr_history(path, branch, None)? {
-        PrHistory::Open(url) => Err(pr_route(branch, Some(&url))),
+        PrHistory::Open(url) => Err(pr_route(branch, &url)),
         _ => Ok(()),
     }
 }
@@ -204,30 +204,84 @@ pub fn is_pr_rework(path: &Path, branch: &str, task_url: Option<&str>) -> Result
     Ok(pr_history(path, branch, Some(repository))? == PrHistory::Open(task_url.to_string()))
 }
 
-pub fn pr_route(branch: &str, url: Option<&str>) -> Error {
-    let command = url
-        .map(|url| format!("homeboy agent-task cook --task-url {url}"))
-        .unwrap_or_else(|| {
-            format!(
-                "gh pr create --head {}",
-                homeboy_core::error::posix_quote_arg(branch)
-            )
-        });
+/// Build the routing error for a destination with a known open PR.
+pub fn pr_route(branch: &str, url: &str) -> Error {
+    let command = format!("homeboy agent-task cook --task-url {url}");
     let mut error = Error::validation_invalid_argument(
         "task_url",
         "Cook destination contains existing PR work; use the PR-URL rework flow",
         Some(branch.to_string()),
-        Some(if url.is_some() {
-            vec![command.clone()]
-        } else {
-            vec![
-                command.clone(),
-                "After creating a PR, rerun Cook with --task-url <the PR URL>.".to_string(),
-            ]
-        }),
+        Some(vec![command.clone()]),
     );
     error.details["destination_convergence"] = serde_json::json!({
         "next_action": "cook_pr_url", "command": command, "pr_url": url,
+    });
+    error
+}
+
+/// Use a live origin read, not a tracking ref that could be absent or stale.
+fn origin_branch_is_ahead(path: &Path, branch: &str, base: &str) -> Result<bool> {
+    if git::output_optional(path, &["remote", "get-url", "origin"]).is_none() {
+        return Ok(false);
+    }
+    let reference = format!("refs/heads/{branch}");
+    let remote_git = |args: &[&str], context: &str| {
+        retry_fetch(|| {
+            git::run_git_with_env_timeout(
+                path,
+                args,
+                context,
+                &[("GIT_TERMINAL_PROMPT".into(), "0".into())],
+                TRANSPORT_RETRY_WINDOW,
+            )
+        })
+    };
+    let refs = remote_git(
+        &["ls-remote", "--heads", "origin", &reference],
+        "inspect Cook destination on origin",
+    )?;
+    let Some(sha) = refs.lines().find_map(|line| {
+        let (sha, name) = line.split_once('\t')?;
+        (name == reference).then_some(sha)
+    }) else {
+        return Ok(false);
+    };
+    if git::output_optional(
+        path,
+        &["rev-parse", "--verify", &format!("{sha}^{{commit}}")],
+    )
+    .is_none()
+    {
+        remote_git(
+            &["fetch", "--no-tags", "--no-write-fetch-head", "origin", sha],
+            "materialize Cook destination head from origin",
+        )?;
+    }
+    Ok(git::run_git(
+        path,
+        &["rev-list", "--count", &format!("{base}..{sha}")],
+        "inspect pushed Cook destination commits",
+    )?
+    .trim()
+        != "0")
+}
+
+fn pushed_branch_route(branch: &str) -> Error {
+    let command = format!(
+        "gh pr create --head {}",
+        crate::error::posix_quote_arg(branch)
+    );
+    let mut error = Error::validation_invalid_argument(
+        "task_url",
+        format!("Cook destination `{branch}` has pushed commits ahead of base but no open PR"),
+        Some(branch.to_string()),
+        Some(vec![
+            command.clone(),
+            "After opening a PR, rerun Cook with its URL, or choose a new --head.".into(),
+        ]),
+    );
+    error.details["destination_convergence"] = serde_json::json!({
+        "next_action": "open_pr_or_choose_new_head", "command": command,
     });
     error
 }
@@ -238,7 +292,15 @@ pub fn pr_route(branch: &str, url: Option<&str>) -> Error {
 /// already used would send it in a circle.
 pub fn diverged_route(branch: &str, task_url: Option<&str>) -> Error {
     let Some(url) = task_url.filter(|url| url.contains("/pull/")) else {
-        return pr_route(branch, None);
+        let mut error = Error::validation_invalid_argument(
+            "workspace",
+            format!("Cook destination `{branch}` has local commits outside the pinned base and no open PR; the branch was left intact"),
+            Some(branch.to_string()),
+            Some(vec!["Rerun Cook with a fresh --head (and omit --to-worktree to derive a new destination).".into()]),
+        );
+        error.details["destination_convergence"]["next_action"] =
+            serde_json::json!("choose_new_head");
+        return error;
     };
     let mut error = Error::validation_invalid_argument(
         "task_url",
@@ -274,6 +336,9 @@ pub fn converge_destination(
     )?;
     if issue_owned {
         require_issue_destination_without_pr(path, branch.trim())?;
+        if origin_branch_is_ahead(path, branch.trim(), base)? {
+            return Err(pushed_branch_route(branch.trim()));
+        }
     }
     let status = git::run_git(
         path,
@@ -303,7 +368,7 @@ pub fn converge_destination(
         "inspect unique destination commits",
     )?;
     if issue_owned && ahead.trim() != "0" {
-        return Err(pr_route(branch.trim(), None));
+        return Err(diverged_route(branch.trim(), None));
     }
     let behind = git::run_git(
         path,
@@ -423,7 +488,8 @@ mod tests {
         );
         for task_url in [None, Some("https://github.com/o/r/issues/7")] {
             let route = diverged_route("feature", task_url);
-            assert!(route.message.contains("existing PR work"));
+            assert!(route.message.contains("local commits"));
+            assert!(!route.message.contains("PR-URL rework"));
         }
     }
 
@@ -513,10 +579,56 @@ mod tests {
         let head = git(&f.destination, &["rev-parse", "HEAD"]);
         let error = converge_destination(&f.destination, &f.base, false, true, None).unwrap_err();
         assert_eq!(
-            error.details["destination_convergence"]["command"],
-            "gh pr create --head fix/issue-1"
+            error.details["destination_convergence"]["next_action"],
+            "choose_new_head"
         );
         assert_eq!(git(&f.destination, &["rev-parse", "HEAD"]), head);
+    }
+
+    #[test]
+    fn worktree_checks_live_origin_for_pushed_commits_ahead_of_base() {
+        let f = fixture();
+        let origin = f._root.path().join("origin.git");
+        std::fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "--bare"]);
+        git(
+            &f.source,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        // Push a behind head first: its existence alone does not block convergence.
+        git(
+            &f.destination,
+            &["push", "origin", "HEAD:refs/heads/fix/issue-1"],
+        );
+        converge_destination(&f.destination, &f.base, false, true, None).unwrap();
+        assert_eq!(git(&f.destination, &["rev-parse", "HEAD"]), f.base);
+
+        // Push from a separate clone: the destination has neither the commit
+        // object nor an up-to-date tracking ref.
+        let publisher = f._root.path().join("publisher");
+        git(
+            &f.source,
+            &[
+                "clone",
+                "-b",
+                "fix/issue-1",
+                origin.to_str().unwrap(),
+                publisher.to_str().unwrap(),
+            ],
+        );
+        git(&publisher, &["config", "user.name", "Test"]);
+        git(&publisher, &["config", "user.email", "test@example.com"]);
+        git(
+            &publisher,
+            &["commit", "--allow-empty", "-m", "pushed candidate"],
+        );
+        git(&publisher, &["push", "origin", "HEAD"]);
+        let error = converge_destination(&f.destination, &f.base, false, true, None).unwrap_err();
+        assert!(error
+            .message
+            .contains("pushed commits ahead of base but no open PR"));
+        assert!(!error.message.contains("PR-URL rework"));
+        assert_eq!(git(&f.destination, &["rev-parse", "HEAD"]), f.base);
     }
 
     #[cfg(unix)]

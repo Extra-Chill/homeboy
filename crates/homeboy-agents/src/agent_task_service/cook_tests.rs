@@ -7494,7 +7494,7 @@ fn recover_failed_published_feedback_successor() {
             &failed,
             &stale_plan,
             "workspace_base_ancestry_preflight",
-            &homeboy_core::worktree::convergence::pr_route("candidate", Some(pr)),
+            &homeboy_core::worktree::convergence::pr_route("candidate", pr),
         )
         .unwrap();
         assert_eq!(
