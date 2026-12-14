@@ -17,6 +17,7 @@
 //! materialized when a caller explicitly reads or persists it.
 
 use chrono::{SecondsFormat, Utc};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -105,6 +106,9 @@ pub struct PhaseSpan {
     /// Run whose work this span waits for, distinct from the span's owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_run_id: Option<String>,
+    /// Caller-owned evidence about the work performed by this phase.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attributes: BTreeMap<String, serde_json::Value>,
 }
 
 impl PhaseSpan {
@@ -119,6 +123,7 @@ impl PhaseSpan {
             usage: None,
             blocking_reason: None,
             child_run_id: None,
+            attributes: BTreeMap::new(),
         }
     }
 
@@ -215,6 +220,7 @@ impl PhaseTimer {
     pub fn into_guard(self, id: impl Into<String>) -> PhaseGuard<'static> {
         PhaseGuard {
             timer: GuardTimer::Owned(self),
+            attributes: BTreeMap::new(),
             id: id.into(),
             started: Instant::now(),
             usage: Some(super::resource_usage::usage_scope()),
@@ -278,6 +284,18 @@ impl PhaseTimer {
         self.record(id, PhaseStatus::Ok, Some(duration));
     }
 
+    /// Record successful work and usage measured outside this timer.
+    pub fn record_ok_with_usage(
+        &mut self,
+        id: impl Into<String>,
+        duration: Duration,
+        usage: ResourceUsage,
+    ) {
+        let mut span = PhaseSpan::new(id, PhaseStatus::Ok, Some(duration));
+        span.usage = Some(usage);
+        self.record_span(span, Some(duration));
+    }
+
     /// Record a phase that ran but failed. The duration is still captured so a
     /// regression on the error path is attributable.
     pub fn record_failed(&mut self, id: impl Into<String>, duration: Duration) {
@@ -312,6 +330,7 @@ impl PhaseTimer {
     pub fn start(&mut self, id: impl Into<String>) -> PhaseGuard<'_> {
         PhaseGuard {
             timer: GuardTimer::Borrowed(self),
+            attributes: BTreeMap::new(),
             id: id.into(),
             started: Instant::now(),
             usage: Some(super::resource_usage::usage_scope()),
@@ -360,6 +379,7 @@ pub struct PhaseGuard<'a> {
     started: Instant,
     blocking_reason: Option<String>,
     child_run_id: Option<String>,
+    attributes: BTreeMap<String, serde_json::Value>,
     /// `None` once disarmed.
     usage: Option<super::resource_usage::UsageScope>,
 }
@@ -372,6 +392,15 @@ impl PhaseGuard<'_> {
 
     pub fn with_child_run(mut self, child_run_id: Option<String>) -> Self {
         self.child_run_id = child_run_id;
+        self
+    }
+
+    pub fn with_attribute(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<serde_json::Value>,
+    ) -> Self {
+        self.attributes.insert(key.into(), value.into());
         self
     }
 
@@ -396,6 +425,7 @@ impl PhaseGuard<'_> {
         span.usage = usage.finish();
         span.blocking_reason = self.blocking_reason.take();
         span.child_run_id = self.child_run_id.take();
+        span.attributes = std::mem::take(&mut self.attributes);
         timer.record_span(span, Some(duration));
     }
 

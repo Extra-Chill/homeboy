@@ -1261,6 +1261,15 @@ Snapshot stages use two runner calls: `plan` checks identity/capacity and report
 
 The runner keeps verified blobs in `workspace_root/.homeboy-blobs`, independent of mutable execution views. Corrupt blobs are requested again by the next plan. Workspace prune applies blob retention too: seven days since last use and a 10 GiB cap, evicting oldest mtimes first. Interrupted commits can be replayed with the same lease.
 
+Lab gates with a pinned Git base first check their runner's object cache. If
+commits are missing and origin is eligible for direct HTTPS or SSH access, the
+runner fetches the base and candidate head using runner-owned credentials.
+A cached base lets the controller send only the candidate's Git delta; if both
+commits are cached, it sends the candidate patch without a bundle. If the base
+remains unavailable, the controller falls back to a full bundle. The gate
+materialization plan and transfer phase span report the chosen path and
+`bundle_bytes` (excluding the patch and archive overhead).
+
 Private/proxied sources:
 
 - Private or proxy-dependent source access stays on the controller machine.
