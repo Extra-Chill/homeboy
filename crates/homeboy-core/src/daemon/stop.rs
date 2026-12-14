@@ -417,7 +417,12 @@ pub(super) fn revalidate_exact_termination_target(
     identity: &DaemonLeaseIdentity,
     state: &DaemonState,
 ) -> Result<ExactTerminationTarget> {
-    let current = read_lease_if_identity_matches(path, identity)?;
+    // A graceful shutdown can release its lease just as the SIGTERM grace
+    // expires. With no lease left, there is no authority to escalate. A
+    // different or corrupt lease is still an error.
+    let Some(current) = read_matching_lease(path, identity)? else {
+        return Ok(ExactTerminationTarget::Absent);
+    };
     if current.pid != state.pid {
         return Err(Error::validation_invalid_argument(
             "daemon_stop",

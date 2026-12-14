@@ -2644,6 +2644,7 @@ fn run_promotion_gates_inner(
             *command = linked.bind_placeholders(command, worktree_path);
         }
     }
+    let declared_verify = &options.gates.verify;
     let options = &bound_options;
     emit_promotion_progress(
         "hydration",
@@ -3018,8 +3019,14 @@ fn run_promotion_gates_inner(
         deterministic_gates.push(gate);
     }
     let legacy_gate_offset = deterministic_gates.len();
-    for (index, (command, visibility, reveal_policy)) in declared_gates.enumerate() {
-        let index = index + legacy_gate_offset + 1;
+    for (offset, (command, visibility, reveal_policy)) in declared_gates.enumerate() {
+        // The executable command can differ from the repro declaration after
+        // binding the base SHA or linked workspace paths. Keep the gate's role
+        // from the declaration, not from its rendered command.
+        let repro_candidate = declared_verify
+            .get(offset)
+            .is_some_and(|declared| options.gates.repro.contains(declared));
+        let index = offset + legacy_gate_offset + 1;
         let mut gate = if let Some(report) = cached.remove(&index) {
             report
         } else if let Some(error) = setup_error.as_ref() {
@@ -3054,7 +3061,7 @@ fn run_promotion_gates_inner(
                 Some(format!("gate-{index}")),
                 Some("starting deterministic gate".to_string()),
             );
-            gate_dispatch_outcome(
+            let run = || {
                 run_promotion_gate(
                     options,
                     gate_root,
@@ -3063,13 +3070,24 @@ fn run_promotion_gates_inner(
                     visibility,
                     reveal_policy,
                     observation_store,
-                ),
+                )
+            };
+            let result = if repro_candidate {
+                // A recorded base failure must not short-circuit confirmation
+                // of a repro failure on the candidate either.
+                crate::agent_task_gate::with_recorded_base_failure(Box::new(|_| false), run)
+            } else {
+                run()
+            };
+            gate_dispatch_outcome(
+                result,
                 index,
                 crate::agent_task_gate::legacy_gate_argv(command),
                 visibility,
                 reveal_policy,
             )?
         };
+        gate.repro_candidate = repro_candidate;
         if setup_error.is_some() {
             gate.setup = destination_gate_setup.clone();
         }
@@ -3282,6 +3300,75 @@ mod lab_gate_binding_tests {
             std::fs::rename(repo.join("legacy-link"), repo.join("renamed-link")).unwrap();
             let error = verify().err().expect("moved link is checked as a new path");
             assert!(error.message.contains("absolute symlink at `renamed-link`"));
+        });
+    }
+
+    #[test]
+    fn bound_repro_failure_refutes_candidate_without_baseline_replay() {
+        with_git_candidate(|repo, store| {
+            let base = run_git_trimmed(repo, &["rev-parse", "HEAD"]).unwrap();
+            let counter = tempfile::NamedTempFile::new().unwrap();
+            let counter_path = homeboy_engine_primitives::shell::quote_args(&[counter
+                .path()
+                .display()
+                .to_string()]);
+            let template = format!(
+                "if grep -qx candidate candidate.txt; then echo base >> {counter_path}; fi; \
+                 printf '%s' __HOMEBOY_COOK_BASE_SHA__; exit 1"
+            );
+            let bound = template.replace("__HOMEBOY_COOK_BASE_SHA__", &base);
+            let base_run = std::process::Command::new("sh")
+                .args(["-c", &bound])
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert_eq!(base_run.status.code(), Some(1));
+            assert_eq!(base_run.stdout, base.as_bytes());
+
+            let candidate = hand_commit_candidate(repo);
+            let mut options: AgentTaskPromotionRequest = serde_json::from_value(json!({
+                "source": "{}", "to_worktree": "fixture", "gates": {
+                    "repro": [template], "hydrate_dependencies": false,
+                    "execution_policy": "ordered_fail_fast"
+                }
+            }))
+            .unwrap();
+            options.gates.include_repro_in_candidate_gates();
+            let round =
+                run_promotion_gates(&options, repo, None, Some(&candidate), Some(&base), store)
+                    .expect("run the candidate repro");
+            let mut promotion: AgentTaskPromotionReport = serde_json::from_value(json!({
+                "schema": "homeboy/agent-task-promotion-report/v1",
+                "status": round.status,
+                "source": {"kind": "aggregate", "task_id": "task"},
+                "to_worktree": "fixture",
+                "target": {"worktree": "fixture", "path": repo},
+                "deterministic_gates": round.deterministic_gates,
+                "operator_notification": {"status": "blocked", "message": "red"}
+            }))
+            .unwrap();
+            crate::agent_task_service::compare_gate_failures_to_verified_base(
+                store,
+                &mut promotion,
+                &options.gates,
+                repo,
+                &base,
+                options.gates.gate_timeout(),
+                None,
+                |_, _| panic!("a repro must not schedule a base replay"),
+            )
+            .unwrap();
+            let gate = &promotion.deterministic_gates[0];
+            assert_eq!(gate.stdout, base);
+            assert_eq!(gate.status, AgentTaskGateStatus::Failed);
+            assert!(gate.baseline_comparison.is_none());
+            assert_eq!(
+                promotion.status,
+                AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
+            );
+            assert!(promotion.baseline_red_gates().next().is_none());
+            assert!(!promotion.finalization_eligible());
+            assert_eq!(std::fs::read_to_string(counter.path()).unwrap(), "base\n");
         });
     }
 

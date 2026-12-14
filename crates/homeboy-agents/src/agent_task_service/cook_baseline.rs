@@ -26,7 +26,7 @@ use crate::agent_task_gate::{
     failure_fingerprint, run_declared_test_with_timeout, run_gate_command_with_timeout,
     AgentTaskGateBaselineComparison, AgentTaskGateDifferentialResult,
     AgentTaskGateFailureAttribution, AgentTaskGateFailureOrigin, AgentTaskGateInvocation,
-    AgentTaskGateStatus,
+    AgentTaskGateStatus, AgentTaskGateVisibility,
 };
 use crate::agent_task_promotion::AgentTaskPromotionReport;
 use crate::agent_task_scheduler::AgentTaskPlan;
@@ -782,12 +782,7 @@ pub(super) fn admit_base_gates_observed(
 }
 
 pub(super) fn has_base_gates(gates: &VerifyGateOptions) -> bool {
-    !gates.private_verify.is_empty()
-        || gates.test_execution_plan.is_some()
-        || gates
-            .verify
-            .iter()
-            .any(|command| crate::agent_task_gate::base_explainable(command, &gates.repro))
+    gates.test_execution_plan.is_some() || base_admission_commands(gates).next().is_some()
 }
 
 pub(super) fn base_admission_commands(gates: &VerifyGateOptions) -> impl Iterator<Item = &String> {
@@ -1567,13 +1562,18 @@ pub(crate) fn awaits_base_comparison(
     declared: &VerifyGateOptions,
 ) -> bool {
     gate.status == AgentTaskGateStatus::Failed
+        && !gate.repro_candidate
         && gate.baseline_comparison.is_none()
         && gate.bench_compare.is_none()
         && !gate.invocation().is_ok_and(|invocation| {
-            !crate::agent_task_gate::base_explainable(
-                &invocation.reviewer_command(),
-                &declared.repro,
-            )
+            let repro = if gate.visibility == AgentTaskGateVisibility::Visible
+                && matches!(invocation, AgentTaskGateInvocation::LegacyShell { .. })
+            {
+                declared.repro.as_slice()
+            } else {
+                &[]
+            };
+            !crate::agent_task_gate::base_explainable(&invocation.reviewer_command(), repro)
         })
 }
 

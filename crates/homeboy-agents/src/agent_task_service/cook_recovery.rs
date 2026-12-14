@@ -1193,6 +1193,7 @@ impl CookRegateInputs {
         crate::agent_task_gate::lint_scope::scope_plain_lint_gates(
             &mut recorded.verify,
             &mut recorded.private_verify,
+            &recorded.repro,
             &mut recorded.input_sources,
         );
         recorded
