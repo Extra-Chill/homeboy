@@ -51,9 +51,12 @@ With `agent-task cook --task-url <GitHub issue URL>`, Cook reworks the issue's
 single open linked PR on that PR's head branch and prints the resolution. Only
 an open PR in the issue's own repository that GitHub links as closing the issue
 qualifies; a PR that merely mentions the issue, or lives in another repository,
-is ignored. With no qualifying PR, it
-chooses a fresh issue-derived branch (adding `-2`, `-3`, … when an earlier
-attempt occupied the default name), rather than adopting closed or merged work.
+is ignored. With no qualifying PR, Cook chooses a fresh issue-derived branch
+(adding `-2`, `-3`, … when an earlier attempt occupied the default name). This
+also skips an unpushed branch left by an interrupted Cook in the registered
+checkout, without deleting or resetting it. If you explicitly select a
+branch with local-only commits ahead of base, Cook leaves those commits
+intact and asks for a fresh destination instead of a PR URL.
 Several open linked PRs are refused with their URLs; select one with
 `--task-url <PR URL>`. Cook checks a task PR at admission and again before
 provider dispatch. A merged or closed PR stops the Cook with `pr_already_merged`

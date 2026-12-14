@@ -405,22 +405,23 @@ pub(crate) fn resolve_cook_destination(
     args.dispatch.task_url = task_url.clone();
     // Resolve the requested branch before task discovery. An explicit --head is
     // authoritative through candidate reuse, provisioning, and finalization.
-    let handle_repository = cook_component_id(&args).unwrap_or(repo).to_string();
-    // Admission resolved the repository once (#16365); only an unregistered
-    // checkout falls back to the requested path.
+    // Native creation by registered ID uses the registered checkout, not a
+    // same-remote clone in the current directory. Scan the refs creation can
+    // actually adopt, including unpushed remnants of interrupted Cooks.
     let requested = cook_provision_repository(&args);
     let source_checkout = repository
-        .map(|repository| repository.source_checkout.as_path())
+        .map(|repository| repository.root.as_path())
         .or_else(|| {
             requested
                 .as_deref()
                 .map(Path::new)
                 .filter(|path| path.is_dir())
         });
+    let handle_repository = requested.as_deref().unwrap_or(repo);
     let head = match args.head.clone() {
         Some(head) => head,
         None => fresh_derived_cook_branch(
-            &handle_repository,
+            handle_repository,
             &derived_cook_branch(
                 task_url
                     .as_deref()
@@ -432,10 +433,8 @@ pub(crate) fn resolve_cook_destination(
     if args.issue_resolution.is_some() {
         args.issue_resolution.as_mut().unwrap()["head"] = json!(head);
     }
-    let handle = homeboy::core::worktree_provider::native_handle_for_branch(
-        requested.as_deref().unwrap_or(repo),
-        &head,
-    )?;
+    let handle =
+        homeboy::core::worktree_provider::native_handle_for_branch(handle_repository, &head)?;
     args.to_worktree = Some(handle.clone());
     let derived = args.head.is_none();
     if derived {
