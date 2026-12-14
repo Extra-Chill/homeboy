@@ -181,6 +181,9 @@ pub struct RunnerWorkspaceMaterializationContract {
     pub fallback_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_transfer: Option<SnapshotTransferStats>,
+    /// Git bundle payload sent by gate materialization, excluding tar and patch bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_bytes: Option<u64>,
 }
 
 /// Content accounting for a snapshot transport. `reused` is linked from the
@@ -313,6 +316,7 @@ impl RunnerWorkspaceMaterializationContract {
             actual_materialization_mode: None,
             fallback_reason: None,
             snapshot_transfer: None,
+            bundle_bytes: None,
         }
     }
 

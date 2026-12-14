@@ -5729,7 +5729,9 @@ fn status_reports_base_gate_transfer_progress_before_command_start() {
         for sent in [0, 247_000_000] {
             let report = serde_json::from_value(json!({"spans": [{
                 "id": "gate.lab.materialize.transfer", "status": "running", "started_at": started_at,
-                "transfer": {"bytes_sent": sent, "bytes_total": 1_520_000_000_u64, "elapsed_ms": 205_833}
+                "attributes": {"transfer": {
+                    "bytes_sent": sent, "bytes_total": 1_520_000_000_u64, "elapsed_ms": 205_833
+                }}
             }]})).unwrap();
             observation
                 .record_phase_spans(run_id, &format!("transfer-{sent}"), &report)

@@ -1134,7 +1134,7 @@ fn execute_owned(
     let phase = gate_materialize_phase(request);
     let mut timer = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
     let mut resource_timing = timer.clone().into_guard(format!("{phase}.resources"));
-    resource_timing.observe(None);
+    resource_timing.observe();
     let mut materialization_timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
         .into_guard(phase)
         .with_child_run(Some(run_id.to_string()));
@@ -1441,7 +1441,7 @@ fn execute_owned(
         if runner_phase == Some(false) && hydration.is_none() && !job.status.is_terminal() {
             let mut guard = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
                 .into_wall_guard("gate.lab.materialize.dependency_hydration_observation");
-            guard.observe(None);
+            guard.observe();
             hydration = Some(guard);
         } else if runner_phase == Some(true) || job.status.is_terminal() {
             if let Some(mut guard) = hydration.take() {

@@ -23,6 +23,20 @@ to contribute to `homeboy runs hotspots --kind agent-task`. Historical gates
 without CPU measurements are omitted rather than counted as zero; growth has a
 separate sample count because gates need not acquire a Cargo target.
 
+## Lab checkout copy volume
+
+Git-backed Lab gate checkouts write a private pack containing the pinned head's
+history, not the runner's entire object cache. The runner compacts the cache
+when it accumulates four packs or when the second-largest pack is at least half
+the size of the largest. Compaction retains existing objects so that in-flight
+thin bundles can still use them.
+
+The `gate.lab.materialize.checkout` span records `usage.io_write_bytes` with
+source `gate_checkout_logical_copy`: the apparent bytes of the copied base
+files and the new pack files, not physical disk writes. Reflinks can reduce
+physical writes; cache maintenance, bundle transfer, and patch application are
+not part of this byte count. Older runners report checkout time only.
+
 ## Example and cohort comparison
 
 Illustrative output (synthetic values, not a measured performance claim):

@@ -127,10 +127,11 @@ pub fn cook_timeline_phase_at(
         .iter()
         .filter(|(_, span)| base_gate.is_none() || span.status == PhaseStatus::Running)
         .max_by_key(|(started, span)| (*started, span.id.matches('.').count()))?;
+    let transfer = TransferProgress::from_span(latest);
     if let Some(gate) = base_gate {
         let detail = if let Some(step) = latest.id.strip_prefix("gate.lab.materialize.") {
             let runner = gate.runner_id.as_deref().or_else(|| record.runner_id());
-            materialization_detail(step, runner, latest.transfer)
+            materialization_detail(step, runner, transfer)
         } else if latest.id == "stage.baseline_gate_admission.hydration" {
             "setting up dependencies locally".to_string()
         } else {
@@ -142,7 +143,7 @@ pub fn cook_timeline_phase_at(
             phase: phase.to_string(),
             step: latest.id.clone(),
             label: format!("{phase}: {detail}"),
-            transfer: latest.transfer,
+            transfer,
             phase_started_at: latest.started_at.clone(),
             phase_elapsed_seconds: seconds_between(*latest_started, now),
             total_elapsed_seconds: parse(&record.submitted_at).map(|at| seconds_between(at, now)),
@@ -164,7 +165,7 @@ pub fn cook_timeline_phase_at(
         phase,
         step: latest.id.clone(),
         label,
-        transfer: latest.transfer,
+        transfer,
         phase_started_at: phase_started.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         phase_elapsed_seconds: seconds_between(phase_started, now),
         total_elapsed_seconds: parse(&record.submitted_at)
@@ -196,6 +197,7 @@ fn materialization_detail(
     let step = match step {
         "prepare.delta" => "preparing delta",
         "transfer.plan" => "planning transfer",
+        "runner_fetch" => "fetching commits",
         "checkout" => "checkout",
         "transfer" => "transfer",
         _ => "preparing",

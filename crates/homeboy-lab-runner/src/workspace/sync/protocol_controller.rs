@@ -19,13 +19,20 @@ struct TransferMeter<'a> {
 }
 
 impl TransferMeter<'_> {
-    fn sample(&mut self) {
+    fn update_span(&mut self) {
         if let Some(phase) = &mut self.phase {
-            phase.observe(Some(TransferProgress {
+            phase.set_transfer_progress(TransferProgress {
                 bytes_sent: self.sent,
                 bytes_total: self.total,
                 elapsed_ms: self.started.elapsed().as_millis() as u64,
-            }));
+            });
+        }
+    }
+
+    fn sample(&mut self) {
+        self.update_span();
+        if let Some(phase) = &mut self.phase {
+            phase.observe();
         }
         self.control.stage(&format!(
             "transferring {:.2}/{:.2} MB",
@@ -410,6 +417,7 @@ fn sync_workspace_batch_once(
     let plan = PlanRequest {
         lab_contract_version: CONTRACT,
         roots: summaries,
+        gate_seed_runner_id: None,
     };
     write_json(&transfer.path().join("plan.json"), &plan)?;
     control.stage("planning on runner");
@@ -666,8 +674,16 @@ pub(super) fn invoke(
         None
     };
     let phase = control.transfer_phase().filter(|_| blobs.is_some());
-    let transfer =
-        phase.map(|phase| PhaseTimer::current().into_wall_guard(format!("{phase}.transfer")));
+    let transfer = phase.map(|phase| {
+        let guard = PhaseTimer::current().into_wall_guard(format!("{phase}.transfer"));
+        if let Some((mode, bundle_bytes)) = control.gate_transfer_evidence() {
+            guard
+                .with_attribute("materialization_path", mode)
+                .with_attribute("bundle_bytes", bundle_bytes)
+        } else {
+            guard
+        }
+    });
     let timer = PhaseTimer::current();
     let checkout = std::sync::Mutex::new(None);
     let checkout_slot = &checkout;
@@ -711,6 +727,7 @@ pub(super) fn invoke(
                     }
                     Ok(())
                 })();
+                meter.update_span();
                 if let Some(phase) = &mut meter.phase {
                     phase.complete(streamed.is_err());
                 }
@@ -718,7 +735,7 @@ pub(super) fn invoke(
                 control.stage("applying on runner (transfer complete)");
                 if let Some(phase) = phase {
                     let mut guard = timer.into_wall_guard(format!("{phase}.checkout"));
-                    guard.observe(None);
+                    guard.observe();
                     *checkout_slot.lock().unwrap() = Some(guard);
                 }
             }
@@ -783,7 +800,23 @@ pub(super) fn invoke(
         },
     );
     if let Some(mut guard) = checkout.into_inner().unwrap() {
-        guard.complete(response.is_err());
+        if control.gate_transfer_evidence().is_some() {
+            let measured = response.as_ref().ok().and_then(|response| {
+                serde_json::from_value::<super::gate_tree::GateCheckout>(
+                    response["gate_checkouts"][0].clone(),
+                )
+                .ok()
+            });
+            if let Some(measured) = measured {
+                // Use runner elapsed time, not its potentially skewed clock.
+                let (duration, usage) = measured.phase_measurement();
+                guard.complete_measured(false, duration, usage);
+            } else {
+                guard.complete(true);
+            }
+        } else {
+            guard.complete(response.is_err());
+        }
     }
     let response = response?;
     control.checkpoint()?;
@@ -803,6 +836,6 @@ pub(super) fn materialization_script(root: &str, binary: &str, commit: bool) -> 
 }
 
 #[cfg(test)]
-#[cfg(test)]
 thread_local! { pub(crate) static BEFORE_COMMIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) }; }
+#[cfg(test)]
 thread_local! { pub(crate) static INVOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }

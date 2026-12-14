@@ -16,6 +16,7 @@ pub struct WorkspaceControl {
     on_checkpoint: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     progress: Option<Arc<std::sync::Mutex<(String, Instant)>>>,
     transfer_phase: Option<String>,
+    gate_transfer_evidence: Option<(&'static str, u64)>,
 }
 
 impl WorkspaceControl {
@@ -57,6 +58,15 @@ impl WorkspaceControl {
 
     pub(crate) fn transfer_phase(&self) -> Option<&str> {
         self.transfer_phase.as_deref()
+    }
+
+    pub(crate) fn with_gate_transfer_evidence(mut self, mode: &'static str, bytes: u64) -> Self {
+        self.gate_transfer_evidence = Some((mode, bytes));
+        self
+    }
+
+    pub(crate) fn gate_transfer_evidence(&self) -> Option<(&'static str, u64)> {
+        self.gate_transfer_evidence
     }
 
     pub(crate) fn stage(&self, name: &str) {
