@@ -189,6 +189,7 @@ pub fn estimate_cook_materialization(
         &PlanRequest {
             lab_contract_version: CONTRACT,
             roots: Vec::new(),
+            gate_seed_runner_id: None,
             cook_probe: Some(CookSourceProbe {
                 object_cache: git_object_cache_path(
                     &remote_path,
@@ -290,6 +291,7 @@ mod tests {
         let request = |head: &str| PlanRequest {
             lab_contract_version: CONTRACT,
             roots: Vec::new(),
+            gate_seed_runner_id: None,
             cook_probe: Some(CookSourceProbe {
                 object_cache: cache.display().to_string(),
                 head: head.to_owned(),

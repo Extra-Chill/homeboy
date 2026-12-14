@@ -478,7 +478,8 @@ fn publish_evidence_tree(
     }
     match std::fs::rename(staging, destination) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+        // A frozen destination may cause PermissionDenied rather than AlreadyExists.
+        Err(_) if std::fs::symlink_metadata(destination).is_ok() => {
             let _ = std::fs::remove_dir_all(staging);
             if destination_matches(destination, plan)? {
                 Ok(())
@@ -1260,6 +1261,30 @@ mod tests {
             .any(|file| file.relative_path == "screenshots/home.png"
                 && file.reason == "default-media-cap"));
         assert!(!plan.digest.is_empty());
+    }
+
+    #[test]
+    fn concurrent_publish_reuses_frozen_evidence_tree() {
+        let source = tempfile::tempdir().expect("capture");
+        std::fs::write(source.path().join("note.txt"), "ok").expect("receipt");
+        let plan = plan_directory_evidence(source.path(), &[], &[], &limits(100, 20))
+            .expect("plan evidence");
+        let store = tempfile::tempdir().expect("store");
+        let destination = store.path().join("trees").join(&plan.digest);
+        copy_directory_evidence(source.path(), &plan, &destination).expect("first publish");
+
+        // A concurrent writer has staged its copy before the first publish finishes.
+        let staging = store.path().join("staging/evidence-racer");
+        create_evidence_directory(&staging).expect("staging directory");
+        write_evidence_file(source.path(), &staging, &plan.entries[0]).expect("stage receipt");
+        let writable = std::fs::metadata(&staging)
+            .expect("staging metadata")
+            .permissions();
+        let result = publish_evidence_tree(&staging, &destination, &plan);
+        std::fs::set_permissions(&destination, writable).expect("unfreeze for cleanup");
+
+        result.expect("reuse published tree");
+        assert!(!staging.exists());
     }
 
     #[test]

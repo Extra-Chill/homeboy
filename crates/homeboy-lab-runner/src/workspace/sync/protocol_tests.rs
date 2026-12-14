@@ -293,6 +293,7 @@ fn plan_capacity_response_includes_aggregate_requirements() {
     let request = PlanRequest {
         lab_contract_version: commit.lab_contract_version,
         roots: commit.roots.into_iter().map(|root| root.summary).collect(),
+        gate_seed_runner_id: None,
         cook_probe: None,
     };
     write_json(&incoming.path().join("plan.json"), &request).unwrap();
