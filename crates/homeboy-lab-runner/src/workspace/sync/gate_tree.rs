@@ -225,6 +225,7 @@ pub(crate) fn sync_gate_tree(
     let AgentTaskPromotionCandidate::Git { fingerprint } = &request.candidate else {
         return Ok(None);
     };
+    control.checkpoint()?;
     let runner = load(&request.runner_id)?;
     let workspace_root = runner
         .workspace_root
@@ -384,7 +385,11 @@ pub(crate) fn sync_gate_tree(
         {
             return Ok(None);
         }
-        let pinned = request.pinned_candidate_repository(&cwd)?;
+        let pinned = request.pinned_candidate_repository_with(
+            &cwd,
+            Some(&|| control.checkpoint()),
+            |path, args, action| control.run_git(path, args, action),
+        )?;
         let root = pinned.root();
         let (refs, prerequisites) = if cached.contains(&gate.base) {
             (vec!["HEAD".to_owned()], vec![gate.base.clone()])
