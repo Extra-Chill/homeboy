@@ -63,7 +63,7 @@
     {
       "id": "yarn",
       "after_restore_script": "postinstall",
-      "download_cache": { "env": "YARN_CACHE_FOLDER" },
+      "download_cache": { "env": "YARN_CACHE_FOLDER", "berry_env": "YARN_GLOBAL_FOLDER" },
       "selection": {
         "priority": 2,
         "search": "project-root",

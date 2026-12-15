@@ -133,6 +133,10 @@
           "additionalProperties": false,
           "required": ["env"],
           "properties": {
+            "berry_env": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
             "env": {
               "type": "string",
               "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
