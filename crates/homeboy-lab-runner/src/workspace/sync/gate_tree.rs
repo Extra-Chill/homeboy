@@ -207,6 +207,7 @@ fn refresh_plan(
             lab_contract_version: CONTRACT,
             roots: vec![summary.clone()],
             gate_seed_runner_id: Some(runner.id.clone()),
+            cook_probe: None,
         },
     )?;
     let response = serde_json::from_value(invoke(runner, directory, None, control)?).map_err(io)?;
@@ -324,6 +325,7 @@ pub(crate) fn sync_gate_tree(
                     lab_contract_version: CONTRACT,
                     roots: vec![summary.clone()],
                     gate_seed_runner_id: None,
+                    cook_probe: None,
                 },
             )?;
             Ok(Some((scratch, summary, gate)))
@@ -416,6 +418,7 @@ pub(crate) fn sync_gate_tree(
         let sha256 = super::super::snapshot::snapshot_file_sha256(&bundle, control)?;
         Ok(Some((
             GitInstall {
+                from_cache: false,
                 head: gate.head.clone(),
                 branch: None,
                 remote_url: gate.origin.clone(),

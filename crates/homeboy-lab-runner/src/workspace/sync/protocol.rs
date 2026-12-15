@@ -12,6 +12,8 @@ pub(super) struct PlanRequest {
     pub(super) roots: Vec<RootSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) gate_seed_runner_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cook_probe: Option<super::cook_cost::CookSourceProbe>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -58,6 +60,10 @@ pub(super) struct PlanResponse {
     pub(super) missing: Vec<String>,
     #[serde(default)]
     pub(super) gate_tree_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cook_probe: Option<super::cook_cost::CookSourceInventory>,
+    #[serde(default)]
+    pub(super) cached_git_install_supported: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -81,6 +87,8 @@ pub(super) struct GitInstall {
     pub(super) branch: Option<String>,
     pub(super) remote_url: String,
     pub(super) sha256: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) from_cache: bool,
     pub(super) prerequisites: Vec<String>,
     pub(super) retain: Vec<String>,
 }
@@ -169,6 +177,9 @@ pub(super) fn materialization_plan_controlled(
         return Err(io(format!(
             "Lab contract version mismatch: received {version}, expected {CONTRACT}"
         )));
+    }
+    if let Some(probe) = request.cook_probe {
+        return super::cook_cost::plan_cook_source(probe, control);
     }
     let first = request
         .roots
@@ -260,6 +271,8 @@ pub(super) fn materialization_plan_controlled(
         tips,
         missing,
         gate_tree_supported: true,
+        cook_probe: None,
+        cached_git_install_supported: true,
     })
     .map_err(io)
 }
@@ -349,30 +362,55 @@ pub(super) fn materialization_commit_controlled(
             }
         }
         if let Some(git) = &root.install_git {
-            let command = super::super::git::git_bundle_install_command(
-                "./git",
-                &git.head,
-                git.branch.as_deref(),
-                &git.remote_url,
-                None,
-                false,
-                super::super::git::BundleTransfer {
-                    metadata_only: true,
-                    sha256: &git.sha256,
-                    object_cache: &root.summary.object_cache,
-                    prerequisites: &git.prerequisites,
-                    retain: &git.retain,
-                },
-            );
-            let bundle = input.join(index.to_string()).join("workspace.bundle");
-            let output = control.output_with_stdin(
-                Command::new("sh")
-                    .args(["-c", &command])
-                    .current_dir(input.join(index.to_string())),
-                fs::File::open(&bundle).materialization("open", &bundle, "runner")?,
-                "install materialization Git metadata",
-            )?;
-            child_output(output, "install materialization Git metadata")?;
+            if git.from_cache {
+                let command = super::super::git::git_object_cache_install_command(
+                    "./git",
+                    &git.head,
+                    git.branch.as_deref(),
+                    &git.remote_url,
+                    None,
+                    false,
+                    &root.summary.object_cache,
+                    true,
+                );
+                let output = control.output(
+                    Command::new("sh")
+                        .args(["-c", &command])
+                        .current_dir(input.join(index.to_string())),
+                    "install cached Git metadata",
+                )?;
+                if !output.status.success() {
+                    return Err(io(format!(
+                        "{}: runner Git cache could not supply source",
+                        super::blobs::REFETCH
+                    )));
+                }
+            } else {
+                let command = super::super::git::git_bundle_install_command(
+                    "./git",
+                    &git.head,
+                    git.branch.as_deref(),
+                    &git.remote_url,
+                    None,
+                    false,
+                    super::super::git::BundleTransfer {
+                        metadata_only: true,
+                        sha256: &git.sha256,
+                        object_cache: &root.summary.object_cache,
+                        prerequisites: &git.prerequisites,
+                        retain: &git.retain,
+                    },
+                );
+                let bundle = input.join(index.to_string()).join("workspace.bundle");
+                let output = control.output_with_stdin(
+                    Command::new("sh")
+                        .args(["-c", &command])
+                        .current_dir(input.join(index.to_string())),
+                    fs::File::open(&bundle).materialization("open", &bundle, "runner")?,
+                    "install materialization Git metadata",
+                )?;
+                child_output(output, "install materialization Git metadata")?;
+            }
         }
         if root.prepared_git {
             let command = super::super::snapshot::synthetic_git_checkout_command(

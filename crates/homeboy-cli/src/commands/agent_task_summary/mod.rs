@@ -1035,6 +1035,32 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
         format!("Model: {model}"),
         format!("Destination: {destination}"),
     ];
+    if let Some(cost) = resolved.pointer("/placement/materialization_estimate") {
+        if let (Some(bytes), Some(seconds)) = (
+            cost["estimated_bytes"].as_u64(),
+            cost["estimated_seconds"].as_u64(),
+        ) {
+            let runner = cost["runner"].as_str().unwrap_or("unknown");
+            let transfer = cost["transfer"].as_str().unwrap_or("unknown");
+            let cached = match cost["base_cached"].as_bool() {
+                Some(true) => "hit",
+                Some(false) => "miss",
+                None => "unknown",
+            };
+            let advertised = match cost["origin_advertises_base"].as_bool() {
+                Some(true) => "advertised",
+                Some(false) => "not confirmed",
+                None => "not checked",
+            };
+            let rate = cost["bytes_per_second"].as_u64().unwrap_or(0);
+            let rate_source = cost["throughput_source"].as_str().unwrap_or("unknown");
+            lines.push(format!(
+                "Lab materialization ({runner}, {transfer}): about {bytes} bytes, {seconds} s at {rate} B/s ({rate_source}); base cache: {cached}; origin: {advertised}"
+            ));
+        } else {
+            lines.push("Lab materialization: estimate unavailable".to_string());
+        }
+    }
     if let Some(route) = cook_preview_route(resolved) {
         lines.push(format!("Route: {route}"));
     }
@@ -1108,7 +1134,13 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
     {
         lines.push(format!("Warning: {warning}"));
     }
-    if let Some(check) = resolved.pointer("/gates/base_check") {
+    let base_check = resolved.pointer("/gates/base_check");
+    if let Some(reason) = base_check
+        .filter(|check| check["status"] == "deferred")
+        .and_then(|check| check["reason"].as_str())
+    {
+        lines.push(format!("Base gates: deferred ({reason})"));
+    } else if let Some(check) = base_check {
         let gates = check["gates"]
             .as_array()
             .map(Vec::as_slice)

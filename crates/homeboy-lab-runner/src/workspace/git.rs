@@ -185,7 +185,9 @@ pub(super) fn materialize_git_bundle_controlled(
     // or the batch's prepared bundle, transferred it): install from the cache
     // and transfer nothing. A cache that cannot serve it falls through to a
     // transfer, which never depends on runner state.
-    if refs.len() == 1 && cached.iter().any(|commit| commit == request.head) {
+    if cached.iter().any(|commit| commit == request.head)
+        && source_refs_covered_by_head(request.local_path, request.head, &refs[1..], control)
+    {
         match install_from_object_cache(runner, &request, &object_cache, control) {
             Ok(()) => return Ok(object_cache_provenance(&request, refs)),
             Err(error) if control.checkpoint().is_err() => return Err(error),
@@ -322,7 +324,32 @@ pub(crate) fn git_object_cache_path(remote_path: &str, remote_url: &str) -> Stri
 
 const GIT_OBJECT_CACHE_DIR: &str = ".homeboy-git-cache";
 /// Bounds both the controller query and the runner-side cache refs.
-const GIT_OBJECT_CACHE_REF_LIMIT: usize = 64;
+pub(super) const GIT_OBJECT_CACHE_REF_LIMIT: usize = 64;
+
+pub(super) fn source_refs_covered_by_head(
+    source: &Path,
+    head: &str,
+    refs: &[String],
+    control: &WorkspaceControl,
+) -> bool {
+    refs.iter().all(|pin| {
+        // Exact ancestor pins travel with HEAD. Named refs and other commits
+        // still need the regular bundle path.
+        matches!(pin.len(), 40 | 64)
+            && pin.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && control
+                .output(
+                    homeboy_core::git::git_command(
+                        source,
+                        &["merge-base", "--is-ancestor", pin, head],
+                        &[],
+                    )
+                    .env("GIT_NO_LAZY_FETCH", "1"),
+                    "check cached workspace source pin",
+                )
+                .is_ok_and(|output| output.status.success())
+    })
+}
 
 /// Commits in the runner cache that the controller can exclude from a bundle.
 ///
@@ -667,6 +694,7 @@ fn transfer_git_bundle(
             metadata_only: request.metadata_only,
         },
     );
+    let transfer_started = std::time::Instant::now();
     // Installation consumes the stream and verifies its digest on the runner;
     // these overlap and cannot honestly be reported as separate wall times.
     homeboy_engine_primitives::phase_timing::PhaseTimer::current().time::<_, homeboy_core::Error>(
@@ -705,7 +733,40 @@ fn transfer_git_bundle(
             }
         },
     )?;
+    if let Ok(metadata) = std::fs::metadata(bundle_path) {
+        record_bundle_throughput(runner, metadata.len(), transfer_started.elapsed());
+    }
     Ok(sha256)
+}
+
+pub(super) fn record_bundle_throughput(runner: &Runner, bytes: u64, elapsed: std::time::Duration) {
+    // Small transfers mostly measure setup and checkout latency, not the link.
+    if bytes < 8_000_000 || runner.kind != RunnerKind::Ssh || elapsed.is_zero() {
+        return;
+    }
+    if let Some(path) = bundle_throughput_path(&runner.id) {
+        let rate = (bytes as f64 / elapsed.as_secs_f64()) as u64;
+        let _ = homeboy_engine_primitives::local_files::write_file_atomic(
+            &path,
+            rate.max(1).to_string(),
+            "record Lab bundle throughput",
+        );
+    }
+}
+
+fn bundle_throughput_path(runner: &str) -> Option<std::path::PathBuf> {
+    let roots = homeboy_core::paths::PathRoots::from_environment().ok()?;
+    let key = homeboy_engine_primitives::content_hash::sha256_hex(runner.as_bytes());
+    Some(roots.data().join(format!("lab-bundle-throughput-{key}")))
+}
+
+pub(super) fn observed_bundle_throughput(runner: &str) -> Option<u64> {
+    std::fs::read_to_string(bundle_throughput_path(runner)?)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|rate| *rate > 0)
 }
 
 /// Resolve the exact object closure locally before `git bundle` can invoke a
