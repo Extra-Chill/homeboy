@@ -717,6 +717,13 @@ that look like secrets (for example `API_TOKEN=...`) are still refused; use
 inline assignment form `ACCEPT_GATE=/tmp/run/accept-gate.sh && bash "$ACCEPT_GATE"`
 is also accepted and is shown to reviewers as `ACCEPT_GATE="${ACCEPT_GATE}"`.
 
+For focused local checks, the provider session binds fixture paths under the
+same variable names using read-only snapshots. Use an absolute path, or an
+explicit workspace-relative path starting with `./` or `../`. If the provider
+host cannot snapshot a fixture, or the variable would override the provider's
+launch environment, the instructions mark the affected gate as not runnable
+in that session. This does not change Homeboy's verification after handoff.
+
 ### Declared gate host inputs
 
 `agent-task cook --gate-requirements '{"host_tools":["asset-cache"],"secrets":["ACCESS_TOKEN"]}'`

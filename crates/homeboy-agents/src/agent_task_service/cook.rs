@@ -886,11 +886,23 @@ pub(super) fn cook_pr_title_policy(
 /// before the immutable Cook recipe is persisted. Private gate programs
 /// deliberately remain undisclosed; only their count is recorded.
 pub(super) fn project_controller_owned_gate_contract(options: &mut CookRequest) {
-    let verify = options.gates.verify.clone();
-    let private_verify_count = options.gates.private_verify.len();
+    let mut gates = options.gates.clone();
+    gates.include_repro_in_candidate_gates();
+    let verify = gates.verify;
+    let private_verify_count = gates.private_verify.len();
     if verify.is_empty() && private_verify_count == 0 {
         return;
     }
+    let fixture_sources: std::collections::BTreeMap<_, _> = gates
+        .gate_environment
+        .variables
+        .iter()
+        .filter(|(_, value)| {
+            std::path::Path::new(value).is_absolute()
+                || value.starts_with("./")
+                || value.starts_with("../")
+        })
+        .collect();
     for request in &mut options.identity.initial_plan.tasks {
         crate::agent_task_prompt_template::merge_homeboy_facts(
             request,
@@ -898,6 +910,7 @@ pub(super) fn project_controller_owned_gate_contract(options: &mut CookRequest) 
                 "gates": {
                     "owner": "controller",
                     "verify": verify,
+                    "fixture_sources": fixture_sources,
                     "private_verify_count": private_verify_count,
                 }
             }),

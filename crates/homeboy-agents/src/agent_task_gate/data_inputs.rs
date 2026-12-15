@@ -180,6 +180,18 @@ fn copy(
         if *bytes > MAX_BYTES {
             return Err(invalid("input exceeds 1 GiB"));
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // A fixture can contain executable scripts. Keep execute bits,
+            // not set-id bits or the source's write permissions after sealing.
+            let mode = output.metadata().map_err(io)?.permissions().mode();
+            output
+                .set_permissions(fs::Permissions::from_mode(
+                    mode | (meta.permissions().mode() & 0o111),
+                ))
+                .map_err(io)?;
+        }
     } else {
         return Err(invalid("input changed to a link or special file"));
     }
@@ -233,6 +245,7 @@ impl GateInput {
         let destination = self.path_in(root)?;
         if destination.exists() {
             self.verify(&destination)?;
+            seal(&destination)?;
             return Ok(true);
         }
         let parent = destination.parent().unwrap();
@@ -247,6 +260,7 @@ impl GateInput {
             // already exists; it is reused once its digest verifies.
             if destination.exists() {
                 self.verify(&destination)?;
+                seal(&destination)?;
                 return Ok(true);
             }
             return Err(Error::internal_io(
@@ -261,6 +275,24 @@ impl GateInput {
         seal(&destination)?;
         Ok(false)
     }
+}
+
+/// Expose a gate environment path without giving the provider a writable
+/// handle to the original fixture.
+pub(crate) fn snapshot_environment_path(name: &str, source: &Path) -> Result<PathBuf> {
+    let source = source.canonicalize().map_err(io)?;
+    let (digest, size_bytes, directory) = inspect(&source)?;
+    let input = GateInput {
+        id: name.to_string(),
+        source: String::new(),
+        env: name.to_string(),
+        digest,
+        size_bytes,
+        directory,
+    };
+    let root = store_root()?.join("provider-fixtures");
+    input.materialize(&source, &root)?;
+    input.path_in(&root)
 }
 
 pub fn admit(policy: &mut AgentTaskGateEnvironmentPolicy, root: &Path) -> Result<()> {
