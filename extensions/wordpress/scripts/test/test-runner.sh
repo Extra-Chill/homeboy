@@ -478,15 +478,9 @@ homeboy_wordpress_require_standalone_core_root() {
     return 1
 }
 
-homeboy_wordpress_standalone_wp_cli() {
-    local php_bin="$1" shim_root_var="$2"
-    local wp_cli="${HOMEBOY_WP_CLI_BIN:-${EXTENSION_PATH}/vendor/wp-cli/wp-cli/bin/wp}"
-    local wp_php version first_line
-
-    if [ ! -f "$wp_cli" ] || [ ! -r "$wp_cli" ]; then
-        echo "WARNING: WP-CLI unavailable for standalone smokes: missing or unreadable ${wp_cli}. Leaving PATH unchanged without a managed wp; smokes that need WP-CLI may fail." >&2
-        return 0
-    fi
+homeboy_wordpress_standalone_wp_cli_override() {
+    local php_bin="$1" shim_root_var="$2" wp_cli="$3"
+    local wp_php first_line
 
     wp_php="$(type -P -- "$php_bin")" || return 1
     # Smokes can change directories before invoking wp.
@@ -496,7 +490,7 @@ homeboy_wordpress_standalone_wp_cli() {
     local wp_temp_root
     homeboy_runner_harness_temp_dir wp_temp_root || return 1
     printf -v "$shim_root_var" '%s' "$wp_temp_root"
-    # Keep the harness ownership marker off PATH along with the rest of vendor/bin.
+    # Keep the harness ownership marker off PATH.
     local shim_dir="${wp_temp_root}/bin"
     mkdir "$shim_dir" || return 1
     IFS= read -r -n 128 first_line < "$wp_cli" || true
@@ -508,16 +502,12 @@ homeboy_wordpress_standalone_wp_cli() {
                 printf 'exec %q %q "$@"\n' "$wp_php" "$wp_cli"
                 ;;
             *)
-                # Composer's WP-CLI launcher is a shell script honoring WP_CLI_PHP.
+                # WP-CLI's shell launcher honors WP_CLI_PHP.
                 printf 'export WP_CLI_PHP=%q\nexec %q "$@"\n' "$wp_php" "$wp_cli"
                 ;;
         esac
     } > "${shim_dir}/wp" || return 1
-    chmod +x "${shim_dir}/wp" || return 1
-
-    version="$("${shim_dir}/wp" --version 2>/dev/null)" || version=unknown
-    version="${version#WP-CLI }"
-    echo "  WP-CLI: ${wp_cli} (${version:-unknown})"
+    chmod +x "${shim_dir}/wp"
 }
 
 homeboy_wordpress_record_standalone_php_failure() {
@@ -568,15 +558,40 @@ homeboy_wordpress_run_standalone_php_smoke_files() {
         smoke_env+=("HOMEBOY_WORDPRESS_CORE_ROOT=${STANDALONE_WORDPRESS_CORE_ROOT}")
         echo "  WordPress core: ${STANDALONE_WORDPRESS_CORE_ROOT} (${STANDALONE_WORDPRESS_CORE_VERSION})"
     fi
-    local shim_root=""
-    if ! homeboy_wordpress_standalone_wp_cli "$php_bin" shim_root; then
-        echo "ERROR: could not set up the managed WP-CLI shim for standalone smokes." >&2
-        homeboy_runner_harness_cleanup_path directory "$shim_root"
-        return 1
+    local shim_root="" wp_override="${HOMEBOY_WP_CLI_BIN:-}"
+    local bundled_bin="${EXTENSION_PATH}/vendor/bin" wp_php
+    [[ "$bundled_bin" = /* ]] || bundled_bin="${PWD}/${bundled_bin}"
+    if [ -n "$wp_override" ] && { [ ! -f "$wp_override" ] || [ ! -r "$wp_override" ]; }; then
+        echo "WARNING: WP-CLI override missing or unreadable: ${wp_override}. Trying the bundled WP-CLI instead." >&2
+        wp_override=""
     fi
-    if [ -n "$shim_root" ]; then
+    if [ -n "$wp_override" ]; then
+        if ! homeboy_wordpress_standalone_wp_cli_override "$php_bin" shim_root "$wp_override"; then
+            echo "ERROR: could not set up the WP-CLI override for standalone smokes." >&2
+            homeboy_runner_harness_cleanup_path directory "$shim_root"
+            return 1
+        fi
         smoke_env+=("PATH=${shim_root}/bin${PATH:+:${PATH}}")
+    elif [ -f "${bundled_bin}/wp" ] && [ -x "${bundled_bin}/wp" ]; then
+        smoke_env+=("PATH=${bundled_bin}${PATH:+:${PATH}}")
+        if wp_php="$(type -P -- "$php_bin")"; then
+            [[ "$wp_php" = /* ]] || wp_php="${PWD}/${wp_php}"
+            smoke_env+=("WP_CLI_PHP=${wp_php}")
+        fi
+    else
+        echo "WARNING: Bundled WP-CLI missing or not executable: ${bundled_bin}/wp. Using host PATH for standalone smokes." >&2
     fi
+    # Probe in the same environment that PHP and its subprocesses inherit.
+    # shellcheck disable=SC2016
+    env ${core_env[@]+"${core_env[@]}"} "${smoke_env[@]}" sh -c '
+        if wp_path=$(command -v wp); then
+            wp_version=$(wp --version 2>/dev/null) || wp_version="version unavailable"
+        else
+            wp_path="not found"
+            wp_version="version unavailable"
+        fi
+        printf "  WP-CLI: %s (%s)\n" "$wp_path" "${wp_version:-version unavailable}"
+    ' || true
 
     while IFS= read -r smoke_file; do
         [ -n "$smoke_file" ] || continue
