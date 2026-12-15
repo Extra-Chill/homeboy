@@ -960,6 +960,7 @@ pub(super) fn run_gate_argv_local(
                     };
                     // Durable status must never become a private-gate output channel.
                     let live_status = AgentTaskGateLiveStatus {
+                        command_started: true,
                         visibility,
                         reveal_policy,
                         admission_wait: None,

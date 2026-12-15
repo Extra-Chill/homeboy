@@ -17,6 +17,8 @@ pub struct WorkspaceControl {
     progress: Option<Arc<std::sync::Mutex<(String, Instant)>>>,
     no_progress_timeout: Option<Duration>,
     started: Option<Instant>,
+    transfer_phase: Option<String>,
+    gate_transfer_evidence: Option<(&'static str, u64)>,
 }
 
 impl WorkspaceControl {
@@ -55,6 +57,24 @@ impl WorkspaceControl {
         ))));
         eprintln!("sync: scanning");
         self
+    }
+
+    pub(crate) fn with_transfer_phase(mut self, phase: &str) -> Self {
+        self.transfer_phase = Some(phase.to_string());
+        self
+    }
+
+    pub(crate) fn transfer_phase(&self) -> Option<&str> {
+        self.transfer_phase.as_deref()
+    }
+
+    pub(crate) fn with_gate_transfer_evidence(mut self, mode: &'static str, bytes: u64) -> Self {
+        self.gate_transfer_evidence = Some((mode, bytes));
+        self
+    }
+
+    pub(crate) fn gate_transfer_evidence(&self) -> Option<(&'static str, u64)> {
+        self.gate_transfer_evidence
     }
 
     pub(crate) fn stage(&self, name: &str) {

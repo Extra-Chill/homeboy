@@ -2377,7 +2377,7 @@ pub(crate) fn observe_daemon_job_until_terminal(
         None,
         budget,
         cancelled,
-        |_, _, _| Ok(()),
+        |_, _, _, _| Ok(()),
     )
 }
 
@@ -2413,7 +2413,12 @@ pub(crate) fn observe_daemon_job_until_terminal_with(
     gate_run_id: Option<&str>,
     budget: Duration,
     cancelled: &dyn Fn() -> bool,
-    mut on_status: impl FnMut(&Job, Option<&str>, &Value) -> Result<()>,
+    mut on_status: impl FnMut(
+        &Job,
+        Option<&str>,
+        &Value,
+        &[homeboy_core::api_jobs::JobEvent],
+    ) -> Result<()>,
 ) -> Result<DaemonTerminalObservation> {
     let client = Client::builder()
         .no_proxy()
@@ -2471,24 +2476,34 @@ pub(crate) fn observe_daemon_job_until_terminal_with(
             } else {
                 None
             };
-            on_status(&job, waiting_for, &admission)?;
-            if !job.status.is_terminal() {
-                if let Some(run_id) = job
-                    .runner_job_projection
-                    .as_ref()
-                    .and_then(|projection| projection.lifecycle.as_ref())
-                    .and_then(|lifecycle| lifecycle.durable_run_id.as_deref())
-                {
-                    if let Ok(events) = fetch_daemon_events(&client, endpoint, &followed_job_id) {
-                        homeboy_agents::agent_task_lifecycle::relay_runner_progress(
-                            run_id,
-                            &homeboy_core::api_jobs::RunnerJobLogSnapshot {
-                                job: job.clone(),
-                                events,
-                            },
-                        )?;
-                    }
-                }
+            let run_id = job
+                .runner_job_projection
+                .as_ref()
+                .and_then(|projection| projection.lifecycle.as_ref())
+                .and_then(|lifecycle| lifecycle.durable_run_id.as_deref());
+            let events = if job.status != JobStatus::Queued
+                && (!job.status.is_terminal() || gate_run_id.is_some())
+            {
+                fetch_daemon_events(&client, endpoint, &followed_job_id).ok()
+            } else {
+                None
+            };
+            on_status(
+                &job,
+                waiting_for,
+                &admission,
+                events.as_deref().unwrap_or_default(),
+            )?;
+            if let (Some(run_id), Some(events)) =
+                (run_id.filter(|_| !job.status.is_terminal()), events)
+            {
+                homeboy_agents::agent_task_lifecycle::relay_runner_progress(
+                    run_id,
+                    &homeboy_core::api_jobs::RunnerJobLogSnapshot {
+                        job: job.clone(),
+                        events,
+                    },
+                )?;
             }
             Ok(job)
         },

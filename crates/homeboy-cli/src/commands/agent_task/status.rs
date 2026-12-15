@@ -442,7 +442,9 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
             value[telemetry_key] = telemetry.clone();
         }
         attach_lab_snapshot_failure_projection(&mut value, &record);
-        let admission = agent_task_service::queued_admission(&record);
+        let admission = (value["state"] == "queued")
+            .then(|| agent_task_service::queued_admission(&record))
+            .flatten();
         attach_lab_admission_wait(&mut value, &record, admission.as_ref());
         if let Some(wait) = admission
             .as_ref()
@@ -572,8 +574,9 @@ fn attach_live_cook_observation(value: &mut Value, record: &AgentTaskRunRecord) 
 /// still its last recorded lifecycle phase (#20632): a Lab-dispatched Cook
 /// keeps `cook_progress.phase = provider_start` while its runner gates.
 fn attach_timeline_phase(value: &mut Value, record: &AgentTaskRunRecord) {
-    if value["phase"].as_str().is_none()
-        || value["phase"] != record.metadata["cook_progress"]["phase"]
+    if value["phase"] != agent_task_lifecycle::BASE_GATES_PHASE
+        && (value["phase"].as_str().is_none()
+            || value["phase"] != record.metadata["cook_progress"]["phase"])
     {
         return;
     }
@@ -583,6 +586,22 @@ fn attach_timeline_phase(value: &mut Value, record: &AgentTaskRunRecord) {
     if let Some(current) =
         agent_task_service::cook_timeline_phase_in_store(&store, record, chrono::Utc::now())
     {
+        if current.phase == agent_task_lifecycle::BASE_GATES_PHASE {
+            value["state"] = json!("running");
+            value["progress"] = json!(current.label);
+            if let Some(live) = value["live_phase"].as_object_mut() {
+                live.insert("summary".to_string(), json!(current.label));
+                live.insert(
+                    "phase_started_at".to_string(),
+                    json!(current.phase_started_at),
+                );
+                live.insert(
+                    "phase_elapsed_seconds".to_string(),
+                    json!(current.phase_elapsed_seconds),
+                );
+                live.remove("base_gate");
+            }
+        }
         value["phase"] = json!(current.phase);
         value["current_phase"] = json!(current);
     }

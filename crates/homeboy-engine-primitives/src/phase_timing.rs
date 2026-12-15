@@ -66,6 +66,7 @@ pub fn owner_phase(id: &str) -> &str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PhaseStatus {
+    Running,
     Ok,
     Skipped,
     Failed,
@@ -74,11 +75,20 @@ pub enum PhaseStatus {
 impl PhaseStatus {
     pub fn as_str(self) -> &'static str {
         match self {
+            PhaseStatus::Running => "running",
             PhaseStatus::Ok => "ok",
             PhaseStatus::Skipped => "skipped",
             PhaseStatus::Failed => "failed",
         }
     }
+}
+
+/// Byte counts and monotonic elapsed time sampled during a transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferProgress {
+    pub bytes_sent: u64,
+    pub bytes_total: u64,
+    pub elapsed_ms: u64,
 }
 
 /// A single recorded phase: a caller-supplied id, an outcome, and (when work
@@ -109,6 +119,14 @@ pub struct PhaseSpan {
     /// Caller-owned evidence about the work performed by this phase.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attributes: BTreeMap<String, serde_json::Value>,
+}
+
+impl TransferProgress {
+    pub const ATTRIBUTE: &str = "transfer";
+
+    pub fn from_span(span: &PhaseSpan) -> Option<Self> {
+        serde_json::from_value(span.attributes.get(Self::ATTRIBUTE)?.clone()).ok()
+    }
 }
 
 impl PhaseSpan {
@@ -219,11 +237,26 @@ impl PhaseTimer {
 
     pub fn into_guard(self, id: impl Into<String>) -> PhaseGuard<'static> {
         PhaseGuard {
+            live_started_at: None,
             timer: GuardTimer::Owned(self),
             attributes: BTreeMap::new(),
             id: id.into(),
             started: Instant::now(),
             usage: Some(super::resource_usage::usage_scope()),
+            blocking_reason: None,
+            child_run_id: None,
+        }
+    }
+
+    /// A wall-clock phase that can start and finish on different threads.
+    pub fn into_wall_guard(self, id: impl Into<String>) -> PhaseGuard<'static> {
+        PhaseGuard {
+            timer: GuardTimer::Owned(self),
+            id: id.into(),
+            started: Instant::now(),
+            live_started_at: None,
+            attributes: BTreeMap::new(),
+            usage: None,
             blocking_reason: None,
             child_run_id: None,
         }
@@ -271,6 +304,10 @@ impl PhaseTimer {
         span.started_at = (Utc::now()
             - chrono::Duration::from_std(duration.unwrap_or_default()).unwrap_or_default())
         .to_rfc3339_opts(SecondsFormat::Millis, true);
+        self.emit(span);
+    }
+
+    fn emit(&mut self, mut span: PhaseSpan) {
         span.homeboy_version = self.homeboy_version.clone();
         if let Some(sink) = &self.sink {
             sink(&span);
@@ -282,18 +319,6 @@ impl PhaseTimer {
     /// Record a completed phase that ran successfully.
     pub fn record_ok(&mut self, id: impl Into<String>, duration: Duration) {
         self.record(id, PhaseStatus::Ok, Some(duration));
-    }
-
-    /// Record successful work and usage measured outside this timer.
-    pub fn record_ok_with_usage(
-        &mut self,
-        id: impl Into<String>,
-        duration: Duration,
-        usage: ResourceUsage,
-    ) {
-        let mut span = PhaseSpan::new(id, PhaseStatus::Ok, Some(duration));
-        span.usage = Some(usage);
-        self.record_span(span, Some(duration));
     }
 
     /// Record a phase that ran but failed. The duration is still captured so a
@@ -317,6 +342,19 @@ impl PhaseTimer {
         self.time_with_outcome(id, run, |_| false)
     }
 
+    /// Time a phase and publish its start before work begins.
+    pub fn time_live<T, E>(
+        &mut self,
+        id: impl Into<String>,
+        operation: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut guard = self.start(id);
+        guard.observe();
+        let result = operation();
+        guard.complete(result.is_err());
+        result
+    }
+
     /// Time an infallible closure as a single phase.
     pub fn time_ok<T>(&mut self, id: impl Into<String>, run: impl FnOnce() -> T) -> T {
         let _guard = self.start(id);
@@ -329,6 +367,7 @@ impl PhaseTimer {
     /// recording via [`PhaseGuard::disarm`].
     pub fn start(&mut self, id: impl Into<String>) -> PhaseGuard<'_> {
         PhaseGuard {
+            live_started_at: None,
             timer: GuardTimer::Borrowed(self),
             attributes: BTreeMap::new(),
             id: id.into(),
@@ -377,10 +416,10 @@ pub struct PhaseGuard<'a> {
     timer: GuardTimer<'a>,
     id: String,
     started: Instant,
+    live_started_at: Option<String>,
     blocking_reason: Option<String>,
     child_run_id: Option<String>,
     attributes: BTreeMap<String, serde_json::Value>,
-    /// `None` once disarmed.
     usage: Option<super::resource_usage::UsageScope>,
 }
 
@@ -404,15 +443,56 @@ impl PhaseGuard<'_> {
         self
     }
 
-    pub fn complete(&mut self, failed: bool) {
-        let Some(usage) = self.usage.take() else {
-            return;
-        };
-        let timer = match &mut self.timer {
-            GuardTimer::Borrowed(timer) => &mut **timer,
+    pub fn set_transfer_progress(&mut self, progress: TransferProgress) {
+        self.attributes.insert(
+            TransferProgress::ATTRIBUTE.into(),
+            serde_json::json!(progress),
+        );
+    }
+
+    /// Publish a live snapshot without adding an interval to the buffered report.
+    pub fn observe(&mut self) {
+        let mut span = PhaseSpan::new(&self.id, PhaseStatus::Running, None);
+        span.started_at = self
+            .live_started_at
+            .get_or_insert_with(|| {
+                (Utc::now()
+                    - chrono::Duration::from_std(self.started.elapsed()).unwrap_or_default())
+                .to_rfc3339_opts(SecondsFormat::Micros, true)
+            })
+            .clone();
+        span.child_run_id.clone_from(&self.child_run_id);
+        span.blocking_reason.clone_from(&self.blocking_reason);
+        span.attributes.clone_from(&self.attributes);
+        let timer = self.timer();
+        if let Some(sink) = &timer.sink {
+            span.homeboy_version.clone_from(&timer.homeboy_version);
+            sink(&span);
+        }
+    }
+
+    fn timer(&mut self) -> &mut PhaseTimer {
+        match &mut self.timer {
+            GuardTimer::Borrowed(timer) => timer,
             GuardTimer::Owned(timer) => timer,
-        };
-        let duration = self.started.elapsed();
+        }
+    }
+
+    pub fn complete(&mut self, failed: bool) {
+        let usage = self.usage.take().and_then(|usage| usage.finish());
+        self.complete_measured(failed, self.started.elapsed(), usage);
+    }
+
+    /// Finalize the same live span with duration and usage measured by its worker.
+    pub fn complete_measured(
+        &mut self,
+        failed: bool,
+        duration: Duration,
+        usage: Option<ResourceUsage>,
+    ) {
+        if self.id.is_empty() {
+            return;
+        }
         let mut span = PhaseSpan::new(
             std::mem::take(&mut self.id),
             if failed {
@@ -422,16 +502,22 @@ impl PhaseGuard<'_> {
             },
             Some(duration),
         );
-        span.usage = usage.finish();
+        span.usage = usage;
         span.blocking_reason = self.blocking_reason.take();
         span.child_run_id = self.child_run_id.take();
         span.attributes = std::mem::take(&mut self.attributes);
-        timer.record_span(span, Some(duration));
+        if let Some(started_at) = self.live_started_at.take() {
+            span.started_at = started_at;
+            self.timer().emit(span);
+        } else {
+            self.timer().record_span(span, Some(duration));
+        }
     }
 
     /// Drop the guard without recording a span (e.g. the phase was skipped
     /// after the guard was created).
     pub fn disarm(mut self) {
+        self.id.clear();
         if let Some(usage) = self.usage.take() {
             usage.discard();
         }
