@@ -15,23 +15,29 @@ pub struct WorkspaceControl {
     control: Option<CooperativeControl>,
     on_checkpoint: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     progress: Option<Arc<std::sync::Mutex<(String, Instant)>>>,
+    no_progress_timeout: Option<Duration>,
+    started: Option<Instant>,
 }
 
 impl WorkspaceControl {
     pub(crate) fn new(control: CooperativeControl) -> Self {
         Self {
             control: Some(control),
-            on_checkpoint: None,
-            progress: None,
+            ..Self::default()
         }
     }
 
     pub fn before(deadline: Option<Instant>) -> Self {
         Self {
             control: deadline.map(|deadline| CooperativeControl::new(deadline, Arc::new(|| false))),
-            on_checkpoint: None,
-            progress: None,
+            started: deadline.map(|_| Instant::now()),
+            ..Self::default()
         }
+    }
+
+    pub(crate) fn with_no_progress_timeout(mut self, timeout: Duration) -> Self {
+        self.no_progress_timeout = Some(timeout);
+        self
     }
 
     pub(crate) fn with_checkpoint_observer(
@@ -95,7 +101,13 @@ impl WorkspaceControl {
                 let stage = progress.lock().unwrap();
                 (stage.0.clone(), stage.1.elapsed())
             })
-            .unwrap_or_else(|| ("workspace snapshot staging".into(), Duration::ZERO));
+            .unwrap_or_else(|| {
+                (
+                    "workspace snapshot staging".into(),
+                    self.started
+                        .map_or(Duration::ZERO, |started| started.elapsed()),
+                )
+            });
         let mut error = super::util::workspace_preparation_timeout(&stage, elapsed);
         error.details["workspace_sync"]["stage"] = serde_json::json!(stage);
         error.details["workspace_sync"]["stage_elapsed_ms"] =
@@ -222,10 +234,12 @@ impl WorkspaceControl {
     }
 
     pub(crate) fn read_git_evidence(&self, path: &Path, args: &[&str]) -> Result<String> {
-        let output = self.output_exact(
-            &mut homeboy_core::git::git_command(path.as_ref(), args, &[]),
-            "read workspace Git evidence",
-        )?;
+        self.run_git(path, args, "read workspace Git evidence")
+    }
+
+    pub(crate) fn run_git(&self, path: &Path, args: &[&str], action: &str) -> Result<String> {
+        let output =
+            self.output_exact(&mut homeboy_core::git::git_command(path, args, &[]), action)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let storage = Error::internal_io(stderr.to_string(), Some(path.display().to_string()));
@@ -250,14 +264,37 @@ impl WorkspaceControl {
             result
         })?;
         let mut stopped = None;
-        let output = command::wait_with_bounded_output_until_cancelled_owned(
-            &mut owner,
-            command::DEFAULT_CAPTURE_LIMIT_BYTES,
-            || {
-                stopped = self.checkpoint().err();
-                stopped.is_some()
-            },
-        )
+        let cancelled = || {
+            stopped = self.checkpoint().err();
+            stopped.is_some()
+        };
+        let output = if let Some(timeout) = self.no_progress_timeout {
+            command::wait_with_bounded_output_supervised_with_progress_owned(
+                &mut owner,
+                command::DEFAULT_CAPTURE_LIMIT_BYTES,
+                Duration::MAX,
+                Some(timeout),
+                Duration::from_secs(5),
+                None,
+                cancelled,
+                |_| Ok(()),
+            )
+            .map(|output| {
+                if output.termination == command::SupervisedCommandTermination::NoProgress {
+                    stopped = Some(super::util::workspace_preparation_timeout(
+                        &format!("{action} (no progress)"),
+                        timeout,
+                    ));
+                }
+                output.output
+            })
+        } else {
+            command::wait_with_bounded_output_until_cancelled_owned(
+                &mut owner,
+                command::DEFAULT_CAPTURE_LIMIT_BYTES,
+                cancelled,
+            )
+        }
         .map_err(|error| {
             let mut error = Error::internal_io(error.to_string(), Some(action.to_string()));
             error.details["workspace_sync"] =
