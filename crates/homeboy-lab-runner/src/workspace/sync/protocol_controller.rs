@@ -34,9 +34,15 @@ impl TransferMeter<'_> {
         if let Some(phase) = &mut self.phase {
             phase.observe();
         }
+        // Nothing sent yet keeps the opening stage's `0/` form, so a stalled
+        // transfer still reads as `transferring 0/<total>`.
+        let sent = if self.sent == 0 {
+            "0".to_string()
+        } else {
+            format!("{:.2}", self.sent as f64 / 1_000_000.0)
+        };
         self.control.stage(&format!(
-            "transferring {:.2}/{:.2} MB",
-            self.sent as f64 / 1_000_000.0,
+            "transferring {sent}/{:.2} MB",
             self.total as f64 / 1_000_000.0
         ));
         self.sampled = Instant::now();
