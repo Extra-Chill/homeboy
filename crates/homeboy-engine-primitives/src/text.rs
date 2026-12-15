@@ -8,6 +8,36 @@ use std::hash::Hash;
 
 const DISPLAY_SHA_LENGTH: usize = 12;
 
+/// First error-looking line and last nonempty line, without repeating a line.
+/// When streams are separate, consider stderr first for the cause and prefer
+/// its last line over stdout's (there is no total ordering between streams).
+pub fn failure_output_summary(stdout: &str, stderr: &str) -> Option<String> {
+    let lines = || stderr.lines().chain(stdout.lines()).map(str::trim);
+    let first = lines().find(|line| {
+        [
+            "Error:",
+            "error:",
+            "FAIL",
+            "panicked at",
+            "Traceback",
+            "fatal:",
+        ]
+        .iter()
+        .any(|pattern| line.contains(pattern))
+    });
+    let last = stderr
+        .lines()
+        .rev()
+        .chain(stdout.lines().rev())
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let bound = |line| truncate_chars(line, 280, "…");
+    Some(match first.filter(|line| *line != last) {
+        Some(first) => format!("{} | {}", bound(first), bound(last)),
+        None => bound(last),
+    })
+}
+
 /// Abbreviate a commit SHA for display, never cutting through a UTF-8 character.
 pub fn short_sha(sha: &str) -> &str {
     match sha.char_indices().nth(DISPLAY_SHA_LENGTH) {

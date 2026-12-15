@@ -2125,6 +2125,114 @@ fn bench_history_orders_and_filters_by_scenario() {
 }
 
 #[test]
+fn artifact_list_opens_full_stderr_from_a_failed_workflow_exec() {
+    use homeboy::core::api_jobs::JobStore;
+    use homeboy::core::daemon::{workflow_job, DaemonControllerJobService};
+    use homeboy::core::workflow::definition::WorkflowDefinition;
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    with_isolated_home(|home| {
+        let definition = WorkflowDefinition::from_value(json!({
+            "schema": "homeboy/workflow/v1",
+            "id": "failed-exec-output",
+            "steps": [{"id": "replay", "capacity": "none", "exec": {"program": "sh", "args": ["-c",
+                "echo started; echo 'Error: replay failed' >&2; i=1; while [ \"$i\" -le 50 ]; do echo \"  at frame $i\" >&2; i=$((i+1)); done; exit 1"
+            ]}}]
+        })).unwrap();
+        let inputs = definition.resolve_inputs(&Default::default()).unwrap();
+        let request = workflow_job::WorkflowJobRequest {
+            schema: workflow_job::WORKFLOW_JOB_REQUEST_SCHEMA.into(),
+            instance: definition.instance_id(&inputs, None),
+            definition_digest: definition.digest(),
+            definition,
+            inputs,
+            homeboy_program: "/bin/sh".into(),
+            cwd: home.path().display().to_string(),
+            programs: [("sh".into(), "/bin/sh".into())].into(),
+            instance_name: None,
+            resumed_from: None,
+            upgraded: None,
+            definition_source: None,
+            parent: None,
+            env: Default::default(),
+            homeboy_env: Default::default(),
+            notification_route: None,
+        };
+        workflow_job::register_workflow_job_driver();
+        let store =
+            JobStore::open_without_reconciliation(homeboy::core::paths::observation_db().unwrap())
+                .unwrap();
+        let service = DaemonControllerJobService::new(store);
+        let job = service
+            .submit_with_disposition(request.submission().unwrap())
+            .unwrap()
+            .job;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !service
+            .status(&job.id.to_string())
+            .unwrap()
+            .status
+            .is_terminal()
+        {
+            assert!(Instant::now() < deadline, "workflow did not settle");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let view = workflow_job::read_workflow_status(&request.instance).unwrap();
+        assert_eq!(view["status"], "failed", "{view}");
+        let reason = view["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("Error: replay failed | at frame 50"),
+            "{reason}"
+        );
+
+        use clap::Parser;
+        let cli = crate::cli_surface::Cli::try_parse_from([
+            "homeboy",
+            "runs",
+            "artifact",
+            "list",
+            &request.instance,
+        ])
+        .unwrap();
+        let crate::cli_surface::Commands::Runs(args) = cli.command else {
+            unreachable!()
+        };
+        let (list, code) = super::run(args).unwrap();
+        assert_eq!(code, 0);
+        let list = serde_json::to_value(list).unwrap();
+        let rows = list["payload"]["artifacts"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{list}");
+        for (stream, expected) in [
+            ("stdout", "started\n".to_owned()),
+            (
+                "stderr",
+                format!(
+                    "Error: replay failed\n{}",
+                    (1..=50)
+                        .map(|i| format!("  at frame {i}\n"))
+                        .collect::<String>()
+                ),
+            ),
+        ] {
+            let row = rows
+                .iter()
+                .find(|row| row["id"].as_str().unwrap().ends_with(stream))
+                .unwrap();
+            assert_eq!(row["step"], "replay");
+            assert!(reason.contains(row["handle"].as_str().unwrap()), "{reason}");
+            let args = super::RunsArtifactShowArgs {
+                run_id: request.instance.clone(),
+                artifact_id: row["id"].as_str().unwrap().to_owned(),
+                tail: Some(100),
+                grep: None,
+            };
+            assert_eq!(super::artifact_show::run(args).unwrap(), (expected, 0));
+        }
+    });
+}
+
+#[test]
 fn artifact_list_opens_persisted_gate_logs_for_a_run_or_cook() {
     use clap::Parser;
     use homeboy::agents::{agent_task_lifecycle, agent_task_schedule::AgentTaskPlan};

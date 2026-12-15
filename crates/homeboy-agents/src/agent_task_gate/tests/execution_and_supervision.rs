@@ -1446,7 +1446,7 @@ fn gate_retains_bounded_tails_with_full_stream_metadata() {
     let report = run_gate_command_with_supervision(
         worktree.path(),
         1,
-        "yes x | head -c 100000; yes y | head -c 100000 >&2",
+        "yes x | head -c 600000; yes y | head -c 600000 >&2",
         AgentTaskGateVisibility::Visible,
         AgentTaskGateRevealPolicy::FullEvidence,
         None,
@@ -1457,11 +1457,17 @@ fn gate_retains_bounded_tails_with_full_stream_metadata() {
     .expect("gate");
     assert!(report.capture.stdout.truncated);
     assert!(report.capture.stderr.truncated);
-    assert_eq!(report.capture.stdout.bytes_seen, 100_000);
-    assert_eq!(report.capture.stdout.bytes_retained, 65_536);
-    assert_eq!(report.capture.stdout.bytes_truncated, 34_464);
+    assert_eq!(report.capture.stdout.bytes_seen, 600_000);
+    assert_eq!(
+        report.capture.stdout.bytes_retained,
+        GATE_CAPTURE_LIMIT_BYTES
+    );
+    assert_eq!(
+        report.capture.stdout.bytes_truncated,
+        600_000 - GATE_CAPTURE_LIMIT_BYTES as u64
+    );
     assert!(report.capture.stdout.sha256.starts_with("sha256:"));
-    assert!(report.stdout.len() <= 65_536);
+    assert!(report.stdout.len() <= GATE_CAPTURE_LIMIT_BYTES);
 }
 
 #[cfg(unix)]
@@ -1767,7 +1773,7 @@ fn zero_test_gate_retains_extension_artifacts_after_finalization() {
     let workspace = tempfile::tempdir().unwrap();
     let command = r#"echo 'homeboy-gate-test-artifact {"reference":"homeboy://run/test/artifact/diagnosis","contents":"{\"cause\":\"PHPUNIT_ZERO_TESTS\",\"message\":\"Managed runtime service failed to start\"}"}';
         echo 'homeboy-gate-test-artifact {"reference":"homeboy://run/test/artifact/steps","contents":"{\"steps\":[]}"}';
-        head -c 100000 /dev/zero | tr '\0' 'x'; echo;
+        head -c 600000 /dev/zero | tr '\0' 'x'; echo;
         echo '[test-results] Total: 0, Passed: 0, Failed: 0, Skipped: 0' >&2;
         exit 1"#;
     let report = run_gate_command(workspace.path(), 1, command).unwrap();
@@ -1826,7 +1832,7 @@ fn local_gate_records_phase_markers_from_its_whole_stdout() {
     // The first marker precedes more output than the report's bounded stdout
     // tail retains, so only the streamed parse can still see it.
     let command = "echo 'homeboy-gate-phase name=tests seconds=109'; \
-        head -c 100000 /dev/zero | tr '\\0' 'x'; echo; \
+        head -c 600000 /dev/zero | tr '\\0' 'x'; echo; \
         echo 'homeboy-gate-phase name=acceptance seconds=oops'; \
         echo 'homeboy-gate-phase name=acceptance seconds=217.25'";
     let report = run_gate_command(workspace.path(), 1, command).expect("gate report");

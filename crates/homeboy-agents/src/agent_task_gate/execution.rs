@@ -944,7 +944,7 @@ pub(super) fn run_gate_argv_local(
         let supervised =
             homeboy_core::engine::command::wait_with_bounded_output_supervised_with_progress_owned(
                 containment.owner_mut().expect("attached gate owner"),
-                65_536,
+                GATE_CAPTURE_LIMIT_BYTES,
                 timeout.unwrap_or(Duration::MAX),
                 supervision
                     .map(|supervision| supervision.no_progress_timeout)

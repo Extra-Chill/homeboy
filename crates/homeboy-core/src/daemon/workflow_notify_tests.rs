@@ -116,7 +116,7 @@ fn a_stopped_chain_notifies_once_and_a_successful_one_never() {
                 json!({
                     "schema": "homeboy/workflow/v1", "id": "chain-stop",
                     "steps": [{"id": "import", "exec": sh(&format!(
-                        "while [ ! -f '{}' ]; do sleep 0.05; done; echo 'import broke\nsecond line' >&2; exit {exit}",
+                        "while [ ! -f '{}' ]; do sleep 0.05; done; echo 'Error: import broke\nsecond line' >&2; exit {exit}",
                         release.display()
                     ))}]
                 }),
@@ -190,7 +190,8 @@ fn a_stopped_chain_notifies_once_and_a_successful_one_never() {
             assert_eq!(fact("Attempts").as_deref(), Some("1"));
             let error = fact("Error").unwrap();
             assert!(
-                error.contains("exited with status 3: import broke") && !error.contains('\n'),
+                error.contains("exited with status 3: Error: import broke | second line")
+                    && !error.contains('\n'),
                 "{error}"
             );
             assert!(
