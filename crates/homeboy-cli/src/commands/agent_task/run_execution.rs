@@ -768,10 +768,19 @@ pub(super) fn run_preflight_cook_execution(
         .first()
         .and_then(|task| task.workspace.root.as_ref())
         .map(std::path::PathBuf::from);
-    let task_base_sha = args
-        .prepared_base_sha
-        .clone()
-        .or_else(|| source_worktree_path.as_deref().and_then(git_head_sha));
+    let pr_rework = args
+        .issue_resolution
+        .as_ref()
+        .is_some_and(agent_task_service::is_cook_pr_rework);
+    let task_base_sha = args.prepared_base_sha.clone().or_else(|| {
+        // The service pins the PR's merge-base before dispatch. Its HEAD is
+        // the starting commit, not a provisional value for that boundary.
+        if pr_rework {
+            None
+        } else {
+            source_worktree_path.as_deref().and_then(git_head_sha)
+        }
+    });
     if let Some(prepared_base_sha) = &args.prepared_base_sha {
         initial_plan.metadata["cook_prepared_base_sha"] = Value::String(prepared_base_sha.clone());
     }

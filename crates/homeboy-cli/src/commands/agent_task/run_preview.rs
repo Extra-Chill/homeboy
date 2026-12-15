@@ -86,6 +86,11 @@ pub(crate) fn preview_cook(
                 Path::new(path),
                 base,
                 args.dispatch.task_url.as_deref(),
+                args.head.as_deref().filter(|_| {
+                    args.issue_resolution
+                        .as_ref()
+                        .is_some_and(agent_task_service::is_cook_pr_rework)
+                }),
             )
         })?;
         args.prepared_base_sha = preparation.base_sha.clone();

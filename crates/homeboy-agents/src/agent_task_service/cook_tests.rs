@@ -3377,6 +3377,90 @@ fn explicit_cwd_behind_origin_pins_its_head_and_passes_destination_validation() 
     });
 }
 
+#[test]
+fn pr_rework_pins_the_preview_merge_base_and_keeps_the_pr_head() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let (_remote, _source, _root, destination) = behind_explicit_cwd_destination();
+        let git = |args: &[&str]| homeboy_test_support::git::output(&destination, args);
+        let fork = git(&["rev-parse", "HEAD"]);
+        git(&["commit", "--allow-empty", "-m", "PR work"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        // A cached tracking ref would yield the wrong boundary. Preview has
+        // to use the advertised tip, and must not update the caller's refs.
+        git(&["update-ref", "refs/remotes/origin/main", &head]);
+        let url = "https://github.com/example/repo/pull/42";
+        let preview =
+            prepare_cook_workspace_base(&destination, "main", Some(url), Some("candidate"))
+                .expect("preview PR rework");
+        assert_eq!(preview.base_sha.as_deref(), Some(fork.as_str()));
+        assert!(preview.topology.is_none(), "no snapshot at the base");
+        assert_eq!(git(&["rev-parse", "origin/main"]), head);
+
+        let roots = homeboy_core::paths::PathRoots::from_environment().expect("isolated roots");
+        let store = CookRecipeStore::new(roots.clone());
+        let lifecycle_store = AgentTaskLifecycleStore::new(roots);
+        for (case, (kind, prepared)) in [
+            ("explicit_cwd", None),
+            ("direct_task_worktree", None),
+            ("explicit_cwd", preview.base_sha.as_deref()),
+            ("explicit_cwd", Some(head.as_str())),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut options = batch_cook_options(
+                &format!("cook-pr-rework-{case}"),
+                Arc::new(AcceptedDetachedAttemptDispatcher),
+            );
+            options.finalization.head = Some("candidate".into());
+            options.workspace.to_worktree = destination.display().to_string();
+            options.workspace.source_worktree_path = Some(destination.clone());
+            let task = &mut options.identity.initial_plan.tasks[0];
+            task.workspace.root = Some(destination.display().to_string());
+            task.workspace.task_url = Some(url.into());
+            task.metadata = serde_json::json!({ "worktree_provision": { "kind": kind } });
+            options.identity.initial_plan.metadata["cook_issue_resolution"] =
+                serde_json::json!({ "route": "pr_rework", "pr_url": url });
+            if let Some(prepared) = prepared {
+                options.identity.initial_plan.metadata["cook_prepared_base_sha"] =
+                    Value::String(prepared.to_string());
+            }
+            store
+                .persist_initial_recipe(&options)
+                .expect("persist Cook recipe");
+            materialize_initial_cook_attempt_with_stores(&store, &lifecycle_store, &options)
+                .expect("materialize initial attempt");
+            pin_and_persist_initial_cook_workspace_base(&store, &lifecycle_store, &mut options)
+                .expect("pin Cook base");
+            let preflight =
+                validate_cook_workspace_with_adopted_candidate(&lifecycle_store, &options, false);
+            if prepared == Some(head.as_str()) {
+                let error = preflight.expect_err("the PR head is not a valid main base");
+                assert!(
+                    error
+                        .message
+                        .contains("not an ancestor of the advertised tip"),
+                    "{error}"
+                );
+            } else {
+                assert_eq!(options.workspace.task_base_sha, preview.base_sha);
+                assert_eq!(
+                    store
+                        .load_recipe(&options.identity.cook_id)
+                        .unwrap()
+                        .finalization["task_base_sha"],
+                    fork
+                );
+                assert!(
+                    preflight.expect("admit PR rework").is_none(),
+                    "start at PR HEAD, not a snapshot"
+                );
+            }
+            assert_eq!(git(&["rev-parse", "HEAD"]), head);
+        }
+    });
+}
+
 /// A Lab transport whose readiness preflight on `runner_id` fails with
 /// `fail()` before any receipt exists.
 struct PreflightTransportFailure {
