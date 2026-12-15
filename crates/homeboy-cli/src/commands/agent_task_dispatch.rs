@@ -196,8 +196,10 @@ pub struct DispatchArgs {
     #[command(flatten)]
     pub repo: CookRepos,
 
-    /// Issue, PR, or tracker URL the task is cooking. Cook needs this or
-    /// --head without --to-worktree.
+    /// Issue, PR, or tracker URL recorded as task provenance. When Cook derives
+    /// a destination, accepts GitHub issues (https://github.com/<owner>/<repo>/issues/<n>),
+    /// GitHub PRs (https://github.com/<owner>/<repo>/pull/<n>), or Linear issues
+    /// (https://linear.app/<workspace>/issue/<KEY-N>[/<slug>]).
     #[arg(long, value_name = "URL")]
     pub task_url: Option<String>,
 

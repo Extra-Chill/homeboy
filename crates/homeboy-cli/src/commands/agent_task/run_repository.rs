@@ -1173,60 +1173,162 @@ pub(super) fn fresh_derived_cook_branch(
     ))
 }
 
-pub(super) fn derived_cook_branch(task_url: &str) -> homeboy::core::Result<String> {
-    let issue = normalize_cook_task_url(task_url);
-    let issue = issue.as_str();
-    let Some((repository, number)) = issue.rsplit_once("/issues/") else {
-        return Err(homeboy::core::Error::validation_invalid_argument(
-            "task_url",
-            "--task-url must be a GitHub issue URL (https://github.com/<owner>/<repo>/issues/<n>) or PR URL (https://github.com/<owner>/<repo>/pull/<n>) when --to-worktree is omitted; otherwise pass --to-worktree and --head",
-            Some(task_url.to_string()),
-            None,
-        ));
+pub(super) enum CookTracker<'a> {
+    GitHubIssue {
+        owner: &'a str,
+        repo: &'a str,
+        number: &'a str,
+    },
+    GitHubPullRequest,
+    LinearIssue {
+        key: &'a str,
+        slug: Option<&'a str>,
+    },
+}
+
+/// Parse a tracker for Cook routing, without rewriting the URL used as provenance.
+pub(super) fn parse_cook_tracker(task_url: &str) -> Option<CookTracker<'_>> {
+    let url = normalize_cook_task_url(task_url);
+    let (scheme, rest) = url.split_once("://")?;
+    let (host, path) = rest.split_once('/')?;
+    let parts: Vec<_> = path.split('/').collect();
+    let numeric = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+    let name = |value: &str| {
+        !value.is_empty()
+            && value != "."
+            && value != ".."
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
     };
-    let number = number.split('/').next().unwrap_or_default();
-    if number.is_empty() || !number.chars().all(|character| character.is_ascii_digit()) {
-        return Err(homeboy::core::Error::validation_invalid_argument(
-            "task_url",
-            "--task-url must end in a numeric GitHub issue number (https://github.com/<owner>/<repo>/issues/<n>) when --to-worktree is omitted",
-            Some(task_url.to_string()),
-            None,
-        ));
+    match parts.as_slice() {
+        [owner, repo, "issues", number]
+            if scheme == "https"
+                && host == "github.com"
+                && name(owner)
+                && name(repo)
+                && numeric(number) =>
+        {
+            Some(CookTracker::GitHubIssue {
+                owner,
+                repo,
+                number,
+            })
+        }
+        [owner, repo, "pull", number]
+            if name(owner)
+                && name(repo)
+                && numeric(number)
+                && homeboy::core::git::release_download::parse_github_url(url).is_some() =>
+        {
+            Some(CookTracker::GitHubPullRequest)
+        }
+        [workspace, kind, key, tail @ ..]
+            if scheme == "https"
+                && host.eq_ignore_ascii_case("linear.app")
+                && name(workspace)
+                && kind.eq_ignore_ascii_case("issue")
+                && tail.len() <= 1 =>
+        {
+            let (team, number) = key.split_once('-')?;
+            if !team.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                || !team.bytes().all(|b| b.is_ascii_alphanumeric())
+                || !numeric(number)
+            {
+                return None;
+            }
+            let slug = tail.first().copied();
+            if slug.is_some_and(|slug| {
+                slug.chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+            }) {
+                return None;
+            }
+            Some(CookTracker::LinearIssue { key, slug })
+        }
+        _ => None,
     }
-    let mut segments = repository.trim_end_matches('/').rsplit('/');
-    let repo = segments.next().unwrap_or_default();
-    let owner = segments.next().unwrap_or_default();
-    if owner.is_empty() || repo.is_empty() {
-        return Err(homeboy::core::Error::validation_invalid_argument(
-            "task_url",
-            "--task-url must include a GitHub owner and repo (https://github.com/<owner>/<repo>/issues/<n>) when --to-worktree is omitted",
-            Some(task_url.to_string()),
-            None,
-        ));
-    }
-    Ok(format!(
-        "fix/issue-{number}-{}",
-        homeboy_engine_primitives::identifier::slugify(
-            repo,
-            homeboy_engine_primitives::identifier::SlugStyle::Branch,
-        )
+}
+
+pub(super) fn derived_cook_branch(task_url: &str) -> homeboy::core::Result<String> {
+    use homeboy_engine_primitives::identifier::{slugify, SlugStyle};
+
+    let message = match parse_cook_tracker(task_url) {
+        Some(CookTracker::GitHubIssue { repo, number, .. }) => {
+            return Ok(format!("fix/issue-{number}-{}", slugify(repo, SlugStyle::Branch)));
+        }
+        Some(CookTracker::LinearIssue { key, slug }) => {
+            let mut head = format!("fix/{}", key.to_ascii_lowercase());
+            if let Some(slug) = slug.map(|slug| slugify(slug, SlugStyle::Branch)).filter(|slug| !slug.is_empty()) {
+                head.push('-');
+                head.push_str(&slug);
+            }
+            return Ok(head);
+        }
+        Some(CookTracker::GitHubPullRequest) => {
+            "Cook could not resolve the GitHub PR head for this destination; pass --to-worktree and --head explicitly"
+        }
+        None => "To derive a Cook destination, --task-url must be a GitHub issue (https://github.com/<owner>/<repo>/issues/<n>), GitHub PR (https://github.com/<owner>/<repo>/pull/<n>), or Linear issue (https://linear.app/<workspace>/issue/<KEY-N>[/<slug>]); otherwise pass --to-worktree and --head",
+    };
+    Err(homeboy::core::Error::validation_invalid_argument(
+        "task_url",
+        message,
+        Some(task_url.to_string()),
+        None,
     ))
 }
 
-/// Reduce an issue URL to the issue it names.
-///
-/// Links copied from GitHub commonly carry a query string or a fragment
-/// (`.../issues/123?source=...#details`). Neither is part of the issue's
-/// identity, so both are dropped before the issue number is read; otherwise a
-/// valid issue URL is rejected as not ending in a number.
-pub(super) fn normalize_cook_task_url(task_url: &str) -> String {
+/// Drop link decorations that are not part of the tracker path.
+pub(super) fn normalize_cook_task_url(task_url: &str) -> &str {
     task_url
         .trim()
         .split(['?', '#'])
         .next()
         .unwrap_or_default()
         .trim_end_matches('/')
-        .to_string()
+}
+
+#[cfg(test)]
+mod cook_tracker_tests {
+    use super::*;
+
+    #[test]
+    fn linear_cook_derives_branch_from_key_and_optional_slug() {
+        for (url, head) in [
+            ("https://linear.app/a8c/issue/BET-135", "fix/bet-135"),
+            ("https://linear.app/a8c/issue/bet-135/", "fix/bet-135"),
+            (
+                "https://LINEAR.APP/A8C/ISSUE/BeT-135?source=cook#details",
+                "fix/bet-135",
+            ),
+            (
+                "https://linear.app/a8c/issue/BET-135/Fix_checkout/?source=cook#details",
+                "fix/bet-135-fix-checkout",
+            ),
+        ] {
+            assert_eq!(derived_cook_branch(url).unwrap(), head, "{url}");
+        }
+    }
+
+    #[test]
+    fn linear_cook_rejects_malformed_and_unsupported_tracker_urls() {
+        for url in [
+            "https://example.test/owner/repo/issues/135",
+            "https://linear.app.example.test/a8c/issue/BET-135",
+            "https://linear.app/a8c/issue/BET-abc",
+            "https://linear.app/a8c/issue/BET-135/slug/extra",
+        ] {
+            let error = derived_cook_branch(url).expect_err(url);
+            assert_eq!(error.details["field"], "task_url");
+            for shape in [
+                "https://github.com/<owner>/<repo>/issues/<n>",
+                "https://github.com/<owner>/<repo>/pull/<n>",
+                "https://linear.app/<workspace>/issue/<KEY-N>[/<slug>]",
+            ] {
+                assert!(error.message.contains(shape), "{error}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

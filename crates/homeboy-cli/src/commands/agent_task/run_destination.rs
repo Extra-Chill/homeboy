@@ -1,6 +1,7 @@
 //! Cook destination provisioning and source-reference adapters.
 
 use super::run::*;
+use super::run_repository::{parse_cook_tracker, CookTracker};
 
 /// Converge a Cook promotion destination before compiling a task plan. This is
 /// controller-owned so local and Lab dispatch use the same managed checkout.
@@ -396,13 +397,16 @@ pub(crate) fn resolve_cook_destination(
             "--repo <repo> is required when --to-worktree is omitted".to_string(),
         ])
     })?;
-    // The task URL names the branch only when --head is omitted.
-    let task_url = args
-        .dispatch
-        .task_url
-        .as_deref()
-        .map(normalize_cook_task_url);
-    args.dispatch.task_url = task_url.clone();
+    // Keep canonical GitHub URLs for rework and history comparisons. External
+    // tracker URLs are provenance; only their parser needs the undecorated path.
+    if let Some(url) = args.dispatch.task_url.as_mut() {
+        if matches!(
+            parse_cook_tracker(url),
+            Some(CookTracker::GitHubIssue { .. } | CookTracker::GitHubPullRequest)
+        ) {
+            *url = normalize_cook_task_url(url).to_string();
+        }
+    }
     // Resolve the requested branch before task discovery. An explicit --head is
     // authoritative through candidate reuse, provisioning, and finalization.
     let handle_repository = cook_component_id(&args).unwrap_or(repo).to_string();
@@ -422,7 +426,8 @@ pub(crate) fn resolve_cook_destination(
         None => fresh_derived_cook_branch(
             &handle_repository,
             &derived_cook_branch(
-                task_url
+                args.dispatch
+                    .task_url
                     .as_deref()
                     .expect("task URL checked when --head is omitted"),
             )?,
@@ -616,37 +621,20 @@ pub(super) fn pull_request_in_repository(url: &str, owner: &str, repo: &str) -> 
 
 /// Resolve linked PRs from the issue, not from a guessed branch name.
 pub(super) fn resolve_cook_issue(args: &mut AgentTaskCookArgs) -> homeboy::core::Result<()> {
-    let Some(url) = args
-        .dispatch
-        .task_url
-        .as_deref()
-        .filter(|url| url.starts_with("https://github.com/") && url.contains("/issues/"))
+    let Some(url) = args.dispatch.task_url.as_deref() else {
+        return Ok(());
+    };
+    let Some(CookTracker::GitHubIssue {
+        owner,
+        repo,
+        number,
+    }) = parse_cook_tracker(url)
     else {
         return Ok(());
     };
     let url = normalize_cook_task_url(url);
-    derived_cook_branch(&url)?;
-    let path = url.strip_prefix("https://github.com/").ok_or_else(|| {
-        homeboy::core::Error::validation_invalid_argument(
-            "task_url",
-            "expected a GitHub issue URL",
-            Some(url.clone()),
-            None,
-        )
-    })?;
-    let mut parts = path.splitn(4, '/');
-    let (Some(owner), Some(repo), Some(_), Some(number)) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(homeboy::core::Error::validation_invalid_argument(
-            "task_url",
-            "expected a GitHub issue URL",
-            Some(url.clone()),
-            None,
-        ));
-    };
     let prs: std::collections::BTreeSet<String> =
-        issue_closing_pull_requests(owner, repo, number, &url)?
+        issue_closing_pull_requests(owner, repo, number, url)?
             .into_iter()
             .collect();
     if prs.len() > 1 {
@@ -656,7 +644,7 @@ pub(super) fn resolve_cook_issue(args: &mut AgentTaskCookArgs) -> homeboy::core:
                 "--task-url `{url}` has several open PRs in {owner}/{repo} that close it; pass one as --task-url <PR URL> to rework it: {}",
                 prs.iter().cloned().collect::<Vec<_>>().join(", ")
             ),
-            Some(url),
+            Some(url.to_string()),
             Some(
                 prs.iter()
                     .map(|pr| format!("homeboy agent-task cook --task-url {pr} ..."))
@@ -782,12 +770,10 @@ pub(super) fn preflight_pull_request_branch_claim(
 }
 
 pub(super) fn resolve_cook_pull_request(args: &mut AgentTaskCookArgs) -> homeboy::core::Result<()> {
-    let Some(url) = args
-        .dispatch
-        .task_url
-        .as_deref()
-        .filter(|url| url.contains("/pull/"))
-    else {
+    let Some(url) = args.dispatch.task_url.as_deref() else {
+        return Ok(());
+    };
+    let Some(CookTracker::GitHubPullRequest) = parse_cook_tracker(url) else {
         return Ok(());
     };
     let path = cook_pull_request_checkout(args)?;
