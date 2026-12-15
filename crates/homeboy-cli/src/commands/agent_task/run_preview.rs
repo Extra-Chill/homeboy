@@ -107,8 +107,23 @@ pub(crate) fn preview_cook(
         provision["recovery_argv"] = serde_json::json!(replay.argv.clone());
     }
     record_preview_phase(&mut progress, "placement_projection");
-    let placement = preview_placement_policy_with_admission(&replay.argv);
+    let mut placement = preview_placement_policy_with_admission(&replay.argv);
+    let cost_failure = project_materialization_cost(&args, &mut placement);
+    if let Some(failure) = cost_failure {
+        let mut resolved = cook_preview_resolved_request(
+            &args,
+            placement,
+            &skipped_default_gates,
+            missing_gate_warning.as_deref(),
+        );
+        resolved["workspace"] = provision;
+        return Ok((
+            cook_preview_result(resolved, progress, replay, None, Some(failure)),
+            1,
+        ));
+    }
     apply_preview_gate_runner(&mut gates, &placement);
+    let defer_lab_gates = placement["selected"] == "lab" || gates.uses_lab_preflight()?;
     gates.preflight_gate_environment_features()?;
     let notification_resolution = homeboy::core::notification_route::current_resolution();
     reject_gates_unexecutable_under_resolved_placement(
@@ -118,10 +133,10 @@ pub(crate) fn preview_cook(
             .chain(&args.gates.private_verify)
             .cloned(),
     )?;
-    if args.run_base_gates {
+    if args.run_base_gates && !defer_lab_gates {
         record_preview_phase(&mut progress, "base_gate_check");
         let check = with_preview_heartbeat(&mut progress, "base_gate_check", || {
-            run_preview_base_gates(&args, &placement, &provision)
+            run_preview_base_gates(&args, &provision)
         })?;
         let failure = check["gates"].as_array().into_iter().flatten()
             .find(|gate| gate["status"] != "passed")
@@ -209,18 +224,24 @@ pub(crate) fn preview_cook(
             gate_workspace,
         )?);
     record_preview_phase(&mut progress, "gate_executable_preflight");
-    preview_gate_executable_preflight(&args, &placement)?;
-    let base_gate_check = if args.check_gates {
+    if !defer_lab_gates {
+        preview_gate_executable_preflight(&args, &placement)?;
+    }
+    let base_gate_check = if defer_lab_gates && (args.check_gates || args.run_base_gates) {
+        Some(
+            serde_json::json!({"status": "deferred", "reason": "preview does not stage Lab gates; run Cook to execute them"}),
+        )
+    } else if args.check_gates {
         record_preview_phase(&mut progress, "base_gate_check");
         Some(with_preview_heartbeat(
             &mut progress,
             "base_gate_check",
-            || preview_base_gate_check(&args, &placement),
+            || preview_base_gate_check(&args),
         )?)
     } else {
         None
     };
-    if args.self_review.self_review.is_some() {
+    if !defer_lab_gates && args.self_review.self_review.is_some() {
         record_preview_phase(&mut progress, "self_review_preflight");
         with_preview_heartbeat(&mut progress, "self_review_preflight", || {
             preview_self_review_preflight(&args, &placement)
@@ -311,6 +332,10 @@ pub(crate) fn preview_cook(
             preview_dependency_setup(&args, &provision, &resolved["placement"])
         })?;
     resolved["workspace"] = provision;
+    if defer_lab_gates {
+        resolved["gates"]["preflight"] =
+            serde_json::json!({"status": "deferred", "reason": "preview does not stage Lab gates"});
+    }
     apply_preview_worktree_capacity(
         &mut resolved,
         capacity.as_ref(),
@@ -336,13 +361,65 @@ pub(crate) fn preview_cook(
     ))
 }
 
+fn project_materialization_cost(args: &AgentTaskCookArgs, placement: &mut Value) -> Option<Value> {
+    use super::cook_materialization::{
+        apply_budget, budget_reason, estimate, observe_local_admission,
+    };
+    use homeboy::core::parsed_command_preflight::captured_result;
+
+    let mut preflight = captured_result()?;
+    let runner = preflight.placement.runner.as_ref()?;
+    let cost = match estimate(args, &runner.runner_id) {
+        Ok(cost) => cost,
+        Err(_) => {
+            placement["materialization_estimate"] = serde_json::json!({"status": "unavailable"});
+            return None;
+        }
+    };
+    placement["materialization_estimate"] = serde_json::json!(cost);
+    if placement["requested"] != "auto" || budget_reason(&cost).is_none() {
+        return None;
+    }
+    match apply_budget(&mut preflight, &cost, observe_local_admission()) {
+        Ok(()) => {
+            placement["selected"] = serde_json::json!("local");
+            placement
+                .as_object_mut()
+                .expect("placement object")
+                .remove("selected_runner");
+            placement["fallback_reason"] = serde_json::json!(preflight.placement.fallback.reason);
+            placement["admission"] = render_cook_admission(
+                crate::commands::infra::route::cook_admission_decision(&preflight),
+            );
+            None
+        }
+        Err(error) => {
+            let next_action = "Pass --placement lab to accept the estimated transfer.";
+            placement["admission"] = render_cook_admission(
+                crate::commands::infra::route::CookAdmissionDecision::Blocked {
+                    reason: error.message.clone(),
+                    next_action: Some(next_action.into()),
+                },
+            );
+            Some(
+                serde_json::json!({"code": error.code.as_str(), "message": error.message, "next_action": next_action}),
+            )
+        }
+    }
+}
+
+fn disable_preview_gate_hydration(gates: &mut homeboy::agents::agent_task_gate::VerifyGateOptions) {
+    gates.hydrate_dependencies = false;
+    gates.gate_environment.hydrate_dependencies = false;
+    gates.gate_environment.hydrate_rust_cache = false;
+}
+
 fn run_preview_base_gates(
     args: &AgentTaskCookArgs,
-    placement: &Value,
     provision: &Value,
 ) -> homeboy::core::Result<Value> {
     let (mut gates, source) = cook_preflight_gates(args)?;
-    apply_preview_gate_runner(&mut gates, placement);
+    disable_preview_gate_hydration(&mut gates);
     let base = args.base.as_deref().ok_or_else(|| {
         homeboy::core::Error::validation_missing_argument(vec![
             "--run-base-gates needs a resolved Cook base; pass --base".into(),
@@ -367,12 +444,9 @@ fn run_preview_base_gates(
 
 /// `--preview --check-gates`: the declared gates, run once on the resolved
 /// base before any provider work (#16888).
-fn preview_base_gate_check(
-    args: &AgentTaskCookArgs,
-    placement: &Value,
-) -> homeboy::core::Result<Value> {
+fn preview_base_gate_check(args: &AgentTaskCookArgs) -> homeboy::core::Result<Value> {
     let (mut gates, workspace) = cook_preflight_gates(args)?;
-    apply_preview_gate_runner(&mut gates, placement);
+    disable_preview_gate_hydration(&mut gates);
     let base = args.base.as_deref().ok_or_else(|| {
         homeboy::core::Error::validation_missing_argument(vec![
             "--check-gates needs a resolved Cook base; pass --base".to_string(),

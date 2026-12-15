@@ -195,8 +195,24 @@ pub(crate) fn fence_cook_mission_as_in_store(
     actor: &str,
     reason: Option<&str>,
 ) -> Result<bool> {
+    let fenced = persist_cook_cancellation_fence(lifecycle_store, cook_id, actor, reason)?;
+    if let Some(error) = stop_cook_processes_in_store(lifecycle_store, cook_id)
+        .into_values()
+        .next()
+    {
+        return Err(error);
+    }
+    Ok(fenced)
+}
+
+pub(crate) fn persist_cook_cancellation_fence(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    cook_id: &str,
+    actor: &str,
+    reason: Option<&str>,
+) -> Result<bool> {
     let cook_id = sanitize_run_id(cook_id);
-    let fenced = lifecycle_store.with_store_lock(|| {
+    lifecycle_store.with_store_lock(|| {
         let mut fenced = false;
         lifecycle_store.update_cook_index(&cook_id, |index| {
             if index.cancellation_fence.is_some() {
@@ -212,9 +228,7 @@ pub(crate) fn fence_cook_mission_as_in_store(
             true
         })?;
         Ok(fenced)
-    })?;
-    stop_cook_processes_in_store(lifecycle_store, &cook_id)?;
-    Ok(fenced)
+    })
 }
 
 /// A cancelled Cook stops running (#19810, #19829). Every continuation worker
@@ -223,41 +237,38 @@ pub(crate) fn fence_cook_mission_as_in_store(
 /// terminated (SIGTERM, then SIGKILL after the bounded grace). Non-terminal
 /// runs are left to the cancellation pipeline, which records their own
 /// termination evidence.
-fn stop_cook_processes_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
+pub(crate) fn stop_cook_processes_in_store(
+    store: &AgentTaskLifecycleStore,
     cook_id: &str,
-) -> Result<()> {
-    let Ok(index) = lifecycle_store.read_cook_index(cook_id) else {
-        return Ok(());
-    };
-    let mut run_ids = vec![cook_id.to_string()];
-    run_ids.extend(index.attempts.iter().map(|attempt| attempt.run_id.clone()));
-    run_ids.dedup();
-    for run_id in &run_ids {
-        let Ok(record) = lifecycle_store.read_record(run_id) else {
-            continue;
-        };
-        request_cook_continuation_cancel(lifecycle_store, run_id)?;
-        if !record.state().is_terminal() {
-            continue;
-        }
-        for (pid, _) in super::run_owner::surviving_run_processes(&record) {
-            let termination = homeboy_core::process::terminate_process_tree(
-                pid,
-                homeboy_core::process::PROCESS_TREE_SIGTERM_GRACE,
-            )?;
-            annotate_stored_record(lifecycle_store, run_id, |stored| {
-                stored.ensure_metadata_object().insert(
-                    "live_cancellation".to_string(),
-                    termination_evidence(&termination),
-                );
-            })?;
-        }
-        // Replay the settled run's terminal projection now that nothing it
-        // owned is running, so its workspace lease is released with the stop.
-        lifecycle_store.project_terminal_record_after_unlock(run_id)?;
-    }
-    Ok(())
+) -> std::collections::BTreeMap<String, Error> {
+    cook_member_ids_in_store(store, cook_id)
+        .into_iter()
+        .filter_map(|run_id| {
+            let record = store.read_record(&run_id).ok()?;
+            let stopped = (|| {
+                request_cook_continuation_cancel(store, &run_id)?;
+                if !record.state().is_terminal() {
+                    return Ok(());
+                }
+                for (pid, _) in super::run_owner::surviving_run_processes(&record) {
+                    let termination = homeboy_core::process::terminate_process_tree(
+                        pid,
+                        homeboy_core::process::PROCESS_TREE_SIGTERM_GRACE,
+                    )?;
+                    annotate_stored_record(store, &run_id, |stored| {
+                        stored.ensure_metadata_object().insert(
+                            "live_cancellation".to_string(),
+                            termination_evidence(&termination),
+                        );
+                    })?;
+                }
+                // Replay the terminal projection to release the workspace lease.
+                store.project_terminal_record_after_unlock(&run_id)?;
+                Ok(())
+            })();
+            stopped.err().map(|error| (run_id, error))
+        })
+        .collect()
 }
 
 fn termination_evidence(termination: &homeboy_core::process::ProcessTreeTermination) -> Value {
@@ -423,6 +434,28 @@ fn retire_candidate_in_store(store: &AgentTaskLifecycleStore, run_id: &str) -> R
         .is_some())
 }
 
+pub(crate) fn cook_member_ids_in_store(
+    store: &AgentTaskLifecycleStore,
+    cook_id: &str,
+) -> Vec<String> {
+    let Ok(index) = store.read_cook_index(cook_id) else {
+        return Vec::new();
+    };
+    let mut ids = vec![cook_id.to_string()];
+    ids.extend(index.attempts.into_iter().map(|attempt| attempt.run_id));
+    if let Ok(parent) = store.read_record(cook_id) {
+        if let Some(child) = parent
+            .detached_handoff()
+            .and_then(DetachedHandoff::child_attempt_run_id)
+        {
+            ids.push(child.to_owned());
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 /// The store-rooted counterpart of [`cancel_run`].
 ///
 /// Alias resolution and cancellation are one loop: this re-resolves the Cook
@@ -440,24 +473,66 @@ pub fn cancel_run_in_store(
     // The Cook index is the authority every later attempt registration shares.
     // Fence it before resolving the current alias so a retry cannot become the
     // new mission outcome between cancellation passes.
-    fence_cook_mission_in_store(lifecycle_store, &requested_run_id, reason)?;
+    persist_cook_cancellation_fence(lifecycle_store, &requested_run_id, "controller", reason)?;
     let current = resolve_run_id_in_store(lifecycle_store, &requested_run_id)?;
-    if lifecycle_store.read_record(&current).is_ok()
-        && request_cook_continuation_cancel(lifecycle_store, &current)?
+    let mut member_errors = stop_cook_processes_in_store(lifecycle_store, &requested_run_id);
+    member_errors.extend(cancel_other_cook_members_in_store(
+        lifecycle_store,
+        &requested_run_id,
+        &current,
+        reason,
+    ));
+    let record = cancel_current_run_in_store(lifecycle_store, &requested_run_id, &current, reason)?;
+    match member_errors.into_values().next() {
+        Some(error) => Err(error),
+        None => Ok(record),
+    }
+}
+
+pub(crate) fn cancel_other_cook_members_in_store(
+    store: &AgentTaskLifecycleStore,
+    cook_id: &str,
+    current: &str,
+    reason: Option<&str>,
+) -> std::collections::BTreeMap<String, Error> {
+    cook_member_ids_in_store(store, cook_id)
+        .into_iter()
+        .filter(|id| {
+            id != current
+                && store
+                    .read_record(id)
+                    .is_ok_and(|run| !run.state().is_terminal())
+        })
+        .filter_map(|id| {
+            cancel_resolved_run_in_store(store, &id, reason, None)
+                .err()
+                .map(|error| (id, error))
+        })
+        .collect()
+}
+
+fn cancel_current_run_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    requested_run_id: &str,
+    current: &str,
+    reason: Option<&str>,
+) -> Result<AgentTaskRunRecord> {
+    if lifecycle_store.read_record(current).is_ok()
+        && request_cook_continuation_cancel(lifecycle_store, current)?
     {
-        return lifecycle_store.read_record(&current);
+        return lifecycle_store.read_record(current);
     }
     // A Cook alias need not have a literal run record.
-    let retired = if lifecycle_store.read_cook_index(&requested_run_id).is_ok() {
+    let retired = if lifecycle_store.read_cook_index(requested_run_id).is_ok() {
         false
     } else {
         lifecycle_store
-            .with_store_lock(|| retire_candidate_in_store(lifecycle_store, &requested_run_id))?
+            .with_store_lock(|| retire_candidate_in_store(lifecycle_store, requested_run_id))?
     };
     if retired {
-        return lifecycle_store.read_record(&requested_run_id);
+        return lifecycle_store.read_record(requested_run_id);
     }
-    let mut resolved_run_id = resolve_run_id_in_store(lifecycle_store, &requested_run_id)?;
+    let mut resolved_run_id = resolve_run_id_in_store(lifecycle_store, requested_run_id)?;
     // Index publication is independent from parent cancellation. Re-resolve
     // after each mutation until the Cook alias is stable, so every attempt that
     // became authoritative during this operation receives cancellation too.
@@ -490,17 +565,17 @@ pub fn cancel_run_in_store(
         // cannot remain an unindexed queued record.
         cancel_reserved_detached_cook_handoff_attempt_if_cancelled_in_store(
             lifecycle_store,
-            &requested_run_id,
+            requested_run_id,
         )?;
         if pass == 0 {
             run_after_initial_cancellation_for_test();
         }
         let resolved_after_cancellation =
-            resolve_run_id_in_store(lifecycle_store, &requested_run_id)?;
+            resolve_run_id_in_store(lifecycle_store, requested_run_id)?;
         if resolved_after_cancellation == resolved_run_id {
             super::cook_baselines::release_terminal_baselines(
                 lifecycle_store,
-                &requested_run_id,
+                requested_run_id,
                 &record.run_id,
             );
             return Ok(record);
@@ -736,6 +811,7 @@ fn cancel_resolved_run_in_store(
                     "signal": termination.signal,
                     "signalled_pids": termination.signalled_pids,
                     "killed_pids": termination.killed_pids,
+                    "surviving_pids": termination.surviving_pids,
                 });
                 record = annotate_stored_record(lifecycle_store, &record.run_id, |stored| {
                     stored
@@ -861,12 +937,7 @@ fn cancel_resolved_run_in_store(
         return Ok(CancelResolvedOutcome::Cancelled(record));
     }
 
-    if matches!(
-        record.state(),
-        RunExecutionState::Succeeded
-            | RunExecutionState::PartialFailure
-            | RunExecutionState::Failed
-    ) {
+    if record.state().is_terminal() {
         return Ok(CancelResolvedOutcome::AlreadyTerminal(record));
     }
 
@@ -1483,6 +1554,57 @@ fn classify_live_cancellation(record: &AgentTaskRunRecord) -> Result<LiveCancell
     }
 
     Ok(LiveCancellationOutcome::NotRunning)
+}
+
+/// A Lab gate has its own durable runner job identity, separate from the
+/// provider job on the owning attempt. Stop it after the controller worker.
+pub(crate) fn stop_owned_gate_jobs(
+    store: &AgentTaskLifecycleStore,
+    record: &AgentTaskRunRecord,
+) -> Vec<String> {
+    let mut pending = Vec::new();
+    for (job, owner) in &record.owned_gate_jobs {
+        let runner = owner.runner_id.as_str();
+        let child = owner.child_run_id.as_str();
+        if store
+            .open_observation_readonly()
+            .and_then(|db| db.get_run(child))
+            .ok()
+            .flatten()
+            .is_some_and(|run| {
+                run.metadata_json["runner_job_id"].as_str() == Some(job.as_str())
+                    && homeboy_core::observation::RunStatus::from_label(&run.status)
+                        .is_some_and(homeboy_core::observation::RunStatus::is_terminal)
+            })
+        {
+            continue;
+        }
+        match cancel_runner_job(runner, job, child) {
+            Ok((job, events)) if job.status.is_terminal() => {
+                if let Err(error) = super::project_terminal_runner_result_in_store(
+                    store,
+                    child,
+                    &homeboy_core::api_jobs::RunnerJobLogSnapshot { job, events },
+                ) {
+                    pending.push(format!(
+                        "runner {runner} job stopped, but its status could not be updated: {}",
+                        error.message
+                    ));
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.details["runner_job_absence"].as_str(),
+                    Some("ledger_absent" | "ledger_terminal")
+                ) => {}
+            Ok(_) => pending.push(format!("runner {runner} job {job} is still active")),
+            Err(error) => pending.push(format!(
+                "runner {runner} job {job} could not be confirmed stopped: {}",
+                error.message
+            )),
+        }
+    }
+    pending
 }
 
 fn cancel_runner_job(

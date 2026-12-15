@@ -352,7 +352,25 @@ pub(crate) fn with_durable_promotion_progress<T>(
     supervision: crate::agent_task_gate::GateSupervision,
     operation: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    let result = crate::agent_task_promotion::with_gate_supervision(supervision, operation);
+    let store = lifecycle_store.clone();
+    let owner = run_id.to_owned();
+    let submitted = std::rc::Rc::new(move |runner: &str, job: &str, child: &str| {
+        store.advance_when(&owner, AgentTaskAdvance::PromotionProgress, |record, _| {
+            record.owned_gate_jobs.insert(
+                job.to_owned(),
+                super::records::OwnedGateJob {
+                    runner_id: runner.to_owned(),
+                    child_run_id: child.to_owned(),
+                },
+            );
+            true
+        })?;
+        Ok(())
+    });
+    let result =
+        crate::agent_task_gate::execution_start::with_owned_job_submission(submitted, || {
+            crate::agent_task_promotion::with_gate_supervision(supervision, operation)
+        });
     let detail = match &result {
         Ok(_) => "promotion gates finished".to_string(),
         Err(error) => format!("promotion gates stopped: {}", error.message),

@@ -4437,6 +4437,86 @@ fn finalizing_request_keeps_operator_prompt_and_projects_gates_as_data() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn cook_gate_env_fixtures_are_readable_in_the_provider_session() {
+    use crate::agent_task_gate::{
+        run_gate_command_with_policy_and_runtime_tmpdir_and_environment, AgentTaskGateRevealPolicy,
+        AgentTaskGateStatus, AgentTaskGateVisibility,
+    };
+    use crate::agent_task_provider::{
+        test_pi::FakePi, AgentTaskProviderCatalog, ExtensionProviderAgentTaskExecutor,
+    };
+
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let fixture = home.path().join("fixture directory");
+        std::fs::create_dir(&fixture).unwrap();
+        std::fs::write(fixture.join("content"), "fixture bytes").unwrap();
+        let gate = r#"test "$(cat "$FOO/content")" = 'fixture bytes'"#;
+        let unavailable = r#"test -f "${MISSING_FIXTURE}/content""#;
+        let fake = FakePi::new(&format!(
+            r#"
+{gate} || exit 20
+[ -z "$(find "$FOO" \( -perm -200 -o -perm -020 -o -perm -002 \) -print)" ] || exit 21
+[ -z "${{MISSING_FIXTURE+x}}" ] || exit 22
+IFS= read -r prompt || exit 23
+printf '%s' "$prompt" | grep -F 'Not runnable in this session (unavailable gate env: MISSING_FIXTURE)' >/dev/null || exit 24
+printf '%s' "$prompt" | grep -F 'it is not a blocker' >/dev/null || exit 25
+{}
+"#,
+            FakePi::answer("fixture checked")
+        ));
+        let mut options =
+            batch_cook_options("gate-env", Arc::new(AcceptedDetachedAttemptDispatcher));
+        options.identity.initial_plan.tasks = vec![fake.request("gate-env")];
+        options.gates.verify = vec![gate.into(), unavailable.into()];
+        let environment = &mut options.gates.gate_environment;
+        environment.variables.extend([
+            ("FOO".into(), fixture.display().to_string()),
+            (
+                "MISSING_FIXTURE".into(),
+                home.path().join("missing").display().to_string(),
+            ),
+        ]);
+        let report = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
+            home.path(),
+            0,
+            gate,
+            AgentTaskGateVisibility::Visible,
+            AgentTaskGateRevealPolicy::FullEvidence,
+            None,
+            environment,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
+
+        project_controller_owned_gate_contract(&mut options);
+        let aggregate = AgentTaskScheduler::new(Arc::new(
+            ExtensionProviderAgentTaskExecutor::from_catalog(AgentTaskProviderCatalog {
+                providers: vec![fake.provider()],
+                version: None,
+            }),
+        ))
+        .run(options.identity.initial_plan);
+        // The test's isolated data root must be removable even though the
+        // fixture snapshot is deliberately sealed during the provider run.
+        let _ = std::process::Command::new("chmod")
+            .args(["-R", "u+w"])
+            .arg(
+                crate::agent_task_gate::data_inputs::store_root()
+                    .unwrap()
+                    .join("provider-fixtures"),
+            )
+            .status();
+        assert_eq!(aggregate.totals.succeeded, 1, "{aggregate:?}");
+        assert_eq!(
+            aggregate.outcomes[0].summary.as_deref(),
+            Some("fixture checked")
+        );
+    });
+}
+
 /// A complete externally-prepared candidate: the original cook failed before a
 /// provider was accepted, while a separate immutable source commit is ready to
 /// be promoted and adopted.
@@ -13557,10 +13637,13 @@ fn operator_attempt_cancel_preserves_earlier_candidate_for_recovery() {
         let cancelled = service
             .execute_action(&RunId::new(&later.run_id).unwrap(), &request)
             .unwrap();
-        assert_eq!(
-            cancelled.message.as_deref(),
-            Some("attempt cancelled; mission continues")
-        );
+        assert_eq!(cancelled.result.data["cook_id"], cook.as_str());
+        assert_eq!(cancelled.result.data["cook_stopped"], false);
+        assert!(cancelled
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("does not automatically retry"));
         assert!(store
             .read_cook_index(cook)
             .unwrap()

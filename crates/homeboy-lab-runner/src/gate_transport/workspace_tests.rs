@@ -40,6 +40,33 @@ fn gate_source_materialization_timeout_is_unavailable() {
     assert_eq!(public.retryable, Some(true));
 }
 
+#[cfg(unix)]
+#[test]
+fn gate_materialization_control_cancels_a_started_command() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let checkpoints = AtomicUsize::new(0);
+    let supervision = GateSupervision {
+        timeout: Duration::from_secs(1),
+        no_progress_timeout: Duration::from_secs(1),
+        heartbeat_interval: Duration::from_secs(1),
+        on_spawn: Arc::new(|_, _| Ok(())),
+        on_heartbeat: Arc::new(|_| Ok(())),
+        placement_override: Arc::new(|| None),
+        // Allow spawn, then cancel at the first checkpoint while waiting.
+        is_cancelled: Arc::new(move || checkpoints.fetch_add(1, Ordering::Relaxed) > 0),
+    };
+    let control = gate_materialization_control(Some(&supervision));
+    assert!(control.deadline().is_some());
+    let error = control
+        .shell("exec sleep 60", "fixture transfer")
+        .map_err(gate_materialization_error)
+        .unwrap_err();
+    assert_eq!(error.details["workspace_sync"]["command_started"], true);
+    assert_eq!(error.details["gate_disposition"], "cancelled");
+}
+
 fn metadata(remote_path: &str) -> serde_json::Value {
     serde_json::from_str(
         &fs::read_to_string(

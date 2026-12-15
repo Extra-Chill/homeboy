@@ -26,6 +26,19 @@ envelope; progress events go to stderr. The preview fields (`resolved.*`,
 `replay_argv`) are under `data`. Use `--human` for the text summary or
 `--output <path>` to also write the JSON envelope to a file.
 
+When a Lab runner is selected for consideration, preview includes its Git
+materialization estimate in `data.resolved.placement.materialization_estimate`.
+The plan-only probe checks the runner's object cache and whether origin advertises
+the exact base to that runner. The estimated bundle or delta size uses Git's
+on-disk object sizes, and the time uses the runner's last observed large-bundle
+transfer-and-apply rate (or 1 MB/s until measured). An advertised base is not a
+reason to omit the controller upload for a controller-routed checkout.
+
+For an unpinned `--placement auto` Cook, an estimated upload over 180 seconds
+prefers local execution when host policy and capacity permit it. Otherwise Cook
+refuses with the estimated cost; pass `--placement lab` to accept the transfer.
+Preview never stages a Lab checkout or hydrates dependencies.
+
 `--verify` is not required to preview. If a finalizing Cook would be refused
 because it has no qualifying gate, `data.resolved.gates.missing_gate_warning`
 explains what to add before running it for real.
@@ -42,6 +55,8 @@ result in `resolved.gates.base_check` (or as a list with `--human`). It uses the
 selected gate placement and an isolated base checkout, admits no Cook, and
 exits nonzero if any gate does not pass. Like Cook admission, it excludes repro
 and bench gates; private commands and output follow the gate visibility policy.
+Both explicit base-check flags defer runner-backed gates to live Cook rather
+than staging a Lab workspace from preview.
 A live Cook stops as `baseline_red` when its pinned base fails a gate, before
 starting the provider or creating a pending native task worktree.
 
@@ -618,16 +633,18 @@ owning scheduling, state, artifacts, reconciliation, or promotion.
 
 ### Cancellation
 
-For a Cook, `cancel <attempt-run-id>` cancels only that attempt and reports
-`attempt cancelled; mission continues`. Earlier candidates remain available to
-`status` and `recover`. Use `cancel <cook-id>` (which `homeboy workflow
-cancel` does for each Cook step) to fence the whole mission: queued and
-in-flight attempts are cancelled and no new attempt, retry or follow-up is
-admitted, but candidates that already exist keep their state
-(`candidate_recoverable` or verified) and stay reachable through
-`homeboy agent-task recover <run-id> --regate` and publication. Its output
-reports `mission fenced`, and `preserved_candidates` lists each kept candidate
-with its recover command.
+`cancel <attempt-run-id>` targets just that attempt. It names the owning Cook
+and reports whether the Cook is already stopped. Operator cancellation does
+not automatically retry the cancelled attempt.
+
+`cancel <cook-id>` fences the whole mission (also the scope used by workflow
+cancellation). It stops active attempts, including controller-side Lab workspace
+transfers and accepted runner jobs, and prevents new attempts and automatic
+retries. The `cascaded_attempts` list shows the phase and runner/job identity
+when known, the final attempt state, and any work not confirmed stopped. Use
+`--full` for the complete receipt. Existing candidates keep their state and
+remain reachable for re-gating and publication; `preserved_candidates` lists
+their recovery commands in the full receipt.
 
 `cancel` marks queued runs and stale-running records as `cancelled` in the
 durable lifecycle store. It refuses to claim live provider cancellation for an
@@ -721,6 +738,13 @@ that look like secrets (for example `API_TOKEN=...`) are still refused; use
 `--secret-env`/`--runner-secret-env` names or `--gate-env-from` for those. The
 inline assignment form `ACCEPT_GATE=/tmp/run/accept-gate.sh && bash "$ACCEPT_GATE"`
 is also accepted and is shown to reviewers as `ACCEPT_GATE="${ACCEPT_GATE}"`.
+
+For focused local checks, the provider session binds fixture paths under the
+same variable names using read-only snapshots. Use an absolute path, or an
+explicit workspace-relative path starting with `./` or `../`. If the provider
+host cannot snapshot a fixture, or the variable would override the provider's
+launch environment, the instructions mark the affected gate as not runnable
+in that session. This does not change Homeboy's verification after handoff.
 
 ### Declared gate host inputs
 

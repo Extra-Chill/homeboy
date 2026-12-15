@@ -1,4 +1,65 @@
+use std::path::Path;
+use std::sync::LazyLock;
+
 use serde_json::Value;
+
+use crate::agent_task::AgentTaskRequest;
+use crate::agent_task_gate::data_inputs::snapshot_environment_path;
+
+/// Bind fixtures on the host that actually launches the provider. A missing
+/// fixture is a local-check limitation, not a reason to fail provider dispatch.
+pub(super) fn prepare(
+    request: &mut AgentTaskRequest,
+    env: &[(String, String)],
+    launch: &mut super::AgentTaskProviderLaunchContext,
+) {
+    let sources = request.inputs.pointer("/homeboy/gates/fixture_sources");
+    let mut unavailable = Vec::new();
+    for (name, source) in sources.and_then(Value::as_object).into_iter().flatten() {
+        let bound = source.as_str().and_then(|source| {
+            // Do not let a gate declaration replace the provider's own
+            // launch configuration or supply values for its secret env.
+            if reserved_fixture_name(name)
+                || launch.inherited_env_names.contains(name)
+                || launch.public_env.contains_key(name)
+                || env.iter().any(|(key, _)| key == name)
+            {
+                return None;
+            }
+            let path = Path::new(source);
+            let path = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                Path::new(launch.execution_cwd.as_deref()?).join(path)
+            };
+            snapshot_environment_path(name, &path)
+                .ok()?
+                .into_os_string()
+                .into_string()
+                .ok()
+        });
+        if let Some(path) = bound {
+            launch.public_env.insert(name.clone(), path);
+        } else {
+            unavailable.push(name.clone());
+        }
+    }
+    describe(request, &unavailable);
+}
+
+fn reserved_fixture_name(name: &str) -> bool {
+    static ENV_NAME: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^[A-Za-z_][A-Za-z_0-9]*$").unwrap());
+    !ENV_NAME.is_match(name)
+        || ["HOMEBOY_", "LD_", "DYLD_", "GIT_", "PI_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        || matches!(
+            name,
+            "PATH" | "HOME" | "BASH_ENV" | "ENV" | "NODE_OPTIONS" | "NODE_PATH"
+        )
+        || homeboy_core::server::is_likely_secret_env_key(name)
+}
 
 pub(super) fn gates(request: &Value) -> Vec<&str> {
     request
@@ -10,15 +71,31 @@ pub(super) fn gates(request: &Value) -> Vec<&str> {
         .collect()
 }
 
-pub(super) fn describe(request: &mut crate::agent_task::AgentTaskRequest) {
+fn describe(request: &mut AgentTaskRequest, unavailable: &[String]) {
     let value = serde_json::to_value(&*request).expect("serializable request");
     if value.pointer("/inputs/homeboy/gates").is_none() {
         return;
     }
-    request.instructions.push_str("\n\nHomeboy verification contract: Homeboy runs the following declared gates after this attempt. Do not repeat full verification in the provider session; keep your own checks narrow (for example, cargo check -p <crate> or one targeted test). Hand off the candidate for Homeboy's deterministic verification: these gates are Homeboy's to run after you finish, so their pending result never makes the task incomplete. Declare it complete when your change is ready and your narrow checks pass. Your session is not the gate environment: the gates run later in a fresh Homeboy checkout of your candidate, with their own environment and fixtures. Report your own runs as local checks, and leave gate pass/fail to Homeboy's gate result. Public gate commands (exact):\n");
+    request.instructions.push_str("\n\nHomeboy verification contract: Homeboy runs the following declared gates after this attempt. Do not repeat full verification in the provider session; keep your own checks narrow (for example, cargo check -p <crate> or one targeted test). Hand off the candidate for Homeboy's deterministic verification: these gates are Homeboy's to run after you finish, so their pending result never makes the task incomplete. Declare it complete when your change is ready and your narrow checks pass. Your session is not the gate environment: the gates run later in a fresh Homeboy checkout of your candidate, with their own environment and fixtures. Gate fixtures available here are bound read-only under their declared environment names. Report your own runs as local checks, and leave gate pass/fail to Homeboy's gate result. Public gate commands (exact):\n");
     request
         .instructions
         .push_str(&serde_json::to_string(&gates(&value)).expect("serializable gates"));
+    static ENV_REFERENCE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\$\{?!?([a-zA-Z_][a-zA-Z_0-9]*)").unwrap());
+    for gate in gates(&value) {
+        let missing: std::collections::BTreeSet<_> = ENV_REFERENCE
+            .captures_iter(gate)
+            .map(|capture| capture.get(1).expect("variable name").as_str())
+            .filter(|name| unavailable.iter().any(|missing| missing == name))
+            .collect();
+        if !missing.is_empty() {
+            request.instructions.push_str(&format!(
+                "\nNot runnable in this session (unavailable gate env: {}): {}. Skip this local check; it is not a blocker.",
+                missing.into_iter().collect::<Vec<_>>().join(", "),
+                serde_json::to_string(gate).expect("serializable gate"),
+            ));
+        }
+    }
     if let Some(count) = value
         .pointer("/inputs/homeboy/gates/private_verify_count")
         .and_then(Value::as_u64)
@@ -86,7 +163,7 @@ mod tests {
             "task_id": "contract", "executor": {"backend": "pi"}, "instructions": "Implement it.",
             "inputs": {"homeboy": {"gates": {"verify": ["custom-verify --exact 'a b'"], "private_verify_count": 1}}}
         })).unwrap();
-        describe(&mut request);
+        describe(&mut request, &[]);
         assert!(request.instructions.starts_with("Implement it."));
         assert!(request.instructions.contains("after this attempt"));
         assert!(request.instructions.contains("cargo check -p <crate>"));
