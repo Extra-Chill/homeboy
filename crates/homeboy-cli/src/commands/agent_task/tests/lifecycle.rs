@@ -7600,6 +7600,42 @@ fn cancel_command_marks_queued_run_cancelled() {
 }
 
 #[test]
+fn cancel_cook_reports_and_cancels_every_active_attempt() {
+    with_temp_home(|| {
+        let cook = "cook-cli-cascade";
+        let store = test_lifecycle_store();
+        let attempts = ["cook-cli-cascade-attempt-1", "cook-cli-cascade-attempt-2"];
+        for (i, id) in attempts.into_iter().enumerate() {
+            agent_task_lifecycle::submit_plan(&test_plan(), Some(id)).unwrap();
+            store.record_cook_attempt(cook, i as u32 + 1, id).unwrap();
+            agent_task_lifecycle::mark_running(id).unwrap();
+        }
+        let (value, code) = cancel(CancelArgs {
+            run_id: cook.into(),
+            full: false,
+            reason: None,
+            idempotency_key: None,
+        })
+        .unwrap();
+        assert_eq!(code, 0, "{value}");
+        let output = super::super::status::bounded_cancel_report(value);
+        assert_eq!(output["cancellation"]["cook_id"], cook);
+        let reported = output["cancellation"]["cascaded_attempts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(reported.len(), attempts.len());
+        for (attempt, id) in reported.iter().zip(attempts) {
+            assert_eq!(attempt["run_id"], id);
+            assert_eq!(attempt["state"], "cancelled");
+            assert_eq!(
+                store.read_record(id).unwrap().state(),
+                homeboy_lifecycle_contract::RunExecutionState::Cancelled
+            );
+        }
+    });
+}
+
+#[test]
 fn reconcile_apply_returns_the_replayable_control_plane_acknowledgement() {
     with_temp_home(|| {
         let run_id = "run-cli-reconcile-action";

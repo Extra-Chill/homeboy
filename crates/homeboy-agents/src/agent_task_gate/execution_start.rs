@@ -7,11 +7,13 @@ use homeboy_core::Result;
 
 type Start = Box<dyn FnOnce() -> Result<()>>;
 type Submitted = Rc<dyn Fn(&str, &str, &serde_json::Value) -> Result<()>>;
+type OwnedSubmitted = Rc<dyn Fn(&str, &str, &str) -> Result<()>>;
 
 thread_local! {
     static FRESH_DISPATCH_GUARD: RefCell<Option<homeboy_core::Error>> = RefCell::new(None);
     static BEFORE_COMMAND: RefCell<Option<Start>> = RefCell::new(None);
     static ON_JOB_SUBMITTED: RefCell<Option<Submitted>> = RefCell::new(None);
+    static ON_OWNED_JOB_SUBMITTED: RefCell<Option<OwnedSubmitted>> = RefCell::new(None);
     static BASE_REPLAY: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -107,6 +109,30 @@ pub(crate) fn with_job_submission<T>(submitted: Submitted, operation: impl FnOnc
     }
     let _restore = Restore(ON_JOB_SUBMITTED.with(|slot| slot.replace(Some(submitted))));
     operation()
+}
+
+/// Track process ownership independently of candidate recovery, including
+/// jobs for base replays and preflight.
+pub(crate) fn with_owned_job_submission<T>(
+    submitted: OwnedSubmitted,
+    operation: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<OwnedSubmitted>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ON_OWNED_JOB_SUBMITTED.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(ON_OWNED_JOB_SUBMITTED.with(|slot| slot.replace(Some(submitted))));
+    operation()
+}
+
+pub fn owned_job_submitted(runner_id: &str, job_id: &str, controller_run_id: &str) -> Result<()> {
+    let submitted = ON_OWNED_JOB_SUBMITTED.with(|slot| slot.borrow().clone());
+    if let Some(submitted) = submitted {
+        submitted(runner_id, job_id, controller_run_id)?;
+    }
+    Ok(())
 }
 
 /// Called once a remote daemon has accepted a gate job, before the controller

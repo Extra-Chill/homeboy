@@ -284,6 +284,25 @@ pub struct ControlPlaneCancelResult {
     /// within v1: older results omit it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preserved_candidates: Vec<ControlPlanePreservedCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cook_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cook_stopped: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cascaded_attempts: Vec<ControlPlaneCascadedAttempt>,
+}
+
+/// What happened to one attempt that was active when Cook cancellation began.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ControlPlaneCascadedAttempt {
+    pub run_id: String,
+    pub phase: Option<String>,
+    pub runner_id: Option<String>,
+    pub runner_job_id: Option<String>,
+    pub state: String,
+    /// Work that is still active or could not be confirmed stopped.
+    pub pending: Vec<String>,
 }
 
 /// A candidate a cancelled Cook mission preserved, with the command that

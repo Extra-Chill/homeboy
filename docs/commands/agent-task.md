@@ -613,16 +613,18 @@ owning scheduling, state, artifacts, reconciliation, or promotion.
 
 ### Cancellation
 
-For a Cook, `cancel <attempt-run-id>` cancels only that attempt and reports
-`attempt cancelled; mission continues`. Earlier candidates remain available to
-`status` and `recover`. Use `cancel <cook-id>` (which `homeboy workflow
-cancel` does for each Cook step) to fence the whole mission: queued and
-in-flight attempts are cancelled and no new attempt, retry or follow-up is
-admitted, but candidates that already exist keep their state
-(`candidate_recoverable` or verified) and stay reachable through
-`homeboy agent-task recover <run-id> --regate` and publication. Its output
-reports `mission fenced`, and `preserved_candidates` lists each kept candidate
-with its recover command.
+`cancel <attempt-run-id>` targets just that attempt. It names the owning Cook
+and reports whether the Cook is already stopped. Operator cancellation does
+not automatically retry the cancelled attempt.
+
+`cancel <cook-id>` fences the whole mission (also the scope used by workflow
+cancellation). It stops active attempts, including controller-side Lab workspace
+transfers and accepted runner jobs, and prevents new attempts and automatic
+retries. The `cascaded_attempts` list shows the phase and runner/job identity
+when known, the final attempt state, and any work not confirmed stopped. Use
+`--full` for the complete receipt. Existing candidates keep their state and
+remain reachable for re-gating and publication; `preserved_candidates` lists
+their recovery commands in the full receipt.
 
 `cancel` marks queued runs and stale-running records as `cancelled` in the
 durable lifecycle store. It refuses to claim live provider cancellation for an
