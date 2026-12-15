@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.554.16] - 2026-12-15
+
+### Fixed
+- retain failed step and Cook gate output
+
 ## [0.554.15] - 2026-12-15
 
 ### Fixed
