@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.554.14] - 2026-12-15
+
+### Fixed
+- estimate Lab Git transfer cost before placement
+- cascade Cook cancellation to active attempts and report what stopped
+- bind gate fixtures in provider sessions
+
 ## [0.554.13] - 2026-12-15
 
 ### Fixed
