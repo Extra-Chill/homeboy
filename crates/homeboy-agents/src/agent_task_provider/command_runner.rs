@@ -154,7 +154,6 @@ pub(super) fn run_materialized_provider_command(
             ..Default::default()
         };
     }
-    super::verification::describe(&mut delivered.request);
     crate::agent_task_review_dossier::delivery_checklist::describe(&mut delivered.request);
     let request = &delivered;
     let mut retry_attempt = 1;
@@ -999,24 +998,6 @@ pub(super) fn run_materialized_provider_command_once(
         );
     }
 
-    let (args, mut prompt) = match super::pi::args(
-        &serde_json::to_value(&provider_request.request).expect("serializable request"),
-        &request.artifacts_path,
-        args,
-    ) {
-        Ok(args) => args,
-        Err(message) => {
-            return failure_outcome(
-                request,
-                AgentTaskOutcomeStatus::ProviderError,
-                AgentTaskFailureClassification::InvalidInput,
-                "agent_task.invalid_pi_request",
-                message,
-                json!({}),
-            )
-        }
-    };
-
     let mut env = match provider_command_env_with_credentials(request, provider, credential_env) {
         Ok(env) => env,
         Err(ProviderCommandEnvError::Secret(error)) => {
@@ -1083,7 +1064,7 @@ pub(super) fn run_materialized_provider_command_once(
         }
     }
 
-    let launch_context = match AgentTaskProviderLaunchContext::materialize(
+    let mut launch_context = match AgentTaskProviderLaunchContext::materialize(
         &request.request,
         provider,
         execution,
@@ -1102,6 +1083,7 @@ pub(super) fn run_materialized_provider_command_once(
             )
         }
     };
+    super::verification::prepare(&mut provider_request.request, &env, &mut launch_context);
     if let (Some(store), Some(run_id)) = (execution.lifecycle_store(), run_id) {
         if let Err(error) = store.record_provider_launch_context(
             run_id,
@@ -1119,6 +1101,24 @@ pub(super) fn run_materialized_provider_command_once(
             );
         }
     }
+
+    let (args, mut prompt) = match super::pi::args(
+        &serde_json::to_value(&provider_request.request).expect("serializable request"),
+        &request.artifacts_path,
+        args,
+    ) {
+        Ok(args) => args,
+        Err(message) => {
+            return failure_outcome(
+                request,
+                AgentTaskOutcomeStatus::ProviderError,
+                AgentTaskFailureClassification::InvalidInput,
+                "agent_task.invalid_pi_request",
+                message,
+                json!({}),
+            )
+        }
+    };
 
     let mut command_builder = Command::new(&program);
     if let Err(error) = launch_context.apply_declared_environment(&mut command_builder) {
