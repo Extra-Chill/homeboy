@@ -4902,7 +4902,6 @@ mod tests {
                 "homeboy@cook-routing",
                 "--verify",
                 "cargo test --locked",
-                "--preview",
             ]);
             let admit = || {
                 let normalized = vec!["homeboy".to_string()];
