@@ -356,6 +356,11 @@ pub(super) fn cook_baseline_startup_source(options: &CookRequest) -> Result<Opti
     if !cook_workspace_lookup_pending(&options.identity.initial_plan) {
         return Ok(options.workspace.source_worktree_path.clone());
     }
+    // A pending PR destination has no head to compare yet. Its base gates
+    // must wait for provisioning rather than pinning the source checkout.
+    if is_cook_pr_rework(&options.identity.initial_plan.metadata["cook_issue_resolution"]) {
+        return Ok(None);
+    }
     let provision = &options.identity.initial_plan.metadata["cook_provision"];
     provision["provision_intent"]["repo"]
         .as_str()
@@ -517,11 +522,22 @@ pub(super) fn pinned_cook_base_sha(options: &CookRequest) -> Option<String> {
     })
 }
 
+pub fn is_cook_pr_rework(issue_resolution: &Value) -> bool {
+    issue_resolution["route"] == "pr_rework"
+}
+
 pub(super) fn pin_cook_workspace_base_at(
     options: &mut CookRequest,
     workspace: &Path,
 ) -> Result<()> {
-    if options.identity.initial_plan.metadata["cook_workspace_base"]["sha"].is_string() {
+    if let Some(sha) = options.identity.initial_plan.metadata["cook_workspace_base"]["sha"].as_str()
+    {
+        // A deferred destination can already have a controller-plan pin
+        // when the Cook first resumes with a materialized workspace.
+        options
+            .workspace
+            .task_base_sha
+            .get_or_insert_with(|| sha.to_string());
         return Ok(());
     }
     // No configured origin means there is no remote base to resolve (a purely
@@ -538,18 +554,20 @@ pub(super) fn pin_cook_workspace_base_at(
     {
         counter.count.fetch_add(1, Ordering::SeqCst);
     }
-    // An explicit `--cwd` checkout is the operator's chosen base: the Cook
-    // never converges it, so pinning the fetched origin tip would leave the
-    // base and the promotion destination disagreeing whenever that checkout
-    // is behind origin (#20169). A preview-prepared base remains authority.
-    let explicit_head = cook_uses_explicit_cwd_workspace(options)
-        && options
-            .identity
-            .initial_plan
-            .metadata
-            .get("cook_prepared_base_sha")
-            .is_none();
-    let pinned = if explicit_head {
+    // For non-PR work, an unprepared explicit `--cwd` keeps the operator's
+    // chosen HEAD rather than converging to origin (#20169).
+    let pr_rework =
+        is_cook_pr_rework(&options.identity.initial_plan.metadata["cook_issue_resolution"]);
+    let pr_head = options.finalization.head.as_deref().filter(|_| pr_rework);
+    let prepared = options.identity.initial_plan.metadata["cook_prepared_base_sha"].as_str();
+    let pinned = if let Some(prepared) = prepared.filter(|_| pr_rework) {
+        CookWorkspaceBasePin {
+            base: options.finalization.base.clone(),
+            sha: prepared.to_string(),
+            provenance: "preview_prepared",
+            remote_freshness: "deferred",
+        }
+    } else if cook_uses_explicit_cwd_workspace(options) && !pr_rework && prepared.is_none() {
         CookWorkspaceBasePin {
             base: "HEAD".to_string(),
             sha: homeboy_core::git::run_git(
@@ -563,43 +581,14 @@ pub(super) fn pin_cook_workspace_base_at(
             remote_freshness: "not_applicable",
         }
     } else {
-        let declared = &options.finalization.base;
-        match homeboy_core::worktree::convergence::retry_fetch(|| {
-            crate::agent_task_promotion::capture_declared_base(workspace, Some(declared))
-        }) {
-            Ok(Some(base)) => CookWorkspaceBasePin {
-                base: base.base,
-                sha: base.sha,
-                provenance: "origin_ls_remote",
-                remote_freshness: "checked",
-            },
-            Ok(None) => return Ok(()),
-            Err(error) => return Err(error),
-        }
+        let Some(pin) =
+            resolve_cook_base(workspace, workspace, &options.finalization.base, pr_head)?
+        else {
+            return Ok(());
+        };
+        pin
     };
-    // PR rework retains its candidate diff boundary. New issue work in a
-    // managed worktree must use the freshly resolved target, not the
-    // destination HEAD observed before admission (which may belong to a stale
-    // runner checkout).
-    let pr_rework = options
-        .identity
-        .initial_plan
-        .tasks
-        .first()
-        .is_some_and(|task| {
-            task.workspace
-                .task_url
-                .as_deref()
-                .is_some_and(|url| url.contains("/pull/"))
-        });
-    if pr_rework {
-        options
-            .workspace
-            .task_base_sha
-            .get_or_insert_with(|| pinned.sha.clone());
-    } else {
-        options.workspace.task_base_sha = Some(pinned.sha.clone());
-    }
+    options.workspace.task_base_sha = Some(pinned.sha.clone());
     options.identity.initial_plan.metadata["cook_workspace_base"] = serde_json::json!({
         "schema": "homeboy/cook-workspace-base/v1",
         "base": pinned.base,
@@ -646,43 +635,50 @@ pub(super) fn preflight_cook_workspace_base_ancestry_with_provider(
     tracked_candidate: bool,
 ) -> Result<Option<CookWorkspaceBaseValidation>> {
     crate::agent_task_promotion::destination::check(target, Some(&options.identity.cook_id))?;
-    // Explicit CWDs are caller-owned and must remain untouched. Resolve their
-    // declared ref into an isolated scheduler snapshot instead of treating the
-    // persisted pin as authority to converge the caller's checkout.
-    let prepared_base = options
-        .identity
-        .initial_plan
-        .metadata
-        .get("cook_prepared_base_sha")
-        .and_then(Value::as_str);
-    if cook_uses_explicit_cwd_workspace(options) {
-        if let Some(prepared_base) = prepared_base {
-            let prepared_base =
-                materialize_prepared_cook_base(target, &options.finalization.base, prepared_base)?;
-            return preflight_cook_workspace_resolved_base_ancestry(
-                target,
-                target,
-                &options.finalization.base,
-                &options.finalization.base,
-                &prepared_base,
-                adopted_dirty_candidate,
-                options
-                    .identity
-                    .initial_plan
-                    .tasks
-                    .first()
-                    .and_then(|task| task.workspace.task_url.as_deref()),
-            )
-            .map(|snapshot| snapshot.map(CookWorkspaceBaseValidation::Snapshot));
+    let plan = &options.identity.initial_plan;
+    let task_url = plan
+        .tasks
+        .first()
+        .and_then(|task| task.workspace.task_url.as_deref());
+    let pin = plan.metadata["cook_workspace_base"]["sha"].as_str();
+    let pr_rework = is_cook_pr_rework(&plan.metadata["cook_issue_resolution"]);
+    // PR rework starts at its head, and explicit CWDs are caller-owned. Neither
+    // route may converge the checkout to the pinned base.
+    let readonly_pin = if pr_rework && !tracked_candidate {
+        pin
+    } else if cook_uses_explicit_cwd_workspace(options) {
+        plan.metadata["cook_prepared_base_sha"].as_str()
+    } else {
+        None
+    };
+    if let Some(pin) = readonly_pin {
+        let base = &options.finalization.base;
+        let resolved = materialize_prepared_cook_base(target, base, pin)?;
+        if pr_rework {
+            if let Some(head) = options.finalization.head.as_deref() {
+                require_cook_pr_head(target, head)?;
+            }
+            if !homeboy_core::git::is_ancestor(&target.to_string_lossy(), &resolved, "HEAD")? {
+                return Err(Error::validation_invalid_argument(
+                    "base_ref",
+                    "recorded Cook base is not an ancestor of the PR head; start a fresh Cook",
+                    Some(resolved),
+                    None,
+                ));
+            }
         }
+        return preflight_cook_workspace_resolved_base_ancestry(
+            target,
+            target,
+            base,
+            base,
+            &resolved,
+            adopted_dirty_candidate,
+            task_url,
+        )
+        .map(|snapshot| snapshot.map(CookWorkspaceBaseValidation::Snapshot));
     }
-    let base = options
-        .identity
-        .initial_plan
-        .metadata
-        .pointer("/cook_workspace_base/sha")
-        .and_then(Value::as_str)
-        .unwrap_or(&options.finalization.base);
+    let base = pin.unwrap_or(&options.finalization.base);
     if tracked_candidate {
         // Authentication happened before this call. Neither convergence nor a
         // scheduler snapshot may replace the gate-verified candidate's HEAD.
@@ -698,13 +694,7 @@ pub(super) fn preflight_cook_workspace_base_ancestry_with_provider(
     if !cook_uses_explicit_cwd_workspace(options) && native_owned {
         // This is the sole mutation boundary before provider execution. Preview
         // classifies only; caller-owned checkouts retain snapshot semantics.
-        let Some(pin) = options
-            .identity
-            .initial_plan
-            .metadata
-            .pointer("/cook_workspace_base/sha")
-            .and_then(Value::as_str)
-        else {
+        let Some(pin) = pin else {
             // Base capture owns resolution. Converge only after it has pinned
             // the immutable base, not in the earlier read-only preflight.
             return Ok(None);
@@ -727,12 +717,7 @@ pub(super) fn preflight_cook_workspace_base_ancestry_with_provider(
             &resolved,
             adopted_dirty_candidate,
             issue_owned,
-            options
-                .identity
-                .initial_plan
-                .tasks
-                .first()
-                .and_then(|task| task.workspace.task_url.as_deref()),
+            task_url,
         )?;
         // An issue-owned attempt that adopts no earlier candidate must start
         // from the exact pinned base and a clean tree (#16292).
@@ -754,12 +739,7 @@ pub(super) fn preflight_cook_workspace_base_ancestry_with_provider(
         &options.finalization.base,
         base,
         adopted_dirty_candidate,
-        options
-            .identity
-            .initial_plan
-            .tasks
-            .first()
-            .and_then(|task| task.workspace.task_url.as_deref()),
+        task_url,
     )
     .map(|snapshot| snapshot.map(CookWorkspaceBaseValidation::Snapshot))
 }
@@ -832,6 +812,52 @@ pub(super) fn materialize_prepared_cook_base(
     .to_string())
 }
 
+fn require_cook_pr_head(target: &Path, head: &str) -> Result<()> {
+    if homeboy_core::git::current_branch(target).as_deref() != Some(head) {
+        return Err(Error::validation_invalid_argument(
+            "head",
+            format!(
+                "Cook PR rework requires a checkout of `{head}` at {}",
+                target.display()
+            ),
+            Some(head.to_string()),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+/// A PR's starting HEAD and its diff base are different commits. Use the
+/// advertised tip (not a potentially stale tracking ref) to find the boundary.
+fn resolve_cook_base(
+    target: &Path,
+    graph: &Path,
+    base: &str,
+    pr_head: Option<&str>,
+) -> Result<Option<CookWorkspaceBasePin>> {
+    let Some(resolved) = homeboy_core::worktree::convergence::retry_fetch(|| {
+        crate::agent_task_promotion::capture_declared_base(graph, Some(base))
+    })?
+    else {
+        return Ok(None);
+    };
+    let (sha, provenance) = if let Some(branch) = pr_head {
+        require_cook_pr_head(target, branch)?;
+        let head = homeboy_core::git::run_git_trimmed(target, &["rev-parse", "HEAD"])?;
+        let fork =
+            homeboy_core::git::run_git_trimmed(graph, &["merge-base", &head, &resolved.sha])?;
+        (fork, "origin_merge_base")
+    } else {
+        (resolved.sha, "origin_ls_remote")
+    };
+    Ok(Some(CookWorkspaceBasePin {
+        base: resolved.base,
+        sha,
+        provenance,
+        remote_freshness: "checked",
+    }))
+}
+
 /// Resolve one authoritative Cook base and classify the destination against
 /// that same immutable identity. Preview serializes the SHA into replay so
 /// execution cannot refresh the branch to a different candidate contract.
@@ -839,6 +865,7 @@ pub fn prepare_cook_workspace_base(
     target: &Path,
     base: &str,
     task_url: Option<&str>,
+    pr_head: Option<&str>,
 ) -> Result<CookBasePreparation> {
     let origin = homeboy_core::git::run_git_output(
         target,
@@ -858,10 +885,12 @@ pub fn prepare_cook_workspace_base(
     }
     let origin = String::from_utf8_lossy(&origin.stdout).trim().to_string();
     let graph = isolated_cook_base_repository(target, &origin)?;
-    let Some(resolved) =
-        tolerate_retryable_cook_base_resolution(homeboy_core::worktree::convergence::retry_fetch(
-            || crate::agent_task_promotion::capture_declared_base(graph.path(), Some(base)),
-        ))?
+    let Some(resolved) = tolerate_retryable_cook_base_resolution(resolve_cook_base(
+        target,
+        graph.path(),
+        base,
+        pr_head,
+    ))?
     else {
         return Ok(deferred_cook_base_preparation(base));
     };
@@ -878,8 +907,8 @@ pub fn prepare_cook_workspace_base(
         schema: "homeboy/cook-base-preparation/v1",
         declared_base: resolved.base,
         base_sha: Some(resolved.sha),
-        provenance: "origin_ls_remote",
-        remote_freshness: "checked",
+        provenance: resolved.provenance,
+        remote_freshness: resolved.remote_freshness,
         topology,
     })
 }

@@ -101,7 +101,10 @@ resolved base and keeps the PR as context. The prompt carries the PR, the new
 PR body relates to it rather than closing anything, and
 `cook_issue_resolution` (and the preview's `Route:` line) reports
 `fresh_branch_pr_context`, shown as "fresh branch, PR as context". Omitting
-`--head`, or passing the PR's own head, keeps PR rework.
+`--head`, or passing the PR's own head, keeps PR rework. If you already have
+that branch checked out in a linked worktree, pass `--cwd <worktree>`. Preview
+and execution use the merge-base of the checkout's head and the advertised
+PR base tip as the Cook base; the agent still starts from the PR head.
 
 `--repo` accepts a registered component slug (`blocks-engine`), a local
 checkout path (`~/Developer/blocks-engine`, or any clone whose remote matches a

@@ -257,7 +257,7 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
             pr_head
         );
         // A TLS timeout is transient: the lookup retries and still adopts the PR.
-        let flaked = linked.join("gh-flaked");
+        let flaked = bin.path().join("gh-flaked");
         std::fs::write(
             &gh,
             format!(
@@ -366,14 +366,46 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
             (Some("trunk"), Some("work"))
         );
 
+        let origin = root.path().join("origin.git");
+        run_git(&["init", "-q", "--bare", origin.to_str().unwrap()]);
+        run_git(&["remote", "set-url", "origin", origin.to_str().unwrap()]);
+        run_git(&["push", "-q", "origin", "feature", "release"]);
+        let _capacity =
+            homeboy::core::observation::disk_budget::test_seam::ample_disk_capacity_for_test(
+                root.path(),
+            );
+        let fork =
+            homeboy::core::git::run_git_trimmed(&repository, &["rev-parse", "release"]).unwrap();
+        run_git(&["checkout", "-q", "release"]);
+        run_git(&["commit", "--allow-empty", "-qm", "advance PR base"]);
+        run_git(&["push", "-q", "origin", "release"]);
+        let (preview, exit) = crate::commands::agent_task::run::preview_cook(
+            parse(&[
+                "--cwd",
+                linked.to_str().unwrap(),
+                "--head",
+                "feature",
+                "--backend",
+                "fixture",
+                "--no-finalize",
+                "--verify",
+                "true",
+            ]),
+            None,
+        )
+        .expect("preview from the PR worktree");
+        assert_eq!(exit, 0, "{preview}");
+        assert_eq!(preview["resolved"]["base_preparation"]["base_sha"], fork);
+        assert!(preview["replay_argv"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|pair| pair[0] == "--prepared-base-sha" && pair[1] == fork));
+
         // Issue #20271: the Cook's workspace for the PR head was retired. A
         // PR-URL Cook re-materializes a fresh checkout of the PR head on the
         // same handle instead of refusing the retired record.
         run_git(&["-C", linked.to_str().unwrap(), "checkout", "-q", "--detach"]);
-        let origin = root.path().join("origin.git");
-        run_git(&["init", "-q", "--bare", origin.to_str().unwrap()]);
-        run_git(&["remote", "set-url", "origin", origin.to_str().unwrap()]);
-        run_git(&["push", "-q", "origin", "feature"]);
         homeboy::core::worktree::record_removed_for_test(
             "repository@feature",
             &root.path().join("retired"),
