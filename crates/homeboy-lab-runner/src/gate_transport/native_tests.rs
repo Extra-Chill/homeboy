@@ -281,7 +281,7 @@ fn full_native_transport() {
     save(&evidence, "deferred.json", &deferred);
     let large = gate(
         &candidate,
-        "python3 -c 'print(\"x\" * 100000)'",
+        "python3 -c 'print(\"x\" * 600000)'",
         &policy,
         &supervision,
         false,

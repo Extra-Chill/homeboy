@@ -172,6 +172,9 @@ pub fn gate_failure_excerpt_from_value(gate: &Value) -> Option<String> {
         .or_else(|| str_at(gate, "/failure_evidence/stderr_tail"))
         .or_else(|| str_at(gate, "/evidence/failure_evidence/stderr_tail"))
         .unwrap_or_default();
+    if let Some(summary) = homeboy_engine_primitives::text::failure_output_summary(stdout, stderr) {
+        lines.push(format!("output summary: {summary}"));
+    }
     let output = failure_output_excerpt(stdout, stderr);
     if output.is_empty() {
         lines.push("output: (none captured)".to_string());
@@ -182,6 +185,9 @@ pub fn gate_failure_excerpt_from_value(gate: &Value) -> Option<String> {
     let tail = bound_tail_bytes(&text_tail(&format!("{stdout}\n{stderr}"), 12), 1024);
     if !tail.trim().is_empty() {
         lines.push(format!("output tail:\n{tail}"));
+    }
+    if let Some(reference) = str_at(gate, "/log_artifact_ref") {
+        lines.push(format!("full output: {reference}"));
     }
     if let Some(reference) = str_at(gate, "/lab_receipt/artifact_ref") {
         lines.push(format!("artifact: {reference}"));

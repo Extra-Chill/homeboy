@@ -188,7 +188,7 @@ fn project_gate(
         };
         clean_gate_output(&combined)
     });
-    let first_error_line = output_tail.as_deref().and_then(first_error_line);
+    let first_error = output_tail.as_deref().and_then(first_error_line);
     let output_tail = output_tail.as_deref().map(meaningful_output_tail);
     let transport = (unavailable && fenced.is_none())
         .then(|| transport_diagnostic(&gate["lab_receipt"]))
@@ -245,7 +245,14 @@ fn project_gate(
             }
         }
     };
-    let error_line = mutation.or_else(|| output_tail.as_deref().and_then(last_error_line));
+    let error_line = mutation.or_else(|| {
+        let output = revealed.then(|| (clean_gate_output(stdout), clean_gate_output(stderr)));
+        output
+            .and_then(|(stdout, stderr)| {
+                homeboy_engine_primitives::text::failure_output_summary(&stdout, &stderr)
+            })
+            .or_else(|| output_tail.as_deref().and_then(first_error_line))
+    });
     let test_counts = revealed
         .then(|| nested.as_ref().and_then(|nested| nested.counts.clone()))
         .flatten();
@@ -262,7 +269,7 @@ fn project_gate(
         "reason": reason,
         "output_tail": output_tail,
         "error_line": error_line,
-        "first_error_line": first_error_line,
+        "first_error_line": first_error,
         "failing_statement": revealed.then(|| text("/failing_statement")).flatten(),
         "artifact": gate.pointer("/lab_receipt/artifact_ref").or_else(|| gate.get("artifact_ref")),
     });
@@ -391,24 +398,8 @@ fn is_failure_output_line(line: &str) -> bool {
         || lower.starts_with("assertion failed")
 }
 
-/// Characters of a gate's [`last_error_line`] kept for a one-line summary.
+/// Character budget for the separately projected error line.
 const GATE_ERROR_LINE_MAX_CHARS: usize = 240;
-
-/// The line of a gate's output tail that names its failure: the last line
-/// reading as an error, else the last non-empty line.
-fn last_error_line(tail: &str) -> Option<String> {
-    let lines = tail
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>();
-    let line = lines
-        .iter()
-        .rev()
-        .find(|line| reads_as_error(line))
-        .or_else(|| lines.last())?;
-    Some(line.chars().take(GATE_ERROR_LINE_MAX_CHARS).collect())
-}
 
 fn reads_as_error(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();

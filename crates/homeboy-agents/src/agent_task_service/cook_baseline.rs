@@ -1243,25 +1243,29 @@ fn observe_base_gates(
                 }
                 // Cache the reference with the verdict so sibling Cooks can
                 // inspect the original execution without rerunning the gate.
-                if red && reveal_output && store.get_run(holder.run_id)?.is_some() {
-                    let output = format!("{}\n{}", gate.stdout, gate.stderr);
-                    if !output.trim().is_empty() {
-                        match crate::agent_task_lifecycle::gate_logs::retain_log(
-                            store,
-                            holder.run_id,
-                            "baseline_gate_admission",
-                            index,
-                            &gate_id,
-                            &output,
-                        ) {
-                            Ok(reference) => {
-                                observation["log_artifact_ref"] = serde_json::json!(reference)
-                            }
-                            Err(error) => homeboy_core::log_status!(
-                                "agent-task",
-                                "could not retain base gate log: {error}"
-                            ),
+                if reveal_output && store.get_run(holder.run_id)?.is_some() {
+                    let output = [&gate.stdout, &gate.stderr]
+                        .into_iter()
+                        .filter(|stream| !stream.is_empty())
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    match crate::agent_task_lifecycle::gate_logs::retain_log(
+                        store,
+                        holder.run_id,
+                        "baseline_gate_admission",
+                        index,
+                        &gate_id,
+                        &output,
+                        gate.capture.stdout.truncated || gate.capture.stderr.truncated,
+                    ) {
+                        Ok(reference) => {
+                            observation["log_artifact_ref"] = serde_json::json!(reference)
                         }
+                        Err(error) => homeboy_core::log_status!(
+                            "agent-task",
+                            "could not retain base gate log: {error}"
+                        ),
                     }
                 }
                 if observation["status"] == "inconclusive" {

@@ -222,8 +222,11 @@ be different from the JSON output path. For example:
 `homeboy runs artifact list <run-or-cook-id>` lists artifacts recorded in the local
 observation store. A Cook ID includes its indexed attempts. The JSON envelope
 lists each artifact's owning run, ID, handle, kind, recorded step or gate, size,
-and a copyable `show_command`. Pass `--human` for a table. Visible Cook gates
-with captured output retain a redacted text log (up to the last 1 MiB).
+and a copyable `show_command`. Pass `--human` for a table. Failed workflow
+`exec` steps retain separate redacted stdout and stderr artifacts (up to 1 MiB
+per stream). Visible Cook gates retain both streams in the existing redacted
+gate log (up to 1 MiB combined). Failure diagnostics reference these artifacts,
+and the logs and their metadata indicate when output was truncated.
 
 `homeboy runs artifact show <run-id> <artifact-id-or-name>` prints a UTF-8 text
 excerpt directly to stdout without saving a download. It prints the last 40

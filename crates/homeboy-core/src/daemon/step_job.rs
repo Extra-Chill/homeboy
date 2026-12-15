@@ -229,6 +229,9 @@ pub struct StepJobRequest {
     /// Owning workflow instance, distinct from the child run this step starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_durable_run_id: Option<String>,
+    /// Keep separate streams for workflow exec artifacts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub capture_streams: bool,
     #[serde(default, skip_serializing_if = "StepWait::is_empty")]
     pub wait: StepWait,
 }
@@ -262,6 +265,7 @@ impl StepJobRequest {
             linked_durable_run_id: None,
             allows_terminal_linked_run: false,
             root_durable_run_id: None,
+            capture_streams: false,
             wait: StepWait::default(),
         }
     }
@@ -1112,16 +1116,21 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
     std::fs::create_dir_all(&dir)
         .map_err(|error| Error::internal_io(error.to_string(), Some(dir.display().to_string())))?;
     let log_path = dir.join(STEP_LOG_FILE);
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .map_err(|error| {
-            Error::internal_io(error.to_string(), Some(log_path.display().to_string()))
-        })?;
-    let log_err = log.try_clone().map_err(|error| {
-        Error::internal_io(error.to_string(), Some(log_path.display().to_string()))
-    })?;
+    let open_log = |path: &Path| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|error| {
+                Error::internal_io(error.to_string(), Some(path.display().to_string()))
+            })
+    };
+    let (log, log_err) = if request.capture_streams {
+        let [stdout, stderr] = super::workflow_exec_logs::stream_paths(&dir);
+        (open_log(&stdout)?, open_log(&stderr)?)
+    } else {
+        (open_log(&log_path)?, open_log(&log_path)?)
+    };
     // With a delegated cgroup subtree the step runs in its own
     // `jobs/<job-id>/` cgroup; dropping it kills and removes the cgroup.
     let cgroup = JobCgroup::create_unlimited(&job_id).map_err(|error| {
@@ -1910,6 +1919,7 @@ const STEP_JOB_REQUEST_FIELDS: &[&str] = &[
     "linked_durable_run_id",
     "allows_terminal_linked_run",
     "root_durable_run_id",
+    "capture_streams",
     "wait",
 ];
 

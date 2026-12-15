@@ -25,7 +25,7 @@ pub(super) fn retain(
     };
     let mut store = None;
     for (index, gate) in gates.iter_mut().enumerate() {
-        if gate["visibility"] == "private" || !gate.is_object() {
+        if !gate.is_object() || gate["visibility"] == "private" || gate["status"] == "skipped" {
             continue;
         }
         let content = ["stdout", "stderr"]
@@ -33,7 +33,8 @@ pub(super) fn retain(
             .filter_map(|stream| gate[stream].as_str().filter(|value| !value.is_empty()))
             .collect::<Vec<_>>()
             .join("\n");
-        if content.is_empty() {
+        if content.is_empty() && (!gate["exit_code"].is_number() || gate["status"] == "unavailable")
+        {
             continue;
         }
         if store.is_none() {
@@ -47,6 +48,9 @@ pub(super) fn retain(
             index,
             gate_id,
             &content,
+            ["stdout", "stderr"]
+                .iter()
+                .any(|stream| { gate["capture"][*stream]["truncated"].as_bool() == Some(true) }),
         )?);
     }
     Ok(())
@@ -59,12 +63,15 @@ pub(crate) fn retain_log(
     index: usize,
     gate_id: &str,
     content: &str,
+    capture_truncated: bool,
 ) -> Result<String> {
     let content = homeboy_core::redaction::redact_string(
         &crate::agent_task_review_dossier::plain_text(content),
     );
-    let content = if content.len() > MAX_LOG_BYTES {
-        let offset = content.ceil_char_boundary(content.len() - (MAX_LOG_BYTES - TRUNCATED.len()));
+    let truncated = capture_truncated || content.len() > MAX_LOG_BYTES;
+    let content = if truncated {
+        let budget = MAX_LOG_BYTES - TRUNCATED.len();
+        let offset = content.ceil_char_boundary(content.len().saturating_sub(budget));
         format!("{TRUNCATED}{}", &content[offset..])
     } else {
         content
@@ -97,6 +104,7 @@ pub(crate) fn retain_log(
             json!({
                 "gate_id": gate_id,
                 "step": step,
+                "truncated": truncated,
             }),
         )?;
     }

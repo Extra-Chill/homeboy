@@ -970,7 +970,7 @@ fn step_result(
         Some(_) => (FinishedStatus::Failed, Some("failed".to_string())),
         None => (status, outcome),
     };
-    let error = if let Some(bytes) = oversize {
+    let mut error = if let Some(bytes) = oversize {
         Some(format!(
             "output_too_large: step output is {bytes} bytes, over the {MAX_OUTPUT_BYTES}-byte workflow output limit"
         ))
@@ -1007,6 +1007,21 @@ fn step_result(
         None
     };
     let job_id = job.id.to_string();
+    if status == FinishedStatus::Failed {
+        if let (Some(crate::workflow::definition::StepKind::Exec(_)), Some((step, _))) =
+            (kind, owner)
+        {
+            match super::workflow_exec_logs::failure_details(&request.instance, step, &job_id) {
+                Ok(details) if !details.is_empty() => {
+                    let reason = error.get_or_insert_with(|| "step child failed".to_string());
+                    reason.push_str(": ");
+                    reason.push_str(&details);
+                }
+                Ok(_) => {}
+                Err(err) => crate::log_status!("workflow", "Could not retain exec output: {}", err),
+            }
+        }
+    }
     let started_ms = store
         .step_job_spawned_at_ms(job.id)
         .or(job.started_at_ms)
@@ -1463,6 +1478,7 @@ pub fn step_request(
     };
     let mut step = StepJobRequest::new(submission.key.clone(), program, args, cwd, env, consumer);
     step.root_durable_run_id = Some(request.instance.clone());
+    step.capture_streams = matches!(submission.kind, SubmissionKind::Exec { .. });
     if let Some(run_id) = linked_run {
         step = step
             .without_capacity_slot()

@@ -65,6 +65,8 @@ pub(crate) const COOK_SUPERVISOR_PRIVATE_ENV_VARS: &[&str] = &[
 /// — preflight probes included — shares one temporary root.
 const TMPDIR_ENV_VARS: &[&str] = &["TMPDIR", "TEMP", "TMP"];
 const GATE_TOOLCHAIN_CAPTURE_LIMIT_BYTES: usize = 64 * 1024;
+// Two streams fit in the gate-log text reader's 1 MiB budget.
+const GATE_CAPTURE_LIMIT_BYTES: usize = 512 * 1024 - 1;
 const RUST_CACHE_SCHEMA: &str = "homeboy/gate-rust-cache/v2";
 const RUST_CACHE_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 // Cold toolchain acquisition is network work, not lock contention. Give it a
