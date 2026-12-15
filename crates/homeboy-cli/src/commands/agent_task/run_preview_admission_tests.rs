@@ -1343,6 +1343,56 @@ fn compile_cook_plan_projects_evidence_before_deferred_workspace_binding() {
 }
 
 #[test]
+fn linear_cook_preview_derives_worktree_and_preserves_task_url() {
+    crate::test_support::with_isolated_home(|home| {
+        let (_root, repository) =
+            homeboy::core::test_support::shared_committed_git_repo_fixture("fixture");
+        homeboy::core::test_support::write_component_registration(
+            home.path(),
+            "fixture",
+            &repository,
+        );
+        let _capacity = declare_preview_fixture_capacity(&repository);
+        // A used branch retires that generation just as it does for a GitHub issue.
+        homeboy_test_support::git::run(&repository, &["branch", "fix/bet-135-checkout"]);
+        let task_url = "https://linear.app/a8c/issue/BET-135/Checkout/?next=/pull/42#details";
+        let args = cook(&[
+            "homeboy",
+            "--placement",
+            "local",
+            "agent-task",
+            "cook",
+            "--preview",
+            "--backend",
+            "fixture",
+            "--prompt",
+            "implement the Linear issue",
+            "--repo",
+            "fixture",
+            "--base",
+            "main",
+            "--task-url",
+            task_url,
+            "--no-finalize",
+            "--verify",
+            "true",
+        ]);
+
+        let (preview, code) = preview_cook(args, None).expect("resolve Linear Cook preview");
+        assert_eq!(code, 0, "{preview}");
+        assert_eq!(preview["resolved"]["head"], "fix/bet-135-checkout-2");
+        let workspace = &preview["resolved"]["workspace"];
+        assert_eq!(workspace["action"], "planned_create");
+        assert_eq!(workspace["handle"], "fixture@fix-bet-135-checkout-2");
+        assert!(preview["replay_argv"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|pair| { pair[0] == "--task-url" && pair[1] == task_url }));
+    });
+}
+
+#[test]
 fn preview_and_execution_plan_absent_provider_worktree_without_task_url() {
     crate::test_support::with_isolated_home(|home| {
         let (_root, repository) =

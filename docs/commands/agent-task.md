@@ -62,6 +62,13 @@ starting the provider or creating a pending native task worktree.
 
 ### Issue and repository resolution
 
+With `--repo` and a Linear issue URL such as
+`https://linear.app/a8c/issue/BET-135/fix-checkout`, Cook derives the branch
+`fix/bet-135-fix-checkout` and its worktree without `--to-worktree` or `--head`.
+Without a slug the branch is `fix/bet-135`. Cook skips previously used branch
+names by adding `-2`, `-3`, and so on, and keeps the original Linear URL as run
+provenance and a `Relates to` reference in the PR body.
+
 With `agent-task cook --task-url <GitHub issue URL>`, Cook reworks the issue's
 single open linked PR on that PR's head branch and prints the resolution. Only
 an open PR in the issue's own repository that GitHub links as closing the issue
