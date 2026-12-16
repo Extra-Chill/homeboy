@@ -460,10 +460,13 @@ pub(crate) fn verify_lab_workspace(
         .get("sync_mode")
         .and_then(|value| value.as_str())
         .ok_or("is missing materialization mode")?;
-    // An object-cache hit changes how Git objects arrive, not how the checkout is verified.
-    let materialization_mode = match materialization_mode {
-        "runner_object_cache" => "git",
-        mode => mode,
+    // The runner cache supplies Git objects independently of the snapshot's exclusions.
+    // The resulting checkout still needs the same verification as a Git bundle.
+    let from_runner_object_cache = materialization_mode == "runner_object_cache";
+    let materialization_mode = if from_runner_object_cache {
+        "git"
+    } else {
+        materialization_mode
     };
     let lab_snapshot = lab
         .get("source_snapshot")
@@ -484,6 +487,7 @@ pub(crate) fn verify_lab_workspace(
         ));
     }
     if materialization_mode == "git"
+        && !from_runner_object_cache
         && snapshot
             .sync_excludes
             .iter()
@@ -1176,24 +1180,33 @@ mod tests {
     }
 
     fn materialized_snapshot_workspace() -> (tempfile::TempDir, VerifiedLabWorkspaceProvenance) {
-        materialized_snapshot_workspace_for_mode("snapshot")
+        materialized_snapshot_workspace_for_mode("snapshot", &[".git", ".git/**"])
+            .expect("verified snapshot provenance")
     }
 
     fn materialized_snapshot_workspace_for_mode(
         mode: &str,
-    ) -> (tempfile::TempDir, VerifiedLabWorkspaceProvenance) {
+        sync_excludes: &[&str],
+    ) -> Result<(tempfile::TempDir, VerifiedLabWorkspaceProvenance), String> {
         let is_git = matches!(mode, "git" | "runner_object_cache");
-        let (workspace, snapshot, mut lab) = if is_git {
+        let (workspace, mut snapshot) = if is_git {
             let workspace = git_workspace();
             let snapshot = git_snapshot(workspace.path());
-            let lab = git_lab(workspace.path(), &snapshot);
-            (workspace, snapshot, lab)
+            (workspace, snapshot)
         } else {
             let workspace = tempfile::tempdir().expect("workspace");
             std::fs::write(workspace.path().join("file.txt"), "baseline\n").expect("source file");
             let snapshot = snapshot(workspace.path());
-            let lab = lab(workspace.path(), &snapshot);
-            (workspace, snapshot, lab)
+            (workspace, snapshot)
+        };
+        snapshot.sync_excludes = sync_excludes
+            .iter()
+            .map(|exclude| exclude.to_string())
+            .collect();
+        let mut lab = if is_git {
+            git_lab(workspace.path(), &snapshot)
+        } else {
+            lab(workspace.path(), &snapshot)
         };
         lab["sync_mode"] = serde_json::json!(mode);
         let remote_path = workspace.path().display().to_string();
@@ -1202,8 +1215,7 @@ mod tests {
             workspace.path(),
             snapshot.clone(),
             lab.clone(),
-        )
-        .unwrap_or_else(|error| panic!("{mode} provenance verification failed: {error}"));
+        )?;
         let baseline = materialize_verified_lab_snapshot_git_baseline(
             &remote_path,
             workspace.path(),
@@ -1218,7 +1230,7 @@ mod tests {
         } else {
             baseline.expect("synthetic baseline");
         }
-        (workspace, provenance)
+        Ok((workspace, provenance))
     }
 
     fn materialized_production_snapshot_git_workspace(
@@ -1271,8 +1283,22 @@ mod tests {
 
     #[test]
     fn git_materialization_accepts_checkout_normalization_hash_difference() {
-        for mode in ["git", "runner_object_cache"] {
-            let (workspace, provenance) = materialized_snapshot_workspace_for_mode(mode);
+        for (mode, sync_excludes, expected_error) in [
+            ("git", [].as_slice(), None),
+            ("runner_object_cache", [".git"].as_slice(), None),
+            (
+                "git",
+                [".git"].as_slice(),
+                Some("claims git materialization while excluding .git metadata"),
+            ),
+        ] {
+            let result = materialized_snapshot_workspace_for_mode(mode, sync_excludes);
+            if let Some(error) = expected_error {
+                assert_eq!(result.expect_err("Git bundle must include .git"), error);
+                continue;
+            }
+            let (workspace, provenance) = result
+                .unwrap_or_else(|error| panic!("{mode} provenance verification failed: {error}"));
             assert_eq!(provenance.materialization_mode, "git", "{mode}");
             verify_lab_workspace_git_root(workspace.path(), &provenance)
                 .expect("clean checkout at expected revision");
