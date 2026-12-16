@@ -747,7 +747,15 @@ fn admit_cook_spine(
                     invocation_latest_run_id: Some(&options.identity.initial_run_id),
                 })));
             }
-            let error = with_pre_execution_phase(error, "worktree_provider_lookup");
+            let mut error = with_pre_execution_phase(error, "worktree_provider_lookup");
+            if let Some(report) = super::cook_pre_execution::defer_transient_transport_failure(
+                stores,
+                &options.identity.cook_id,
+                &options.identity.initial_run_id,
+                &mut error,
+            )? {
+                return Ok(ControlFlow::Break(report));
+            }
             CookExecutionPreparation::new(store, lifecycle_store).record_pre_execution_failure(
                 &options.identity.cook_id,
                 &options.identity.initial_run_id,
@@ -1097,7 +1105,17 @@ fn admit_cook_spine(
                         stores, &options,
                     )));
                 }
-                Err(error) => {
+                Err(mut error) => {
+                    if let Some(report) =
+                        super::cook_pre_execution::defer_transient_transport_failure(
+                            stores,
+                            &options.identity.cook_id,
+                            &options.identity.initial_run_id,
+                            &mut error,
+                        )?
+                    {
+                        return Ok(ControlFlow::Break(report));
+                    }
                     lifecycle_store.record_pre_execution_failure(
                         &options.identity.initial_run_id,
                         &options.identity.initial_plan,
@@ -1179,8 +1197,16 @@ fn check_cook_baseline(
             } else {
                 "baseline_gate_admission"
             };
-            let error = with_pre_execution_phase(error, phase);
+            let mut error = with_pre_execution_phase(error, phase);
             let run_id = &options.identity.initial_run_id;
+            if let Some(report) = super::cook_pre_execution::defer_transient_transport_failure(
+                *stores,
+                &options.identity.cook_id,
+                run_id,
+                &mut error,
+            )? {
+                return Ok(Some(report));
+            }
             record_pre_execution_failure(
                 lifecycle_store,
                 &options.identity.initial_plan,
@@ -2073,6 +2099,12 @@ fn settle_failed_dispatch(
             dispatch_plan,
         )?;
     }
+    let mut error = error;
+    if let Some(report) = super::cook_pre_execution::defer_transient_transport_failure(
+        stores, &cook_id, &run_id, &mut error,
+    )? {
+        return Ok(ControlFlow::Break(report));
+    }
     let record = match rooted_status(lifecycle_store, &run_id) {
         Ok(record)
             if record.state().is_terminal()
@@ -2127,7 +2159,9 @@ fn settle_failed_dispatch(
     });
     // A dispatch error can arrive after the agent's result. Do
     // not spend a transport retry on an already-executed attempt.
-    let retry = if super::cook_pre_execution::environment_repair(&error).is_some() {
+    let retry = if error.code == homeboy_core::ErrorCode::GitTransientTransport
+        || super::cook_pre_execution::environment_repair(&error).is_some()
+    {
         PreProviderRetry::Stop
     } else if super::cook_pre_execution::cook_attempt_reached_agent(lifecycle_store, &run_id) {
         if record

@@ -173,6 +173,7 @@ pub enum ErrorCode {
     DeployUploadFailed,
 
     GitCommandFailed,
+    GitTransientTransport,
 
     ObservationStoreBusy,
 
@@ -279,6 +280,7 @@ impl ErrorCode {
             ErrorCode::DeployUploadFailed => "deploy.upload_failed",
 
             ErrorCode::GitCommandFailed => "git.command_failed",
+            ErrorCode::GitTransientTransport => "git.transient_transport",
 
             ErrorCode::ObservationStoreBusy => "observation_store.busy",
 
@@ -358,6 +360,7 @@ impl ErrorCode {
             "deploy.build_failed" => Self::DeployBuildFailed,
             "deploy.upload_failed" => Self::DeployUploadFailed,
             "git.command_failed" => Self::GitCommandFailed,
+            "git.transient_transport" => Self::GitTransientTransport,
             "observation_store.busy" => Self::ObservationStoreBusy,
             "resource.capacity_reserve" => Self::ResourceCapacityReserve,
             "runner.capacity_busy" => Self::RunnerCapacityBusy,

@@ -856,6 +856,64 @@ pub(crate) fn pre_execution_failure_report(
     report
 }
 
+/// Queue the same Cook attempt before publishing any failure. A fresh step
+/// key is required because the previous daemon submission is idempotent.
+pub(super) fn defer_transient_transport_failure(
+    stores: CookStores<'_>,
+    cook_id: &str,
+    run_id: &str,
+    error: &mut Error,
+) -> Result<Option<AgentTaskRunResult<AgentTaskCookReport>>> {
+    use super::execution_step::{
+        transport_exhausted_message, transport_retry_after_failure, TRANSPORT_ATTEMPT_LIMIT,
+    };
+    if error.code != homeboy_core::ErrorCode::GitTransientTransport
+        || error.retryable != Some(true)
+        || stores.recipe.data_root() != stores.lifecycle.data_root()
+        || !stores.lifecycle.record_exists(run_id)?
+    {
+        return Ok(None);
+    }
+    let record = stores.lifecycle.read_record(run_id)?;
+    if record.state().is_terminal() || !super::cook_recipe::has_unambiguous_zero_execution(&record)
+    {
+        return Ok(None);
+    }
+    let retry = transport_retry_after_failure(&record);
+    if retry.attempts >= TRANSPORT_ATTEMPT_LIMIT {
+        error.message = transport_exhausted_message(&error.message, retry.attempts);
+        error.details["attempts"] = serde_json::json!(retry.attempts);
+        error.details["failure_class"] = Value::String("transient".into());
+        return Ok(None);
+    }
+    if !agent_task_lifecycle::requeue_cook_runtime_admission(
+        stores.lifecycle,
+        run_id,
+        None,
+        Some(retry),
+    )? {
+        return Ok(None);
+    }
+    Ok(Some(queued_for_transport_retry(stores, cook_id, run_id)))
+}
+
+pub(super) fn queued_for_transport_retry(
+    stores: CookStores<'_>,
+    cook_id: &str,
+    run_id: &str,
+) -> AgentTaskRunResult<AgentTaskCookReport> {
+    stores.report(CookReportInput {
+        cook_id: cook_id.to_string(),
+        status: homeboy_core::cook_status::CookStatus::Queued,
+        disposition: CookDisposition::InFlight,
+        attempts: Vec::new(),
+        finalization: None,
+        stop_reason: Some("queued to retry transient Git transport failure".into()),
+        exit_code: 75,
+        invocation_latest_run_id: Some(run_id),
+    })
+}
+
 /// Pre-execution failures happen before a provider can receive work. Persist a
 /// normal terminal run so the Cook alias can expose its complete retry history.
 pub(crate) fn record_pre_execution_failure(
