@@ -332,7 +332,7 @@ pub(crate) fn validate_cook_destination_inputs(
     }
     if args.dispatch.task_url.is_none() && args.head.is_none() {
         return Err(homeboy::core::Error::validation_missing_argument(vec![
-            "--task-url <url> or --head <branch> is required when --to-worktree is omitted"
+            "--head <branch> or --task-url <url>: Cook needs a branch to work on (or --to-worktree/--cwd naming an existing worktree)"
                 .to_string(),
         ]));
     }

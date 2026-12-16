@@ -249,7 +249,7 @@ fn cook_admission_verdict_is_shared_by_preview_detach_and_child() {
                     |verdict| {
                         matches!(verdict, Verdict::Rejected { code, message }
                             if code == "validation.missing_argument"
-                                && message == "Missing required argument: --task-url <url> or --head <branch> is required when --to-worktree is omitted")
+                                && message == "Missing required argument: --head <branch> or --task-url <url>: Cook needs a branch to work on (or --to-worktree/--cwd naming an existing worktree)")
                     },
                 );
                 let mut headed = undestined.to_vec();
