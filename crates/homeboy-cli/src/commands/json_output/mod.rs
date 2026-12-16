@@ -853,13 +853,15 @@ fn agent_task_command_run(
         }
         render_agent_task_summary(kind, payload)
     });
-    if matches!(
-        summary_kind,
-        Some(
-            super::agent_task_summary::AgentTaskSummaryKind::StatusLine
-                | super::agent_task_summary::AgentTaskSummaryKind::List
-        )
-    ) {
+    // The status line is for people; piped status keeps the JSON envelope.
+    let raw_line = match summary_kind {
+        Some(super::agent_task_summary::AgentTaskSummaryKind::StatusLine) => {
+            super::utils::response::human_output()
+        }
+        Some(super::agent_task_summary::AgentTaskSummaryKind::List) => true,
+        _ => false,
+    };
+    if raw_line {
         if let Some(text) = summary_stdout {
             return CommandRun::from_raw_stdout(
                 "agent-task",

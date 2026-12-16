@@ -1,5 +1,5 @@
 mod cook_lines;
-pub(crate) use cook_lines::admission_wait_line;
+pub(crate) use cook_lines::{admission_wait_line, status_wait_reason};
 
 use serde_json::Value;
 

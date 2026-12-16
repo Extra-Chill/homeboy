@@ -2245,15 +2245,26 @@ pub(crate) fn execution_step_cook_preflight(
 
 fn human_output_for_matches(matches: &ArgMatches, is_terminal: impl FnOnce() -> bool) -> bool {
     let explicit_human = matches.try_get_one::<bool>("human").ok().flatten() == Some(&true);
-    let diagnose = matches
+    let output_file = matches.get_one::<std::path::PathBuf>("output").is_some();
+    // Diagnose and the status line read as text on a terminal and as the
+    // JSON envelope when piped, so scripts and agents always get JSON.
+    match matches
         .subcommand_matches("agent-task")
-        .and_then(|task| task.subcommand_matches("diagnose"));
-    let Some(diagnose) = diagnose else {
-        return explicit_human;
-    };
-    !diagnose.get_flag("diagnose_json")
-        && matches.get_one::<std::path::PathBuf>("output").is_none()
-        && (explicit_human || is_terminal())
+        .and_then(|task| task.subcommand())
+    {
+        Some(("diagnose", diagnose)) => {
+            !diagnose.get_flag("diagnose_json") && !output_file && (explicit_human || is_terminal())
+        }
+        Some(("status", status)) => {
+            explicit_human
+                || (!output_file
+                    && !["json", "full", "watch"]
+                        .into_iter()
+                        .any(|flag| status.get_flag(flag))
+                    && is_terminal())
+        }
+        _ => explicit_human,
+    }
 }
 
 fn strip_human_flag(args: &mut Vec<String>) {
@@ -4354,13 +4365,18 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn diagnose_human_defaults_to_terminal_unless_json_is_requested() {
+    fn diagnose_and_status_human_default_to_terminal_unless_json_is_requested() {
         for (verb, flags, tty, piped) in [
             ("diagnose", &[][..], true, false),
             ("diagnose", &["--human"], true, true),
             ("diagnose", &["--json"], false, false),
             ("diagnose", &["--output", "diagnosis.json"], false, false),
-            ("status", &[], false, false),
+            ("status", &[], true, false),
+            ("status", &["--human"], true, true),
+            ("status", &["--json"], false, false),
+            ("status", &["--output", "status.json"], false, false),
+            ("status", &["--full"], false, false),
+            ("status", &["--full", "--human"], true, true),
         ] {
             let matches = Cli::command_with_scoped_lab_args()
                 .try_get_matches_from(

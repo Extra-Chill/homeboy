@@ -5,19 +5,25 @@ pub(super) fn status(payload: &Value) -> Option<String> {
         .as_str()
         .or_else(|| payload["run"].as_str())?;
     let mut line = row(id, payload);
-    if let Some(wait) = waiting(payload) {
-        line.push('\n');
-        line.push_str(&wait);
-    } else if let Some(detail) = payload
-        .pointer("/wait/detail")
-        .and_then(Value::as_str)
-        .filter(|_| {
-            payload.pointer("/wait/state").and_then(Value::as_str) == Some("waiting_for_lock")
-        })
-    {
-        line.push_str(&format!("\nwaiting: {}", plain(detail)));
+    if let Some(reason) = status_wait_reason(payload) {
+        line.push_str(&format!("\nwaiting: {reason}"));
     }
     Some(format!("{line}\n"))
+}
+
+/// Why a Cook's status is waiting, as one plain sentence. The human status
+/// line prints it after `waiting:` and the JSON status envelope carries it as
+/// `wait_reason`, so both outputs give the same reason.
+pub(crate) fn status_wait_reason(payload: &Value) -> Option<String> {
+    wait_reason(payload).or_else(|| {
+        payload
+            .pointer("/wait/detail")
+            .and_then(Value::as_str)
+            .filter(|_| {
+                payload.pointer("/wait/state").and_then(Value::as_str) == Some("waiting_for_lock")
+            })
+            .map(plain)
+    })
 }
 
 pub(super) fn list(payload: &Value) -> Option<String> {
@@ -76,6 +82,10 @@ fn plain(text: &str) -> String {
 }
 
 pub(super) fn waiting(payload: &Value) -> Option<String> {
+    wait_reason(payload).map(|reason| format!("waiting: {reason}"))
+}
+
+fn wait_reason(payload: &Value) -> Option<String> {
     for wait in [
         &payload["local_admission"],
         &payload["admission_wait"],
@@ -88,17 +98,21 @@ pub(super) fn waiting(payload: &Value) -> Option<String> {
         if !wait.is_object() {
             continue;
         }
-        if let Some(line) = admission_wait_line(wait) {
-            return Some(line);
+        if let Some(reason) = admission_wait_reason(wait) {
+            return Some(reason);
         }
         if let Some(message) = wait["message"].as_str() {
-            return Some(format!("waiting: {}", plain(message)));
+            return Some(plain(message));
         }
     }
     None
 }
 
 pub(crate) fn admission_wait_line(wait: &Value) -> Option<String> {
+    admission_wait_reason(wait).map(|reason| format!("waiting: {reason}"))
+}
+
+fn admission_wait_reason(wait: &Value) -> Option<String> {
     let hold = super::admission_hold(wait)?;
     let position = wait["queue_position"]
         .as_u64()
@@ -122,7 +136,7 @@ pub(crate) fn admission_wait_line(wait: &Value) -> Option<String> {
         })
         .unwrap_or("unknown");
     Some(format!(
-        "waiting: {hold}; position {position}; est. {}; holder: {holder}",
+        "{hold}; position {position}; est. {}; holder: {holder}",
         eta.map(|s| duration(Some(s)))
             .unwrap_or_else(|| "unknown".into())
     ))

@@ -361,7 +361,7 @@ Choosing between the commands that act on an existing run:
 | `history --task-url <url> [--limit N] [--cursor C]` | Attempt history as data: every Cook and attempt for the task URL, newest first, read from the durable run store (`homeboy/agent-task-history/v1`). Without `--task-url` the error points to `list --active`. |
 | `list [--active] [--repo R] [--task-url U] [--limit N] [--json]` | One row per Cook, newest first. Without `--active`, finished Cooks are included. |
 
-`agent-task status <id>` prints `id state phase placement elapsed pr-url` (`-` when a value is unavailable). A capacity-blocked Cook adds a `waiting:` line with the admission reason, queue position, ETA, and holder when observed. Use `--json` for the full structured report, or `--output` to save a structured report to a file.
+On a terminal, or with `--human`, `agent-task status <id>` prints `id state phase placement elapsed pr-url` (`-` when a value is unavailable). A capacity-blocked Cook adds a `waiting:` line with the admission reason, queue position, ETA, and holder when observed. When stdout is piped, status prints the compact JSON envelope instead: `data.state`, `data.phase`, `data.reason`, `data.blocker`, and `data.wait_reason` (the reason the `waiting:` line prints, or `null`). Use `--json` for the full structured report, or `--output` to save a structured report to a file.
 
 `agent-task status --summary` prints `state`, `phase`, `stop_reason`, `pr_url`, and `published_sha` (`-` when absent). It is a snapshot, not a live runner check. Use `--output` to save the structured fields as JSON.
 
