@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.554.19] - 2026-12-16
+
+### Fixed
+- verify warm-cache checkouts as Git materializations
+
 ## [0.554.18] - 2026-12-16
 
 ### Fixed
