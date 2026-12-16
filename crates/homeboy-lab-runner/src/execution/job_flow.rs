@@ -303,6 +303,19 @@ where
         );
         let new_events =
             redact_runner_job_events(&new_events, flow.redaction_env, flow.secret_env_names);
+        if let Some(run_id) = flow.run_id.as_deref().filter(|_| {
+            !flow.run_id_owns_generic_exec && !job.status.is_terminal() && !new_events.is_empty()
+        }) {
+            let snapshot = homeboy_core::api_jobs::RunnerJobLogSnapshot {
+                job: job.clone(),
+                events: new_events.clone(),
+            };
+            if let Err(error) =
+                homeboy_agents::agent_task_lifecycle::relay_runner_progress(run_id, &snapshot)
+            {
+                homeboy_core::log_status!("observe", "runner progress relay failed: {error}");
+            }
+        }
         record_and_report_promotion_progress_frames(
             flow.run_id.as_deref(),
             &job_id,

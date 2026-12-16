@@ -1298,6 +1298,23 @@ pub(super) fn run_materialized_provider_command_once(
     let mut runtime_progress_events = 0_u64;
     let mut last_heartbeat_ms = None::<u64>;
     let mut observed_output_progress_ms = 0_u64;
+    let mut live_activity = super::live_activity::LiveActivity::default();
+    let on_lab = std::env::var_os(homeboy_core::lab_contract::LAB_EXECUTION_RUNNER_ID_ENV).is_some();
+    let publish_activity = |activity: crate::agent_task_lifecycle::ProviderActivitySnapshot, finished: bool| {
+        if on_lab {
+            // The runner strips these protocol frames from the result stdout.
+            let _ = writeln!(std::io::stdout(), "HOMEBOY_RUNNER_PROGRESS {}", json!({
+                "schema": "homeboy/runner-progress/v1",
+                "phase": if finished { "provider_done" } else { "provider_execution" },
+                "metadata": {"provider_activity": activity},
+            }));
+        }
+        if let Some(run_id) = run_id {
+            let _ = crate::agent_task_lifecycle::record_provider_activity(
+                execution.lifecycle_store(), run_id, &request.request.task_id, attempt, activity,
+            );
+        }
+    };
     // Only sampled when the workspace root is known; a provider running
     // without a declared workspace (e.g. a preflight or repo-less task) keeps
     // relying on process output and artifacts-path progress alone.
@@ -1421,6 +1438,9 @@ pub(super) fn run_materialized_provider_command_once(
                     })
                 });
                 let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+                if let Ok(capture) = stdout_capture.lock() {
+                    live_activity.observe(capture.full_output.as_deref().unwrap_or_default(), elapsed_ms);
+                }
                 let mut progressed = output_progress_ms > observed_output_progress_ms;
                 observed_output_progress_ms = output_progress_ms;
                 let mut progress_source = "runtime_output";
@@ -1467,10 +1487,12 @@ pub(super) fn run_materialized_provider_command_once(
                     child.observe_descendants();
                     if let Some(root) = attestation_root.as_deref() {
                         let current_workspace_progress = workspace_progress_snapshot(root);
-                        if workspace_progress_advanced(
+                        let advanced = workspace_progress_advanced(
                             &workspace_progress,
                             &current_workspace_progress,
-                        ) {
+                        );
+                        live_activity.observe_workspace(current_workspace_progress.files_changed, advanced);
+                        if advanced {
                             progressed = true;
                             progress_source = "workspace_activity";
                             workspace_progress_events = workspace_progress_events.saturating_add(1);
@@ -1492,6 +1514,9 @@ pub(super) fn run_materialized_provider_command_once(
                         );
                     }
                     last_heartbeat_ms = Some(elapsed_ms);
+                }
+                if let Some(activity) = live_activity.snapshot(elapsed_ms, false) {
+                    publish_activity(activity, false);
                 }
                 if elapsed >= kill_at(current_deadline_ms) {
                     // A starved loop can first observe both deadlines on the
@@ -1591,6 +1616,14 @@ pub(super) fn run_materialized_provider_command_once(
 
     let stdout_capture = stdout_capture.lock().expect("stdout capture");
     let stderr_capture = stderr_capture.lock().expect("stderr capture");
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    live_activity.observe(stdout_capture.full_output.as_deref().unwrap_or_default(), elapsed_ms);
+    if let Some(root) = attestation_root.as_deref() {
+        live_activity.observe_workspace(crate::agent_task_service::worktree_files_changed(root), false);
+    }
+    if let Some(activity) = live_activity.snapshot(elapsed_ms, true) {
+        publish_activity(activity, true);
+    }
     let stdout = stdout_capture.full_text();
     let stderr = stderr_capture.text();
 

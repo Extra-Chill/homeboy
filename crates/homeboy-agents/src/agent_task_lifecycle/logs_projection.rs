@@ -10,9 +10,15 @@ pub fn logs(run_id: &str) -> Result<homeboy_control_plane_contract::ControlPlane
 pub fn logs_from_cursor(
     run_id: &str,
     cursor: Option<&homeboy_control_plane_contract::EventCursor>,
+    from_start: bool,
+    include_heartbeats: bool,
 ) -> Result<homeboy_control_plane_contract::ControlPlaneEventPage> {
-    let lifecycle_store = AgentTaskLifecycleStore::from_environment()?;
-    event_page_in_store(&lifecycle_store, run_id, cursor)
+    let store = AgentTaskLifecycleStore::from_environment()?;
+    let (run, events) = event_stream_in_store(&store, run_id, true)?;
+    crate::orchestration::event_page_with_filter(run, events, cursor, !from_start, |event| {
+        include_heartbeats || !homeboy_core::observation::is_log_heartbeat(&event.kind, &event.data)
+    })
+    .map_err(|error| Error::validation_invalid_argument("cursor", error.message, None, None))
 }
 
 /// [`logs`] against explicitly injected durable lifecycle roots.
@@ -31,8 +37,8 @@ pub fn control_plane_events_in_store(
     homeboy_control_plane_contract::ControlPlaneEventPage,
     homeboy_control_plane_contract::ControlPlaneError,
 > {
-    let (run, events) =
-        event_stream_in_store(lifecycle_store, run_id).map_err(control_plane_event_read_error)?;
+    let (run, events) = event_stream_in_store(lifecycle_store, run_id, false)
+        .map_err(control_plane_event_read_error)?;
     crate::orchestration::event_page(run, events, cursor)
 }
 
@@ -43,8 +49,8 @@ pub fn control_plane_event_retention_in_store(
     homeboy_control_plane_contract::ControlPlaneEventRetention,
     homeboy_control_plane_contract::ControlPlaneError,
 > {
-    let (run, events) =
-        event_stream_in_store(lifecycle_store, run_id).map_err(control_plane_event_read_error)?;
+    let (run, events) = event_stream_in_store(lifecycle_store, run_id, false)
+        .map_err(control_plane_event_read_error)?;
     crate::orchestration::event_retention(run, &events)
 }
 
@@ -66,6 +72,7 @@ fn event_page_in_store(
 fn event_stream_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
+    include_history: bool,
 ) -> Result<(
     homeboy_control_plane_contract::RunId,
     Vec<homeboy_control_plane_contract::ControlPlaneEvent>,
@@ -80,10 +87,13 @@ fn event_stream_in_store(
             None,
         )
     })?;
-    let events = lifecycle_store
-        .open_observation_readonly()?
-        .control_plane_event_stream(&run)?
-        .unwrap_or_default();
+    let store = lifecycle_store.open_observation_readonly()?;
+    let events = if include_history {
+        store.control_plane_log_stream(&run)?
+    } else {
+        store.control_plane_event_stream(&run)?
+    }
+    .unwrap_or_default();
     Ok((run, events))
 }
 

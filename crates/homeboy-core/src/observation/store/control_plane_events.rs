@@ -30,6 +30,13 @@ pub const DURABLE_CONTROL_PLANE_EVENT_KINDS: [&str; 4] = [
 /// its gate, publish and terminal owners, which must still fit (#16443).
 pub const PHASE_REPORT_RETENTION_LIMIT: u64 = 1024;
 
+/// Preserve the beginning of controller logs separately from the rolling API window.
+const CONTROLLER_LOG_HISTORY_LIMIT: u64 = 1024;
+
+pub fn is_log_heartbeat(kind: &str, data: &serde_json::Value) -> bool {
+    kind == "gate.heartbeat" || (kind == "runner.progress" && data["phase"] == "heartbeat")
+}
+
 /// The next event sequence of one run, read from that run's own index range.
 pub(super) const NEXT_EVENT_SEQUENCE_QUERY: &str =
     "SELECT COALESCE(MAX(sequence), 0) + 1 FROM control_plane_event_appends WHERE run_id = ?1";
@@ -108,6 +115,19 @@ impl ObservationStore {
         &self,
         run: &RunId,
     ) -> Result<Option<Vec<ControlPlaneEvent>>> {
+        self.read_control_plane_event_stream(run, "event_json")
+    }
+
+    /// Logs can also page through preserved history outside the rolling API window.
+    pub fn control_plane_log_stream(&self, run: &RunId) -> Result<Option<Vec<ControlPlaneEvent>>> {
+        self.read_control_plane_event_stream(run, "COALESCE(event_json, durable_event_json)")
+    }
+
+    fn read_control_plane_event_stream(
+        &self,
+        run: &RunId,
+        payload: &str,
+    ) -> Result<Option<Vec<ControlPlaneEvent>>> {
         if self.get_run(run.as_str())?.is_none() {
             return Ok(None);
         }
@@ -115,7 +135,7 @@ impl ObservationStore {
         if !has_ledger {
             return Ok(Some(Vec::new()));
         }
-        let mut statement = self.connection.prepare("SELECT event_id, sequence, event_json FROM control_plane_event_appends WHERE run_id = ?1 AND event_json IS NOT NULL ORDER BY sequence").map_err(|error| self.read_error("list control-plane events", error))?;
+        let mut statement = self.connection.prepare(&format!("SELECT event_id, sequence, {payload} FROM control_plane_event_appends WHERE run_id = ?1 AND {payload} IS NOT NULL ORDER BY sequence")).map_err(|error| self.read_error("list control-plane events", error))?;
         let rows = statement
             .query_map([run.as_str()], |row| {
                 Ok((
@@ -328,7 +348,19 @@ pub(crate) fn append_control_plane_event_on(
             ));
         }
     }
-    let durable_json = is_durable_control_plane_event_kind(&event.kind).then_some(json.as_str());
+    // Preserve early semantic controller events (including staging failures),
+    // not periodic heartbeats or raw output. Bound the archive independently
+    // of the rolling API window and of durable authority/timing events.
+    let durable_json = (is_durable_control_plane_event_kind(&event.kind)
+        || (sequence <= CONTROLLER_LOG_HISTORY_LIMIT
+            && request.actor == "controller"
+            && !matches!(event.kind.as_str(), "runner.stdout" | "runner.stderr")
+            && event
+                .data
+                .pointer("/transport/metadata/provider_activity")
+                .is_none()
+            && !is_log_heartbeat(&event.kind, &event.data)))
+    .then_some(json.as_str());
     connection.execute("INSERT INTO control_plane_event_appends(run_id, idempotency_digest, request_digest, event_id, sequence, event_json, durable_event_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![run.as_str(), idempotency_digest, request_digest, event.event.as_str(), sequence, json, durable_json, chrono::Utc::now().to_rfc3339()]).map_err(sqlite_error("persist control-plane event"))?;
     connection.execute("UPDATE control_plane_event_appends SET event_json = NULL WHERE run_id = ?1 AND event_json IS NOT NULL AND sequence <= (SELECT MAX(sequence) - ?2 FROM control_plane_event_appends WHERE run_id = ?1)", params![run.as_str(), CONTROL_PLANE_EVENT_RETENTION_LIMIT]).map_err(sqlite_error("prune control-plane event payloads"))?;
     Ok(event)

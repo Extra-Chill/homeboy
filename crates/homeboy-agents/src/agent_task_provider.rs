@@ -4,6 +4,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod live_activity;
 mod pi;
 pub(crate) mod pi_response;
 #[cfg(test)]

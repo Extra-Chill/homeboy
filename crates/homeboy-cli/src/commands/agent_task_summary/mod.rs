@@ -1531,6 +1531,7 @@ fn render_status_summary(payload: &Value) -> Option<String> {
             .unwrap_or_else(|| phase.to_string());
         lines.push(format!("Phase: {phase}{qualifier}"));
     }
+    lines.extend(provider_activity_line(payload));
     if string_value(payload, &["owner", "kind"]) == Some("cook_continuation") {
         if let Some(pid) = payload["live_phase"]["owner_pid"].as_u64() {
             lines.push(format!("Terminal continuation worker: PID {pid}"));
@@ -1827,9 +1828,38 @@ fn continuation_deadline_line(payload: &Value) -> Option<String> {
     Some(format!("Continuation execution deadline: {deadline}s"))
 }
 
+fn provider_activity_line(payload: &Value) -> Option<String> {
+    let activity = payload.get("provider_activity")?.as_object()?;
+    let text = |key| activity.get(key).and_then(Value::as_str);
+    let count = |key| activity.get(key).and_then(Value::as_u64);
+    let mut line = format!("Provider: {}", text("sub_phase").unwrap_or("running"));
+    if let Some(tool) = text("last_tool_call") {
+        line.push_str(&format!(" · last tool: {tool}"));
+    }
+    if let Some(files) = count("files_changed") {
+        line.push_str(&format!(" · {files} files changed"));
+    }
+    if let (Some(calls), Some(turns)) = (count("tool_call_count"), count("turn_count")) {
+        line.push_str(&format!(" · {calls} tool calls, {turns} turns"));
+    }
+    if let Some(elapsed) = count("elapsed_ms") {
+        line.push_str(&format!(" · {}s elapsed", elapsed / 1000));
+    }
+    if let (Some(activity), Some(age)) = (text("last_activity"), count("last_activity_age_ms")) {
+        line.push_str(&format!(" · {activity} {}s ago", age / 1000));
+    }
+    Some(line)
+}
+
 fn render_diagnosis(payload: &Value) -> Option<String> {
     let summary = string_value(payload, &["summary"])?;
     let mut lines = vec![summary.to_string()];
+    if payload["diagnosis_outcome"] == "cook_in_flight" {
+        if let Some(phase) = string_value(payload, &["phase"]) {
+            lines.push(format!("Phase: {phase}"));
+        }
+    }
+    lines.extend(provider_activity_line(payload));
     lines.extend(continuation_deadline_line(payload));
     lines.extend(feedback_refusal_lines(payload));
     if let Some(remedy) = string_value(payload, &["baseline_stop_remedy"]) {
@@ -2228,6 +2258,20 @@ fn render_logs_summary(payload: &Value) -> Option<String> {
     if let Some(diagnostic) = first_actionable_diagnostic(payload) {
         lines.push(format!("Diagnostic: {diagnostic}"));
     }
+    if let Some(cursor) = string_value(payload, &["next_cursor"]) {
+        use homeboy::core::error::posix_quote_arg;
+        lines.push(format!(
+            "{}: homeboy runs logs {} --cursor {}",
+            if payload["has_more"] == true {
+                "Next page"
+            } else {
+                "Resume"
+            },
+            posix_quote_arg(run_id),
+            posix_quote_arg(cursor),
+        ));
+    }
+    lines.push("Use --from-start for the oldest retained events and --include-heartbeats to see heartbeats.".to_string());
     Some(finish(lines))
 }
 

@@ -3891,6 +3891,43 @@ pub(crate) fn record_provider_execution_runtime_evidence(
     })
 }
 
+/// Persist the latest snapshot on the exact execution reservation, not its heartbeat.
+pub(crate) fn record_provider_activity(
+    store: Option<&AgentTaskLifecycleStore>,
+    run_id: &str,
+    task_id: &str,
+    attempt: u32,
+    activity: ProviderActivitySnapshot,
+) -> Result<()> {
+    let ambient;
+    let store = match store {
+        Some(store) => store,
+        None => {
+            ambient = AgentTaskLifecycleStore::from_environment()?;
+            &ambient
+        }
+    };
+    let key = format!("{task_id}:{attempt}");
+    store.mutate_record(run_id, |record| {
+        if record.state().is_terminal() {
+            return false;
+        }
+        if !record.metadata["provider_executions"]
+            .as_array()
+            .is_some_and(|executions| {
+                executions
+                    .iter()
+                    .any(|item| item["key"] == key && item["state"] == "running")
+            })
+        {
+            return false;
+        }
+        record.provider_activity = Some(Box::new(activity));
+        true
+    })?;
+    Ok(())
+}
+
 /// Called only for observed progress, throttled by the provider supervisor.
 pub(crate) fn record_provider_execution_progress(
     run_id: &str,

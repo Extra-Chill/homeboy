@@ -372,35 +372,60 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
             | homeboy_core::api_jobs::JobStatus::Running => {
                 reconciled.updated_at = Some(now_timestamp());
                 let last_seen_at = reconciled.updated_at.clone();
+                let had_provider_activity = reconciled.provider_activity.is_some();
                 reconciled.observe_runner_job_events(&snapshot.events);
                 let metadata = reconciled.ensure_metadata_object();
                 metadata.insert("runner_job_status".to_string(), json!(snapshot.job.status));
                 metadata.insert("runner_job_last_seen_at".to_string(), json!(last_seen_at));
                 let queued = snapshot.job.status == homeboy_core::api_jobs::JobStatus::Queued;
-                metadata.insert(
-                    "phase".to_string(),
-                    json!(if queued {
-                        "waiting_for_capacity"
-                    } else {
-                        "executing"
-                    }),
-                );
-                metadata.insert(
-                    "phase_activity".to_string(),
-                    json!(if queued {
-                        "runner owns this FIFO queue entry; awaiting a capacity lease"
-                    } else {
-                        "provider/executor process is active"
-                    }),
-                );
-                if let Some(phase) = snapshot.events.iter().rev().find_map(|event| {
+                let phase = snapshot.events.iter().rev().find_map(|event| {
                     (event.kind == homeboy_core::api_jobs::JobEventKind::Progress)
                         .then(|| event.data.as_ref()?.get("phase")?.as_str())
                         .flatten()
-                }) {
+                        .filter(|phase| *phase != "heartbeat")
+                });
+                if let Some(phase) = phase {
                     metadata.insert("phase".to_string(), json!(phase));
                     metadata.insert("phase_activity".to_string(), json!(phase));
+                } else if queued || !had_provider_activity {
+                    let (phase, activity) = if queued {
+                        (
+                            "waiting_for_capacity",
+                            "runner owns this FIFO queue entry; awaiting a capacity lease",
+                        )
+                    } else {
+                        ("executing", "provider/executor process is active")
+                    };
+                    metadata.insert("phase".to_string(), json!(phase));
+                    metadata.insert("phase_activity".to_string(), json!(activity));
                 }
+                if let Some(activity) = snapshot
+                    .events
+                    .iter()
+                    .rev()
+                    .find_map(|event| {
+                        if event.kind != homeboy_core::api_jobs::JobEventKind::Progress {
+                            return None;
+                        }
+                        let activity = event
+                            .data
+                            .as_ref()?
+                            .pointer("/metadata/provider_activity")?;
+                        if activity.to_string().len() > 2048 {
+                            return None;
+                        }
+                        serde_json::from_value::<ProviderActivitySnapshot>(activity.clone()).ok()
+                    })
+                    .filter(|sample| {
+                        reconciled
+                            .provider_activity
+                            .as_ref()
+                            .is_none_or(|previous| sample.sampled_at >= previous.sampled_at)
+                    })
+                {
+                    reconciled.provider_activity = Some(Box::new(activity));
+                }
+                let metadata = reconciled.ensure_metadata_object();
                 metadata.insert(
                     "provider_state".to_string(),
                     json!(if queued { "queued" } else { "active" }),

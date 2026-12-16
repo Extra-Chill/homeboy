@@ -60,6 +60,8 @@ mod tests {
             let (logs, _) = super::super::logs(super::super::RunsLogsArgs {
                 run_id: run.id.clone(),
                 cursor: None,
+                from_start: false,
+                include_heartbeats: false,
             })
             .unwrap();
             assert!(logs["stdout"]

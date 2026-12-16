@@ -5,6 +5,9 @@ pub(super) fn status(payload: &Value) -> Option<String> {
         .as_str()
         .or_else(|| payload["run"].as_str())?;
     let mut line = row(id, payload);
+    if let Some(activity) = super::provider_activity_line(payload) {
+        line.push_str(&format!("; {}", plain(&activity)));
+    }
     if let Some(reason) = status_wait_reason(payload) {
         line.push_str(&format!("\nwaiting: {reason}"));
     }
