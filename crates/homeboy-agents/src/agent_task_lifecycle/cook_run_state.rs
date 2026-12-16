@@ -261,6 +261,11 @@ pub(crate) fn classify_liveness(
     {
         return AgentTaskLiveness::Active;
     }
+    // A controller job whose daemon generation is gone advances nothing, so
+    // no custody marker or fresh heartbeat it left behind keeps the run live.
+    if live.orphaned_controller_job(record).is_some() {
+        return AgentTaskLiveness::Stale;
+    }
     if crate::agent_task_lifecycle::detached_cook_admission_is_live(record, now) {
         return AgentTaskLiveness::Active;
     }
@@ -742,6 +747,11 @@ pub struct CookRunState {
     /// threshold, so it does not hold the run against `recover` (#20094).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_owner: Option<super::AdmissionWaitingOwner>,
+    /// The daemon generation running this run's controller job is gone, so
+    /// nothing advances the run and `recover` takes it over. Only a caller
+    /// that supplies daemon evidence ([`CookRunState::of_in_store`]) sees it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orphaned_owner: Option<homeboy_core::daemon::OrphanedDaemonJob>,
     /// The Cook status label this state reports. A label that reads as in
     /// flight never survives on a terminal record: the record's execution
     /// state outranks a stale label from an earlier exit.
@@ -760,6 +770,19 @@ impl CookRunState {
     /// is unavailable unless the caller supplies it to `of_at`.
     pub fn of(record: &AgentTaskRunRecord) -> Self {
         Self::of_at(record, chrono::Utc::now(), &SupervisorJobs::default())
+    }
+
+    /// Classify `record` against the daemon serving `store`, so a run whose
+    /// controller job lost its daemon reads as orphaned instead of in flight.
+    pub fn of_in_store(
+        record: &AgentTaskRunRecord,
+        store: &super::AgentTaskLifecycleStore,
+    ) -> Self {
+        Self::of_at(
+            record,
+            chrono::Utc::now(),
+            &SupervisorJobs::read_in_store(store),
+        )
     }
 
     pub(crate) fn of_at(
@@ -831,6 +854,7 @@ impl CookRunState {
             reverifying,
             unsettled_success,
             waiting_owner,
+            orphaned_owner: jobs.orphaned_controller_job(record),
             status,
         }
     }
@@ -1111,7 +1135,7 @@ pub fn legal_actions(
         return actions;
     }
     match state.phase {
-        P::Queued if state.waiting_owner.is_some() => {
+        P::Queued if state.waiting_owner.is_some() || state.orphaned_owner.is_some() => {
             actions.insert(A::Recover);
         }
         // Admission or a live continuation owns every transition.
@@ -1159,6 +1183,7 @@ mod tests {
             reverifying: None,
             unsettled_success: None,
             waiting_owner: None,
+            orphaned_owner: None,
             status: CookRunStatus::of_phase(phase),
         }
     }

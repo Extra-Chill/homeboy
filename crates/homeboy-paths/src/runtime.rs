@@ -98,7 +98,14 @@ pub fn runtime_promotion_dir() -> Result<PathBuf> {
 
 /// Latest bounded launcher-owned termination evidence for this daemon store.
 pub fn daemon_termination_file() -> Result<PathBuf> {
-    Ok(daemon_state_dir_in_root(&ambient_daemon_config_root()?).join("termination.json"))
+    Ok(daemon_termination_file_in_dir(&daemon_state_dir_in_root(
+        &ambient_daemon_config_root()?,
+    )))
+}
+
+/// Termination evidence of the daemon store in `state_dir`, beside its lease.
+pub fn daemon_termination_file_in_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("termination.json")
 }
 
 /// Runner connection session state directory below an already-resolved config root.

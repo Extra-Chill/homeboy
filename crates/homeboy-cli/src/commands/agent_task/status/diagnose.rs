@@ -80,7 +80,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     let feedback =
         homeboy::agents::agent_task_feedback::CookFeedbackStore::from_current_data_root()?
             .status_value(cook_id)?;
-    let cook_state = agent_task_lifecycle::CookRunState::of(&record);
+    let cook_state = agent_task_lifecycle::CookRunState::of_in_store(&record, &store);
     let local = homeboy::core::local_gate_admission::snapshot().unwrap_or_default();
     let admission_wait = homeboy::core::local_gate_admission::waiting_cook(
         &local,
@@ -193,6 +193,23 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     // A `succeeded` execution whose declared gates never ran (or whose
     // requested publication never happened) is not a Cook success; that gap
     // is the root cause (#20062).
+    // A controller job whose daemon generation is gone is why the run stopped
+    // moving; nothing it recorded earlier outranks that.
+    if let Some(orphaned) = cook_state.orphaned_owner.as_ref() {
+        ranked_reasons.insert(
+            0,
+            CollectedDiagnostic {
+                task_id: record.run_id.clone(),
+                class: format!(
+                    "agent_task.{}",
+                    agent_task_service::ORPHANED_CONTROLLER_JOB_CODE
+                ),
+                message: orphaned.reason(),
+                source: "cook_run_state".into(),
+                data: serde_json::to_value(orphaned).unwrap_or(Value::Null),
+            },
+        );
+    }
     if let Some(unsettled) = cook_state.unsettled_success {
         ranked_reasons.insert(
             0,

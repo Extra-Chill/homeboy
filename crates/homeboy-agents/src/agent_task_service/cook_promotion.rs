@@ -5326,6 +5326,9 @@ pub fn cook_failure_context(
     )
 }
 
+/// Reason code of a Cook attempt whose controller job lost its daemon.
+pub const ORPHANED_CONTROLLER_JOB_CODE: &str = "orphaned_controller_job";
+
 pub(crate) fn cook_failure_context_with_stores(
     recipe_store: &super::cook_recipe::CookRecipeStore,
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
@@ -5537,6 +5540,14 @@ pub(crate) fn cook_failure_context_with_probe_policy(
     let stranded_job = record.as_ref().and_then(|record| {
         super::cook_recipe::stranded_continuation_job(lifecycle_store.job_ledger().as_ref(), record)
     });
+    // The run state read against the serving daemon, so a controller job
+    // whose daemon is gone is named here and recovered, not watched.
+    let run_state = record
+        .as_ref()
+        .map(|record| agent_task_lifecycle::CookRunState::of_in_store(record, lifecycle_store));
+    let orphaned_owner = run_state
+        .as_ref()
+        .and_then(|state| state.orphaned_owner.as_ref());
     let (phase, reason_code, diagnostic) = if let Some(job_id) = stranded_job.as_ref() {
         (
             "terminal_continuation".to_string(),
@@ -5545,6 +5556,22 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 "class": "agent_task.stranded_continuation",
                 "message": "Terminal Cook continuation is pending and unclaimed but its scheduled job is terminal",
                 "job_id": job_id,
+                "repair_command": format!("homeboy agent-task recover {cook_id}"),
+            })),
+        )
+    } else if let Some(orphaned) = orphaned_owner {
+        (
+            record
+                .as_ref()
+                .and_then(|record| record.metadata["phase"].as_str())
+                .unwrap_or("controller_job")
+                .to_string(),
+            ORPHANED_CONTROLLER_JOB_CODE.to_string(),
+            Some(serde_json::json!({
+                "class": format!("agent_task.{ORPHANED_CONTROLLER_JOB_CODE}"),
+                "message": orphaned.reason(),
+                "job_id": orphaned.job_id,
+                "daemon_owner": orphaned,
                 "repair_command": format!("homeboy agent-task recover {cook_id}"),
             })),
         )
@@ -5802,6 +5829,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
             cook_recovery_actions_with_prefix(
                 status,
                 record.as_ref(),
+                run_state.clone(),
                 &chronological_latest_run_id,
                 record.as_ref().is_some_and(|record| {
                     admission
@@ -6606,6 +6634,7 @@ fn cook_recovery_actions(
     cook_recovery_actions_with_prefix(
         status,
         record.as_ref(),
+        record.as_ref().map(agent_task_lifecycle::CookRunState::of),
         run_id,
         record
             .as_ref()
@@ -6636,6 +6665,7 @@ fn cook_recovery_actions(
 fn cook_recovery_actions_with_prefix(
     status: &str,
     record: Option<&agent_task_lifecycle::AgentTaskRunRecord>,
+    run_state: Option<agent_task_lifecycle::CookRunState>,
     run_id: &str,
     disconnected_runner: bool,
     live_driver: bool,
@@ -6665,7 +6695,7 @@ fn cook_recovery_actions_with_prefix(
     let step =
         super::cook_recovery::cook_recovery_step(&super::cook_recovery::CookRecoveryInputs {
             status,
-            run_state: record.map(agent_task_lifecycle::CookRunState::of),
+            run_state,
             input_error: record.and_then(super::cook_input_error::recorded_cook_input_error),
             recovery_legal,
             disconnected_runner,
@@ -7042,6 +7072,7 @@ mod recovery_action_tests {
                        incomplete: Option<&str>| {
             let recovery = cook_recovery_actions_with_prefix(
                 status,
+                None,
                 None,
                 run_id,
                 false,

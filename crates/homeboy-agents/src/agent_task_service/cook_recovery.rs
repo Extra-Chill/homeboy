@@ -439,6 +439,16 @@ format!(
     if inputs.record.is_some_and(removed_runner_attempt) {
         return CookRecoveryStep::Reconcile;
     }
+    // The daemon running this attempt's controller job is gone, so nothing
+    // will advance it: settle the orphan, then recover the settled attempt.
+    // Continuing it in place would resume the dead generation's staging job.
+    if inputs
+        .run_state
+        .as_ref()
+        .is_some_and(|state| state.orphaned_owner.is_some())
+    {
+        return CookRecoveryStep::Reconcile;
+    }
     if inputs.disconnected_runner && !inputs.pending_operator_feedback {
         return CookRecoveryStep::Continue { rearm: false };
     }
@@ -706,6 +716,15 @@ fn takes_over_stalled_continuation(step: &CookRecoveryStep) -> bool {
         step,
         CookRecoveryStep::Continue { rearm: false } | CookRecoveryStep::Publish
     )
+}
+
+/// The attempt's controller job lost its daemon generation.
+fn orphaned_attempt(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
+    agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().is_ok_and(|store| {
+        agent_task_lifecycle::CookRunState::of_in_store(record, &store)
+            .orphaned_owner
+            .is_some()
+    })
 }
 
 /// Read the existing liveness classification without projecting or settling
@@ -3302,11 +3321,12 @@ fn plan_recovery_step(
     if !preflight
         && plan.step == CookRecoveryStep::Reconcile
         && agent_task_lifecycle::exact_record(&plan.run_id)
-            .is_ok_and(|record| removed_runner_attempt(&record))
+            .is_ok_and(|record| removed_runner_attempt(&record) || orphaned_attempt(&record))
     {
         // Reuse the scoped repair, including its authoritative refresh and
-        // postcondition. Then plan from the durable runner.job_lost result so
-        // the existing candidate/recipe recovery runs in this same invocation.
+        // postcondition. Then plan from the durable runner.job_lost or
+        // retryable reconcile cancellation so the existing candidate/recipe
+        // recovery (a retry for an orphaned attempt) runs in this invocation.
         let reconciliation = super::reconcile_run(&plan.run_id, false)?;
         if let Some(failure) = reconciliation.failure_summary() {
             return Err(Error::internal_unexpected(failure));

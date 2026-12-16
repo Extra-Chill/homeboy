@@ -45,11 +45,28 @@ backfilled.
 | `Regate` | The candidate is ready to re-verify. | Re-runs the recorded gates on the existing candidate, then publishes. With operator gates (`--regate --verify …`) it re-verifies an applied candidate whose gates failed, deferred or timed out, recording the commands as the proof's operator authorization; with `--promotion` and `--reason` it records external candidate-bound proof instead. Rerunning interrupted gates also requires `--reason`; adopting a matching finished receipt does not. |
 | `Repair` | A retained deterministic gate verdict rejects the candidate code. | Submits candidate-bound, provider-visible failure evidence through the same path as `cook-feedback`, subject to its admission and attempt budget. |
 | `Retry { replaces_checkpoint }` | Retry admission accepts a fresh attempt; `replaces_checkpoint` is true when the exact checkpoint no longer matches its destination. | Reserves and runs a successor attempt. A checkpoint replacement keeps the evidence and refuses continuation overrides. |
-| `Reconcile` | A promotion claim is still held. | Reconciles the claim first. |
+| `Reconcile` | A promotion claim is still held, the attempt's runner was removed, or its controller job is orphaned. | Reconciles the claim first. A removed-runner or orphaned attempt is settled as retryable work loss and planned again in the same call, normally into `Retry`. |
 | `Publish` | A verified candidate is unpublished. | Publishes it from the durable record (as a draft without a usable review form). |
 | `Adopt` | `no_changes`, but the destination branch has commits ahead of base. | Adopts that revision as the candidate. |
 | `Blocked` | The previous `recover` performed this same step from this same state with no change. | Nothing; names the blocker so recovery cannot loop. |
 | `None` | Nothing is legal (in flight, live driver, settled, incomplete review form, ...). | Nothing; `reason` says what is required. |
+
+## Orphaned controller jobs
+
+A Cook attempt in a controller-owned phase (such as `source_materialization`)
+is driven by a staging job inside the daemon. When the daemon generation that
+owns that job stops with it active, nothing advances the attempt, whatever
+heartbeat it last wrote. `DaemonStatus::job_ownership` decides this once, from
+the job's lease and the serving lease: a job stamped with any lease other than
+the serving one, or with no daemon serving at all, is `Orphaned`. A daemon that
+holds the owner lock but has not published its lease yet is still starting, so
+its jobs are `Unknown`, never orphaned.
+
+`CookRunState::of_in_store` carries the orphan on the run state. Liveness reads
+`stale`, `status` and `diagnose` report `agent_task.orphaned_controller_job` with
+the stopped daemon's lease, pid and stop time from `termination.json`, and
+`recover` settles the orphan through scoped reconciliation and then retries the
+attempt instead of reporting the Cook as still in flight.
 
 ## Reworking a published Cook
 
