@@ -187,7 +187,7 @@ is terminal, or after 15 minutes if the Cook never wrote a lifecycle record.
 `agent-task cook` accepts generic Homeboy workspace inputs and does not
 resolve product-specific workspace handles itself.
 
-Use `--cwd <PATH>` when the caller already knows the checkout or worktree path:
+Use `--cwd <PATH>` when the caller already knows the linked worktree path:
 
 ```bash
 homeboy agent-task cook \
@@ -197,6 +197,13 @@ homeboy agent-task cook \
   --verify "homeboy review test homeboy" \
   --prompt @task.txt
 ```
+
+If `--cwd` instead points to a primary checkout whose Git remote maps to a
+registered component, pass `--head <branch>` or a GitHub `--task-url`. Cook
+uses the checkout to identify the source and derives the same managed linked
+worktree as `--repo <component>` would. `--preview` shows the destination
+without creating it. If Cook cannot derive a branch, it refuses and shows a
+replacement command with a `<branch>` placeholder.
 
 Use `--workspace <ID_OR_PATH>` for a Homeboy-managed task worktree ID or an
 existing workspace path:
