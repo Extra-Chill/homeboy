@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.554.18] - 2026-12-16
+
+### Fixed
+- converge when the live file already matches the merged commit
+- isolate missing release assets in outdated deploys
+
 ## [0.554.17] - 2026-12-15
 
 ### Fixed
