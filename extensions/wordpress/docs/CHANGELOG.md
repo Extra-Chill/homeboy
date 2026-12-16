@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.3.2] - 2026-12-16
+
+### Fixed
+- retry and verify release asset uploads
+
 ## [4.3.1] - 2026-12-13
 
 ### Fixed

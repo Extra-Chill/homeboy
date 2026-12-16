@@ -185,19 +185,6 @@ if [[ $ADOPT == true ]]; then
     exit 0
 fi
 
-# Drift refusal. If the live file no longer matches what this wrapper last
-# applied, someone edited it by hand and their change is load-bearing until
-# proven otherwise. Overwriting silently is how sites-available and
-# sites-enabled drift apart in the first place.
-if [[ -f $STATE_FILE && -n $live_hash ]]; then
-    recorded=$(< "$STATE_FILE")
-    if [[ $recorded != "$live_hash" ]]; then
-        log "recorded: $recorded"
-        log "live:     $live_hash"
-        die 3 "$DEST_PATH has drifted from the last applied state; reconcile it into $REPO_URL, then re-run, or run '$PROGRAM $TARGET --adopt' to accept the live file as-is"
-    fi
-fi
-
 # ---------------------------------------------------------------------------
 # Fetch — into a mirror the caller cannot write, from the configured remote
 # ---------------------------------------------------------------------------
@@ -256,6 +243,21 @@ if [[ $candidate_hash == "$live_hash" ]]; then
     printf '%s\n' "$live_hash" > "$STATE_FILE"
     log "$TARGET already current at $SELECTED ($candidate_hash); no reload"
     exit 0
+fi
+
+# Drift refusal. This runs only after the comparison above, so a live file
+# that already equals the merged commit counts as converged: committing the
+# live content is exactly how an operator reconciles drift. Otherwise, if the
+# live file no longer matches what this wrapper last applied, someone edited
+# it by hand and their change is load-bearing until proven otherwise. Overwriting silently is how sites-available and
+# sites-enabled drift apart in the first place.
+if [[ -f $STATE_FILE && -n $live_hash ]]; then
+    recorded=$(< "$STATE_FILE")
+    if [[ $recorded != "$live_hash" ]]; then
+        log "recorded: $recorded"
+        log "live:     $live_hash"
+        die 3 "$DEST_PATH has drifted from the last applied state; reconcile it into $REPO_URL, then re-run, or run '$PROGRAM $TARGET --adopt' to accept the live file as-is"
+    fi
 fi
 
 # ---------------------------------------------------------------------------

@@ -112,42 +112,13 @@ resolve_github_token() {
   fi
 }
 
-# GitHub's release API intermittently answers 5xx or drops the connection
-# mid-upload. A single 502 used to leave a published release with no assets,
-# which release-sourced deploys then refuse (homeboy#20725). Retry only
-# transient failures; --clobber makes a repeated upload idempotent.
-gh_with_retry() {
-  local max_attempts="${HOMEBOY_RELEASE_GH_ATTEMPTS:-4}"
-  local -a delays
-  read -r -a delays <<< "${HOMEBOY_RELEASE_GH_RETRY_DELAYS:-5 15 45}"
-  local attempt=1 rc=0 err_file delay
-  err_file="$(mktemp)"
-  while true; do
-    rc=0
-    gh "$@" 2> "${err_file}" || rc=$?
-    cat "${err_file}" >&2
-    if [[ "${rc}" -eq 0 ]]; then
-      rm -f "${err_file}"
-      return 0
-    fi
-    if (( attempt >= max_attempts )) || ! grep -qiE 'HTTP 5[0-9][0-9]|timed? ?out|connection reset|connection refused|unexpected EOF|TLS handshake|502 Bad Gateway|503 Service|504 Gateway' "${err_file}"; then
-      rm -f "${err_file}"
-      return "${rc}"
-    fi
-    delay="${delays[$((attempt - 1))]:-${delays[${#delays[@]}-1]:-5}}"
-    echo "Transient GitHub error on 'gh $1 $2' (attempt ${attempt}/${max_attempts}); retrying in ${delay}s" >&2
-    sleep "${delay}"
-    attempt=$((attempt + 1))
-  done
-}
-
 cleanup_provenance_assets() {
   local zip_name="$1"
   local sidecar_name="$2"
   local cleanup_failed=0
 
   for asset_name in "${zip_name}" "${sidecar_name}"; do
-    if ! gh_with_retry release delete-asset "${TAG}" "${asset_name}" --yes --repo "${REPO_SLUG}" >&2; then
+    if ! gh release delete-asset "${TAG}" "${asset_name}" --yes --repo "${REPO_SLUG}" >&2; then
       echo "Error: failed to remove partial release asset ${asset_name}" >&2
       cleanup_failed=1
     fi
@@ -155,15 +126,44 @@ cleanup_provenance_assets() {
   return "${cleanup_failed}"
 }
 
-verify_provenance_assets() {
-  local zip_name="$1"
-  local sidecar_name="$2"
-  local assets=""
+upload_release_asset() {
+  local path="$1"
+  local attempt delay=1
 
-  assets="$(gh_with_retry release view "${TAG}" --repo "${REPO_SLUG}" --json assets)" || return 1
-  printf '%s' "${assets}" | jq -e --arg zip "${zip_name}" --arg sidecar "${sidecar_name}" '
-    [.assets[]?.name] | index($zip) != null and index($sidecar) != null
-  ' >/dev/null
+  # --clobber lets us retry when GitHub's response leaves the outcome unclear.
+  # Default waits are 1, 2, and 4 seconds; tests can set the delay to zero.
+  for attempt in 1 2 3 4; do
+    if gh release upload "${TAG}" "${path}" --clobber --repo "${REPO_SLUG}" >&2; then
+      return 0
+    fi
+    if [[ "${attempt}" -lt 4 ]]; then
+      echo "Upload of ${path} failed (attempt ${attempt}/4); retrying" >&2
+      sleep "${HOMEBOY_RELEASE_UPLOAD_RETRY_DELAY:-${delay}}" || return 1
+      delay=$((delay * 2))
+    fi
+  done
+  echo "Error: upload of ${path} failed after 4 attempts" >&2
+  return 1
+}
+
+verify_release_assets() {
+  local assets path name size
+
+  if ! assets="$(gh release view "${TAG}" --repo "${REPO_SLUG}" --json assets)"; then
+    echo "Error: could not list assets for release ${TAG}" >&2
+    return 1
+  fi
+  for path in "$@"; do
+    name="${path##*/}"
+    size="$(wc -c < "${path}")" || return 1
+    size="${size//[[:space:]]/}"
+    if ! jq -e --arg name "${name}" --argjson size "${size}" '
+      any(.assets[]?; .name == $name and .size == $size)
+    ' <<< "${assets}" >/dev/null; then
+      echo "Error: release ${TAG} is missing asset ${name} with expected size ${size} bytes" >&2
+      return 1
+    fi
+  done
 }
 
 if ! command -v gh >/dev/null 2>&1; then
@@ -376,7 +376,8 @@ echo "Uploading ${ARTIFACT_PATH}${SIDECAR_PATH:+ and ${SIDECAR_PATH}} plus ${#AD
 # Upload profile variants first so the canonical package remains the final
 # publication signal for consumers that only know the primary asset contract.
 for additional_artifact_path in "${ADDITIONAL_ARTIFACT_PATHS[@]}"; do
-  gh_with_retry release upload "${TAG}" "${additional_artifact_path}" --clobber --repo "${REPO_SLUG}" >&2
+  upload_release_asset "${additional_artifact_path}"
+  verify_release_assets "${additional_artifact_path}"
 done
 
 if [[ -n "${SIDECAR_PATH}" ]]; then
@@ -384,7 +385,7 @@ if [[ -n "${SIDECAR_PATH}" ]]; then
   SIDECAR_ASSET_NAME="$(basename "${SIDECAR_PATH}")"
   # The ZIP is last so a sidecar upload failure can never create a new
   # unprovenanced ZIP. Any failed or unverifiable transaction removes both.
-  if ! gh_with_retry release upload "${TAG}" "${SIDECAR_PATH}" --clobber --repo "${REPO_SLUG}" >&2; then
+  if ! upload_release_asset "${SIDECAR_PATH}"; then
     if cleanup_provenance_assets "${ZIP_ASSET_NAME}" "${SIDECAR_ASSET_NAME}"; then
       echo "Error: provenance sidecar upload failed; partial assets were removed" >&2
     else
@@ -392,7 +393,7 @@ if [[ -n "${SIDECAR_PATH}" ]]; then
     fi
     exit 1
   fi
-  if ! gh_with_retry release upload "${TAG}" "${ARTIFACT_PATH}" --clobber --repo "${REPO_SLUG}" >&2; then
+  if ! upload_release_asset "${ARTIFACT_PATH}"; then
     if cleanup_provenance_assets "${ZIP_ASSET_NAME}" "${SIDECAR_ASSET_NAME}"; then
       echo "Error: release ZIP upload failed; partial assets were removed" >&2
     else
@@ -400,7 +401,7 @@ if [[ -n "${SIDECAR_PATH}" ]]; then
     fi
     exit 1
   fi
-  if ! verify_provenance_assets "${ZIP_ASSET_NAME}" "${SIDECAR_ASSET_NAME}"; then
+  if ! verify_release_assets "${ARTIFACT_PATH}" "${SIDECAR_PATH}"; then
     if cleanup_provenance_assets "${ZIP_ASSET_NAME}" "${SIDECAR_ASSET_NAME}"; then
       echo "Error: provenance release assets could not be verified; partial assets were removed" >&2
     else
@@ -409,7 +410,8 @@ if [[ -n "${SIDECAR_PATH}" ]]; then
     exit 1
   fi
 else
-  gh_with_retry release upload "${TAG}" "${ARTIFACT_PATH}" --clobber --repo "${REPO_SLUG}" >&2
+  upload_release_asset "${ARTIFACT_PATH}"
+  verify_release_assets "${ARTIFACT_PATH}"
 fi
 
 echo "Uploaded ${ARTIFACT_PATH} and ${#ADDITIONAL_ARTIFACT_PATHS[@]} additional package(s) to ${REPO_SLUG} release ${TAG}" >&2

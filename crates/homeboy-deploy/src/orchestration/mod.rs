@@ -78,6 +78,7 @@ pub(super) struct PreparedDeploymentPlan {
     extension_skipped: Vec<ExtensionSkippedComponent>,
     /// Ordered preparation phases per component, completed by apply.
     phase_timings: HashMap<String, PhaseTimingReport>,
+    release_failures: Vec<ComponentDeployResult>,
 }
 
 /// Record one shared `source.materialize` span on every component it served.
@@ -367,9 +368,31 @@ pub(super) fn prepare_components(
     let (resolved_release_artifacts, unavailable_canonical_packages) =
         resolve_release_artifacts_for_deploy(
             &release_components,
+            &project,
             config,
             &mut artifacts.release_artifacts,
         )?;
+
+    // Remove failed release selections before any local build or apply step.
+    // Check mode keeps them to report canonical-package availability instead.
+    let mut components = components;
+    let mut release_failures = Vec::new();
+    if !config.check && !unavailable_canonical_packages.is_empty() {
+        components.retain(|component| {
+            let Some(error) = unavailable_canonical_packages.get(&component.id) else {
+                return true;
+            };
+            let remote = planned_remote_versions
+                .as_ref()
+                .and_then(|versions| versions.get(&component.id));
+            release_failures.push(
+                ComponentDeployResult::new_for_project(component, &project, base_path)
+                    .with_versions(local_deploy_version(component), remote.cloned())
+                    .with_release_asset_failure(error),
+            );
+            false
+        });
+    }
 
     // Materialize exact source for real deploys and outdated previews, which
     // both need the package for content comparison.
@@ -530,6 +553,7 @@ pub(super) fn prepare_components(
             config,
             &command_targets,
         )?;
+        append_release_failures(&mut result, release_failures);
         attach_version_sources(&mut result, &components);
         return Ok(PreparedDeployment::Complete(result));
     }
@@ -711,6 +735,7 @@ pub(super) fn prepare_components(
                 },
                 deploy_run_id: None,
             };
+            append_release_failures(&mut result, release_failures);
             attach_version_sources(&mut result, &components);
             return Ok(PreparedDeployment::Complete(result));
         }
@@ -789,6 +814,7 @@ pub(super) fn prepare_components(
                 results: preview_results,
                 deploy_run_id: None,
             };
+            append_release_failures(&mut result, release_failures);
             attach_version_sources(&mut result, &components);
             return Ok(PreparedDeployment::Complete(result));
         }
@@ -944,6 +970,7 @@ pub(super) fn prepare_components(
             _tag_ref_checkouts: tag_ref_checkouts,
             extension_skipped: loaded.extension_skipped,
             phase_timings,
+            release_failures,
         },
     )))
 }
@@ -1057,6 +1084,7 @@ pub(super) fn apply_prepared_components(
         _tag_ref_checkouts,
         extension_skipped,
         mut phase_timings,
+        release_failures,
     } = plan;
 
     // Apply dependencies before their dependents (homeboy#17899). A cycle fails
@@ -1266,8 +1294,18 @@ pub(super) fn apply_prepared_components(
         },
         deploy_run_id: None,
     };
+    append_release_failures(&mut result, release_failures);
     attach_version_sources(&mut result, &components);
     Ok(result)
+}
+
+fn append_release_failures(
+    result: &mut DeployOrchestrationResult,
+    failures: Vec<ComponentDeployResult>,
+) {
+    result.summary.failed += failures.len() as u32;
+    result.summary.total += failures.len() as u32;
+    result.results.extend(failures);
 }
 
 /// Order the apply set so no component is written before a dependency that
@@ -1385,24 +1423,29 @@ fn deploy_local_versions(
 /// deploy can reuse the same run-scoped bytes across every target.
 ///
 /// Check mode consumes the same canonical release package selected for deploy
-/// when it is available. A failed optional lookup falls back to source-tree
-/// checking rather than failing the complete read-only project probe.
+/// when it is available; a failed lookup remains unavailable evidence.
+/// Unpinned outdated deploys report resolution failures per component.
 fn resolve_release_artifacts_for_deploy(
     components: &[Component],
+    project: &Project,
     config: &DeployConfig,
     release_artifacts: &mut ReleaseArtifactStore,
 ) -> Result<(
     HashMap<String, ReleaseArtifactLease>,
-    HashMap<String, String>,
+    HashMap<String, Error>,
 )> {
+    let partial = config.outdated && config.pinned_release_assets.is_empty();
+    let release_sourced = partial && super::release_source::deploys_from_release(project, config);
     let mut resolved_release_artifacts: HashMap<String, ReleaseArtifactLease> = HashMap::new();
     let mut unavailable_canonical_packages = HashMap::new();
 
     for component in components {
         let pin = config.pinned_release_asset(&component.id);
-        // A plan-only dry run downloads nothing, except to prove a pinned
-        // release asset still resolves to the pinned bytes.
-        if config.dry_run && pin.is_none() {
+        let requires_release =
+            release_sourced && super::release_source::uses_release_package(component);
+        // Plan-only dry runs normally download nothing, but must prove a
+        // required or pinned release asset can actually be used.
+        if config.dry_run && pin.is_none() && !requires_release {
             continue;
         }
         if config
@@ -1429,47 +1472,52 @@ fn resolve_release_artifacts_for_deploy(
                 None,
             ));
         }
-        if let ReleaseArtifactPlan::Reuse { tag, .. } = plan {
-            let artifact = match resolve_planned_release_artifact(
-                component,
-                config,
-                &tag,
-                release_artifacts,
-            ) {
-                Ok(artifact) => artifact,
-                Err(error) if config.check => {
-                    homeboy_core::log_status!(
-                        "deploy",
-                        "Canonical release package unavailable for '{}' ({error})",
-                        component.id
-                    );
-                    unavailable_canonical_packages.insert(
-                        component.id.clone(),
-                        super::content_manifest::diagnostic_text(&error),
-                    );
-                    continue;
-                }
-                // Already coded, detailed, and hinted by
-                // `release_asset_download_error`; return it intact.
-                Err(error) => return Err(error),
-            };
-            if let Some(pin) = pin {
-                pin.verify(&component.id, &artifact)?;
-            }
-            homeboy_core::log_status!(
-                "deploy",
-                "Verified release asset: tag={} name={} size={} sha256={} source={}",
-                artifact.tag,
-                artifact.name,
-                artifact.size,
-                artifact.sha256,
-                artifact.url
-            );
-            resolved_release_artifacts.insert(component.id.clone(), artifact);
+        if !requires_release && matches!(plan, ReleaseArtifactPlan::LocalBuild { .. }) {
+            continue;
         }
+        let artifact = match required_release_tag(component, plan).and_then(|tag| {
+            resolve_planned_release_artifact(component, config, &tag, release_artifacts)
+        }) {
+            Ok(artifact) => artifact,
+            Err(error) if config.pinned_release_assets.is_empty() && (config.check || partial) => {
+                homeboy_core::log_status!(
+                    "deploy",
+                    "Canonical release package unavailable for '{}' ({error})",
+                    component.id
+                );
+                unavailable_canonical_packages.insert(component.id.clone(), error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(pin) = pin {
+            pin.verify(&component.id, &artifact)?;
+        }
+        homeboy_core::log_status!(
+            "deploy",
+            "Verified release asset: tag={} name={} size={} sha256={} source={}",
+            artifact.tag,
+            artifact.name,
+            artifact.size,
+            artifact.sha256,
+            artifact.url
+        );
+        resolved_release_artifacts.insert(component.id.clone(), artifact);
     }
 
     Ok((resolved_release_artifacts, unavailable_canonical_packages))
+}
+
+fn required_release_tag(component: &Component, plan: ReleaseArtifactPlan) -> Result<String> {
+    match plan {
+        ReleaseArtifactPlan::Reuse { tag, .. } => Ok(tag),
+        ReleaseArtifactPlan::LocalBuild { reason } => Err(Error::invalid_argument_for(
+            "deploy_source",
+            reason,
+            &component.id,
+        )
+        .with_hint("Refusing to fall back to local_build; use --tagged to request an explicit local tag build.")),
+    }
 }
 
 fn validate_preflighted_component_identities(
@@ -1715,6 +1763,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn release_sourced_outdated_preview_exports_current_and_planned_packages() {
+        release_sourced_outdated_fixture(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_sourced_outdated_isolates_missing_assets() {
+        release_sourced_outdated_fixture(true);
+    }
+
+    #[cfg(unix)]
+    fn release_sourced_outdated_fixture(missing_asset: bool) {
         with_isolated_home(|home| {
             let _cache = homeboy_core::test_support::EnvVarGuard::set(
                 "HOMEBOY_BUILD_CACHE_DIR",
@@ -1754,22 +1813,25 @@ mod tests {
                 .unwrap();
                 let remote = installed.path().join(id);
                 std::fs::create_dir(&remote).unwrap();
-                let version = if index == 0 { "1.0.0" } else { "2.0.0" };
+                let version = if index == 0 || missing_asset {
+                    "1.0.0"
+                } else {
+                    "2.0.0"
+                };
                 std::fs::write(remote.join("plugin.php"), format!("Version: {version}\n")).unwrap();
                 let archive = home.path().join(format!("{id}.zip"));
-                write_versioned_zip(
-                    &archive,
-                    &format!("{id}/plugin.php"),
-                    &format!("Version: 2.0.0\n{id}\n"),
-                );
+                write_versioned_zip(&archive, "plugin.php", &format!("Version: 2.0.0\n{id}\n"));
                 let digest = crate::sha256_file(&archive).unwrap();
-                let metadata = serde_json::json!({
+                let mut metadata = serde_json::json!({
                     "tag_name": format!("{id}-v2.0.0"),
                     "draft": false, "prerelease": false,
                     "assets": [{"name": format!("{id}.zip"), "size": archive.metadata().unwrap().len(),
                         "digest": format!("sha256:{digest}"),
                         "url": format!("https://api.github.com/repos/example/release-preview-fixture/releases/assets/{index}")}]
                 });
+                if missing_asset && id == "matching" {
+                    metadata["assets"] = serde_json::json!([]);
+                }
                 digests.insert(id, digest);
                 release_cases.push_str(&format!(
                     "*/git/matching-refs/tags/{id}-v*) body='[{{\"ref\":\"refs/tags/{id}-v2.0.0\"}}]' ;;\n\
@@ -1835,6 +1897,68 @@ if [ "$status" = 1 ]; then printf '\n200'; fi
                 )
                 .expect("prepare deployment")
             };
+
+            if missing_asset {
+                // Exercise the public deploy entry point against a real local
+                // install path, mocking only the GitHub metadata and download.
+                let mut server = ctx.server.clone();
+                server.id = ctx.server_id.clone();
+                homeboy_core::server::save(&server).unwrap();
+                project.server_id = Some(server.id);
+                project.base_path = Some(base.into());
+                homeboy_core::project::save(&project).unwrap();
+                let config = DeployConfig {
+                    outdated: true,
+                    dry_run: true,
+                    ..Default::default()
+                };
+                let preview = crate::run(&project.id, &config).expect("partial preview");
+                assert_partial_release_result(&preview, "planned");
+                assert!(crate::plan_release_set(&project.id, &config, &preview)
+                    .unwrap_err()
+                    .message
+                    .contains("refusing to pin a partial selection"));
+
+                let pinned = DeployConfig {
+                    component_ids: ids.into_iter().map(String::from).collect(),
+                    pinned_release_assets: ids
+                        .into_iter()
+                        .map(|id| {
+                            (
+                                id.to_string(),
+                                crate::types::PinnedReleaseAsset {
+                                    tag: format!("{id}-v2.0.0"),
+                                    version: Some("2.0.0".into()),
+                                    name: format!("{id}.zip"),
+                                    sha256: digests[id].clone(),
+                                },
+                            )
+                        })
+                        .collect(),
+                    ..Default::default()
+                };
+                let installed_content = |id: &str| {
+                    std::fs::read_to_string(installed.path().join(id).join("plugin.php")).unwrap()
+                };
+                assert!(crate::run(&project.id, &pinned)
+                    .unwrap_err()
+                    .message
+                    .contains("missing asset 'matching.zip'"));
+                assert_eq!(installed_content("changed"), "Version: 1.0.0\n");
+                let live = crate::run(
+                    &project.id,
+                    &DeployConfig {
+                        dry_run: false,
+                        ..config
+                    },
+                )
+                .expect("partial deployment");
+                assert_partial_release_result(&live, "deployed");
+                assert_eq!(live.summary.succeeded, 1);
+                assert_eq!(installed_content("changed"), "Version: 2.0.0\nchanged\n");
+                assert_eq!(installed_content("matching"), "Version: 1.0.0\n");
+                return;
+            }
 
             for expected in [["planned", "current"], ["current", "current"]] {
                 let PreparedDeployment::Complete(preview) = prepare(true) else {
@@ -1904,6 +2028,38 @@ if [ "$status" = 1 ]; then printf '\n200'; fi
             assert_eq!(noop.summary.total, 0);
             assert_eq!(noop.exit_code(), 0);
         });
+    }
+
+    #[cfg(unix)]
+    fn assert_partial_release_result(result: &DeployOrchestrationResult, healthy_status: &str) {
+        assert_eq!(result.summary.total, 2);
+        assert_eq!(result.summary.failed, 1, "{:?}", result.results);
+        assert_ne!(result.exit_code(), 0);
+        assert_eq!(result.results.len(), 2);
+        let healthy = result
+            .results
+            .iter()
+            .find(|row| row.id == "changed")
+            .unwrap();
+        assert_eq!(healthy.status, healthy_status, "{healthy:?}");
+        let failed = result
+            .results
+            .iter()
+            .find(|row| row.id == "matching")
+            .unwrap();
+        assert_eq!(failed.status, "failed");
+        let code = homeboy_core::error::ErrorCode::ValidationInvalidArgument.as_str();
+        assert_eq!(failed.error_code.as_deref(), Some(code));
+        assert_eq!(
+            failed.artifact_source,
+            Some(crate::types::DeployArtifactSource::ReleaseAsset)
+        );
+        assert!(failed.artifact_path.is_none());
+        assert!(failed.build_exit_code.is_none());
+        assert!(failed.warnings.iter().any(|warning| warning.contains(code)
+            && warning.contains("matching-v2.0.0")
+            && warning.contains("missing asset 'matching.zip'")
+            && warning.contains("Refusing to fall back to local_build")));
     }
 
     #[test]
@@ -2454,6 +2610,7 @@ if [ "$status" = 1 ]; then printf '\n200'; fi
             let mut store = ReleaseArtifactStore::default();
             let (resolved, unavailable) = resolve_release_artifacts_for_deploy(
                 std::slice::from_ref(&component),
+                &Project::default(),
                 &check_config,
                 &mut store,
             )
@@ -2462,13 +2619,14 @@ if [ "$status" = 1 ]; then printf '\n200'; fi
                 resolved.is_empty(),
                 "missing canonical package must not produce a partial authority"
             );
-            assert!(unavailable["cli-binary"].contains("release"));
+            assert!(unavailable["cli-binary"].message.contains("release"));
 
             let mut dry_run_config = base_deploy_config();
             dry_run_config.dry_run = true;
             dry_run_config.expected_version = Some("9.9.9".to_string());
             let (resolved, unavailable) = resolve_release_artifacts_for_deploy(
                 std::slice::from_ref(&component),
+                &Project::default(),
                 &dry_run_config,
                 &mut store,
             )
@@ -2482,9 +2640,13 @@ if [ "$status" = 1 ]; then printf '\n200'; fi
             // A real deploy still resolves — and surfaces the failure loudly.
             let mut deploy_config = base_deploy_config();
             deploy_config.expected_version = Some("9.9.9".to_string());
-            let err =
-                resolve_release_artifacts_for_deploy(&[component], &deploy_config, &mut store)
-                    .expect_err("a real deploy must still fail on an unresolvable release asset");
+            let err = resolve_release_artifacts_for_deploy(
+                &[component],
+                &Project::default(),
+                &deploy_config,
+                &mut store,
+            )
+            .expect_err("a real deploy must still fail on an unresolvable release asset");
             assert_eq!(err.details["field"].as_str(), Some("github"));
             assert!(err.details["artifact_candidates"][1]
                 .as_str()
@@ -4564,6 +4726,7 @@ if [ "$status" = 1 ]; then printf '\n200'; fi
             let resolve = |config: &DeployConfig, store: &mut ReleaseArtifactStore| {
                 resolve_release_artifacts_for_deploy(
                     std::slice::from_ref(&component),
+                    &Project::default(),
                     config,
                     store,
                 )

@@ -39,7 +39,7 @@ pub(super) struct CheckModeInput<'a> {
     pub(super) config: &'a DeployConfig,
     pub(super) client: &'a SshClient,
     pub(super) canonical_packages: &'a HashMap<String, ReleaseArtifactLease>,
-    pub(super) unavailable_canonical_packages: &'a HashMap<String, String>,
+    pub(super) unavailable_canonical_packages: &'a HashMap<String, Error>,
 }
 
 pub(super) fn run_check_mode(input: CheckModeInput<'_>) -> DeployOrchestrationResult {
@@ -102,9 +102,9 @@ pub(super) fn run_check_mode(input: CheckModeInput<'_>) -> DeployOrchestrationRe
                         )
                     }
                 }
-            } else if let Some(diagnostic) = unavailable_canonical_packages.get(&c.id) {
+            } else if let Some(error) = unavailable_canonical_packages.get(&c.id) {
                 super::super::content_manifest::canonical_package_unavailable(
-                    diagnostic.clone(),
+                    super::super::content_manifest::diagnostic_text(error),
                     c.build_artifact.as_deref(),
                 )
             } else {
@@ -357,20 +357,26 @@ pub(super) fn run_release_package_preview(
         }) {
             // A remote ahead of the latest release will not be downgraded.
             // Preview the package that will still be installed after deploy.
-            deploy_tag_for_version(component, installed)?
+            deploy_tag_for_version(component, installed)
         } else {
-            match release_artifact_plan(component, config, false, false) {
-                ReleaseArtifactPlan::Reuse { tag, .. } => tag,
-                ReleaseArtifactPlan::LocalBuild { reason } => {
-                    return Err(Error::invalid_argument_for(
-                        "deploy_source",
-                        reason,
-                        &component.id,
-                    ));
-                }
+            super::required_release_tag(
+                component,
+                release_artifact_plan(component, config, false, false),
+            )
+        };
+        let artifact = match tag
+            .and_then(|tag| resolve_planned_release_artifact(component, config, &tag, store))
+        {
+            Ok(artifact) => artifact,
+            Err(error) => {
+                results.push(
+                    ComponentDeployResult::new_for_project(component, project, base_path)
+                        .with_versions(local, remote.cloned())
+                        .with_release_asset_failure(&error),
+                );
+                continue;
             }
         };
-        let artifact = resolve_planned_release_artifact(component, config, &tag, store)?;
         let root = homeboy_core::extension::build::cache::directory()
             .ok_or_else(|| Error::internal_io("Build cache directory is unavailable", None))?;
         let path = export_preview_package(&root, &artifact.path, &artifact.sha256)?;
@@ -1557,7 +1563,7 @@ mod tests {
             canonical_packages: &HashMap::new(),
             unavailable_canonical_packages: &HashMap::from([(
                 "plugin".to_string(),
-                "release asset download failed".to_string(),
+                Error::internal_io("release asset download failed", None),
             )]),
         });
         let manifest = result.results[0]

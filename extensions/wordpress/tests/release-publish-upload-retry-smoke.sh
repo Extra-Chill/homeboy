@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# release.publish retries transient GitHub failures on asset upload
-# (homeboy#20725) and fails fast on anything else.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -12,61 +10,64 @@ BIN_DIR="${TMP_DIR}/bin"
 WORK_DIR="${TMP_DIR}/work"
 mkdir -p "${BIN_DIR}" "${WORK_DIR}/build"
 
-# Fails the first $GH_FAILURES calls with $GH_FAILURE_MESSAGE, then succeeds.
 cat > "${BIN_DIR}/gh" <<'SH'
 #!/usr/bin/env bash
-count_file="${GH_STUB_DIR}/calls"
-count=$(( $(cat "${count_file}" 2>/dev/null || echo 0) + 1 ))
-echo "${count}" > "${count_file}"
-printf '%s\n' "$*" >> "${GH_STUB_DIR}/log"
-if (( count <= GH_FAILURES )); then
-  printf '%s\n' "${GH_FAILURE_MESSAGE}" >&2
-  exit 1
-fi
+set -euo pipefail
+case "$1 $2" in
+  'release upload')
+    echo upload >> "${GH_LOG}"
+    if [[ "${GH_FAIL_UPLOADS}" == always || "$(grep -c '^upload$' "${GH_LOG}")" == 1 ]]; then
+      echo 'HTTP 502: Server Error' >&2
+      exit 1
+    fi
+    echo uploaded >> "${GH_LOG}"
+    size="$(wc -c < "$4")"
+    if [[ "${GH_WRONG_SIZE}" == 1 ]]; then
+      size=$((size + 1))
+    fi
+    jq -cn --arg name "${4##*/}" --argjson size "${size//[[:space:]]/}" \
+      '{assets: [{name: $name, size: $size}]}' > "${GH_LOG}.assets"
+    ;;
+  'release view')
+    echo view >> "${GH_LOG}"
+    cat "${GH_LOG}.assets"
+    ;;
+  *) exit 1 ;;
+esac
 SH
 chmod +x "${BIN_DIR}/gh"
 
-python3 -c "
+python3 - "${WORK_DIR}/build/demo-plugin.zip" <<'PY'
+import sys
 import zipfile
-with zipfile.ZipFile('${WORK_DIR}/build/demo-plugin.zip', 'w') as z:
+with zipfile.ZipFile(sys.argv[1], 'w') as z:
     z.writestr('demo-plugin/demo-plugin.php', '<?php\n/**\n * Plugin Name: Demo Plugin\n * Version: 1.2.3\n */')
-"
-git -C "${WORK_DIR}" init -q
-git -C "${WORK_DIR}" remote add origin https://github.com/owner/demo-plugin.git
+PY
 
 export PATH="${BIN_DIR}:${PATH}"
-export GH_TOKEN=test-token
-export HOMEBOY_RELEASE_GH_RETRY_DELAYS="0"
+export GH_TOKEN=stub-token GITHUB_REPOSITORY=owner/demo-plugin
+export HOMEBOY_RELEASE_UPLOAD_RETRY_DELAY=0
 export HOMEBOY_SETTINGS_JSON='{"release":{"tag":"v1.2.3","component_id":"demo-plugin"}}'
+cd "${WORK_DIR}"
 
-run_case() {
-  export GH_STUB_DIR="${TMP_DIR}/$1"
-  export GH_FAILURES="$2" GH_FAILURE_MESSAGE="$3"
-  mkdir -p "${GH_STUB_DIR}"
-  set +e
-  (cd "${WORK_DIR}" && bash "${SCRIPT}") > "${GH_STUB_DIR}/stdout" 2> "${GH_STUB_DIR}/stderr"
-  local rc=$?
-  set -e
-  printf '%s' "${rc}"
-}
-calls() { cat "${TMP_DIR}/$1/calls"; }
-fail() { printf 'FAIL: %s\n' "$*" >&2; cat "${TMP_DIR}/${2:-}/stderr" 2>/dev/null >&2 || true; exit 1; }
+OUTPUT="$(GH_LOG="${TMP_DIR}/retry.log" GH_FAIL_UPLOADS=once GH_WRONG_SIZE=0 bash "${SCRIPT}" 2>"${TMP_DIR}/retry.err")"
+jq -e '.success == true' <<< "${OUTPUT}" >/dev/null
+grep -q 'HTTP 502: Server Error' "${TMP_DIR}/retry.err"
+printf '%s\n' upload upload uploaded view | diff -u - "${TMP_DIR}/retry.log"
 
-# One transient 502, as seen in Extra-Chill/extrachill release run 49782414206.
-rc=$(run_case transient 1 'HTTP 502: Server Error (https://api.github.com/repos/owner/demo-plugin/releases/assets/1)')
-[[ "${rc}" == 0 ]] || fail "transient 502 should be retried and succeed (rc=${rc})" transient
-[[ "$(calls transient)" == 2 ]] || fail "expected 2 upload attempts, saw $(calls transient)" transient
-grep -q 'Transient GitHub error' "${TMP_DIR}/transient/stderr" || fail "retry was not reported" transient
-jq -e '.success == true' "${TMP_DIR}/transient/stdout" >/dev/null || fail "publish did not report success" transient
+if GH_LOG="${TMP_DIR}/exhausted.log" GH_FAIL_UPLOADS=always GH_WRONG_SIZE=0 bash "${SCRIPT}" >"${TMP_DIR}/exhausted.out" 2>"${TMP_DIR}/exhausted.err"; then
+  echo 'FAIL: publish succeeded after all uploads failed' >&2
+  exit 1
+fi
+printf '%s\n' upload upload upload upload | diff -u - "${TMP_DIR}/exhausted.log"
+test ! -s "${TMP_DIR}/exhausted.out"
 
-# A persistent outage gives up after the bounded number of attempts.
-rc=$(run_case outage 99 'HTTP 503: Service Unavailable')
-[[ "${rc}" != 0 ]] || fail "persistent 503 should fail" outage
-[[ "$(calls outage)" == 4 ]] || fail "expected 4 attempts on a persistent outage, saw $(calls outage)" outage
-
-# A non-transient error is not retried.
-rc=$(run_case permanent 99 'HTTP 422: Validation Failed')
-[[ "${rc}" != 0 ]] || fail "422 should fail" permanent
-[[ "$(calls permanent)" == 1 ]] || fail "422 must not be retried, saw $(calls permanent) attempts" permanent
+if GH_LOG="${TMP_DIR}/mismatch.log" GH_FAIL_UPLOADS=once GH_WRONG_SIZE=1 bash "${SCRIPT}" >"${TMP_DIR}/mismatch.out" 2>"${TMP_DIR}/mismatch.err"; then
+  echo 'FAIL: publish succeeded with an asset of the wrong size' >&2
+  exit 1
+fi
+printf '%s\n' upload upload uploaded view | diff -u - "${TMP_DIR}/mismatch.log"
+grep -q 'missing asset demo-plugin.zip with expected size' "${TMP_DIR}/mismatch.err"
+test ! -s "${TMP_DIR}/mismatch.out"
 
 printf 'release.publish upload retry smoke passed\n'
