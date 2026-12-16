@@ -1598,8 +1598,28 @@ fn render_status_summary(payload: &Value) -> Option<String> {
     if let Some(command) = string_value(payload, &["candidate_inspect_command"]) {
         lines.push(format!("Inspect candidate: {command}"));
     }
-    if let Some(candidate) = string_value(payload, &["candidate", "state"]) {
+    let placement = &payload["candidate_branch_status"];
+    if let (Some(reference), Some(sha), Some(branch), Some(command)) = (
+        placement["reference"].as_str(),
+        placement["sha"].as_str(),
+        placement["branch"].as_str(),
+        placement["apply_command"].as_str(),
+    ) {
+        lines.push(format!(
+            "Candidate: detached ref {reference} ({sha}), not on {branch}"
+        ));
+        lines.push(format!("Apply candidate: {command}"));
+    } else if let Some(candidate) = string_value(payload, &["candidate", "state"]) {
         lines.push(format!("Candidate: {candidate}"));
+    }
+    if payload["local_delivery"]["status"] == "refused" {
+        lines.push(format!(
+            "Local fast-forward refused: {}",
+            payload["local_delivery"]["reason"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| payload["local_delivery"]["reason"].to_string())
+        ));
     }
     if let Some(gates) = payload.get("gates").and_then(Value::as_array) {
         let rendered = gates

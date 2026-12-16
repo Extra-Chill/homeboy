@@ -421,6 +421,8 @@ pub(super) fn compact_control_plane_status(value: Value) -> Value {
         "candidate_ref_resolves",
         "candidate_inspect_command",
         "candidate_ref_inspect_command",
+        "candidate_branch_status",
+        "local_delivery",
         "lab_snapshot_failure",
         "lab_staging_diagnostic",
         "recovery_step",

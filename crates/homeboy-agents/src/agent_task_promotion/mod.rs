@@ -19,6 +19,7 @@ pub use candidate_bundle::{
     CANDIDATE_BUNDLE_ARTIFACT_KIND,
 };
 mod committed_changes;
+pub(crate) mod local_delivery;
 pub(crate) use committed_changes::resolve_candidate_revision;
 mod fingerprint;
 mod promote;

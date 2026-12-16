@@ -195,6 +195,126 @@ pub(crate) fn attach_candidate_location(value: &mut Value, record: &AgentTaskRun
     }
 }
 
+/// Promotion records gate/materialization evidence, not current branch reachability.
+pub(crate) fn attach_candidate_branch_status(
+    value: &mut Value,
+    record: Option<&AgentTaskRunRecord>,
+) {
+    let was_applied = value["candidate"]["state"] == "applied";
+    if was_applied {
+        value["candidate"]["state"] = json!("placement_unverified");
+    }
+    let Some(record) = record else { return };
+    if let Some(receipt) = record
+        .metadata
+        .pointer("/cook_delivery/artifacts/local_delivery")
+    {
+        value["local_delivery"] = receipt.clone();
+    }
+    let Ok(Some(report)) =
+        homeboy::agents::agent_task_service::recorded_promotion_report(&record.metadata)
+    else {
+        return;
+    };
+    let (Some(path), Some(branch), Some(sha)) = (
+        report.pointer("/target/path").and_then(Value::as_str),
+        report.pointer("/target/branch").and_then(Value::as_str),
+        report
+            .pointer("/candidate/candidate_sha")
+            .and_then(Value::as_str),
+    ) else {
+        return;
+    };
+    let reference = report["candidate_ref"].as_str();
+    let pinned = report["publication_sha"].as_str().unwrap_or(sha);
+    let full_branch = format!("refs/heads/{branch}");
+    let repo = report["candidate_repo_path"].as_str().unwrap_or(path);
+    let (branch_repo, checkout) = match branch_checkout(Path::new(path), &full_branch) {
+        Some(checkout) => (path, Some(checkout)),
+        None => (repo, branch_checkout(Path::new(repo), &full_branch)),
+    };
+    let contains = |commit: &str, directory: &str, descendant: &str| {
+        homeboy_core::git::is_ancestor(directory, commit, descendant).unwrap_or(false)
+    };
+    if [sha, pinned].into_iter().any(|commit| {
+        contains(commit, branch_repo, &full_branch)
+            && checkout
+                .as_deref()
+                .is_some_and(|checkout| checkout.is_empty() || contains(commit, checkout, "HEAD"))
+    }) {
+        if was_applied || report["status"] == "applied" {
+            value["candidate"]["state"] = json!("applied");
+        }
+        return;
+    }
+    let Some(reference) = reference else { return };
+    if !reference.starts_with("refs/homeboy/candidates/")
+        || homeboy_core::git::output_allow_empty(
+            Path::new(repo),
+            &["rev-parse", "--verify", "--quiet", reference],
+        )
+        .as_deref()
+            != Some(pinned)
+    {
+        return;
+    }
+    let cook = record.metadata["cook_id"]
+        .as_str()
+        .unwrap_or(&record.run_id);
+    let apply = match checkout.as_deref() {
+        Some("") if holds_commit(Path::new(repo), &full_branch) => {
+            let operation = apply_operation(repo, &full_branch, pinned);
+            let git = format!("git -C {}", posix_quote_arg(repo));
+            format!(
+                "{git} switch -- {} && {git} {operation} {}",
+                posix_quote_arg(branch),
+                posix_quote_arg(pinned)
+            )
+        }
+        Some(checkout) if holds_commit(Path::new(checkout), pinned) => {
+            let operation = apply_operation(checkout, "HEAD", pinned);
+            format!(
+                "git -C {} {operation} {}",
+                posix_quote_arg(checkout),
+                posix_quote_arg(pinned)
+            )
+        }
+        _ => format!("homeboy agent-task recover {}", posix_quote_arg(cook)),
+    };
+    if was_applied || report["status"] == "applied" {
+        value["candidate"]["state"] = json!("detached_ref");
+    }
+    value["candidate_branch_status"] = json!({
+        "branch": branch, "reference": reference, "sha": pinned, "apply_command": apply,
+    });
+}
+
+fn apply_operation(repo: &str, tip: &str, sha: &str) -> &'static str {
+    if homeboy_core::git::is_ancestor(repo, tip, sha).unwrap_or(false) {
+        "merge --ff-only --no-overwrite-ignore"
+    } else if holds_commit(Path::new(repo), &format!("{sha}^2")) {
+        "cherry-pick -m 1"
+    } else {
+        "cherry-pick"
+    }
+}
+
+/// `Some("")` means the branch is not checked out; `None` means Git could
+/// not establish the checkout state.
+fn branch_checkout(path: &Path, branch: &str) -> Option<String> {
+    let listing =
+        homeboy_core::git::output_allow_empty(path, &["worktree", "list", "--porcelain", "-z"])?;
+    let mut path = "";
+    for field in listing.split('\0') {
+        if let Some(worktree) = field.strip_prefix("worktree ") {
+            path = worktree;
+        } else if field.strip_prefix("branch ") == Some(branch) {
+            return Some(path.to_string());
+        }
+    }
+    Some(String::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

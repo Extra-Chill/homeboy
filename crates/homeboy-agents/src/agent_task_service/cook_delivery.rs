@@ -234,6 +234,9 @@ pub struct CookDeliveryArtifacts {
     /// The most recent promotion report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promotion: Option<Value>,
+    /// Result of delivering a verified candidate to a local branch without a PR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_delivery: Option<Value>,
     /// The append-only history of promotion reports.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub promotions: Vec<Value>,
@@ -1791,6 +1794,30 @@ fn refuse_unconsumed_feedback(
     )))
 }
 
+/// Deliver the already-gated commit without entering PR finalization.
+pub(super) fn deliver_local_candidate(
+    store: &AgentTaskLifecycleStore,
+    cook: &str,
+    run: &str,
+    promotion: &AgentTaskPromotionReport,
+) -> Result<&'static str> {
+    use crate::agent_task_promotion::local_delivery::{advance, LocalDelivery};
+
+    let Some(delivery) = advance(promotion, cook) else {
+        return Ok("deterministic gates completed green; no local branch to advance; --no-finalize skipped publication");
+    };
+    let reason = match delivery {
+        LocalDelivery::Applied => "deterministic gates completed green; advanced the local destination without PR finalization",
+        LocalDelivery::Refused(_) => "deterministic gates completed green; local fast-forward refused; see candidate status for the reason and apply command",
+    };
+    let delivery = serde_json::to_value(delivery).expect("local delivery receipt serializes");
+    agent_task_lifecycle::record_cook_delivery(store, run, |_, draft| {
+        draft.artifacts.local_delivery = Some(delivery.clone());
+        Some(agent_task_lifecycle::CookDeliveryCommit::FollowDelivery)
+    })?;
+    Ok(reason)
+}
+
 pub(super) fn ensure_published(
     ctx: &mut CookDeliveryContext<'_, '_>,
     promotion: AgentTaskPromotionReport,
@@ -1801,15 +1828,14 @@ pub(super) fn ensure_published(
         return Ok(report);
     }
     if options.finalization.no_finalize {
-        return Ok(ctx.report(
-            CookStatus::GreenNoFinalize,
-            None,
-            Some(
-                "deterministic gates completed green; --no-finalize skipped \
-     commit, push, and PR finalization",
-            ),
-            0,
-        ));
+        let latest = superseding_green_promotion(lifecycle_store, run_id, &promotion)?;
+        let reason = deliver_local_candidate(
+            lifecycle_store,
+            ctx.cook_id,
+            run_id,
+            latest.as_ref().unwrap_or(&promotion),
+        )?;
+        return Ok(ctx.report(CookStatus::GreenNoFinalize, None, Some(reason), 0));
     }
     ctx.progress("finalization", None)?;
     let finalization = match ctx.finalize(&promotion) {
@@ -1919,6 +1945,81 @@ mod step_tests {
             assert_eq!(report.value.status.as_str(), "green_no_finalize");
             assert_eq!(report.exit_code, 0);
             assert!(report.value.finalization.is_none());
+        });
+    }
+
+    #[test]
+    fn local_delivery_advances_staged_candidate_and_records_refusals() {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            use homeboy_test_support::git::output;
+
+            let repo = home.path().join("destination");
+            std::fs::create_dir(&repo).unwrap();
+            let git = |args: &[&str]| output(&repo, args);
+            git(&["init", "-b", "destination"]);
+            git(&["config", "user.name", "Test"]);
+            git(&["config", "user.email", "test@example.com"]);
+            git(&["commit", "--allow-empty", "-m", "base"]);
+            let base = git(&["rev-parse", "HEAD"]);
+            std::fs::write(repo.join("candidate"), "gated").unwrap();
+            git(&["add", "candidate"]);
+            let tree = git(&["write-tree"]);
+            let sha = git(&["commit-tree", &tree, "-p", &base, "-m", "candidate"]);
+
+            let store = AgentTaskLifecycleStore::from_environment().unwrap();
+            let run = "local-delivery-attempt";
+            let mut report = promotion(run);
+            report.target.path = Some(repo.display().to_string());
+            report.target.branch = Some("destination".to_string());
+            report.candidate = Some(AgentTaskCandidate {
+                base_sha: base.clone(),
+                candidate_sha: sha.clone(),
+                tree_sha: tree,
+            });
+            let mut record = AgentTaskRunRecord::new_queued(
+                run.to_string(),
+                "plan".to_string(),
+                store.controller_plan_path(run).display().to_string(),
+                "2026-11-30T00:00:00Z".to_string(),
+            );
+            record.ensure_metadata_object();
+            crate::agent_task_service::set_cook_delivery_artifact_for_test(
+                &mut record.metadata,
+                "/promotion",
+                serde_json::to_value(&report).unwrap(),
+            );
+            store.write_record(&record).unwrap();
+            let deliver = || {
+                deliver_local_candidate(&store, "local-delivery", run, &report).unwrap();
+                CookDeliveryArtifacts::from_run_metadata(&store.read_record(run).unwrap().metadata)
+                    .local_delivery
+                    .unwrap()
+            };
+
+            std::fs::write(repo.join("candidate"), "operator edit").unwrap();
+            assert_eq!(
+                deliver(),
+                serde_json::json!({"status": "refused", "reason": "dirty_worktree"})
+            );
+            assert_eq!(git(&["rev-parse", "HEAD"]), base);
+            assert_eq!(
+                std::fs::read_to_string(repo.join("candidate")).unwrap(),
+                "operator edit"
+            );
+            git(&["checkout", "--", "candidate"]);
+
+            assert_eq!(deliver(), serde_json::json!({"status": "applied"}));
+            assert_eq!(git(&["rev-parse", "refs/heads/destination"]), sha);
+            assert!(git(&["status", "--porcelain"]).is_empty());
+
+            git(&["reset", "--hard", &base]);
+            git(&["commit", "--allow-empty", "-m", "diverged"]);
+            let diverged = git(&["rev-parse", "HEAD"]);
+            assert_eq!(
+                deliver(),
+                serde_json::json!({"status": "refused", "reason": "diverged_branch"})
+            );
+            assert_eq!(git(&["rev-parse", "HEAD"]), diverged);
         });
     }
 

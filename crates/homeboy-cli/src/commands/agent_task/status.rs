@@ -356,6 +356,7 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
     // bounded and never initializes, migrates, or reconciles durable state.
     value["failure"] = Value::Null;
     let mut summary = None;
+    let mut candidate_branch_checked = false;
     if let Ok(record) = bounded_exact_record(&target.run_id) {
         let outcome = cook_outcome_record(&args, &record);
         let outcome = outcome.as_ref().unwrap_or(&record);
@@ -402,7 +403,7 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
             value["reason"] = json!(error.message);
             value["waiting_for"] = json!("operator");
         }
-        if let Some(promotion) = record
+        if let Some(promotion) = outcome
             .metadata
             .pointer("/cook_delivery/artifacts/promotion")
         {
@@ -411,7 +412,7 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
                 .cloned()
                 .unwrap_or(Value::Null);
             if let Some(delivery) =
-                agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
+                agent_task_service::CookDelivery::from_run_metadata(&outcome.metadata)
             {
                 if let Some(sha) = delivery.gated_candidate_sha() {
                     value["gated_sha"] = json!(sha);
@@ -427,13 +428,15 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
                 .unwrap_or(Value::Null);
         }
         // The typed immutable candidate commit harvest recorded (#16303).
-        if let Some(candidate) = &record.candidate {
+        if let Some(candidate) = &outcome.candidate {
             value["candidate_commit"] = json!(candidate);
             value["candidate_sha"] = json!(candidate.candidate_sha);
             value["tree"] = json!(candidate.tree_sha);
         }
         // Which repository holds the candidate, proven from any cwd (#18856).
         super::candidate_location::attach_candidate_location(&mut value, outcome);
+        super::candidate_location::attach_candidate_branch_status(&mut value, Some(outcome));
+        candidate_branch_checked = true;
         // Provider response identity, distinct from the requested routing tier.
         value["served_models"] = json!(record.served_models);
         attach_gate_cleanup_warnings(&mut value, outcome);
@@ -488,6 +491,9 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
         }
         attach_runner_heartbeat(&mut value, &record);
         attach_admission_replay(&mut value, &record);
+    }
+    if !candidate_branch_checked {
+        super::candidate_location::attach_candidate_branch_status(&mut value, None);
     }
     attach_promotion_replay(&mut value, &target.run_id, &args.run_id);
     if value["action_eligibility"]["actions"]

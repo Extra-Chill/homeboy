@@ -18,7 +18,7 @@ updates a PR.
 
 For submission, status, evidence, and publication examples, see the
 [Cook workflow](../workflows/cook-a-change.md). Use `--no-finalize` to stop
-before publication. Reworking a PR preserves its observed draft or ready state.
+before publication. A green `--no-finalize` Cook fast-forwards its local destination branch to the verified commit without pushing or opening a PR. If local edits or branch divergence prevent the fast-forward, Cook preserves the candidate and records the refusal. `status` checks current Git ancestry before reporting `Candidate: applied`; a retained candidate ref that is not on the branch is shown with an apply command. Reworking a PR preserves its observed draft or ready state.
 
 `agent-task cook --preview` resolves the component, provider, placement, and
 workspace capacity without creating a run. Stdout contains one JSON command

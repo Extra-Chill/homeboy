@@ -347,7 +347,7 @@ pub(super) fn missing_cook_verify_gate_error() -> homeboy::core::Error {
         Some(vec![
             "Provide a deterministic verification gate, e.g. --verify \"homeboy review test <component>\"."
                 .to_string(),
-            "Use --no-finalize for a read-only Cook that will not commit, push, or open a PR."
+            "Use --no-finalize for local delivery without pushing or opening a PR."
                 .to_string(),
         ]),
     )
