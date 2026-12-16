@@ -393,6 +393,17 @@ impl DaemonActiveJobRecoveryDisposition {
                 | Self::QueuedForReplacement
         )
     }
+
+    /// Whether this job is work in flight on its daemon: anything but durable
+    /// terminal evidence, a dead generation awaiting attestation, or a root
+    /// queued for the replacement. A driver-recovery job is in flight; it is
+    /// only restart-safe if a successor actually resumes it.
+    pub fn in_flight(self) -> bool {
+        !matches!(
+            self,
+            Self::TerminalEvidence | Self::NeedsAttestation | Self::QueuedForReplacement
+        )
+    }
 }
 
 impl DaemonLeaseJobDiagnostics {

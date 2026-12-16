@@ -218,7 +218,93 @@ fn defers_to_drain(status: &super::DaemonStatus) -> bool {
     status.running
         && status.reachable
         && status.draining()
-        && ((status.fresh && !controller_build_differs(status)) || status.freshness.active_jobs > 0)
+        && ((status.fresh && !controller_build_differs(status)) || work_holds_daemon(status))
+}
+
+/// Whether work holds this live daemon against replacement by a client of
+/// another build. Protected jobs always do. Restart-safe jobs in flight do too
+/// while the daemon is compatible: it can keep serving, so a build difference
+/// alone never interrupts work its successor may not resume. An incompatible
+/// daemon cannot serve the client, and its restart-safe jobs move to the
+/// successor (#17870).
+fn work_holds_daemon(status: &super::DaemonStatus) -> bool {
+    status.freshness.active_jobs > 0 || (status.fresh && !status.in_flight_job_ids().is_empty())
+}
+
+/// Return a daemon running this client's exact build, for callers that hand
+/// it typed payloads only that build reads. A compatible daemon of another
+/// build is replaced only while no work holds it; otherwise the client is
+/// refused with both builds and the in-flight job ids, and the next call after
+/// those jobs finish replaces the idle daemon.
+pub fn ensure_running_current_build(addr: &str) -> Result<DaemonStartResult> {
+    ensure_running_current_build_with(
+        || ensure_running(addr),
+        read_status,
+        |lease_id| super::stop_for_lease(lease_id).map(|_| ()),
+    )
+}
+
+pub(super) fn ensure_running_current_build_with(
+    mut ensure: impl FnMut() -> Result<DaemonStartResult>,
+    mut read_status: impl FnMut() -> Result<super::DaemonStatus>,
+    mut stop: impl FnMut(&str) -> Result<()>,
+) -> Result<DaemonStartResult> {
+    let expected = crate::build_identity::current().display;
+    for _ in 0..2 {
+        let daemon = ensure()?;
+        let status = read_status()?;
+        let Some(state) = status.state.as_ref() else {
+            return Err(Error::internal_unexpected(
+                "controller daemon did not publish a lease after startup",
+            ));
+        };
+        if state.build_identity.display == expected {
+            return Ok(daemon);
+        }
+        if work_holds_daemon(&status) {
+            return Err(daemon_build_busy_error(
+                &state.build_identity.display,
+                &expected,
+                &status.in_flight_job_ids(),
+            ));
+        }
+        stop(&state.lease_id)?;
+    }
+    Err(Error::validation_invalid_argument(
+        "controller_daemon",
+        "controller daemon did not converge to the submitting Homeboy build",
+        Some(expected),
+        None,
+    ))
+}
+
+fn daemon_build_busy_error(
+    daemon_build: &str,
+    client_build: &str,
+    job_ids: &[uuid::Uuid],
+) -> Error {
+    let jobs = job_ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut error = Error::validation_invalid_argument(
+        "controller_daemon",
+        format!(
+            "the shared controller daemon runs {daemon_build}, not this client's {client_build}; it is not replaced while job(s) {jobs} are in flight"
+        ),
+        Some(daemon_build.to_string()),
+        Some(vec![
+            "Wait for those jobs to finish; the next submission then replaces the idle daemon."
+                .to_string(),
+            format!("Or submit with the daemon's build ({daemon_build}) to be served by it now."),
+        ]),
+    );
+    error.details["classification"] = serde_json::json!("daemon_build_busy");
+    error.details["daemon_build"] = serde_json::json!(daemon_build);
+    error.details["client_build"] = serde_json::json!(client_build);
+    error.details["in_flight_job_ids"] = serde_json::json!(job_ids);
+    error
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -237,7 +323,7 @@ pub fn stale_daemon_action(status: &super::DaemonStatus) -> Option<StaleDaemonAc
         .as_ref()
         .filter(|_| status.running && (!status.fresh || controller_build_differs(status)))?;
     Some(
-        if controller_build_differs(status) && status.freshness.active_jobs > 0 {
+        if controller_build_differs(status) && work_holds_daemon(status) {
             StaleDaemonAction::DrainThenRestart(&state.lease_id)
         } else if state.service_manager.is_some() {
             StaleDaemonAction::RestartServiceManaged(&state.lease_id)

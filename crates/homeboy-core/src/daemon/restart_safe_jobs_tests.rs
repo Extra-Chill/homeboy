@@ -173,3 +173,99 @@ fn a_stale_daemon_with_an_unprovable_execution_owner_stays_blocked() {
         ));
     });
 }
+
+const OTHER_BUILD: &str = "homeboy 0.0.0+other-build";
+
+/// A live, token-owned daemon that is compatible with this binary (same lease
+/// schema and Lab contract) but runs another build, started from this
+/// binary's own path, with the given running jobs; returns its status.
+fn other_build_daemon_status(requests: &[serde_json::Value]) -> DaemonStatus {
+    let path = crate::paths::daemon_state_file().expect("state path");
+    let _lock = acquire_daemon_owner_lock_at(&path, Duration::ZERO).expect("serve lock");
+    let mut lease = write_state("127.0.0.1:31018".parse().unwrap(), None).expect("lease");
+    lease.startup_token = "other-build-token".to_string();
+    lease.build_identity.display = OTHER_BUILD.to_string();
+    lease.executable.path = std::env::current_exe().expect("current exe");
+    write_lease(&path, &lease).expect("other-build lease");
+    let store = JobStore::open_without_reconciliation(paths::observation_db().expect("jobs path"))
+        .expect("durable store")
+        .with_daemon_scope(daemon_scope_for_state_path(&path));
+    let store = store.with_daemon_lease(lease.lease_id.clone());
+    for request in requests {
+        running_job(&store, request.clone());
+    }
+    read_status().expect("status")
+}
+
+fn started(status: &DaemonStatus) -> DaemonStartResult {
+    let state = status.state.as_ref().expect("lease");
+    DaemonStartResult {
+        pid: state.pid,
+        address: state.address.clone(),
+        state_path: state.state_path.clone(),
+        lease_id: state.lease_id.clone(),
+    }
+}
+
+/// A client of another build connecting to the shared daemon while a Cook is
+/// in flight on it stopped the daemon, orphaning the Cook: its driver-recovery
+/// job counted as restart-safe. A compatible daemon can keep serving, so it is
+/// drained or the client refused, and it is replaced only once idle.
+#[test]
+fn a_client_of_another_build_never_stops_a_compatible_daemon_with_work_in_flight() {
+    with_isolated_home(|_| {
+        let status = other_build_daemon_status(&[json!({})]);
+        assert!(status.fresh, "{status:?}");
+        let lease_id = status.state.as_ref().unwrap().lease_id.clone();
+        let job_ids = status.in_flight_job_ids();
+        assert_eq!(job_ids.len(), 1);
+
+        // The installed CLI drains it instead of restarting it.
+        assert_eq!(
+            control::stale_daemon_action(&status),
+            Some(control::StaleDaemonAction::DrainThenRestart(&lease_id))
+        );
+
+        // A client that needs its own build is refused, naming both builds
+        // and the job; the daemon is never signalled.
+        let error = control::ensure_running_current_build_with(
+            || Ok(started(&status)),
+            || Ok(status.clone()),
+            |_| panic!("must not stop a daemon with work in flight"),
+        )
+        .expect_err("refused while the job is in flight");
+        assert!(error.message.contains(OTHER_BUILD), "{}", error.message);
+        assert!(
+            error
+                .message
+                .contains(&crate::build_identity::current().display),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains(&job_ids[0].to_string()),
+            "{}",
+            error.message
+        );
+        assert_eq!(error.details["classification"], "daemon_build_busy");
+    });
+
+    // Once idle, the same client replaces it.
+    with_isolated_home(|_| {
+        let idle = other_build_daemon_status(&[]);
+        let mut current = idle.clone();
+        current.state.as_mut().unwrap().build_identity = crate::build_identity::current();
+        let mut reads = std::collections::VecDeque::from([idle.clone(), current]);
+        let mut stopped = Vec::new();
+        control::ensure_running_current_build_with(
+            || Ok(started(&idle)),
+            || Ok(reads.pop_front().expect("status read")),
+            |lease_id| {
+                stopped.push(lease_id.to_string());
+                Ok(())
+            },
+        )
+        .expect("idle daemon replaced");
+        assert_eq!(stopped, vec![idle.state.unwrap().lease_id]);
+    });
+}

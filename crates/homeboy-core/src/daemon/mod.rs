@@ -77,9 +77,9 @@ pub mod workflow_job;
 mod workflow_notify;
 pub use artifact_download::ArtifactDownload;
 pub use control::{
-    artifact_content_url, attest_absent, ensure_running, ensure_running_with_replacement_operation,
-    fetch_artifact_to_path, restart_service_managed, ArtifactFetchOutcome,
-    DaemonAttestAbsentResult,
+    artifact_content_url, attest_absent, ensure_running, ensure_running_current_build,
+    ensure_running_with_replacement_operation, fetch_artifact_to_path, restart_service_managed,
+    ArtifactFetchOutcome, DaemonAttestAbsentResult,
 };
 use daemon_lease::{
     daemon_state_identity, freshness_report_from_validation, validate_lease_file,
@@ -902,6 +902,19 @@ pub struct DaemonStatus {
 }
 
 impl DaemonStatus {
+    /// The jobs in flight on this daemon. A client running a different build
+    /// never replaces a compatible daemon while any remain: the daemon can
+    /// keep serving, so a build difference alone is no reason to interrupt
+    /// work its successor may not resume. It drains instead, or the client is
+    /// refused, and is replaced once idle.
+    pub fn in_flight_job_ids(&self) -> Vec<Uuid> {
+        self.active_job_recovery_evidence
+            .iter()
+            .filter(|evidence| evidence.disposition.in_flight())
+            .map(|evidence| evidence.job_id)
+            .collect()
+    }
+
     /// Whether this lease can admit new root work. Stale and explicitly
     /// draining leases remain available only for owned-run continuations.
     pub fn admits_work(&self) -> bool {
