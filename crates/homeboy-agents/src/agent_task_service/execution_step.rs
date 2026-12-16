@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use homeboy_core::daemon::orchestration::WorkIntentReceipt;
 use homeboy_core::daemon::step_job::{self, StepJobRequest, StepPlacement, StepWait};
-use homeboy_core::observation::WorkIntent;
+use homeboy_core::observation::{WorkIntent, WorkIntentRetry};
 use homeboy_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -156,6 +156,7 @@ impl ExecutionStepIntent {
             run_id: self.run_id.clone(),
             kind: EXECUTION_STEP_KIND.into(),
             version: 1,
+            retry: None,
             payload,
         })
     }
@@ -395,8 +396,12 @@ pub(crate) fn prepare_execution_intent(
         .map(|metadata| metadata.remove("execution_retry_preparation"));
     record.metadata[PENDING_EXECUTION_INTENT] = serde_json::to_value(intent.work_intent()?)
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
+    let transport_attempts = record.metadata["execution_scheduling"]["transport_attempts"].clone();
     record.metadata["execution_scheduling"] =
         json!({"epoch": epoch, "current_intent_id": id, "recovery_failures": recovery_failures});
+    if !transport_attempts.is_null() {
+        record.metadata["execution_scheduling"]["transport_attempts"] = transport_attempts;
+    }
     Ok(())
 }
 
@@ -1051,6 +1056,10 @@ pub(super) fn consume_execution_terminal_in_store(
                 || value["data"]["retryable"] == true
                 || value["details"]["classification"] == "retryable"
         });
+    let transient_transport = diagnostic.as_ref().is_some_and(|value| {
+        value["code"] == homeboy_core::ErrorCode::GitTransientTransport.as_str()
+            && value["retryable"] == true
+    });
     let mut failure = None;
     let mut disposition = "stale";
     let mut reconcile = None;
@@ -1157,10 +1166,12 @@ pub(super) fn consume_execution_terminal_in_store(
         };
         let readiness_exhausted = unobserved >= EXECUTION_RECOVERY_LIMIT;
         let runner_ineligible = runner_ineligible || (readiness_unobserved && !readiness_exhausted);
+        let transport_retry = transient_transport.then(|| transport_retry_after_failure(stored));
         if delivery.cancelled
             || !recoverable
             || readiness_exhausted
-            || (!runner_ineligible && failures + 1 >= EXECUTION_RECOVERY_LIMIT)
+            || transport_retry.as_ref().is_some_and(|retry| retry.attempts >= TRANSPORT_ATTEMPT_LIMIT)
+            || (transport_retry.is_none() && !runner_ineligible && failures + 1 >= EXECUTION_RECOVERY_LIMIT)
         {
             disposition = if delivery.cancelled {
                 "cancelled"
@@ -1170,11 +1181,20 @@ pub(super) fn consume_execution_terminal_in_store(
                 "failed"
             };
             let mut scheduling = stored.metadata["execution_scheduling"].clone();
-            if recoverable && !delivery.cancelled && !readiness_exhausted {
+            if recoverable && !delivery.cancelled && !readiness_exhausted && !transient_transport {
                 scheduling["recovery_failures"] = json!(failures + 1);
             }
             if readiness_unobserved {
                 scheduling[READINESS_UNOBSERVED_OBSERVATIONS] = json!(unobserved);
+            }
+            let mut diagnostic = diagnostic.clone();
+            let mut reason = reason.clone();
+            if let Some(retry) = transport_retry.filter(|_| !delivery.cancelled) {
+                reason = transport_exhausted_message(&reason, retry.attempts);
+                if let Some(diagnostic) = &mut diagnostic {
+                    diagnostic["message"] = json!(reason);
+                    diagnostic["details"]["attempts"] = json!(retry.attempts);
+                }
             }
             return Some(AgentTaskTransition::Terminate {
                 outcome: if delivery.cancelled {
@@ -1188,7 +1208,7 @@ pub(super) fn consume_execution_terminal_in_store(
                         "execution_step_failure".into(),
                         failure_record(json!({
                             "message": reason, "diagnostic": diagnostic, "job_id": delivery.job_id,
-                            "step_key": delivery.key, "classification": disposition,
+                            "step_key": delivery.key, "classification": if transient_transport && !delivery.cancelled { "transient" } else { disposition },
                         })),
                     ),
                 ]),
@@ -1238,8 +1258,12 @@ pub(super) fn consume_execution_terminal_in_store(
         // `<path> (deleted)` from before an upgrade (#18844).
         next.step.program = step_job::launchable_step_program(&next.step.program);
         next.step.args[3] = next.intent_id.clone();
+        if transport_retry.is_some() {
+            next.not_before = None;
+        }
         next.step.wait.not_before = next.not_before.clone();
-        let work = match next.work_intent().and_then(|work| {
+        let work = match next.work_intent().and_then(|mut work| {
+            work.retry = transport_retry.clone();
             serde_json::to_value(work)
                 .map_err(|error| Error::internal_json(error.to_string(), None))
         }) {
@@ -1256,7 +1280,10 @@ pub(super) fn consume_execution_terminal_in_store(
         prepared.metadata["execution_scheduling"]["current_intent_id"] = json!(next.intent_id);
         prepared.metadata["execution_scheduling"]["epoch"] = json!(next.epoch);
         prepared.metadata["execution_scheduling"]["recovery_failures"] =
-            json!(failures + u64::from(!runner_ineligible));
+            json!(failures + u64::from(!runner_ineligible && !transient_transport));
+        if let Some(retry) = transport_retry {
+            prepared.metadata["execution_scheduling"]["transport_attempts"] = json!(retry.attempts);
+        }
         // Consecutive: any other requeue resets the unobserved-readiness count.
         if readiness_unobserved {
             prepared.metadata["execution_scheduling"][READINESS_UNOBSERVED_OBSERVATIONS] =
@@ -1360,6 +1387,22 @@ pub(super) fn consume_execution_terminal_in_store(
 /// unobserved-readiness admission waits.
 const EXECUTION_RECOVERY_LIMIT: u64 = 20;
 const READINESS_UNOBSERVED_OBSERVATIONS: &str = "readiness_unobserved_observations";
+
+pub(crate) const TRANSPORT_ATTEMPT_LIMIT: u32 = 5;
+
+pub(crate) fn transport_retry_after_failure(record: &AgentTaskRunRecord) -> WorkIntentRetry {
+    // Count completed Cook attempts, not outbox delivery failures. Four
+    // backoffs (10s, 20s, 40s, 60s) separate the five Cook attempts.
+    let attempts = record.metadata["execution_scheduling"]["transport_attempts"]
+        .as_u64()
+        .unwrap_or(0)
+        .min(u64::from(TRANSPORT_ATTEMPT_LIMIT)) as u32;
+    WorkIntentRetry::after_failure(attempts, homeboy_engine_primitives::now_ms(), 10_000)
+}
+
+pub(crate) fn transport_exhausted_message(message: &str, attempts: u32) -> String {
+    format!("{message} (after {attempts} Cook admission attempts)")
+}
 
 #[cfg(test)]
 pub(crate) fn schedule_execution_intent_with(

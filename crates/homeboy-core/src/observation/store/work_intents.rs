@@ -19,6 +19,24 @@ pub struct WorkIntent {
     pub kind: String,
     pub version: u32,
     pub payload: Value,
+    /// Seed the delivery retry state when replay requires a fresh job key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<WorkIntentRetry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkIntentRetry {
+    pub attempts: u32,
+    pub next_attempt_ms: u64,
+}
+
+impl WorkIntentRetry {
+    pub fn after_failure(attempts: u32, now_ms: u64, initial_delay_ms: u64) -> Self {
+        Self {
+            attempts: attempts + 1,
+            next_attempt_ms: now_ms + (initial_delay_ms << attempts.min(6)).min(60_000),
+        }
+    }
 }
 
 /// A failed delivery's durable retry state.
@@ -80,8 +98,8 @@ pub(super) fn append_work_intent_on(connection: &Connection, intent: &WorkIntent
     }
     connection
         .execute(
-            "INSERT INTO control_plane_work_intents(id, run_id, kind, version, payload_json, state, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
-            params![intent.id, intent.run_id, intent.kind, intent.version, payload, chrono::Utc::now().to_rfc3339()],
+            "INSERT INTO control_plane_work_intents(id, run_id, kind, version, payload_json, state, created_at, attempts, next_attempt_ms) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?8)",
+            params![intent.id, intent.run_id, intent.kind, intent.version, payload, chrono::Utc::now().to_rfc3339(), intent.retry.as_ref().map_or(0, |retry| retry.attempts), intent.retry.as_ref().map_or(0, |retry| retry.next_attempt_ms)],
         )
         .map_err(sqlite_error("persist work intent"))?;
     Ok(())
@@ -111,6 +129,7 @@ impl ObservationStore {
         row.map(|(run_id, kind, version, payload)| {
             Ok(WorkIntent {
                 id: id.to_string(),
+                retry: None,
                 run_id,
                 kind,
                 version,
@@ -141,6 +160,7 @@ impl ObservationStore {
         row.map(|(id, run_id, kind, version, payload)| {
             Ok(WorkIntent {
                 id,
+                retry: None,
                 run_id,
                 kind,
                 version,
@@ -256,6 +276,7 @@ mod tests {
             store.connection.execute("INSERT INTO runs(id, kind, started_at, status) VALUES ('run', 'test', ?1, 'running')", [chrono::Utc::now().to_rfc3339()]).unwrap();
             let intent = WorkIntent {
                 id: "exact-intent".to_string(),
+                retry: None,
                 run_id: "run".to_string(),
                 kind: "test".to_string(),
                 version: 1,

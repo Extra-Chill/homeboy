@@ -501,6 +501,25 @@ pub(super) fn run_cook_with_runtime(
     let Some(driver) = store.try_acquire_cook_driver(&options.identity.cook_id)? else {
         return Err(store.cook_driver_contention(&options.identity.cook_id)?);
     };
+    // Polling drivers can observe the wait but cannot bypass the outbox's
+    // deadline. The exact execution step claims the run before replaying it.
+    if let Ok(record) = lifecycle_store.read_record(&options.identity.initial_run_id) {
+        let scheduling = &record.metadata["execution_scheduling"];
+        if record.state() == homeboy_lifecycle_contract::RunExecutionState::Queued
+            && scheduling["runtime_deferred"] == true
+            && scheduling["transport_attempts"].is_u64()
+            && scheduling["current_intent_id"].is_string()
+        {
+            return Ok(super::cook_pre_execution::queued_for_transport_retry(
+                CookStores {
+                    recipe: store,
+                    lifecycle: lifecycle_store,
+                },
+                &options.identity.cook_id,
+                &record.run_id,
+            ));
+        }
+    }
     if options
         .gates
         .gate_environment
@@ -872,13 +891,25 @@ pub(super) fn run_cook_reported(
                     ),
                 }
             }
+            if let Some(report) = super::cook_pre_execution::defer_transient_transport_failure(
+                stores,
+                &failure_options.identity.cook_id,
+                &failure_options.identity.initial_run_id,
+                &mut error,
+            )? {
+                return Ok(report);
+            }
             // Once the attempt exists, a controller-side validation failure has
             // not reached a provider and must retain the pre-execution contract.
             if let Ok(mut record) =
                 lifecycle_store.read_record(&failure_options.identity.initial_run_id)
             {
                 if store.data_root() == lifecycle_store.data_root()
-                    && record.state() == homeboy_lifecycle_contract::RunExecutionState::Queued
+                    && (record.state() == homeboy_lifecycle_contract::RunExecutionState::Queued
+                        || (error.details["attempts"].is_u64()
+                            && error.code == homeboy_core::ErrorCode::GitTransientTransport
+                            && record.state()
+                                == homeboy_lifecycle_contract::RunExecutionState::Running))
                     && record.plan_id == failure_options.identity.initial_plan.plan_id
                 {
                     let phase = pre_execution_failure_phase(&error, None);
