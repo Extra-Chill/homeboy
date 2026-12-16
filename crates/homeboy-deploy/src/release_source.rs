@@ -20,7 +20,7 @@ use super::types::DeployConfig;
 ///
 /// An explicit source selector (`--ref`, `--head`, `--tagged`), a prepared
 /// projection, or a caller-prepared artifact overrides the project default.
-fn deploys_from_release(project: &Project, config: &DeployConfig) -> bool {
+pub(super) fn deploys_from_release(project: &Project, config: &DeployConfig) -> bool {
     project.deploy_source == ProjectDeploySource::Release
         && !config.head
         && !config.tagged

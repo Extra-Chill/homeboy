@@ -925,6 +925,19 @@ impl ComponentDeployResult {
             .with_error(error)
     }
 
+    /// A release asset was required but could not be resolved. `skip_reason`
+    /// remains reserved for skipped rows; preserve the original code here.
+    pub(super) fn with_release_asset_failure(mut self, error: &homeboy_core::error::Error) -> Self {
+        self.status = "failed".to_string();
+        self.artifact_source = Some(DeployArtifactSource::ReleaseAsset);
+        self.artifact_path = None;
+        self.error_code = Some(error.code.as_str().to_string());
+        self.error = Some(error.message.clone());
+        self.warnings
+            .push(super::content_manifest::diagnostic_text(error));
+        self
+    }
+
     pub(super) fn applied_unverified(
         component: &Component,
         base_path: &str,
