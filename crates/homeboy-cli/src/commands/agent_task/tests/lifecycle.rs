@@ -9205,6 +9205,111 @@ fn diagnose_names_an_accepted_inherited_gate_failure_and_its_output() {
     });
 }
 
+/// A Cook stopped by its gate dependency install (yarn `Failed with errors`
+/// after 11 minutes) explains the failing package and the error Playwright
+/// printed in a box, from the gate receipt its failure references, and names
+/// the command that reads the full install log.
+#[test]
+fn dependency_hydration_failed_cook_explains_the_install_error_from_its_receipt() {
+    with_temp_home(|| {
+        let run_id = "run-yarn-gate-setup-hydration-failed";
+        let plan = test_plan();
+        agent_task_lifecycle::submit_plan(&plan, Some(run_id)).unwrap();
+        let pkg = "➤ YN0000: │ @playwright/browser-firefox@npm:1.66.0 STDERR";
+        let stdout = format!(
+            "➤ YN0000: · Yarn 4.18.1\n{progress}\
+             {pkg}             throw new Error(\"\\n\" + wrapInASCIIBox([\n\
+             {pkg} \n\
+             {pkg} Error: \n\
+             {pkg} ╔═════════════════════════════════╗\n\
+             {pkg} ║ An active lockfile is found at:  ║\n\
+             {pkg} ║                                  ║\n\
+             {pkg} ║   /cache/playwright-browsers/__dirlock ║\n\
+             {pkg} ╚═════════════════════════════════╝\n\
+             {pkg}     at Registry.install (/workspace/node_modules/playwright-core/registry.js:1:1)\n\
+             {pkg} Node.js v24.18.0\n\
+             ➤ YN0009: │ @playwright/browser-firefox@npm:1.66.0 couldn't be built successfully (exit code 1, logs can be found here: /tmp/xfs/build.log)\n\
+             ➤ YN0000: └ Completed in 11m 40s\n\
+             ➤ YN0000: · Failed with errors in 11m 46s\n",
+            progress = "➤ YN0000: │ fetching packages\n".repeat(150),
+        );
+        let store = homeboy::core::observation::ObservationStore::open_initialized().unwrap();
+        let lab = store
+            .start_run(homeboy::core::observation::NewRunRecordBuilder::new("runner-exec").build())
+            .unwrap();
+        let receipt = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            receipt.path(),
+            json!({"setup": [{
+                "provider_id": "yarn", "command": ["sh", "-c", "yarn install --immutable"],
+                "status": "failed", "exit_code": 1, "stdout": stdout
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let artifact = store
+            .record_artifact(&lab.id, "admitted-lab-gate-receipt", receipt.path())
+            .unwrap();
+        let reference = homeboy::core::artifact_ref::artifact_uri(&lab.id, &artifact.id);
+        let mut error = homeboy::runner::hydration_failure_error(
+            "/runner/_lab_workspaces/base",
+            &homeboy::runner::LabWorkspaceHydrationStep {
+                provider_id: "yarn".to_string(),
+                command: vec!["sh".into(), "-c".into(), "yarn install --immutable".into()],
+                package_root: Some(".".to_string()),
+                cache: None,
+                exit_code: 1,
+                stdout: "➤ YN0000: · Failed with errors in 11m 46s\n".to_string(),
+                stderr: String::new(),
+                job_id: None,
+                event_count: 0,
+            },
+        );
+        error.details["artifact_ref"] = json!(reference);
+        agent_task_lifecycle::record_pre_execution_failure(
+            run_id,
+            &plan,
+            "dependency_hydration",
+            &error,
+        )
+        .unwrap();
+
+        let (diagnosis, _) = diagnose(DiagnoseArgs {
+            run_id: run_id.into(),
+            full: false,
+        })
+        .unwrap();
+        let (value, _) = status(StatusArgs {
+            run_id: run_id.into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let cause = "Error: An active lockfile is found at: /cache/playwright-browsers/__dirlock";
+        for output in [&diagnosis, &value] {
+            let setup = &output["dependency_setup"];
+            assert_eq!(
+                setup["packages"],
+                json!(["@playwright/browser-firefox"]),
+                "{output:#}"
+            );
+            assert_eq!(setup["error_line"], cause, "{output:#}");
+            assert_eq!(setup["artifact"], reference.as_str(), "{output:#}");
+        }
+        let summary = diagnosis["summary"].as_str().unwrap();
+        assert!(summary.contains(cause), "{summary}");
+        assert!(
+            summary.contains("package @playwright/browser-firefox"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains(&format!(
+                "Full output: homeboy runs artifact get-handle {reference}"
+            )),
+            "{summary}"
+        );
+    });
+}
+
 #[test]
 fn npm_dependency_setup_artifact_explains_diagnose_and_status() {
     let cause = "Playwright does not support firefox on ubuntu26.04-x64";

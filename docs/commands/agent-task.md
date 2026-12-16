@@ -1974,6 +1974,15 @@ actions are `reproduce` (`cd <cwd> && <argv>`, to run the install where it
 failed) and `rerun` (`homeboy --skip-deps-hydration agent-task cook
 <ORIGINAL-COOK-ARGS>`, a fresh Cook that skips dependency hydration). A retry
 replays the recorded hydration policy, so it would run the same install again.
+When the failed install ran as Lab gate setup, status and diagnose also show
+`dependency_setup`, read from the gate receipt that keeps the install's full
+output: the failing package(s), its error line, an output tail, and the
+receipt's artifact URI. Diagnose prints `runs artifact get-handle <uri>` for the
+full log. The stop reason's `last output` prefers a line an error marker opens
+over a closing summary such as `Failed with errors`. The Lab workspace the
+install ran in (its `cwd`) is retained under the preserve-on-failure TTL so
+`reproduce` can run there; `homeboy runner workspace prune <runner> --apply
+--min-age-hours 0` reclaims it early.
 
 A Lab handoff refusal names the check (`refused_by`) and the reason it
 refused. The refusal details distinguish the selected placement from any

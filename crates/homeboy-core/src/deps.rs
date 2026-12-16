@@ -215,11 +215,19 @@ impl DependencyHydrationOutcome {
     }
 
     /// The `(stream, line)` that best explains the failure: a network error,
-    /// else the last error line, else the last meaningful line. Warnings and
-    /// npm's exit/path/command headers never explain a failure.
+    /// else the last line an error marker opens, else the last line that
+    /// mentions an error, else the last meaningful line. A closing summary
+    /// such as `Failed with errors in 11m` only mentions errors, so the error
+    /// it summarizes outranks it. Warnings and npm's exit/path/command headers
+    /// never explain a failure.
     pub fn failure_line(&self) -> Option<(&'static str, &str)> {
         let streams = [("stderr", &self.stderr), ("stdout", &self.stdout)];
-        let preferences: [fn(&str) -> bool; 3] = [is_network_error_line, is_error_line, |_| true];
+        let preferences: [fn(&str) -> bool; 4] = [
+            is_network_error_line,
+            is_error_marker_line,
+            is_error_line,
+            |_| true,
+        ];
         preferences.into_iter().find_map(|prefers| {
             streams.iter().find_map(|(stream, text)| {
                 text.lines()
@@ -233,16 +241,92 @@ impl DependencyHydrationOutcome {
     }
 }
 
+/// A bounded excerpt of one failed install output stream that keeps its
+/// cause: the latest error lines with the lines that follow them, then the
+/// closing lines, in output order with `…` marking omitted runs. A long
+/// install's first bytes are progress and its last line is usually a summary
+/// ("Failed with errors"), so neither alone explains the failure. The full
+/// stream stays in the run's setup evidence.
+pub fn failure_output_excerpt(text: &str) -> String {
+    const ERROR_CONTEXT_LINES: usize = 6;
+    const MAX_ERROR_LINES: usize = 40;
+    const TAIL_LINES: usize = 20;
+    const MAX_LINE_BYTES: usize = 400;
+    const MAX_EXCERPT_BYTES: usize = 8 * 1024;
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    let mut keep = vec![false; lines.len()];
+    let mut error_lines = 0;
+    for (index, line) in lines.iter().enumerate().rev() {
+        if error_lines >= MAX_ERROR_LINES {
+            break;
+        }
+        let line = line.trim();
+        if explains_failure(line) && is_error_marker_line(line) {
+            let end = (index + ERROR_CONTEXT_LINES).min(lines.len() - 1);
+            for kept in keep[index..=end].iter_mut().filter(|kept| !**kept) {
+                *kept = true;
+                error_lines += 1;
+            }
+        }
+    }
+    for kept in keep.iter_mut().rev().take(TAIL_LINES) {
+        *kept = true;
+    }
+    let mut excerpt = Vec::new();
+    let mut omitted = false;
+    for (line, kept) in lines.iter().zip(keep) {
+        if !kept {
+            omitted = true;
+            continue;
+        }
+        if std::mem::take(&mut omitted) {
+            excerpt.push("…".to_string());
+        }
+        excerpt.push(bounded_line(line, MAX_LINE_BYTES));
+    }
+    // Over budget, the latest lines are the ones that explain the exit.
+    let mut bytes: usize = excerpt.iter().map(|line| line.len() + 1).sum();
+    let mut first = 0;
+    while bytes > MAX_EXCERPT_BYTES && first < excerpt.len() {
+        bytes -= excerpt[first].len() + 1;
+        first += 1;
+    }
+    let mut excerpt = excerpt.split_off(first);
+    if first > 0 && excerpt.first().is_some_and(|line| line != "…") {
+        excerpt.insert(0, "…".to_string());
+    }
+    excerpt.join("\n")
+}
+
+fn bounded_line(line: &str, max_bytes: usize) -> String {
+    if line.len() <= max_bytes {
+        return line.to_string();
+    }
+    let mut end = max_bytes;
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &line[..end])
+}
+
 fn is_network_error_line(line: &str) -> bool {
     NETWORK_ERRNOS.iter().any(|errno| line.contains(errno))
 }
 
-fn is_error_line(line: &str) -> bool {
+/// A line an error marker opens (`Error:`, `ERR_*`, `error ...`, npm's
+/// `npm error`/`npm ERR!` prefixes), as opposed to one that only mentions
+/// errors.
+fn is_error_marker_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     line.contains("ERR_")
         || line.contains("Error:")
         || lower.starts_with("error")
-        || lower.contains(" error")
+        || lower.starts_with("npm error ")
+        || lower.starts_with("npm err! ")
+}
+
+fn is_error_line(line: &str) -> bool {
+    is_error_marker_line(line) || line.to_ascii_lowercase().contains(" error")
 }
 
 fn explains_failure(line: &str) -> bool {
@@ -2381,6 +2465,63 @@ mod tests {
                 "npm error `npm ci` can only install with an existing package-lock.json"
             ))
         );
+    }
+
+    /// A long Yarn install closes on `Failed with errors in ...`, which only
+    /// mentions errors. The lifecycle error it summarizes explains the exit,
+    /// and the retained excerpt keeps that error's following lines (where
+    /// Playwright prints its message) along with the closing lines.
+    #[test]
+    fn closing_summary_does_not_mask_the_install_error_it_summarizes() {
+        let pkg = "➤ YN0000: │ @playwright/browser-firefox@npm:1.66.0 STDERR";
+        let stdout = format!(
+            "{progress}{pkg}     throw new Error(\"\\n\" + wrapInASCIIBox([\n\
+             {pkg} Error: \n\
+             {pkg} ╔═══╗\n\
+             {pkg} ║ An active lockfile is found at: ║\n\
+             {pkg} ║   /cache/playwright-browsers/__dirlock ║\n\
+             {pkg} ╚═══╝\n\
+             {pkg}     at Registry.install (/workspace/registry.js:1:1)\n\
+             ➤ YN0009: │ @playwright/browser-firefox@npm:1.66.0 couldn't be built successfully (exit code 1)\n\
+             {linking}➤ YN0000: └ Completed in 11m 40s\n\
+             ➤ YN0000: · Failed with errors in 11m 46s\n",
+            progress = "➤ YN0000: │ resolving and fetching packages\n".repeat(300),
+            linking = "➤ YN0000: │ linking workspace package\n".repeat(50),
+        );
+        let failed = hydration_outcome(
+            "workspace",
+            ".",
+            "yarn".to_string(),
+            vec!["yarn".to_string(), "install".to_string()],
+            String::new(),
+            "install exited with code Some(1): yarn install".to_string(),
+            DependencyHydrationTermination::ExitFailure,
+            DependencyHydrationStatus::Failed,
+            Some(1),
+            stdout.clone(),
+            String::new(),
+        );
+        assert_eq!(
+            failed.failure_line(),
+            Some(("stdout", format!("{pkg} Error:").as_str()))
+        );
+
+        let excerpt = failure_output_excerpt(&stdout);
+        assert!(
+            excerpt.contains("An active lockfile is found at:"),
+            "{excerpt}"
+        );
+        assert!(
+            excerpt.contains("/cache/playwright-browsers/__dirlock"),
+            "{excerpt}"
+        );
+        assert!(
+            excerpt.ends_with("Failed with errors in 11m 46s"),
+            "{excerpt}"
+        );
+        assert!(excerpt.starts_with('…'), "{excerpt}");
+        assert!(!excerpt.contains("resolving and fetching"), "{excerpt}");
+        assert!(excerpt.len() < stdout.len() / 4, "{excerpt}");
     }
 
     fn write_builtin_dependency_adapters(home: &Path) {

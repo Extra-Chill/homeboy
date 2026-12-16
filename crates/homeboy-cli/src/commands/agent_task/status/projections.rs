@@ -339,6 +339,7 @@ pub(super) fn compact_control_plane_status(value: Value) -> Value {
         "runner_heartbeat": bounded_control_plane_value(value.get("runner_heartbeat").unwrap_or(&Value::Null)),
         "runner_ownership_diagnostic": bounded_control_plane_value(value.get("runner_ownership_diagnostic").unwrap_or(&Value::Null)),
         "gate_cleanup_warnings": bounded_control_plane_value(value.get("gate_cleanup_warnings").unwrap_or(&Value::Null)),
+        "dependency_setup": bounded_control_plane_value(value.get("dependency_setup").unwrap_or(&Value::Null)),
         "next_action": { "command": next_action, "description": value.pointer("/next_action/description") },
         "failure": value.get("failure"),
         "action_eligibility": {
@@ -500,6 +501,7 @@ pub(super) fn enforce_control_plane_status_budget(mut value: Value) -> Value {
         "lab_staging_diagnostic",
         "dependency_hydration_steps",
         "gate_failures",
+        "dependency_setup",
         homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY,
         "publication",
         "candidate",
