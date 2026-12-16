@@ -438,6 +438,8 @@ fn preview_reports_destination_blockers_without_creating_homeboy_state() {
                 "agent-task",
                 "cook",
                 "--preview",
+                "--repo",
+                "preview-repo",
                 "--prompt",
                 "implement the issue",
                 "--backend",
@@ -455,7 +457,7 @@ fn preview_reports_destination_blockers_without_creating_homeboy_state() {
         assert_eq!(
             error.details["args"],
             serde_json::json!([
-                "--task-url <url> or --head <branch> is required when --to-worktree is omitted"
+                "--head <branch> or --task-url <url>: Cook needs a branch to work on (or --to-worktree/--cwd naming an existing worktree)"
             ])
         );
         assert_eq!(
