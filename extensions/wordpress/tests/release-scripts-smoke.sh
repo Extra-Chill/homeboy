@@ -62,12 +62,10 @@ cd "${WORK_DIR}"
 
 failures=0
 
-# Build a tiny stub for gh that always succeeds for "release upload" and a
-# pass-through stub for git. The real binaries stay on PATH for everything
-# else.
+# Stub gh uploads and report the latest uploaded asset for verification.
 cat > "${STUB_BIN_DIR}/gh" <<'STUB_GH'
 #!/usr/bin/env bash
-# gh stub for release-scripts-smoke. Accept any args; just succeed.
+set -euo pipefail
 case "$1" in
   release)
     shift
@@ -75,6 +73,13 @@ case "$1" in
       upload)
         # gh release upload <tag> <file> --clobber --repo <slug>
         echo "stub: gh release upload $*" >&2
+        size="$(wc -c < "$3")"
+        jq -cn --arg name "${3##*/}" --argjson size "${size//[[:space:]]/}" \
+          '{assets: [{name: $name, size: $size}]}' > "${0}.assets"
+        exit 0
+        ;;
+      view)
+        cat "${0}.assets"
         exit 0
         ;;
     esac

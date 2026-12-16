@@ -19,7 +19,17 @@ set -euo pipefail
   printf 'HTTPS_PROXY=%s\n' "${HTTPS_PROXY:-}"
   printf 'NO_PROXY=%s\n' "${NO_PROXY:-}"
   printf 'ARGS=%s\n' "$*"
-} > "${HOMEBOY_GH_CAPTURE}"
+} > "${HOMEBOY_GH_CAPTURE}.$2"
+case "$1 $2" in
+  'auth token') printf 'stub-token\n' ;;
+  'release upload')
+    size="$(wc -c < "$4")"
+    jq -cn --arg name "${4##*/}" --argjson size "${size//[[:space:]]/}" \
+      '{assets: [{name: $name, size: $size}]}' > "${HOMEBOY_GH_CAPTURE}.assets"
+    ;;
+  'release view') cat "${HOMEBOY_GH_CAPTURE}.assets" ;;
+  *) exit 1 ;;
+esac
 SH
 chmod +x "${BIN_DIR}/gh"
 
@@ -34,6 +44,7 @@ git -C "${WORK_DIR}" remote add origin git@github.enterprise.test:owner/demo-plu
 
 export PATH="${BIN_DIR}:${PATH}"
 export HOMEBOY_GH_CAPTURE="${CAPTURE_DIR}/gh.env"
+unset GITHUB_REPOSITORY GITHUB_SERVER_URL
 export HOMEBOY_SETTINGS_JSON='{
   "release": {
     "tag": "v1.2.3",
@@ -55,10 +66,13 @@ export HOMEBOY_SETTINGS_JSON='{
 
 OUTPUT="$(cd "${WORK_DIR}" && bash "${SCRIPT}")"
 
-grep -q '^GH_HOST=github.enterprise.test$' "${HOMEBOY_GH_CAPTURE}"
-grep -q '^HTTPS_PROXY=socks5://127.0.0.1:9999$' "${HOMEBOY_GH_CAPTURE}"
-grep -q '^NO_PROXY=localhost,127.0.0.1$' "${HOMEBOY_GH_CAPTURE}"
-grep -q '^ARGS=release upload v1.2.3 build/demo-plugin.zip --clobber --repo owner/demo-plugin$' "${HOMEBOY_GH_CAPTURE}"
+for operation in upload view; do
+  grep -q '^GH_HOST=github.enterprise.test$' "${HOMEBOY_GH_CAPTURE}.${operation}"
+  grep -q '^HTTPS_PROXY=socks5://127.0.0.1:9999$' "${HOMEBOY_GH_CAPTURE}.${operation}"
+  grep -q '^NO_PROXY=localhost,127.0.0.1$' "${HOMEBOY_GH_CAPTURE}.${operation}"
+done
+grep -q '^ARGS=release upload v1.2.3 build/demo-plugin.zip --clobber --repo owner/demo-plugin$' "${HOMEBOY_GH_CAPTURE}.upload"
+grep -q '^ARGS=release view v1.2.3 --repo owner/demo-plugin --json assets$' "${HOMEBOY_GH_CAPTURE}.view"
 
 printf '%s' "${OUTPUT}" | jq -e '
   .success == true and

@@ -112,6 +112,10 @@ printf 'OK: external, symlink, and post-hook output containment are enforced\n'
 cat > "${BIN_DIR}/gh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "$1 $2" == "auth token" ]]; then
+  printf 'stub-token\n'
+  exit 0
+fi
 printf '%s\n' "$*" >> "${HOMEBOY_GH_LOG}"
 if [[ "$1 $2" == "release upload" ]] && [[ -n "${HOMEBOY_GH_FAIL_ASSET:-}" ]] && [[ "$*" == *"${HOMEBOY_GH_FAIL_ASSET}"* ]]; then
   exit 1
@@ -125,6 +129,7 @@ if [[ "$1 $2" == "release view" ]]; then
 fi
 SH
 chmod +x "${BIN_DIR}/gh"
+export HOMEBOY_RELEASE_UPLOAD_RETRY_DELAY=0
 
 # Mutating the staged ZIP after the hook has sealed its digest must prevent
 # both the ZIP and sidecar from reaching the release upload command.
@@ -165,7 +170,11 @@ with zipfile.ZipFile('${PROJECT}/build/demo-plugin.zip', 'w') as z:
 "
 PACKAGE_OUTPUT="$(cd "${PROJECT}" && HOMEBOY_COMPONENT_ID=demo-plugin HOMEBOY_SETTINGS_JSON="${PAYLOAD}" "${RUNTIME}/scripts/release/package.sh")"
 PUBLISH_PAYLOAD="$(printf '%s' "${PAYLOAD}" | jq --arg zip "${PROJECT}/build/demo-plugin.zip" --arg sidecar "${SIDECAR}" '.release.artifacts = [{path:$zip,type:"wordpress-zip"},{path:$sidecar,type:"wordpress-provenance"}]')"
-PUBLISH_OUTPUT="$(cd "${PROJECT}" && PATH="${BIN_DIR}:${PATH}" HOMEBOY_GH_LOG="${TMP_DIR}/upload-gh.log" HOMEBOY_GH_ASSETS_JSON='{"assets":[{"name":"demo-plugin.zip"},{"name":"demo-plugin.provenance.json"}]}' GITHUB_REPOSITORY=example/demo-plugin HOMEBOY_SETTINGS_JSON="${PUBLISH_PAYLOAD}" "${RUNTIME}/scripts/release/publish.sh")"
+ZIP_SIZE="$(wc -c < "${PROJECT}/build/demo-plugin.zip")"
+SIDECAR_SIZE="$(wc -c < "${SIDECAR}")"
+GH_ASSETS_JSON="$(jq -cn --argjson zip "${ZIP_SIZE//[[:space:]]/}" --argjson sidecar "${SIDECAR_SIZE//[[:space:]]/}" \
+  '{assets: [{name:"demo-plugin.zip",size:$zip},{name:"demo-plugin.provenance.json",size:$sidecar}]}')"
+PUBLISH_OUTPUT="$(cd "${PROJECT}" && PATH="${BIN_DIR}:${PATH}" HOMEBOY_GH_LOG="${TMP_DIR}/upload-gh.log" HOMEBOY_GH_ASSETS_JSON="${GH_ASSETS_JSON}" GITHUB_REPOSITORY=example/demo-plugin HOMEBOY_SETTINGS_JSON="${PUBLISH_PAYLOAD}" "${RUNTIME}/scripts/release/publish.sh")"
 grep -F "release upload v1.2.3 ${SIDECAR} --clobber --repo example/demo-plugin" "${TMP_DIR}/upload-gh.log" >/dev/null
 grep -F "release upload v1.2.3 ${PROJECT}/build/demo-plugin.zip --clobber --repo example/demo-plugin" "${TMP_DIR}/upload-gh.log" >/dev/null
 ZIP_SHA256="$(shasum -a 256 "${PROJECT}/build/demo-plugin.zip")"
@@ -197,8 +206,13 @@ if (cd "${PROJECT}" && PATH="${BIN_DIR}:${PATH}" HOMEBOY_GH_LOG="${TMP_DIR}/zip-
   exit 1
 fi
 grep -F "release upload v1.2.3 ${SIDECAR}" "${TMP_DIR}/zip-failure-gh.log" >/dev/null
-grep -F "release upload v1.2.3 ${PROJECT}/build/demo-plugin.zip" "${TMP_DIR}/zip-failure-gh.log" >/dev/null
-grep -F 'release delete-asset v1.2.3 demo-plugin.zip --yes --repo example/demo-plugin' "${TMP_DIR}/zip-failure-gh.log" >/dev/null
-grep -F 'release delete-asset v1.2.3 demo-plugin.provenance.json --yes --repo example/demo-plugin' "${TMP_DIR}/zip-failure-gh.log" >/dev/null
+{
+  printf '%s\n' "release upload v1.2.3 ${SIDECAR} --clobber --repo example/demo-plugin"
+  for attempt in 1 2 3 4; do
+    printf '%s\n' "release upload v1.2.3 ${PROJECT}/build/demo-plugin.zip --clobber --repo example/demo-plugin"
+  done
+  printf '%s\n' 'release delete-asset v1.2.3 demo-plugin.zip --yes --repo example/demo-plugin' \
+    'release delete-asset v1.2.3 demo-plugin.provenance.json --yes --repo example/demo-plugin'
+} | diff -u - "${TMP_DIR}/zip-failure-gh.log"
 printf 'OK: failed provenance publication is rolled back\n'
 printf 'PASS: release provenance contract smoke\n'
