@@ -3017,6 +3017,19 @@ pub(crate) fn defer_cook_runtime_admission_in_store(
         u64,
     )>,
 ) -> Result<bool> {
+    requeue_cook_runtime_admission(lifecycle_store, run_id, interruption, None)
+}
+
+pub(crate) fn requeue_cook_runtime_admission(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    interruption: Option<(
+        &homeboy_core::daemon::step_job::StepTerminalDelivery,
+        u64,
+        u64,
+    )>,
+    retry: Option<homeboy_core::observation::WorkIntentRetry>,
+) -> Result<bool> {
     let run_id = sanitize_run_id(run_id);
     let now = now_timestamp();
     let mut intent_error = None;
@@ -3051,7 +3064,9 @@ pub(crate) fn defer_cook_runtime_admission_in_store(
             }
             record.updated_at = Some(now.clone());
             reset_for_requeue(record, write);
-            let not_before = Some((chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339());
+            let not_before = retry
+                .is_none()
+                .then(|| (chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339());
             if let Err(error) = crate::agent_task_service::prepare_execution_intent(
                 lifecycle_store,
                 record,
@@ -3059,6 +3074,12 @@ pub(crate) fn defer_cook_runtime_admission_in_store(
             ) {
                 intent_error = Some(error);
                 return false;
+            }
+            if let Some(retry) = &retry {
+                record.metadata[crate::agent_task_service::PENDING_EXECUTION_INTENT]["retry"] =
+                    json!(retry);
+                record.metadata["execution_scheduling"]["transport_attempts"] =
+                    json!(retry.attempts);
             }
             record.metadata["execution_scheduling"]["runtime_deferred"] = json!(true);
             true

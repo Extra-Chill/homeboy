@@ -64,6 +64,7 @@ pub(super) fn queue_work(
             run_id: source.run_id.clone(),
             kind: KIND.into(),
             version: VERSION,
+            retry: None,
             payload,
         })?;
     }

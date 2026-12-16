@@ -2623,6 +2623,7 @@ fn work_intents_for_record(
         run_id: record.run_id.clone(),
         kind: "terminal-cook-continuation".to_string(),
         version: 1,
+        retry: None,
         payload: json!({
             "schema": "homeboy/terminal-cook-continuation-request/v1",
             "cook_id": cook_id,

@@ -221,6 +221,7 @@ mod tests {
                 run_id: run.id.clone(),
                 kind: "test".to_string(),
                 version: 1,
+                retry: None,
                 payload: serde_json::json!({ "id": id }),
             })
             .collect();

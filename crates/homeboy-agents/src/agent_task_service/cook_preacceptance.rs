@@ -109,6 +109,15 @@ pub(super) fn resolve_before_provisioning(
         || cook_has_provider_execution_in_store(lifecycle, &options.identity.cook_id)?
     {
         lifecycle.record_lab_preacceptance(run_id, receipt)?;
+        if error.code == homeboy_core::ErrorCode::GitTransientTransport
+            && error.retryable == Some(true)
+        {
+            // The Cook driver owns the durable retry before terminalizing.
+            return Err(super::cook_pre_execution::with_pre_execution_phase(
+                error,
+                dispatcher.pre_execution_failure_phase(),
+            ));
+        }
         lifecycle.record_pre_execution_failure(
             run_id,
             &options.identity.initial_plan,

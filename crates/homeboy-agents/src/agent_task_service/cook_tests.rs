@@ -20589,6 +20589,133 @@ fn concurrent_missing_task_base_capture_serializes_and_reuses_its_sha() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn declared_base_admission_requeues_until_origin_recovers_or_budget_exhausts() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        use homeboy_core::test_support::EnvVarGuard;
+        use std::os::unix::fs::PermissionsExt;
+
+        let (repository, _) = unreachable_origin_repository(home.path(), false);
+        let destination = home.path().join("candidate");
+        let git = |args: &[&str]| homeboy_test_support::git::run(&repository, args);
+        git(&["remote", "set-url", "origin", repository.to_str().unwrap()]);
+        git(&[
+            "worktree",
+            "add",
+            "-b",
+            "candidate",
+            destination.to_str().unwrap(),
+            "main",
+        ]);
+        let _capacity =
+            homeboy_core::observation::disk_budget::test_seam::ample_disk_capacity_for_test(
+                home.path(),
+            );
+        let path = std::env::var_os("PATH").unwrap();
+        let real_git = std::env::split_paths(&path)
+            .map(|p| p.join("git"))
+            .find(|p| p.is_file())
+            .unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let wrapper = bin.join("git");
+        std::fs::write(&wrapper, "#!/bin/sh\nif [ \"$1\" = ls-remote ] && [ -f \"$COOK_TEST_OUTAGE\" ]; then\n echo 'fatal: Could not resolve host: origin.example' >&2\n exit 1\nfi\nexec \"$COOK_TEST_REAL_GIT\" \"$@\"\n").unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let outage = home.path().join("outage");
+        let _path = EnvVarGuard::set(
+            "PATH",
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap(),
+        );
+        let _real_git = EnvVarGuard::set("COOK_TEST_REAL_GIT", real_git);
+        let _outage = EnvVarGuard::set("COOK_TEST_OUTAGE", &outage);
+        let _timeout = EnvVarGuard::set("HOMEBOY_GIT_BASE_PREFLIGHT_TIMEOUT_SECS", "1");
+        let store = test_lifecycle_store();
+        let observation = store.open_observation_initialized().unwrap();
+        // Exhaustion first so the successful Cook's workspace ownership cannot
+        // affect the refusal case. Drive the queue with a synthetic drain time.
+        for recover in [false, true] {
+            std::fs::write(&outage, "offline").unwrap();
+            let dispatches = Arc::new(AtomicUsize::new(0));
+            let mut options = batch_cook_options(
+                if recover {
+                    "base-recovers"
+                } else {
+                    "base-exhausts"
+                },
+                Arc::new(RecordingDetachedAttemptDispatcher {
+                    dispatches: dispatches.clone(),
+                }),
+            );
+            options.workspace.source_worktree_path = Some(destination.clone());
+            options.workspace.to_worktree = destination.display().to_string();
+            options.identity.initial_plan.tasks[0].workspace.root =
+                Some(destination.display().to_string());
+            let run_id = &options.identity.initial_run_id;
+            for attempt in 1..=5 {
+                if attempt == 5 && recover {
+                    std::fs::remove_file(&outage).unwrap();
+                }
+                let report =
+                    run_cook(CookContext::new(options.clone(), Arc::new(UnusedExecutor))).unwrap();
+                let record = store.read_record(run_id).unwrap();
+                if attempt == 5 {
+                    if recover {
+                        assert_eq!(
+                            dispatches.load(Ordering::SeqCst),
+                            1,
+                            "{:?}",
+                            report.value.stop_reason
+                        );
+                    } else {
+                        assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+                        assert_eq!(report.value.status.as_str(), "pre_execution_failure");
+                        let failure = &record.metadata["pre_execution_failure"];
+                        assert_eq!(failure["error_code"], "git.transient_transport");
+                        assert_eq!(failure["failure_classification"], "transient");
+                        assert_eq!(failure["details"]["attempts"], 5);
+                        assert!(failure["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("5 Cook admission attempts"));
+                    }
+                    break;
+                }
+                assert_eq!(
+                    report.value.status.as_str(),
+                    "queued",
+                    "{:?}",
+                    report.value.stop_reason
+                );
+                assert!(record.metadata["pre_execution_failure"].is_null());
+                assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+                assert!(observation
+                    .next_pending_work_intent(homeboy_engine_primitives::now_ms())
+                    .unwrap()
+                    .is_none());
+                let work = observation
+                    .next_pending_work_intent(i64::MAX as u64)
+                    .unwrap()
+                    .unwrap();
+                let intent = crate::agent_task_service::current_execution_intent(&store, &record)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(work.id, intent.intent_id);
+                observation
+                    .acknowledge_work_intent(&work.id, &serde_json::json!({}))
+                    .unwrap();
+                assert!(agent_task_lifecycle::claim_exact_execution_intent_in_store(
+                    &store,
+                    &intent,
+                    |_, _| Ok(())
+                )
+                .unwrap()
+                .is_some());
+            }
+        }
+    });
+}
+
 /// An unreachable origin must not admit a potentially stale cached base.
 #[test]
 fn cook_base_pin_requires_reachable_origin_even_with_cached_ref() {

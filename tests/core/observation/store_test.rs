@@ -422,6 +422,7 @@ fn work_intent_commits_atomically_with_run_and_ack_replays_after_restart() {
         run_id: run.id.clone(),
         kind: "terminal-cook-continuation".to_string(),
         version: 1,
+        retry: None,
         payload: serde_json::json!({"run_id": run.id, "generation": 0}),
     };
     store
@@ -499,6 +500,7 @@ fn deferred_work_intent_backs_off_without_blocking_newer_intents() {
         run_id: run.id.clone(),
         kind: "terminal-cook-continuation".to_string(),
         version: 1,
+        retry: None,
         payload: serde_json::json!({ "id": id }),
     };
     let (head, newer) = (intent("backoff:head"), intent("backoff:newer"));

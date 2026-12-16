@@ -1451,7 +1451,7 @@ mod declared_base_tests {
         .expect_err("transport failure");
 
         assert_eq!(error.retryable, Some(true));
-        assert_eq!(error.code.as_str(), "internal.unexpected");
+        assert_eq!(error.code.as_str(), "git.transient_transport");
         assert_eq!(
             error.details["git_base_preflight"]["retry_disposition"],
             "retryable_transport_failure"
@@ -5213,6 +5213,19 @@ fn fetch_declared_base_sha(
                 "fetch",
                 timeout,
             )?;
+            if !fetched.status.success()
+                && is_git_transport_failure(&String::from_utf8_lossy(&fetched.stderr))
+            {
+                return Err(declared_base_git_failure(
+                    worktree_path,
+                    base_ref,
+                    "fetch",
+                    "fetch",
+                    &fetched.stderr,
+                    environment,
+                    timeout,
+                ));
+            }
             if fetched.status.success() {
                 let ancestor = run_declared_base_git(
                     worktree_path,
@@ -5436,9 +5449,12 @@ fn run_declared_base_git(
             )) == GitPushTransportClass::TransportUnreachable
         {
             transport_failure = Some(output);
-            return Err(
-                Error::internal_unexpected("transient Git transport failure").with_retryable(true),
-            );
+            return Err(Error::new(
+                homeboy_core::ErrorCode::GitTransientTransport,
+                "transient Git transport failure",
+                json!({}),
+            )
+            .with_retryable(true));
         }
         transport_failure = None;
         Ok(output)
@@ -5555,7 +5571,7 @@ fn declared_base_git_failure(
 ) -> Error {
     let stderr = redact_declared_base_git_diagnostic(&String::from_utf8_lossy(stderr));
     if is_git_transport_failure(&stderr) {
-        return declared_base_transport_error(
+        let mut error = declared_base_transport_error(
             worktree_path,
             base_ref,
             phase,
@@ -5565,6 +5581,18 @@ fn declared_base_git_failure(
             timeout,
             Some(stderr.as_str()).filter(|value| !value.is_empty()),
         );
+        if homeboy_core::git::classify_git_push_failure(&stderr)
+            != GitPushTransportClass::TransportUnreachable
+        {
+            error.code = homeboy_core::ErrorCode::GitCommandFailed;
+            error.retryable = Some(false);
+            error.message =
+                format!("Git base preflight `{subphase}` failed for `{base_ref}`: {stderr}");
+            error.details["git_base_preflight"]["retry_disposition"] =
+                json!("non_retryable_transport_failure");
+            error.hints.clear();
+        }
+        return error;
     }
     Error::validation_invalid_argument(
         "base_ref",
@@ -5593,9 +5621,13 @@ fn declared_base_transport_error(
     let proxy_keys = proxy_env_keys(environment);
     let proxy_present = !proxy_keys.is_empty();
     let gerund = phase_gerund(phase);
-    let mut error = Error::internal_unexpected(format!(
-        "transient Git transport failure while {gerund} declared base `{base_ref}`: {problem}"
-    ))
+    let mut error = Error::new(
+        homeboy_core::ErrorCode::GitTransientTransport,
+        format!(
+            "transient Git transport failure while {gerund} declared base `{base_ref}`: {problem}"
+        ),
+        json!({}),
+    )
     .with_retryable(true);
     error.details["field"] = Value::String("base_ref".to_string());
     let git_stderr = stderr.unwrap_or("").to_string();

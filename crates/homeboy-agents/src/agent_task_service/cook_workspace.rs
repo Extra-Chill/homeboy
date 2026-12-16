@@ -769,21 +769,20 @@ pub(super) fn preflight_cook_workspace_base_ancestry(
     if !origin.status.success() {
         return Ok(None);
     }
-    let (declared_base, resolved_base) =
-        if base.len() == 40 && base.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            (
-                declared_base.to_string(),
-                materialize_prepared_cook_base(target, declared_base, base)?,
-            )
-        } else {
-            let Some(base) = homeboy_core::worktree::convergence::retry_fetch(|| {
-                crate::agent_task_promotion::capture_declared_base(target, Some(base))
-            })?
-            else {
-                return Ok(None);
-            };
-            (base.base, base.sha)
+    let (declared_base, resolved_base) = if base.len() == 40
+        && base.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        (
+            declared_base.to_string(),
+            materialize_prepared_cook_base(target, declared_base, base)?,
+        )
+    } else {
+        let Some(base) = crate::agent_task_promotion::capture_declared_base(target, Some(base))?
+        else {
+            return Ok(None);
         };
+        (base.base, base.sha)
+    };
     preflight_cook_workspace_resolved_base_ancestry(
         target,
         target,
@@ -800,9 +799,7 @@ pub(super) fn materialize_prepared_cook_base(
     declared_base: &str,
     base_sha: &str,
 ) -> Result<String> {
-    homeboy_core::worktree::convergence::retry_fetch(|| {
-        crate::agent_task_promotion::materialize_declared_base_sha(target, declared_base, base_sha)
-    })?;
+    crate::agent_task_promotion::materialize_declared_base_sha(target, declared_base, base_sha)?;
     Ok(homeboy_core::git::run_git(
         target,
         &["rev-parse", "--verify", &format!("{base_sha}^{{commit}}")],
@@ -835,9 +832,7 @@ fn resolve_cook_base(
     base: &str,
     pr_head: Option<&str>,
 ) -> Result<Option<CookWorkspaceBasePin>> {
-    let Some(resolved) = homeboy_core::worktree::convergence::retry_fetch(|| {
-        crate::agent_task_promotion::capture_declared_base(graph, Some(base))
-    })?
+    let Some(resolved) = crate::agent_task_promotion::capture_declared_base(graph, Some(base))?
     else {
         return Ok(None);
     };

@@ -570,7 +570,8 @@ pub(crate) fn exit_code_for_error(code: ErrorCode) -> i32 {
         | ErrorCode::DeployNoComponentsConfigured
         | ErrorCode::DeployBuildFailed
         | ErrorCode::DeployUploadFailed
-        | ErrorCode::GitCommandFailed => 20,
+        | ErrorCode::GitCommandFailed
+        | ErrorCode::GitTransientTransport => 20,
 
         ErrorCode::ObservationStoreBusy | ErrorCode::GithubRateLimited => 20,
 

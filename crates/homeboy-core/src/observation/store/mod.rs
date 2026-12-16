@@ -53,7 +53,7 @@ pub use runs::{
     AgentTaskOrchestrationCandidates, RunMetadataRevision, DEFAULT_RUN_PAGE_LIMIT,
     MAX_EXHAUSTIVE_RUN_ROWS, MAX_RUN_PAGE_LIMIT,
 };
-pub use work_intents::{WorkIntent, WorkIntentDeferral};
+pub use work_intents::{WorkIntent, WorkIntentDeferral, WorkIntentRetry};
 
 pub(crate) use helpers::*;
 pub(crate) use schema::{
