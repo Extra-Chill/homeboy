@@ -3533,6 +3533,42 @@ mod tests {
         }
     }
 
+    /// A failed `runner dev-sync` names the command, host, and stderr tail
+    /// instead of "exited 127 without reporting a failure cause".
+    #[test]
+    fn runner_dev_sync_failure_names_missing_command_and_host() {
+        let message = "runner dev-sync select_binary: `/ws/dev/f8b6/homeboy` was not found on runner host 'homeboy-lab' (exit 127): bash: line 2: /ws/dev/f8b6/homeboy: No such file or directory";
+        let response = cli_response_for_json_result_for_identity(
+            &Ok(json!({
+                "variant": "dev_sync",
+                "command": "runner.dev_sync",
+                "runner_id": "homeboy-lab",
+                "failure": {
+                    "code": "runner.dev_sync.command_not_found",
+                    "message": message,
+                    "stage": "select_binary",
+                    "location": "runner",
+                    "command": "/ws/dev/f8b6/homeboy",
+                    "exit_code": 127,
+                    "stderr_tail": "bash: line 2: /ws/dev/f8b6/homeboy: No such file or directory"
+                }
+            })),
+            127,
+            &CommandIdentity::with_operation("runner", "dev-sync"),
+            None,
+        );
+        let value = serde_json::to_value(response).expect("serialize response");
+
+        assert_eq!(value["summary"], message);
+        assert_eq!(
+            value["diagnostics"]["code"],
+            "runner.dev_sync.command_not_found"
+        );
+        assert!(value["diagnostics"]["failure_digest"]["stderr_tail"]
+            .as_str()
+            .is_some_and(|tail| tail.contains("No such file or directory")));
+    }
+
     #[test]
     fn truly_causeless_nonzero_result_keeps_generic_failure() {
         let response = cli_response_for_json_result_for_identity(

@@ -558,6 +558,17 @@ fn ssh_source_snapshot_script_preserves_dirty_provenance_and_rejects_malformed_i
             assert!(std::fs::read_to_string(&observed)
                 .expect("observed provenance")
                 .ends_with(if dirty { ",true" } else { ",false" }));
+            // The reported binary is what refresh-homeboy selects next; it
+            // must survive the script's EXIT trap.
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let binary = stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("HOMEBOY_DEV_BINARY_PATH="))
+                .expect("reported binary path");
+            assert!(
+                std::path::Path::new(binary).is_file(),
+                "promoted dev binary {binary} was removed after the build"
+            );
         }
 
         let malformed = fixture.path().join("malformed");
@@ -1105,4 +1116,71 @@ fn runner_binary_promotion_ignores_a_live_foreign_cook_pin() {
         );
         assert!(waits.is_empty(), "unexpected admission waits: {waits:?}");
     });
+}
+
+/// A dev-sync whose selected slot no longer holds its binary (the dangling
+/// slot left by the old EXIT trap) must name the missing command, the runner
+/// host, and the captured stderr instead of exiting 127 with no cause.
+#[test]
+fn dev_sync_names_the_command_the_runner_host_could_not_find() {
+    crate::test_support::with_isolated_home(|_| {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let slot = fixture.path().join("dev/f8b68951b7bda75c");
+        std::fs::create_dir_all(slot.parent().expect("dev dir")).expect("dev dir");
+        std::os::unix::fs::symlink(fixture.path().join("deleted-attempt"), &slot)
+            .expect("dangling slot");
+        let binary = slot.join("homeboy").display().to_string();
+        crate::create(
+            r#"{"id":"lab-local","kind":"local","homeboy_path":"/old/homeboy"}"#,
+            false,
+        )
+        .expect("runner");
+
+        let (refreshed, exit_code) = refresh_homeboy_binary(HomeboyBinaryRefreshOptions {
+            runner_id: "lab-local".to_string(),
+            mode: HomeboyBinaryRefreshMode::Select {
+                binary_path: binary.clone(),
+            },
+            git_ref: None,
+            allow_downgrade: false,
+            dry_run: false,
+        })
+        .expect("refresh result");
+        assert_eq!(exit_code, 127, "{refreshed:?}");
+
+        let failure =
+            dev_sync_select_failure("lab-local", &binary, exit_code, refreshed.failure.as_ref());
+        assert_eq!(failure.code, "runner.dev_sync.command_not_found");
+        assert_eq!(failure.stage, "select_binary");
+        assert_eq!(failure.location, "runner");
+        assert_eq!(failure.command, binary);
+        assert!(
+            failure.message.contains(&format!(
+                "`{binary}` was not found on runner host 'lab-local' (exit 127)"
+            )),
+            "{}",
+            failure.message
+        );
+        assert!(failure.stderr_tail.contains("No such file or directory"));
+    });
+}
+
+#[test]
+fn dev_sync_failure_reads_the_missing_command_from_each_shell_form() {
+    for (stderr, command) in [
+        ("bash: line 1: cargo: command not found", "cargo"),
+        ("sh: 1: cargo: not found", "cargo"),
+        (
+            "bash: line 2: /ws/_homeboy_binaries/dev/f8b68951b7bda75c/homeboy: No such file or directory",
+            "/ws/_homeboy_binaries/dev/f8b68951b7bda75c/homeboy",
+        ),
+    ] {
+        let failure =
+            dev_sync_runner_failure("homeboy-lab", "source_snapshot_build", "script", 127, "", stderr);
+        assert_eq!(failure.command, command);
+        assert!(failure.message.ends_with(stderr), "{}", failure.message);
+    }
+    let failed = dev_sync_runner_failure("homeboy-lab", "chmod_binary", "chmod 0755 x", 1, "", "");
+    assert_eq!(failed.command, "chmod 0755 x");
+    assert_eq!(failed.code, "runner.dev_sync.command_failed");
 }
