@@ -399,6 +399,26 @@ pub struct RunnerDevSyncOutput {
     pub daemon_refreshed: bool,
     pub reconnect_required: bool,
     pub next_actions: Vec<String>,
+    /// Why a non-zero dev-sync stopped: the stage, the command that failed,
+    /// where it ran, and its captured output.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<RunnerDevSyncFailure>,
+}
+
+/// A failed dev-sync command, named by stage, command, and host.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerDevSyncFailure {
+    pub code: String,
+    pub message: String,
+    pub stage: String,
+    /// `runner` for commands on the runner host, `controller` for local ones.
+    pub location: String,
+    pub command: String,
+    pub exit_code: i32,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub stdout_tail: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub stderr_tail: String,
 }
 
 pub fn refresh_homeboy_binary(
@@ -2020,6 +2040,7 @@ pub fn runner_dev_sync(options: RunnerDevSyncOptions) -> Result<(RunnerDevSyncOu
                 daemon_refreshed: false,
                 reconnect_required: sync_homeboy_binary && !options.reconnect,
                 next_actions: dev_sync_next_actions(&options.runner_id, &options),
+                failure: None,
             },
             0,
         ));
@@ -2046,18 +2067,21 @@ pub fn runner_dev_sync(options: RunnerDevSyncOptions) -> Result<(RunnerDevSyncOu
                     })?;
                     transfer.ensure_directory(remote_parent)?;
                     transfer.upload_file(&local_binary.display().to_string(), &remote_binary)?;
-                    let (_chmod, exit) = exec(
+                    let chmod = format!("chmod 0755 {}", quote_path(&remote_binary));
+                    let (output, exit) = exec(
                         &options.runner_id,
-                        dev_sync_execution_options(format!(
-                            "chmod 0755 {}",
-                            quote_path(&remote_binary)
-                        )),
+                        dev_sync_execution_options(chmod.clone()),
                     )?;
                     if exit != 0 {
-                        return Ok((
-                            dev_sync_failure_output(options, plan, None, Vec::new()),
+                        let failure = dev_sync_runner_failure(
+                            &options.runner_id,
+                            "chmod_binary",
+                            &chmod,
                             exit,
-                        ));
+                            &output.stdout,
+                            &output.stderr,
+                        );
+                        return Ok((dev_sync_failure_output(options, plan, failure), exit));
                     }
                     (local_binary, remote_binary, sha256, None)
                 }
@@ -2089,14 +2113,15 @@ pub fn runner_dev_sync(options: RunnerDevSyncOptions) -> Result<(RunnerDevSyncOu
                         dev_sync_execution_options(source_snapshot_build_script(&snapshot)),
                     )?;
                     if exit != 0 {
-                        let detail = [output.stderr.trim(), output.stdout.trim()]
-                            .into_iter()
-                            .find(|output| !output.is_empty())
-                            .unwrap_or("runner source snapshot build returned no output");
-                        return Err(Error::internal_io(
-                            format!("runner source snapshot build failed: {detail}"),
-                            Some("runner dev-sync source snapshot build".into()),
-                        ));
+                        let failure = dev_sync_runner_failure(
+                            &options.runner_id,
+                            "source_snapshot_build",
+                            "source snapshot build script",
+                            exit,
+                            &output.stdout,
+                            &output.stderr,
+                        );
+                        return Ok((dev_sync_failure_output(options, plan, failure), exit));
                     }
                     let (remote_binary, binary_sha256) =
                         verify_source_snapshot_build(&snapshot, &output.stdout)?;
@@ -2130,8 +2155,14 @@ pub fn runner_dev_sync(options: RunnerDevSyncOptions) -> Result<(RunnerDevSyncOu
             dry_run: false,
         })?;
         if exit_code != 0 {
+            let failure = dev_sync_select_failure(
+                &options.runner_id,
+                &remote_binary,
+                exit_code,
+                refreshed.failure.as_ref(),
+            );
             return Ok((
-                dev_sync_failure_output(options, plan, None, Vec::new()),
+                dev_sync_failure_output(options, plan, failure),
                 exit_code.max(1),
             ));
         }
@@ -2189,6 +2220,7 @@ pub fn runner_dev_sync(options: RunnerDevSyncOptions) -> Result<(RunnerDevSyncOu
                 .is_some_and(|output| output.daemon_refreshed),
             reconnect_required: sync_homeboy_binary && !options.reconnect,
             next_actions: dev_sync_next_actions(&options.runner_id, &options),
+            failure: None,
         },
         0,
     ))
@@ -2203,8 +2235,7 @@ fn dev_sync_execution_options(script: String) -> RunnerExecOptions {
 fn dev_sync_failure_output(
     options: RunnerDevSyncOptions,
     plan: RunnerDevSyncPlan,
-    binary: Option<RunnerDevSyncBinaryProvenance>,
-    extensions: Vec<RunnerDevSyncExtensionProvenance>,
+    failure: RunnerDevSyncFailure,
 ) -> RunnerDevSyncOutput {
     let reconnect_required = should_sync_homeboy_binary(&options) && !options.reconnect;
     let next_actions = dev_sync_next_actions(&options.runner_id, &options);
@@ -2214,14 +2245,113 @@ fn dev_sync_failure_output(
         runner_id: options.runner_id.clone(),
         dry_run: false,
         plan,
-        binary,
-        extensions,
+        binary: None,
+        extensions: Vec::new(),
         extensions_deferred: options.extensions,
         updated_fields: Vec::new(),
         daemon_refreshed: false,
         reconnect_required,
         next_actions,
+        failure: Some(failure),
     }
+}
+
+/// Name a failed runner-host command. Exit 127/126 come from the shell, so
+/// the missing command is read from its stderr when present.
+fn dev_sync_runner_failure(
+    runner_id: &str,
+    stage: &str,
+    command: &str,
+    exit_code: i32,
+    stdout: &str,
+    stderr: &str,
+) -> RunnerDevSyncFailure {
+    let command = matches!(exit_code, 126 | 127)
+        .then(|| shell_unrunnable_command(stderr))
+        .flatten()
+        .unwrap_or_else(|| command.to_string());
+    let outcome = match exit_code {
+        127 => "was not found",
+        126 => "is not executable",
+        _ => "failed",
+    };
+    let mut message = format!(
+        "runner dev-sync {stage}: `{command}` {outcome} on runner host '{runner_id}' (exit {exit_code})"
+    );
+    if let Some(line) = last_line(stderr).or_else(|| last_line(stdout)) {
+        message.push_str(": ");
+        message.push_str(line);
+    }
+    RunnerDevSyncFailure {
+        code: match exit_code {
+            127 => "runner.dev_sync.command_not_found",
+            126 => "runner.dev_sync.command_not_executable",
+            _ => "runner.dev_sync.command_failed",
+        }
+        .to_string(),
+        message,
+        stage: stage.to_string(),
+        location: "runner".to_string(),
+        command,
+        exit_code,
+        stdout_tail: output_tail(stdout),
+        stderr_tail: output_tail(stderr),
+    }
+}
+
+/// Selecting the dev binary runs `<binary> self identity` on the runner.
+fn dev_sync_select_failure(
+    runner_id: &str,
+    remote_binary: &str,
+    exit_code: i32,
+    refresh: Option<&HomeboyBinaryRefreshFailure>,
+) -> RunnerDevSyncFailure {
+    let command = format!("{} self identity", quote_path(remote_binary));
+    let Some(refresh) = refresh else {
+        return dev_sync_runner_failure(runner_id, "select_binary", &command, exit_code, "", "");
+    };
+    let mut failure = dev_sync_runner_failure(
+        runner_id,
+        "select_binary",
+        &command,
+        refresh.exit_code,
+        &refresh.stdout,
+        &refresh.stderr,
+    );
+    if let Some(verification) = refresh.verification.as_deref() {
+        failure.message = format!(
+            "runner dev-sync select_binary: runner host '{runner_id}' did not accept `{remote_binary}`: {verification}"
+        );
+    }
+    failure
+}
+
+/// The command a shell could not run, from `<cmd>: command not found` or
+/// `<path>: No such file or directory` (bash, dash, and zsh forms).
+fn shell_unrunnable_command(stderr: &str) -> Option<String> {
+    const REASONS: [&str; 4] = [
+        ": command not found",
+        ": not found",
+        ": No such file or directory",
+        ": Permission denied",
+    ];
+    stderr.lines().rev().find_map(|line| {
+        let head = REASONS
+            .iter()
+            .find_map(|reason| line.trim_end().strip_suffix(reason))?;
+        let command = head.rsplit(": ").next()?.trim();
+        (!command.is_empty()).then(|| command.to_string())
+    })
+}
+
+fn last_line(output: &str) -> Option<&str> {
+    output.lines().map(str::trim).rfind(|line| !line.is_empty())
+}
+
+fn output_tail(output: &str) -> String {
+    const MAX_LINES: usize = 40;
+    let lines: Vec<&str> = output.trim_end().lines().collect();
+    lines[lines.len().saturating_sub(MAX_LINES)..].join("\n")
 }
 
 fn should_sync_homeboy_binary(options: &RunnerDevSyncOptions) -> bool {
@@ -2774,7 +2904,10 @@ fn build_local_homeboy_binary(
         .env("CARGO_TARGET_DIR", target.target_dir())
         .status()
         .map_err(|err| {
-            Error::internal_json(err.to_string(), Some("build local homeboy".to_string()))
+            Error::internal_io(
+                format!("controller could not run `cargo`: {err}"),
+                Some("runner dev-sync build local homeboy".to_string()),
+            )
         })?;
     if !status.success() {
         return Err(Error::validation_invalid_argument(
@@ -2901,9 +3034,15 @@ fn build_runner_source_snapshot(
     })
 }
 
+/// Build a sealed source snapshot into its content-addressed slot on the runner.
+///
+/// The slot is a symlink to the attempt directory, so once the attempt is
+/// promoted the EXIT trap must stop owning it. Leaving the attempt in the trap
+/// deleted the promoted build on exit and left a dangling slot; the following
+/// `self identity` probe then exited 127.
 fn source_snapshot_build_script(snapshot: &PreparedRunnerSourceSnapshot) -> String {
     format!(
-        "set -eu\narchive={archive}\nexpected={expected}\nslot={slot}\ntrap 'rm -f -- \"$archive\"' EXIT\nhash() {{ (sha256sum \"$1\" 2>/dev/null || shasum -a 256 \"$1\") | awk '{{print $1}}'; }}\n[ \"$(hash \"$archive\")\" = \"$expected\" ] || {{ echo source_snapshot_hash_mismatch >&2; exit 1; }}\nif [ -f \"$slot/.source-sha256\" ] && [ \"$(cat \"$slot/.source-sha256\")\" = \"$expected\" ] && [ -x \"$slot/homeboy\" ]; then binary_sha=$(hash \"$slot/homeboy\"); else attempt=\"$slot.attempt.$$.${{RANDOM:-0}}\"; next=\"$slot.next.$$.${{RANDOM:-0}}\"; trap 'rm -f -- \"$archive\" \"$next\"; rm -rf -- \"$attempt\"' EXIT; mkdir -p \"$attempt/source\"; tar -xf \"$archive\" -C \"$attempt/source\"; [ -f \"$attempt/source/Cargo.toml\" ] || {{ echo source_snapshot_missing_manifest >&2; exit 1; }}; {{ IFS= read -r commit_line && IFS= read -r dirty_line && ! IFS= read -r extra; }} < \"$attempt/source/.homeboy-source-snapshot\" || {{ echo source_snapshot_missing_provenance >&2; exit 1; }}; source_commit=${{commit_line#git_commit=}}; source_dirty=${{dirty_line#git_dirty=}}; test \"$source_commit\" != \"$commit_line\" && test \"$source_dirty\" != \"$dirty_line\" && test ${{#source_commit}} = 40 && {{ test \"$source_dirty\" = false || test \"$source_dirty\" = true; }} || {{ echo source_snapshot_invalid_provenance >&2; exit 1; }}; HOMEBOY_PRODUCT_GIT_COMMIT=\"$source_commit\" HOMEBOY_PRODUCT_GIT_DIRTY=\"$source_dirty\" cargo build --release --bin homeboy --manifest-path \"$attempt/source/Cargo.toml\" --target-dir \"$attempt/target\"; install -m 0755 \"$attempt/target/release/homeboy\" \"$attempt/homeboy\"; printf '%s' \"$expected\" > \"$attempt/.source-sha256\"; if [ -e \"$slot\" ] && [ ! -L \"$slot\" ]; then if [ -f \"$slot/.source-sha256\" ] && [ \"$(cat \"$slot/.source-sha256\")\" = \"$expected\" ] && [ -x \"$slot/homeboy\" ]; then rm -rf -- \"$attempt\"; else echo source_snapshot_slot_invalid >&2; exit 1; fi; else ln -s \"$attempt\" \"$next\"; mv -f \"$next\" \"$slot\"; fi; binary_sha=$(hash \"$slot/homeboy\"); fi\n[ \"$(dd if=\"$slot/homeboy\" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\" = 7f454c46 ] || {{ echo runner_native_build_not_elf >&2; exit 1; }}\nprintf 'HOMEBOY_DEV_SOURCE_SHA256=%s\\nHOMEBOY_DEV_BINARY_SHA256=%s\\nHOMEBOY_DEV_BINARY_PATH=%s\\n' \"$expected\" \"$binary_sha\" \"$slot/homeboy\"\n",
+        "set -eu\narchive={archive}\nexpected={expected}\nslot={slot}\ntrap 'rm -f -- \"$archive\"' EXIT\nhash() {{ (sha256sum \"$1\" 2>/dev/null || shasum -a 256 \"$1\") | awk '{{print $1}}'; }}\n[ \"$(hash \"$archive\")\" = \"$expected\" ] || {{ echo source_snapshot_hash_mismatch >&2; exit 1; }}\nif [ -f \"$slot/.source-sha256\" ] && [ \"$(cat \"$slot/.source-sha256\")\" = \"$expected\" ] && [ -x \"$slot/homeboy\" ]; then binary_sha=$(hash \"$slot/homeboy\"); else attempt=\"$slot.attempt.$$.${{RANDOM:-0}}\"; next=\"$slot.next.$$.${{RANDOM:-0}}\"; trap 'rm -f -- \"$archive\" \"$next\"; rm -rf -- \"$attempt\"' EXIT; mkdir -p \"$attempt/source\"; tar -xf \"$archive\" -C \"$attempt/source\"; [ -f \"$attempt/source/Cargo.toml\" ] || {{ echo source_snapshot_missing_manifest >&2; exit 1; }}; {{ IFS= read -r commit_line && IFS= read -r dirty_line && ! IFS= read -r extra; }} < \"$attempt/source/.homeboy-source-snapshot\" || {{ echo source_snapshot_missing_provenance >&2; exit 1; }}; source_commit=${{commit_line#git_commit=}}; source_dirty=${{dirty_line#git_dirty=}}; test \"$source_commit\" != \"$commit_line\" && test \"$source_dirty\" != \"$dirty_line\" && test ${{#source_commit}} = 40 && {{ test \"$source_dirty\" = false || test \"$source_dirty\" = true; }} || {{ echo source_snapshot_invalid_provenance >&2; exit 1; }}; HOMEBOY_PRODUCT_GIT_COMMIT=\"$source_commit\" HOMEBOY_PRODUCT_GIT_DIRTY=\"$source_dirty\" cargo build --release --bin homeboy --manifest-path \"$attempt/source/Cargo.toml\" --target-dir \"$attempt/target\"; install -m 0755 \"$attempt/target/release/homeboy\" \"$attempt/homeboy\"; printf '%s' \"$expected\" > \"$attempt/.source-sha256\"; if [ -e \"$slot\" ] && [ ! -L \"$slot\" ]; then if [ -f \"$slot/.source-sha256\" ] && [ \"$(cat \"$slot/.source-sha256\")\" = \"$expected\" ] && [ -x \"$slot/homeboy\" ]; then rm -rf -- \"$attempt\"; else echo source_snapshot_slot_invalid >&2; exit 1; fi; else ln -s \"$attempt\" \"$next\"; mv -f \"$next\" \"$slot\"; trap 'rm -f -- \"$archive\"' EXIT; fi; binary_sha=$(hash \"$slot/homeboy\"); fi\n[ \"$(dd if=\"$slot/homeboy\" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\" = 7f454c46 ] || {{ echo runner_native_build_not_elf >&2; exit 1; }}\nprintf 'HOMEBOY_DEV_SOURCE_SHA256=%s\\nHOMEBOY_DEV_BINARY_SHA256=%s\\nHOMEBOY_DEV_BINARY_PATH=%s\\n' \"$expected\" \"$binary_sha\" \"$slot/homeboy\"\n",
         archive = quote_path(&snapshot.remote_archive),
         expected = quote_path(&snapshot.sha256),
         slot = quote_path(&snapshot.build_slot),
