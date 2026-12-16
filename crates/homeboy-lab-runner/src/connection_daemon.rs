@@ -719,7 +719,7 @@ pub(super) fn daemon_http_version(local_url: &str) -> std::result::Result<String
 
 pub(crate) fn daemon_http_lab_handoff_capabilities(
     local_url: &str,
-) -> std::result::Result<(Vec<LabCapabilityVersion>, Option<u32>), String> {
+) -> std::result::Result<(Vec<LabCapabilityVersion>, Option<u32>, Option<String>), String> {
     // Match the health-observation budget, but tolerate a briefly overloaded
     // daemon/tunnel before refusing admission. Only failed observations retry;
     // a successful response missing capabilities is a contract mismatch.
@@ -745,6 +745,7 @@ pub(crate) fn daemon_http_lab_handoff_capabilities(
     Ok((
         daemon_lab_handoff_capabilities_from_body(&response.body)?,
         version,
+        daemon_identity_from_body(&response.body).map(str::to_owned),
     ))
 }
 

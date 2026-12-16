@@ -2140,8 +2140,8 @@ fn older_build_live_job_completion_is_accepted_after_controller_upgrade() {
     };
     let admission = negotiate_lab_capability_handshake(&LabCapabilityHandshake {
         controller: runtime("homeboy new+controller"),
-        runner_command: runtime("homeboy new+command"),
-        daemon: runtime("homeboy old+admitting-daemon"),
+        runner_command: runtime("homeboy old+runner"),
+        daemon: runtime("homeboy old+runner"),
         required_capabilities: required_lab_handoff_capabilities(),
         runner_command_capabilities: required_lab_handoff_capabilities(),
         daemon_capabilities: required_lab_handoff_capabilities(),

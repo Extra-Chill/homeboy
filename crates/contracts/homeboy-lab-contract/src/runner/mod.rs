@@ -255,6 +255,26 @@ pub struct LabCapabilityHandshake {
     pub ancestry: LabRuntimeAncestry,
 }
 
+/// Normalize the optional product-name prefix used by Homeboy version output.
+pub fn normalize_homeboy_build_identity(identity: &str) -> &str {
+    let identity = identity.trim();
+    identity
+        .strip_prefix("homeboy")
+        .filter(|suffix| suffix.is_empty() || suffix.starts_with(char::is_whitespace))
+        .unwrap_or(identity)
+        .trim()
+}
+
+impl LabCapabilityHandshake {
+    /// Positive evidence of drift between the two runner-side binaries.
+    pub fn daemon_command_skew(&self) -> Option<(&str, &str)> {
+        let daemon = normalize_homeboy_build_identity(&self.daemon.build_identity);
+        let command = normalize_homeboy_build_identity(&self.runner_command.build_identity);
+        (!daemon.is_empty() && !command.is_empty() && daemon != command)
+            .then_some((daemon, command))
+    }
+}
+
 /// Serialized record of a Lab capability negotiation. Persist this unchanged
 /// from preflight through reservation and execution so all phases use one
 /// decision rather than recomputing against drifting runtime state.
@@ -279,6 +299,7 @@ pub enum LabAdmissionRejection {
     CapabilityIncompatible,
     AdmissionProbeUnavailable,
     ExactBuildMismatch,
+    DaemonCommandBuildMismatch,
 }
 
 /// Result of a fail-closed Lab capability admission decision.
@@ -317,6 +338,15 @@ pub fn admit_lab_runner(
                 format!("lab_contract_version_mismatch: controller Lab contract version {controller_version}, runner Lab contract version {version}; update the runner with `homeboy runner connect <runner-id>`, which installs the controller's release on it, then retry")
             })
         });
+
+    if rejection_reason.is_none() {
+        if let Some((daemon, command)) = handshake.daemon_command_skew() {
+            rejection_code = Some(LabAdmissionRejection::DaemonCommandBuildMismatch);
+            rejection_reason = Some(format!(
+                "daemon Homeboy {daemon} differs from homeboy_path Homeboy {command}"
+            ));
+        }
+    }
 
     let required = capability_versions(&handshake.required_capabilities);
     if rejection_reason.is_none()
@@ -542,8 +572,8 @@ mod capability_handshake_tests {
     }
 
     /// Negotiation needs every required capability at a required version on
-    /// both runner surfaces; an extra newer version is fine, and command/daemon
-    /// build divergence alone is not a rejection.
+    /// both runner surfaces; an extra capability version is fine, but the
+    /// command and daemon must not advertise different builds.
     #[test]
     fn negotiation_requires_every_capability_at_a_supported_version() {
         let baseline = handshake(LabRuntimeAncestry::VerifiedNewerDescendant);
@@ -559,7 +589,11 @@ mod capability_handshake_tests {
         let mut incompatible = baseline.clone();
         incompatible.runner_command_capabilities[3].version = 2;
         let mut divergent = baseline.clone();
-        divergent.daemon.build_identity = "different".to_string();
+        divergent.daemon.build_identity = "homeboy 1.0.1+other".to_string();
+        assert_eq!(
+            negotiate_lab_capability_handshake(&divergent).rejection_code,
+            Some(LabAdmissionRejection::DaemonCommandBuildMismatch)
+        );
         let mut newer = baseline.clone();
         let result_schema_v2 = LabCapabilityVersion {
             id: "result-schema".to_string(),
@@ -573,7 +607,7 @@ mod capability_handshake_tests {
         for (name, handshake, compatible) in [
             ("missing capability", removed, false),
             ("unsupported version", incompatible, false),
-            ("command/daemon build divergence", divergent, true),
+            ("command/daemon build divergence", divergent, false),
             ("extra newer version", newer, true),
         ] {
             assert_eq!(

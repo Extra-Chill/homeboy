@@ -186,8 +186,8 @@ pub(crate) fn homeboy_version_skew_checks(
         ("homeboy.controller_daemon", "controller", &handshake.controller, "daemon", &handshake.daemon),
         ("homeboy.daemon_command", "daemon", &handshake.daemon, "homeboy_path", &handshake.runner_command),
     ].into_iter().map(|(id, left_name, left, right_name, right)| {
-        let left = normalize_homeboy_build_identity(&left.build_identity);
-        let right = normalize_homeboy_build_identity(&right.build_identity);
+        let left = homeboy_lab_contract::normalize_homeboy_build_identity(&left.build_identity);
+        let right = homeboy_lab_contract::normalize_homeboy_build_identity(&right.build_identity);
         let details = BTreeMap::from([
             (format!("{left_name}_build_identity"), left.to_string()),
             (format!("{right_name}_build_identity"), right.to_string()),
@@ -203,15 +203,6 @@ pub(crate) fn homeboy_version_skew_checks(
             })
         }
     }).collect()
-}
-
-fn normalize_homeboy_build_identity(identity: &str) -> &str {
-    let identity = identity.trim();
-    identity
-        .strip_prefix("homeboy")
-        .filter(|suffix| suffix.is_empty() || suffix.starts_with(char::is_whitespace))
-        .unwrap_or(identity)
-        .trim()
 }
 
 pub fn ok(id: impl Into<String>, message: String, remediation: Option<String>) -> RunnerCheck {
