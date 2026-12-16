@@ -194,6 +194,7 @@ mod tests {
         git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         let gated = commit(root, "feature.txt", "feature");
         let candidate = AgentTaskCandidate {
+            excluded_dependency_paths: 0,
             base_sha: base.clone(),
             candidate_sha: gated.clone(),
             tree_sha: output(root, &["rev-parse", &format!("{gated}^{{tree}}")]),
@@ -214,6 +215,7 @@ mod tests {
         commit(root, "first.txt", "first");
         let gated = commit(root, "second.txt", "second");
         let candidate = AgentTaskCandidate {
+            excluded_dependency_paths: 0,
             base_sha: base.clone(),
             candidate_sha: gated.clone(),
             tree_sha: output(root, &["rev-parse", &format!("{gated}^{{tree}}")]),
@@ -243,6 +245,7 @@ mod tests {
         );
         let gated = commit(root, "c2.txt", "c2");
         let candidate = AgentTaskCandidate {
+            excluded_dependency_paths: 0,
             base_sha: base.clone(),
             candidate_sha: gated.clone(),
             tree_sha: output(root, &["rev-parse", &format!("{gated}^{{tree}}")]),

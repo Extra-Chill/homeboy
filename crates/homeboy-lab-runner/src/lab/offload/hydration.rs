@@ -1091,8 +1091,23 @@ pub(crate) struct RecordedLabDependencyHydration {
     pub(crate) execution_ids: Vec<String>,
 }
 
+/// Cook plans hydrate inside the detached provider worktree, not the staged source.
+pub(crate) fn cook_owns_dependency_setup(
+    args: &[String],
+    plan: Option<&homeboy_agents::agent_task_scheduler::AgentTaskPlan>,
+) -> bool {
+    crate::lab_args::agent_task_subcommand_is(args, &["cook"])
+        || plan.is_some_and(|plan| {
+            plan.tasks
+                .iter()
+                .any(|task| task.metadata.get("cook_hydrate_dependencies").is_some())
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn hydrate_for_lab_workspace_exec_with_lifecycle_for_component(
     skip_deps_hydration: bool,
+    cook_attempt: bool,
     runner_id: &str,
     local_path: &str,
     remote_path: &str,
@@ -1103,8 +1118,10 @@ pub(crate) fn hydrate_for_lab_workspace_exec_with_lifecycle_for_component(
 ) -> Result<RecordedLabDependencyHydration> {
     // The phase executions recorded here belong to the run this hydrates (#7505).
     let lab_lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
-    let hydration = hydrate_for_lab_workspace_exec_internal(
-        skip_deps_hydration,
+    // Cook hydrates its detached provider worktree, where setup writes can
+    // be attributed before harvest. Keep the staged source baseline pristine.
+    let mut hydration = hydrate_for_lab_workspace_exec_internal(
+        skip_deps_hydration || cook_attempt,
         runner_id,
         local_path,
         remote_path,
@@ -1113,6 +1130,11 @@ pub(crate) fn hydrate_for_lab_workspace_exec_with_lifecycle_for_component(
         component_id,
         review_subdirectory,
     )?;
+    if cook_attempt && !skip_deps_hydration {
+        hydration.record = LabWorkspaceHydrationRecord::NotApplied {
+            reason: "cook_attempt_workspace_owns_hydration",
+        };
+    }
     let execution_ids = match &hydration.record {
         LabWorkspaceHydrationRecord::Applied(output) => output
             .steps

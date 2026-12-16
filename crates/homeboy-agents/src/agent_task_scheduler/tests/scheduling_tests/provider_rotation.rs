@@ -762,6 +762,7 @@ mod provider_rotation_tests {
         let base = run_git_trimmed(&workspace, &["rev-parse", "HEAD"]).unwrap();
         run_git_trimmed(&workspace, &["commit", "-m", "candidate"]).unwrap();
         let candidate = crate::agent_task::AgentTaskCandidate {
+            excluded_dependency_paths: 0,
             base_sha: base.clone(),
             candidate_sha: run_git_trimmed(&workspace, &["rev-parse", "HEAD"]).unwrap(),
             tree_sha: run_git_trimmed(&workspace, &["rev-parse", "HEAD^{tree}"]).unwrap(),

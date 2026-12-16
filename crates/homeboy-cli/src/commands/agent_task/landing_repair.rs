@@ -297,6 +297,7 @@ esac
                 task_id: "task-a".into(),
                 status: AgentTaskOutcomeStatus::Succeeded,
                 candidate: Some(AgentTaskCandidate {
+                    excluded_dependency_paths: 0,
                     base_sha: "b".into(),
                     candidate_sha: "cand".into(),
                     tree_sha: "t".into(),

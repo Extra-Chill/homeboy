@@ -1418,21 +1418,6 @@ fn stage_deferred_cook_workspace(
             Some(run_id),
             control,
         )?;
-    if deferred_plan_requires_cook_workspace_stage(plan) && !recipe.skip_deps_hydration {
-        control.checkpoint()?;
-        crate::lab::offload::hydrate_for_lab_workspace_exec_with_lifecycle_for_component(
-            false,
-            runner_id,
-            &stage.synced.local_path,
-            &stage.remote_cwd,
-            crate::lab_plan::base_lab_plan(None),
-            Some(run_id),
-            homeboy_agents::agent_task_service::cook_repository_identity_component_id(plan)
-                .as_deref(),
-            stage.review_subdirectory.as_deref(),
-        )?;
-        control.checkpoint()?;
-    }
     bind_recipe_to_materialized_workspace(recipe, &stage.remote_command);
     Ok(ControllerWorkspaceMaterialization::new(
         stage.remote_cwd.clone(),
@@ -3664,6 +3649,10 @@ impl LabStagingStageOperations for ProductionLabStagingOperations {
         let recorded =
             crate::lab::offload::hydrate_for_lab_workspace_exec_with_lifecycle_for_component(
                 request.recipe.skip_deps_hydration,
+                crate::lab::offload::cook_owns_dependency_setup(
+                    &request.recipe.normalized_args,
+                    Some(&request.durable_agent_task_plan),
+                ),
                 &request.recipe.runner_id,
                 local_path,
                 &workspace.remote_cwd,

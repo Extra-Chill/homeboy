@@ -10,6 +10,7 @@ fn record_candidate(run_id: &str) {
     let plan = agent_task_lifecycle::load_plan_in_store(&store, run_id).unwrap();
     let mut aggregate = store.read_aggregate(run_id).unwrap();
     aggregate.outcomes[0].candidate = Some(homeboy::agents::agent_task::AgentTaskCandidate {
+        excluded_dependency_paths: 0,
         base_sha: "base".into(),
         candidate_sha: "patch-a".into(),
         tree_sha: "tree".into(),

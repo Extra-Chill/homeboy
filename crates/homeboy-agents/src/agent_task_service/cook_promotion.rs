@@ -4034,6 +4034,19 @@ fn cook_review_dossier_with_stores_and_review_form(
         .cloned()
         .map(AgentTaskReviewEvidence::for_reviewers)
         .collect();
+    if let Some(candidate) = promotion
+        .candidate
+        .as_ref()
+        .filter(|candidate| candidate.excluded_dependency_paths > 0)
+    {
+        evidence.push(AgentTaskReviewEvidence {
+            summary: format!(
+                "Candidate capture excluded {} unchanged dependency setup paths.",
+                candidate.excluded_dependency_paths
+            ),
+            url: None,
+        });
+    }
     if let Ok(recipe) = store.load_recipe(&options.identity.cook_id) {
         if let Some(amendments) = recipe.gate_policy["amendments"].as_array() {
             evidence.extend(amendments.iter().map(|amendment| AgentTaskReviewEvidence {

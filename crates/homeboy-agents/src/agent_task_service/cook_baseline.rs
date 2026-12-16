@@ -502,6 +502,7 @@ fn replay_comparison_gate(
     index: usize,
     timeout: std::time::Duration,
     component_id: Option<&str>,
+    baseline_head: Option<&str>,
 ) -> Result<AgentTaskGateReport> {
     let run_dir = homeboy_core::engine::run_dir::RunDir::create()?;
     let result = (|| {
@@ -515,7 +516,12 @@ fn replay_comparison_gate(
             .ok_or_else(|| {
                 Error::internal_unexpected("comparison probe has no package artifact contract")
             })?;
-        let policy = replay_gate_policy(&gate.environment, component_id);
+        let mut policy = replay_gate_policy(&gate.environment, component_id);
+        if let Some(head) = baseline_head {
+            if let Some(diff_head) = policy.variables.get_mut("HOMEBOY_GATE_DIFF_HEAD") {
+                *diff_head = head.to_string();
+            }
+        }
         let replay = match gate.invocation()? {
             AgentTaskGateInvocation::LegacyShell { command, .. } => run_gate_command_with_timeout(
                 workspace,
@@ -1507,7 +1513,15 @@ fn baseline_record_key(gate: &AgentTaskGateReport, base_sha: &str) -> Result<Str
         .inherited
         .iter()
         .filter(|variable| !PLACEMENT_RESOLVED_VARIABLES.contains(&variable.name.as_str()))
-        .map(|variable| (variable.name.as_str(), variable.value.as_str()))
+        .map(|variable| {
+            let name = variable.name.as_str();
+            let value = if name == "HOMEBOY_GATE_DIFF_HEAD" {
+                base_sha
+            } else {
+                variable.value.as_str()
+            };
+            (name, value)
+        })
         .collect();
     let mut secrets = environment.declared_secret_env.clone();
     secrets.sort();
@@ -1733,8 +1747,15 @@ fn replay_gate_failures_on_base(
                     &[gate.invocation()?.reviewer_command()],
                     timeout,
                 )?;
-                replay_comparison_gate(gate, workspace, index, timeout, component_id)
-                    .map(|report| BaselineFacts::from_gate(&report))
+                replay_comparison_gate(
+                    gate,
+                    workspace,
+                    index,
+                    timeout,
+                    component_id,
+                    Some(base_sha),
+                )
+                .map(|report| BaselineFacts::from_gate(&report))
             })
         };
         if gate
@@ -1797,7 +1818,7 @@ fn replay_gate_failures_on_base(
             // Preserve the bounded two-sided flake check, but share its base
             // sample too. Each candidate must still reproduce its own failure.
             let candidate_retry =
-                replay_comparison_gate(gate, repository_root, index, timeout, component_id);
+                replay_comparison_gate(gate, repository_root, index, timeout, component_id, None);
             let retry_key = format!("retry-{key}");
             let baseline_retry = if candidate_retry.is_ok() {
                 observe_baseline(store, gate, &retry_key, &probe)?.map(|(facts, _)| facts)

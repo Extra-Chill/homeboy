@@ -522,14 +522,23 @@ impl LabGateRequest {
     /// path, but must retain the recorded HEAD and exact candidate tree.
     /// `cwd` is the materialized repository root (see `candidate_subpath`).
     pub fn verify_materialized_candidate(&self, cwd: &Path) -> Result<()> {
-        match self.materialized_candidate_mismatch(cwd)? {
+        match self.materialized_candidate_mismatch(cwd, None)? {
             Some(mismatch) => Err(mismatch.error),
             None => Ok(()),
         }
     }
 
-    fn materialized_candidate_mismatch(&self, cwd: &Path) -> Result<Option<CandidateMismatch>> {
-        let actual = candidate_fingerprint(&cwd.display().to_string())?;
+    fn materialized_candidate_mismatch(
+        &self,
+        cwd: &Path,
+        setup: Option<&crate::agent_task_dependency_paths::DependencyPaths>,
+    ) -> Result<Option<CandidateMismatch>> {
+        let mut actual = candidate_fingerprint(&cwd.display().to_string())?;
+        if let (Some(setup), AgentTaskPromotionCandidate::Git { fingerprint }) =
+            (setup, &mut actual)
+        {
+            fingerprint.tree = setup.filter(cwd, &fingerprint.tree)?.0;
+        }
         let (expected, actual) = match (&self.candidate, &actual) {
             (
                 AgentTaskPromotionCandidate::Git {
@@ -2101,6 +2110,15 @@ fn execute_with_context_and_resources(
             },
         );
     }
+    let setup_paths = match &request.candidate {
+        AgentTaskPromotionCandidate::Git { fingerprint } if !setup.is_empty() => {
+            crate::agent_task_dependency_paths::DependencyPaths::capture(
+                root,
+                fingerprint.tree.clone(),
+            )?
+        }
+        _ => None,
+    };
     carry_setup_download_caches(&mut environment, &setup);
     let setup_elapsed = budget.elapsed();
     let result = if request.preflight_only {
@@ -2182,7 +2200,7 @@ fn execute_with_context_and_resources(
     // The gate already ran: any change left after generated-path restoration
     // fails it with its evidence intact. Without an executed gate the mismatch
     // stays fatal.
-    if let Some(mismatch) = request.materialized_candidate_mismatch(root)? {
+    if let Some(mismatch) = request.materialized_candidate_mismatch(root, setup_paths.as_ref())? {
         let Some(mut mutation) = mismatch.mutation.filter(|_| readiness.is_none()) else {
             return Err(mismatch.error);
         };
@@ -2200,7 +2218,9 @@ fn execute_with_context_and_resources(
         };
         let changed = if restored.is_empty() {
             true
-        } else if let Some(remaining) = request.materialized_candidate_mismatch(root)? {
+        } else if let Some(remaining) =
+            request.materialized_candidate_mismatch(root, setup_paths.as_ref())?
+        {
             mutation = remaining.mutation.ok_or(remaining.error)?;
             true
         } else {
@@ -4023,6 +4043,12 @@ mod tests {
         homeboy_core::test_support::with_isolated_home(|_| {
             let temp = tempfile::tempdir().unwrap();
             repository_with_dependency_manifest(temp.path());
+            // Setup output need not be ignored to stay outside candidate verification.
+            homeboy_test_support::git::run(temp.path(), &["rm", ".gitignore"]);
+            homeboy_test_support::git::run(
+                temp.path(),
+                &["commit", "-qm", "track setup output in Git status"],
+            );
             let mut request = request(temp.path());
             request.argv = vec![
                 "sh".to_string(),
