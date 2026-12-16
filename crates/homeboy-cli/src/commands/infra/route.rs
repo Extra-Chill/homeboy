@@ -3252,6 +3252,31 @@ fn selected_lab_runner(
         .map(|runner| runner.runner_id.as_str())
 }
 
+/// Refuse a detached Cook that has no eligible Lab runner, naming why the Lab
+/// was not selected and any controller/daemon build skew with the action that
+/// converges it.
+fn detached_cook_without_lab_runner(
+    directive: &homeboy::core::parsed_command_preflight::PlacementDirective,
+    skews: &[(String, crate::runner::runners::RunnerVersionSkew)],
+) -> Error {
+    let mut problem = "a detached Cook requires an eligible Lab runner; controller-local execution was not authorized".to_string();
+    if let Some(reason) = directive.fallback.reason.as_deref() {
+        problem.push_str(&format!(". Lab readiness: {reason}"));
+    }
+    let mut tried = Vec::new();
+    for (runner_id, skew) in skews {
+        if let Some(explanation) = skew.explanation(runner_id) {
+            problem.push_str(&format!(". Version skew={skew}: {explanation}"));
+        }
+        tried.extend(skew.next_action(runner_id));
+    }
+    tried.extend([
+        "Wait for a Lab runner to reconnect or free capacity, then retry.".to_string(),
+        "Use `--placement local` to explicitly authorize controller execution.".to_string(),
+    ]);
+    Error::validation_invalid_argument("runner", problem, None, Some(tried))
+}
+
 /// Cook owns controller-local target resolution, promotion, gates, retries, and
 /// finalization. Its provider attempt is the only portable unit: a materialized
 /// typed run-plan that mirrors its aggregate and artifacts back into the same
@@ -3294,14 +3319,9 @@ fn run_split_placement_cook_with_runtime(
     }
     let Some(runner_id) = selected_lab_runner(directive) else {
         if cli.detach_after_handoff() {
-            return Err(Error::validation_invalid_argument(
-                "runner",
-                "a detached Cook requires an eligible Lab runner; controller-local execution was not authorized",
-                None,
-                Some(vec![
-                    "Wait for a Lab runner to reconnect or free capacity, then retry.".to_string(),
-                    "Use `--placement local` to explicitly authorize controller execution.".to_string(),
-                ]),
+            return Err(detached_cook_without_lab_runner(
+                directive,
+                &crate::runner::runners::configured_lab_runner_version_skews(),
             ));
         }
         return Ok(None);

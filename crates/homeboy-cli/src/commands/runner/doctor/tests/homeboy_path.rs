@@ -238,12 +238,82 @@ fn version_skew_checks_each_exact_build_pair() {
         assert_eq!(checks.len(), 2);
         for (check, expected) in checks.iter().zip(expected) {
             assert_eq!(check.status, expected, "{daemon} / {command}");
-            assert_eq!(
-                check.remediation_action.is_some(),
-                expected == RunnerDoctorStatus::Error
-            );
         }
+        // Refreshing the runner cannot converge a same-release build skew
+        // with the controller, so that check carries no runner repair.
+        assert!(checks[0].remediation_action.is_none());
+        assert_eq!(
+            checks[1].remediation_action.is_some(),
+            checks[1].status == RunnerDoctorStatus::Error
+        );
         assert_eq!(checks[0].details["daemon_build_identity"], daemon);
         assert_eq!(checks[1].details["homeboy_path_build_identity"], command);
     }
+}
+
+/// A controller on a `main` build against a runner already on the release of
+/// the same version: refreshing the runner to that release changes nothing, so
+/// doctor names the skew and converges on the controller side instead.
+#[test]
+fn controller_daemon_build_skew_never_recommends_the_runners_own_release() {
+    use homeboy_lab_contract::{LabCapabilityHandshake, LabRuntimeAncestry, LabRuntimeIdentity};
+    let identity = |build: &str| LabRuntimeIdentity {
+        build_identity: format!("homeboy {build}"),
+        lab_contract_version: None,
+        source_revision: String::new(),
+        clean: true,
+    };
+    let handshake = |controller: &str, daemon: &str| LabCapabilityHandshake {
+        controller: identity(controller),
+        runner_command: identity(daemon),
+        daemon: identity(daemon),
+        required_capabilities: vec![],
+        runner_command_capabilities: vec![],
+        daemon_capabilities: vec![],
+        ancestry: LabRuntimeAncestry::Unknown,
+    };
+
+    let check = checks::homeboy_version_skew_checks(
+        "0.554.18",
+        &handshake("0.554.18+e1d3bf4e1ed9", "0.554.18+a382ec300c65"),
+        "homeboy-lab",
+    )
+    .remove(0);
+    assert_eq!(check.id, "homeboy.controller_daemon");
+    assert_eq!(check.status, RunnerDoctorStatus::Error);
+    assert!(
+        check
+            .message
+            .starts_with("skew=build_differs (0.554.18+e1d3bf4e1ed9 != 0.554.18+a382ec300c65)"),
+        "{}",
+        check.message
+    );
+    assert_eq!(
+        check.remediation.as_deref(),
+        Some("homeboy upgrade --version v0.554.18")
+    );
+    assert!(check.remediation_action.is_none());
+    assert!(!check
+        .message
+        .contains("refresh-homeboy homeboy-lab --ref v0.554.18"));
+
+    // A daemon behind a released controller does converge by refreshing it.
+    let check = checks::homeboy_version_skew_checks(
+        "0.554.19",
+        &handshake("0.554.19+b5ddc99", "0.554.18+a382ec300c65"),
+        "homeboy-lab",
+    )
+    .remove(0);
+    assert!(
+        check.message.starts_with("skew=daemon_behind"),
+        "{}",
+        check.message
+    );
+    assert_eq!(
+        check.remediation_action,
+        Some(types::RunnerRepairAction::RefreshHomeboy {
+            git_ref: Some("v0.554.19".to_string()),
+            allow_downgrade: false,
+        })
+    );
 }

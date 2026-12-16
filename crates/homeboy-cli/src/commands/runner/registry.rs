@@ -890,9 +890,13 @@ mod tests {
             configured.kind = RunnerKind::Ssh;
             let descriptor = descriptor(&configured);
             let controller = homeboy_product_identity::product_version();
-            for (daemon, state, compatibility, label, next) in [
+            let identity = homeboy_product_identity::build_identity();
+            let other_build = format!("{controller}+0000000");
+            let upgrade_to_release = format!("homeboy upgrade --version v{controller}");
+            let mut cases = vec![
                 (
                     "999.0.0",
+                    None,
                     "controller_behind",
                     "major_version",
                     format!("controller_behind ({controller} < 999.0.0)"),
@@ -900,13 +904,37 @@ mod tests {
                 ),
                 (
                     "0.0.0",
+                    None,
                     "daemon_behind",
                     "minor_distance",
                     format!("daemon_behind ({controller} > 0.0.0)"),
                     Some("homeboy runner refresh-homeboy lab"),
                 ),
-                (controller, "none", "compatible", "none".to_string(), None),
-            ] {
+                (
+                    controller,
+                    None,
+                    "none",
+                    "compatible",
+                    "none".to_string(),
+                    None,
+                ),
+            ];
+            // Same release, different build: the skew `runner doctor` reports
+            // must not render as `skew=none` here.
+            if identity.git_commit.is_some() {
+                cases.push((
+                    controller,
+                    Some(format!("homeboy {other_build}")),
+                    "build_differs",
+                    "compatible",
+                    format!(
+                        "build_differs ({} != {other_build})",
+                        identity.display.strip_prefix("homeboy ").unwrap()
+                    ),
+                    Some(upgrade_to_release.as_str()),
+                ));
+            }
+            for (daemon, daemon_build, state, compatibility, label, next) in cases {
                 let mut status = ssh_status("lab", runner::RunnerActiveJobState::Available);
                 status.daemon_freshness = Some(homeboy::core::daemon::DaemonFreshnessReport {
                     fresh: true,
@@ -917,7 +945,7 @@ mod tests {
                     recovery_evidence: None,
                     ownership_evidence: None,
                     daemon_version: Some(daemon.to_string()),
-                    daemon_build_identity: None,
+                    daemon_build_identity: daemon_build.clone(),
                     runtime_paths: None,
                     active_jobs: 0,
                     termination_evidence: None,
@@ -928,15 +956,18 @@ mod tests {
                     &[status],
                 ));
                 let data = serde_json::to_value(output).expect("serialize inventory");
-                assert_eq!(
-                    data["entities"][0]["skew"],
-                    serde_json::json!({
-                        "state": state,
-                        "controller_version": controller,
-                        "daemon_version": daemon,
-                        "compatibility": compatibility,
-                    })
-                );
+                let mut expected_skew = serde_json::json!({
+                    "state": state,
+                    "controller_version": controller,
+                    "daemon_version": daemon,
+                    "compatibility": compatibility,
+                });
+                if daemon_build.is_some() {
+                    expected_skew["controller_build"] =
+                        serde_json::json!(identity.display.strip_prefix("homeboy ").unwrap());
+                    expected_skew["daemon_build"] = serde_json::json!(other_build);
+                }
+                assert_eq!(data["entities"][0]["skew"], expected_skew);
                 let run = compact_list_command_run(Ok(data), 0);
                 let envelope =
                     serde_json::to_value(run.stdout_envelope()).expect("serialize envelope");
