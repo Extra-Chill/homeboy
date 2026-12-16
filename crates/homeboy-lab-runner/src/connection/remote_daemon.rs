@@ -23,6 +23,10 @@ pub(crate) fn resolve_ssh_runner(runner: &Runner) -> Result<Option<(String, Serv
     if runner.kind != RunnerKind::Ssh {
         return Ok(None);
     }
+    ssh_runner_connection(runner).map(Some)
+}
+
+pub(super) fn ssh_runner_connection(runner: &Runner) -> Result<(String, Server, SshClient)> {
     let server_id = runner.server_id.clone().ok_or_else(|| {
         Error::validation_invalid_argument(
             "server_id",
@@ -34,7 +38,7 @@ pub(crate) fn resolve_ssh_runner(runner: &Runner) -> Result<Option<(String, Serv
     let server = server::load(&server_id)?;
     let mut client = SshClient::from_server(&server, &server_id)?;
     client.env.extend(runner.env.clone());
-    Ok(Some((server_id, server, client)))
+    Ok((server_id, server, client))
 }
 
 type SshIdentityTarget = (String, String, u16, Option<String>);

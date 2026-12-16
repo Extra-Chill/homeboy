@@ -1951,6 +1951,25 @@ pub(crate) fn active_binary_path() -> Result<PathBuf> {
         })
 }
 
+/// Locate the controller executable on disk and verify that it is the exact
+/// build the upgrade selected, not merely another binary with the same version.
+pub fn verified_controller_binary(
+    expected: &homeboy_core::build_identity::BuildIdentity,
+) -> Result<Option<PathBuf>> {
+    let path = std::path::absolute(active_binary_path()?).map_err(|error| {
+        Error::internal_io(
+            error.to_string(),
+            Some("resolve controller executable path".into()),
+        )
+    })?;
+    let identity = installed_target_build_identity_from_disk(&path)?;
+    Ok(identity
+        .filter(|actual| {
+            homeboy_core::build_identity::same_build(&actual.display, &expected.display)
+        })
+        .map(|_| path))
+}
+
 /// The pathname this process was invoked as, captured once so it stays stable
 /// after an upgrade replaces the running image.
 fn invoked_binary_path() -> Option<PathBuf> {
