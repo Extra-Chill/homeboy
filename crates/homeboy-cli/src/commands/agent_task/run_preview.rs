@@ -1452,23 +1452,71 @@ pub(super) fn redact_preview_replay_argv(
     }
 }
 
+pub(super) fn primary_cook_replacement_argv(
+    args: &AgentTaskCookArgs,
+    component: &str,
+) -> Vec<String> {
+    let process_argv = std::env::args().collect::<Vec<_>>();
+    let argv = if process_argv
+        .windows(2)
+        .any(|pair| pair == ["agent-task", "cook"])
+    {
+        std::iter::once("homeboy".to_string())
+            .chain(process_argv.into_iter().skip(1))
+            .collect()
+    } else {
+        cook_replay_argv(args)
+    };
+    let (units, _) = cook_replay_units(argv, false);
+    let mut saw_repo = false;
+    let mut replay = Vec::new();
+    for unit in units {
+        let flag = unit[0].split('=').next().unwrap_or_default();
+        match flag {
+            "--cwd" => continue,
+            "--repo" if !saw_repo => {
+                replay.extend(["--repo".to_string(), component.to_string()]);
+                saw_repo = true;
+            }
+            _ => replay.extend(redact_replay_unit(unit).0),
+        }
+    }
+    if !saw_repo {
+        replay.extend(["--repo".to_string(), component.to_string()]);
+    }
+    replay.extend(["--head".to_string(), "<branch>".to_string()]);
+    replay
+}
+
 pub(super) fn clap_replay_units(argv: Vec<String>) -> (Vec<Vec<String>>, Vec<String>) {
+    cook_replay_units(argv, true)
+}
+
+fn cook_replay_units(
+    argv: Vec<String>,
+    omit_preview_flags: bool,
+) -> (Vec<Vec<String>>, Vec<String>) {
     let value_flags = cook_value_flags();
     let mut units = Vec::new();
     let mut requires = Vec::new();
     let mut index = 0;
     while index < argv.len() {
         let value = &argv[index];
-        if matches!(
-            value.as_str(),
-            "--preview" | "--run-base-gates" | "--check-gates"
-        ) {
+        if omit_preview_flags
+            && matches!(
+                value.as_str(),
+                "--preview" | "--run-base-gates" | "--check-gates"
+            )
+        {
             index += 1;
         } else if let Some((_flag, _)) = value.split_once('=') {
             units.push(vec![value.clone()]);
             index += 1;
         } else if value_flags.contains(value) {
-            if let Some(next) = argv.get(index + 1).filter(|next| !next.starts_with("--")) {
+            if let Some(next) = argv
+                .get(index + 1)
+                .filter(|next| !omit_preview_flags || !next.starts_with("--"))
+            {
                 units.push(vec![value.clone(), next.clone()]);
                 index += 2;
             } else {
