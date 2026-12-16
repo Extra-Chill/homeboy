@@ -115,6 +115,15 @@ impl MaterializedWorkspace {
         self.authoritative_terminal_outcome = true;
     }
 
+    /// Keep this workspace as failure evidence: the work it hosted failed in
+    /// a way only the workspace reproduces (a dependency install that never
+    /// finished). It is retained under the `PreserveOnFailure` policy, so the
+    /// registered TTL lifecycle and the reclaim command bound it.
+    pub(crate) fn retain_failure_evidence(&mut self) {
+        self.policy = WorkspaceCleanupPolicy::PreserveOnFailure;
+        self.set_terminal_outcome(WorkspaceTerminalOutcome::Failure);
+    }
+
     /// Relinquish run-scoped ownership without reaping — e.g. the remote run
     /// continues detached, or its daemon job is still in flight, and still owns
     /// the checkout. After this the handle never reaps on drop.

@@ -37,6 +37,24 @@ pub(super) fn project(gate: &Value) -> Option<Value> {
     summarize(step, artifact_ref)
 }
 
+/// The dependency install that stopped a Cook before its agent ran
+/// (`dependency_hydration_failed`), explained from the gate receipt its
+/// failure references. That receipt keeps the install's full output, so this
+/// names the failing package and its error rather than the install's closing
+/// summary line.
+pub(super) fn project_pre_execution(
+    record: &homeboy::agents::agent_task_lifecycle::AgentTaskRunRecord,
+) -> Option<Value> {
+    let failure = &record.metadata["pre_execution_failure"];
+    if failure["error_code"] != homeboy::core::ErrorCode::DependencyHydrationFailed.as_str() {
+        return None;
+    }
+    let artifact_ref = failure["details"]["artifact_ref"].as_str()?;
+    project(&json!({
+        "lab_receipt": {"error_code": "dependency_step_failed", "artifact_ref": artifact_ref}
+    }))
+}
+
 fn diagnostic_outcome(diagnostic: &Value) -> Option<&Value> {
     [
         "/details/cause/outcome",
@@ -143,10 +161,12 @@ fn summarize(step: &Value, artifact: Option<&str>) -> Option<Value> {
         failed_packages.into_iter().map(bound).collect()
     };
     let stderr_error = stderr.lines().find_map(dependency_error);
+    let all_lines = lines().collect::<Vec<_>>();
     let error_line = stderr_error
-        .or_else(|| yarn_error.map(|(_, body)| body))
-        .or_else(|| stdout.lines().find_map(dependency_error))
-        .map(bound);
+        .map(str::to_owned)
+        .or_else(|| yarn_error.map(|(package, body)| yarn_error_message(&all_lines, package, body)))
+        .or_else(|| stdout.lines().find_map(dependency_error).map(str::to_owned))
+        .map(|line| bound(&line));
     // Yarn can print lifecycle stderr on stdout while stderr itself only has a Corepack notice.
     let yarn_tail = primary_yarn_package
         .filter(|_| stderr_error.is_none())
@@ -222,6 +242,34 @@ fn yarn_build_stderr(line: &str) -> Option<(&str, &str)> {
     // Yarn omits the separator after STDERR on blank lines.
     (body.is_empty() || body.starts_with(' '))
         .then(|| (yarn_package_name(locator), body.trim_start()))
+}
+
+/// A lifecycle error whose header carries no message (`Error:`) prints it on
+/// the following lines, often inside a box. Join the header with those lines,
+/// up to the first one that completes the sentence.
+fn yarn_error_message(lines: &[&str], package: &str, body: &str) -> String {
+    if !body.trim_end().ends_with(':') {
+        return body.to_string();
+    }
+    let mut message = vec![body.trim_end().to_string()];
+    let following = lines
+        .iter()
+        .skip_while(|line| yarn_build_stderr(line) != Some((package, body)))
+        .skip(1)
+        .filter_map(|line| yarn_build_stderr(line))
+        .filter(|(owner, _)| *owner == package)
+        .map(|(_, text)| text.trim_matches(|c: char| c.is_whitespace() || "║╔╗╚╝═│".contains(c)))
+        .filter(|text| !text.is_empty());
+    for text in following {
+        if text.starts_with("at ") || message.len() > 3 {
+            break;
+        }
+        message.push(text.to_string());
+        if !text.ends_with(':') {
+            break;
+        }
+    }
+    message.join(" ")
 }
 
 fn yarn_failed_package(line: &str) -> Option<&str> {

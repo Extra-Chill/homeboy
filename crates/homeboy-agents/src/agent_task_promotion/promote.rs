@@ -4434,8 +4434,10 @@ pub(crate) fn gate_setup_outcome_failure(
 ) -> Error {
     let mut bounded_outcome = outcome.clone();
     bounded_outcome.cwd = bounded_setup_error_text(&bounded_outcome.cwd);
-    bounded_outcome.stdout = bounded_setup_error_text(&bounded_outcome.stdout);
-    bounded_outcome.stderr = bounded_setup_error_text(&bounded_outcome.stderr);
+    // The full streams stay in the gate's setup evidence; the diagnostic keeps
+    // the excerpt that names the cause, not the install's first bytes.
+    bounded_outcome.stdout = homeboy_core::deps::failure_output_excerpt(&bounded_outcome.stdout);
+    bounded_outcome.stderr = homeboy_core::deps::failure_output_excerpt(&bounded_outcome.stderr);
     let logs = [
         (!bounded_outcome.stdout.is_empty()).then(|| format!("stdout: {}", bounded_outcome.stdout)),
         (!bounded_outcome.stderr.is_empty()).then(|| format!("stderr: {}", bounded_outcome.stderr)),
@@ -6063,6 +6065,33 @@ mod gate_setup_message_tests {
         assert!(error.message.contains("stderr: No such file or directory"));
         // Structured details are unchanged.
         assert_eq!(error.details["component_id"], "pnpm");
+    }
+
+    /// A long install's cause sits between kilobytes of progress and a closing
+    /// summary line. The diagnostic keeps the error lines with what follows
+    /// them and the closing lines, never just the first bytes.
+    #[test]
+    fn failed_long_install_diagnostic_keeps_the_mid_log_cause_and_the_tail() {
+        let mut failed = outcome(DependencyHydrationTermination::ExitFailure, Some(1), "");
+        failed.stdout = format!(
+            "{}pkg STDERR Error:\npkg STDERR ║ An active lockfile is found at: /cache/__dirlock ║\n{}Failed with errors in 11m 46s\n",
+            "resolving packages, fetching, linking\n".repeat(500),
+            "pkg STDOUT downloading browser 50%\n".repeat(100),
+        );
+        let error = gate_setup_outcome_failure("destination_gate_setup", &failed);
+        let retained = error.details["cause"]["outcome"]["stdout"]
+            .as_str()
+            .expect("retained stdout excerpt");
+        assert!(
+            retained.contains("An active lockfile is found at: /cache/__dirlock"),
+            "{retained}"
+        );
+        assert!(
+            retained.ends_with("Failed with errors in 11m 46s"),
+            "{retained}"
+        );
+        assert!(!retained.starts_with("resolving packages"), "{retained}");
+        assert!(error.details.to_string().len() <= 20 * 1024);
     }
 
     #[test]

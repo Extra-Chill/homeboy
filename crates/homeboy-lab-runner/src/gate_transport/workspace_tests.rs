@@ -186,6 +186,63 @@ fn completed_gate_releases_its_run_owned_workspace() {
     });
 }
 
+/// A gate whose dependency install failed keeps the workspace the install ran
+/// in (the `cwd` its failure names) under the TTL-bounded preserve-on-failure
+/// lifecycle; a gate whose setup succeeded is reaped as before.
+#[test]
+fn failed_gate_setup_retains_its_workspace_as_failure_evidence() {
+    crate::test_support::with_isolated_home(|_| {
+        let runner_root = tempfile::tempdir().expect("runner root");
+        let controller = tempfile::tempdir().expect("controller tmp");
+        local_runner(runner_root.path());
+        let resources = resource_package(controller.path());
+        let setup = |status: &str| {
+            serde_json::from_value::<homeboy_agents::agent_task_gate::AgentTaskGateSetupEvidence>(
+                serde_json::json!({
+                    "schema": "homeboy/dependency-hydration-outcome/v1",
+                    "workspace": "destination_gate_workspace", "package_root": ".",
+                    "provider_id": "yarn", "command": ["yarn", "install", "--immutable"],
+                    "cwd": "/workspace", "reason": "lockfile present",
+                    "termination": if status == "failed" { "exit_failure" } else { "completed" },
+                    "install_attempts": 1, "status": status,
+                    "exit_code": if status == "failed" { 1 } else { 0 },
+                    "stdout": "➤ YN0000: · Failed with errors in 11m 46s",
+                }),
+            )
+            .expect("setup evidence")
+        };
+        for (status, retained) in [("failed", true), ("succeeded", false)] {
+            let mut workspace = materialize_gate_resources(
+                RUNNER,
+                &resources,
+                RUN_ID,
+                "gate.lab.materialize",
+                &crate::WorkspaceControl::default(),
+            )
+            .expect("materialize gate workspace");
+            let remote_path = workspace.sync.remote_path.clone();
+            workspace.admitted("gate-job-setup", Some("generation-1"));
+            workspace.terminal(crate::WorkspaceTerminalOutcome::Failure);
+            workspace.settled_setup(&[setup("succeeded"), setup(status)]);
+            drop(workspace);
+
+            assert_eq!(Path::new(&remote_path).exists(), retained, "setup {status}");
+            if retained {
+                let lease = metadata(&remote_path);
+                let evidence = &lease["terminal_evidence"];
+                assert_eq!(evidence["policy"], "preserve-on-failure", "{lease}");
+                assert_eq!(evidence["final_outcome"], "failure");
+                assert_eq!(evidence["retained_location"], remote_path.as_str());
+                assert!(evidence["reclaim_command"]
+                    .as_str()
+                    .is_some_and(|command| command.starts_with("homeboy runner workspace prune")));
+                assert_eq!(lease["resource_lifecycle"]["status"], "retained");
+                fs::remove_dir_all(&remote_path).unwrap();
+            }
+        }
+    });
+}
+
 #[test]
 fn gate_without_terminal_outcome_retains_workspace_for_job_reconciliation() {
     crate::test_support::with_isolated_home(|_| {

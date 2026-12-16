@@ -687,6 +687,9 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         };
         value["summary"] = json!(format!("{headline} (slowest gate phase: {slowest}){rest}"));
     }
+    if value["failure"].is_null() {
+        summarize_pre_execution_dependency_setup(&mut value, &record);
+    }
     attach_steers(&mut value, &record);
     Ok((value, 0))
 }
@@ -947,6 +950,31 @@ pub(in crate::commands::agent_task) fn attach_recorded_gate_and_hydration_eviden
         value["gate_failures"] = json!(failures);
     }
     attach_dependency_hydration_steps(value, record);
+    if let Some(setup) = super::dependency_failure::project_pre_execution(record) {
+        value["dependency_setup"] = setup;
+    }
+}
+
+/// A Cook stopped by its dependency install names the failing package, its
+/// error, the install output tail, and where the full log is, under the
+/// summary line its blocker already gives.
+fn summarize_pre_execution_dependency_setup(value: &mut Value, record: &AgentTaskRunRecord) {
+    let Some(setup) = super::dependency_failure::project_pre_execution(record) else {
+        return;
+    };
+    let mut lines = value["summary"]
+        .as_str()
+        .map(|summary| vec![summary.to_string()])
+        .unwrap_or_default();
+    lines.push(setup["message"].as_str().unwrap_or_default().to_string());
+    lines.extend(crate::commands::agent_task_summary::gate_output_lines(
+        &json!({
+            "output_tail": setup["stderr_tail"],
+            "artifact": setup["artifact"],
+        }),
+    ));
+    value["summary"] = json!(lines.join("\n"));
+    value["dependency_setup"] = setup;
 }
 
 /// Diagnose's `gates`: each failed gate once, rejecting gate first, and the

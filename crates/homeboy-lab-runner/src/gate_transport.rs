@@ -742,6 +742,24 @@ impl GateWorkspace {
             .expect("active workspace")
             .set_terminal_outcome(outcome);
     }
+
+    /// A dependency install that failed in this workspace is reproduced
+    /// where it ran (the `cwd` its failure names), so the workspace outlives
+    /// the gate as failure evidence instead of being reaped with it.
+    fn settled_setup(
+        &mut self,
+        setup: &[homeboy_agents::agent_task_gate::AgentTaskGateSetupEvidence],
+    ) {
+        if setup
+            .iter()
+            .any(|step| step.status == homeboy_core::deps::DependencyHydrationStatus::Failed)
+        {
+            self.handle
+                .as_mut()
+                .expect("active workspace")
+                .retain_failure_evidence();
+        }
+    }
 }
 
 fn materialize_gate_workspace(
@@ -1720,6 +1738,8 @@ fn execute_owned(
         },
         terminal,
     )?;
+    // Dependency setup runs in the candidate workspace.
+    candidate_workspace.settled_setup(&receipt.setup);
     resource_run.finish(true);
     Ok(receipt)
 }
