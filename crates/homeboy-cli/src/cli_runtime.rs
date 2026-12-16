@@ -1637,6 +1637,7 @@ impl CliRuntime {
             }
         }
 
+        let mut validated_cook = None;
         if let Commands::AgentTask(agent_task) = &cli.command {
             if let crate::commands::agent_task::AgentTaskCommand::Cook(cook) = &agent_task.command {
                 cook.export_lab_admission();
@@ -1647,11 +1648,12 @@ impl CliRuntime {
                 let validation = if cook.preview {
                     Ok(())
                 } else {
+                    let mut resolved = cook.as_ref().clone();
                     crate::commands::agent_task::run::validate_cook_admission(
-                        &mut cook.as_ref().clone(),
+                        &mut resolved,
                         Some(&command_provenance),
                     )
-                    .map(|_| ())
+                    .map(|repository| validated_cook = Some((resolved, repository)))
                 };
                 if let Err(err) = validation {
                     output_runtime::emit_json_result_for_identity(
@@ -1714,10 +1716,28 @@ impl CliRuntime {
             }
         }
 
-        // The duplicate precheck has passed: announce this submission's ID
-        // before any handoff or runner admission can block.
-        if let Some(cook_id) = pending_cook_receipt.as_deref() {
-            if let Err(error) = crate::commands::route::emit_cli_cook_receipt(cook_id) {
+        // Add best-effort base advice to the receipt after duplicate precheck.
+        // Announce the ID before handing off to a runner or supervisor.
+        let base_warning = validated_cook
+            .filter(|_| early_detach || pending_cook_receipt.is_some())
+            .and_then(|(args, repository)| {
+                crate::commands::agent_task::cook_base_freshness::submission_warning(
+                    args,
+                    repository.as_ref(),
+                )
+            });
+        if early_detach {
+            if let Commands::AgentTask(agent_task) = &mut cli.command {
+                if let crate::commands::agent_task::AgentTaskCommand::Cook(cook) =
+                    &mut agent_task.command
+                {
+                    cook.base_behind_warning = base_warning;
+                }
+            }
+        } else if let Some(cook_id) = pending_cook_receipt.as_deref() {
+            if let Err(error) =
+                crate::commands::route::emit_cli_cook_receipt(cook_id, base_warning.as_ref())
+            {
                 output_runtime::emit_json_result_for_identity(
                     Err(error),
                     output_file.as_deref(),

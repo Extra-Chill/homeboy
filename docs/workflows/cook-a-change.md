@@ -48,6 +48,15 @@ without waiting for placement, runner capacity, or an executable attempt. With
 whether or not stdout is a terminal, and `--output` keeps the JSON receipt.
 `--detach` cannot be combined with `--wait` or `--preview`.
 
+Preview and the submission receipt warn when the base branch on `origin` is
+more than 50 commits behind the same branch on `upstream` or the GitHub fork
+parent. Set `--base-behind-threshold <commits>` to change the threshold. The
+JSON warning (`base_behind_upstream` in `warnings[]`) and `--human` output
+include the commit count and a command to sync the fork from the component
+checkout. Cook does not sync the fork or block submission: if the comparison
+is unavailable, Cook continues without a freshness warning. If you sync the
+fork after preview, run preview again before replaying a pinned base.
+
 ## 2. Follow the Cook and inspect the attempt
 
 ```sh

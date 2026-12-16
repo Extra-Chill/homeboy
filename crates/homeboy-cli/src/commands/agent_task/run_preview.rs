@@ -107,6 +107,13 @@ pub(crate) fn preview_cook(
         })
     };
     provision["base_preparation"] = base_preparation;
+    let base_warning = with_preview_heartbeat(&mut progress, "base_freshness", || {
+        super::cook_base_freshness::preview_warning(
+            &args,
+            repository.as_ref(),
+            provision["path"].as_str().map(Path::new),
+        )
+    });
     let replay = cook_preview_replay_argv(&args);
     if provision["details"]["worktree_provider_lookup"] == "timed_out" {
         provision["recovery_argv"] = serde_json::json!(replay.argv.clone());
@@ -123,7 +130,7 @@ pub(crate) fn preview_cook(
         );
         resolved["workspace"] = provision;
         return Ok((
-            cook_preview_result(resolved, progress, replay, None, Some(failure)),
+            cook_preview_result(resolved, progress, replay, base_warning, Some(failure)),
             1,
         ));
     }
@@ -167,7 +174,7 @@ pub(crate) fn preview_cook(
         );
         attach_preview_staging_component(&mut resolved, staging_component.as_ref());
         return Ok((
-            cook_preview_result(resolved, progress, replay, None, failure),
+            cook_preview_result(resolved, progress, replay, base_warning, failure),
             exit_code,
         ));
     }
@@ -198,7 +205,7 @@ pub(crate) fn preview_cook(
         );
         attach_preview_staging_component(&mut resolved, staging_component.as_ref());
         return Ok((
-            cook_preview_result(resolved, progress, replay, None, failure),
+            cook_preview_result(resolved, progress, replay, base_warning, failure),
             exit_code,
         ));
     }
@@ -361,7 +368,7 @@ pub(crate) fn preview_cook(
         resolved["gates"]["base_check"] = check;
     }
     Ok((
-        cook_preview_result(resolved, progress, replay, None, None),
+        cook_preview_result(resolved, progress, replay, base_warning, None),
         0,
     ))
 }
@@ -793,7 +800,7 @@ pub(super) fn cook_preview_result(
     resolved: Value,
     progress: Vec<Value>,
     replay: PreviewReplayArgv,
-    provider: Option<Value>,
+    base_warning: Option<super::cook_base_freshness::BaseBehindWarning>,
     failure: Option<Value>,
 ) -> Value {
     let mut result = serde_json::json!({
@@ -803,10 +810,8 @@ pub(super) fn cook_preview_result(
         "progress": progress,
         "replay_argv": replay.argv,
         "replay_requires": replay.requires,
+        "warnings": base_warning.into_iter().collect::<Vec<_>>(),
     });
-    if let Some(provider) = provider {
-        result["resolved"]["provider"] = provider;
-    }
     if let Some(failure) = failure {
         result["failure"] = failure;
     } else if let Some(failure) = cook_preview_blocked_admission_failure(&result["resolved"]) {
@@ -1280,6 +1285,12 @@ pub(crate) fn cook_replay_argv(args: &AgentTaskCookArgs) -> Vec<String> {
     }
     if let Some(base) = &args.base {
         argv.extend(["--base".to_string(), base.clone()]);
+    }
+    if args.base_behind_threshold != super::cook_base_freshness::DEFAULT_BASE_BEHIND_THRESHOLD {
+        argv.extend([
+            "--base-behind-threshold".to_string(),
+            args.base_behind_threshold.to_string(),
+        ]);
     }
     append_prepared_base_replay_argv(&mut argv, args);
     if let Some(head) = &args.head {
