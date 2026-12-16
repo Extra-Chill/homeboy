@@ -895,48 +895,12 @@ fn persist_lab_staging_recipe_for_transport(
     .map(|attachment| attachment.payload)
 }
 
+/// A private staging recipe is a typed protocol payload, so the daemon must
+/// run this build before it reads one. A daemon of another build with work in
+/// flight is left serving; the refusal routes this Cook to deferred staging.
 fn ensure_current_controller_daemon() -> Result<homeboy_core::daemon::DaemonStartResult> {
-    (|| {
-        let expected = homeboy_core::build_identity::current().display;
-        for _ in 0..2 {
-            let daemon = homeboy_core::daemon::ensure_running(homeboy_core::daemon::DEFAULT_ADDR)?;
-            let status = homeboy_core::daemon::read_status()?;
-            let Some(state) = status.state else {
-                return Err(Error::internal_unexpected(
-                    "controller daemon did not publish a lease after startup",
-                ));
-            };
-            if state.build_identity.display == expected {
-                return Ok(daemon);
-            }
-            // Restart-safe jobs survive the lease-bound stop below (the
-            // successor's startup recovery reconciles or resumes them), so
-            // they do not block this admission.
-            if status
-                .active_job_recovery_evidence
-                .iter()
-                .any(|evidence| evidence.disposition.blocks_daemon_replacement())
-            {
-                return Err(Error::validation_invalid_argument(
-                    "controller_daemon",
-                    "controller daemon build does not match the submitting Homeboy binary while durable jobs are active",
-                    Some(state.build_identity.display),
-                    Some(vec!["Wait for the listed controller jobs to finish before retrying the Lab handoff.".to_string()]),
-                ));
-            }
-
-            // A private staging recipe is a typed protocol payload. Replace an idle
-            // stale daemon before it can read a newer attachment with an older schema.
-            homeboy_core::daemon::stop_for_lease(&state.lease_id)?;
-        }
-        Err(Error::validation_invalid_argument(
-            "controller_daemon",
-            "controller daemon did not converge to the submitting Homeboy build before Lab staging admission",
-            Some(expected),
-            None,
-        ))
-    })()
-    .map_err(lab_daemon_admission_error)
+    homeboy_core::daemon::ensure_running_current_build(homeboy_core::daemon::DEFAULT_ADDR)
+        .map_err(lab_daemon_admission_error)
 }
 
 fn lab_daemon_admission_error(mut error: Error) -> Error {

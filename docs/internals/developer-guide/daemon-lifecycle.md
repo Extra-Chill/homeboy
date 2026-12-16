@@ -30,6 +30,7 @@ ask it rather than re-deriving the answer.
 | Is the lease's daemon really alive? | The owner lock. A lease its holder did not publish is dead, even if its PID was reused. |
 | Which ledger jobs does this daemon answer for? | `JobStore::answers_for` and `active_daemon_job_recovery_evidence` (`api_jobs/store/reconciliation.rs`). |
 | Can it admit new root work? | `DaemonStatus::admits_work`. |
+| May a client of another build replace it now? | `DaemonStatus::in_flight_job_ids` and `work_holds_daemon` (`daemon/control.rs`), asked by `ensure_running` and `ensure_running_current_build`. |
 | Is it draining? | `DaemonStatus::draining` for status readers; `intake_draining` inside the serving daemon. |
 | What should recovery do next? | `recovery_actions::plan_recovery`, named on the wire as a `lifecycle_plan::Plan`. |
 | Which recovery commands exist? | `recovery_actions`, which defines each `homeboy daemon *` invocation once, as argv. |
@@ -61,6 +62,15 @@ A daemon is draining when either:
 - its build is stale (version, build identity, or replaced executable) and it
   still has active jobs, or
 - `daemon recover --drain` wrote its lease ID to `state.drain`.
+
+A compatible daemon (same lease schema and Lab contract) is never stopped
+because a client of another build connected while it has work in flight,
+including restart-safe driver-recovery jobs: it can keep serving, and a
+successor of another build may not resume that work. `ensure_running` drains
+it instead, and `ensure_running_current_build` (for callers that need their
+exact build, such as Lab staging) refuses with both builds and the in-flight
+job ids. Once idle it is replaced. An incompatible daemon cannot serve the
+client, so its restart-safe jobs still move to the successor.
 
 While draining, the daemon serves only work it already owns. A POST to `/jobs`,
 `/exec`, `/runner/jobs`, `/admissions`, or `/v1/control-plane/runs` is admitted
