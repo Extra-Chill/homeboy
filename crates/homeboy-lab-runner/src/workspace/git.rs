@@ -175,30 +175,44 @@ pub(super) fn materialize_git_bundle_controlled(
     // resolved SHA is recorded separately in provenance and verified on Lab.
     let refs = controller_bundle_refs("HEAD", request.changed_since_base, request.git_fetch_refs);
     let object_cache = git_object_cache_path(request.remote_path, request.remote_url);
-    let cached = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+    let mut cached = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
         .time::<_, homeboy_core::Error>(
         "stage.lab.source_materialization.runner_inventory",
         || cached_commits(runner, &object_cache, control),
     )?;
 
+    // Seed an explicit base before packing controller-only commits. Respect
+    // the controller-route policy and never send controller credentials.
+    if let Some(base) = request
+        .changed_since_base
+        .filter(|base| exact_commit_id(base))
+    {
+        if !cached.iter().any(|sha| sha == base || sha == request.head) {
+            seed_object_cache(runner, &object_cache, request.remote_url, base, control)?;
+            cached = cached_commits(runner, &object_cache, control)?;
+        }
+    }
+
     // The runner already holds this exact commit (a sibling of the same batch,
     // or the batch's prepared bundle, transferred it): install from the cache
     // and transfer nothing. A cache that cannot serve it falls through to a
     // transfer, which never depends on runner state.
+    let mut apply_retried = false;
     if cached.iter().any(|commit| commit == request.head)
         && source_refs_covered_by_head(request.local_path, request.head, &refs[1..], control)
     {
+        let started = std::time::Instant::now();
         match install_from_object_cache(runner, &request, &object_cache, control) {
             Ok(()) => return Ok(object_cache_provenance(&request, refs)),
             Err(error) if control.checkpoint().is_err() => return Err(error),
-            Err(_) => {}
+            Err(error) => super::control::record_materialization_retry(
+                "stage.lab.source_materialization.runner_apply_verify",
+                1,
+                &error,
+                started.elapsed(),
+            ),
         }
     }
-    homeboy_engine_primitives::phase_timing::PhaseTimer::current().time::<_, homeboy_core::Error>(
-        "stage.lab.source_materialization.bundle_object_closure",
-        || hydrate_controller_bundle_objects_controlled(request.local_path, &refs, control),
-    )?;
-
     // Commits the runner's object cache already holds need not cross the wire.
     // A thin transfer that cannot be installed (the cache lost objects between
     // the query and the install) falls back to the complete closure, which
@@ -209,6 +223,7 @@ pub(super) fn materialize_git_bundle_controlled(
         || bundle_prerequisites(request.local_path, request.head, &cached, control),
     )?;
     if !prerequisites.is_empty() {
+        let started = std::time::Instant::now();
         match transfer_git_bundle(
             runner,
             &request,
@@ -227,7 +242,20 @@ pub(super) fn materialize_git_bundle_controlled(
                 ))
             }
             Err(error) if control.checkpoint().is_err() => return Err(error),
-            Err(_) => {}
+            Err(error) => {
+                super::control::record_materialization_retry(
+                    error.details["materialization_step"]
+                        .as_str()
+                        .unwrap_or(BUNDLE_BUILD),
+                    1,
+                    &error,
+                    error.details["materialization_duration_ms"]
+                        .as_u64()
+                        .map(std::time::Duration::from_millis)
+                        .unwrap_or_else(|| started.elapsed()),
+                );
+                apply_retried = error.details["materialization_step"] == APPLY_BUNDLE;
+            }
         }
     }
     let sha256 = transfer_git_bundle(
@@ -237,7 +265,7 @@ pub(super) fn materialize_git_bundle_controlled(
         &refs,
         &[],
         &object_cache,
-        control,
+        &control.clone().with_materialization_retry(apply_retried),
     )?;
     Ok(controller_bundle_provenance(
         &request,
@@ -314,7 +342,20 @@ fn controller_bundle_provenance(
 /// one source remote. It lives beside the workspaces it seeds, so a later
 /// transfer of the same repository only carries commits the runner lacks.
 pub(crate) fn git_object_cache_path(remote_path: &str, remote_url: &str) -> String {
-    let key = homeboy_engine_primitives::content_hash::sha256_hex(remote_url.as_bytes());
+    // GitHub's SSH and HTTPS spellings identify the same case-insensitive
+    // repository. Keep the URL used for transport and provenance unchanged.
+    let canonical = homeboy_core::git::release_download::parse_github_url(remote_url)
+        .filter(|repo| repo.host == "github.com")
+        .map(|repo| {
+            format!(
+                "https://github.com/{}/{}.git",
+                repo.owner.to_ascii_lowercase(),
+                repo.repo.to_ascii_lowercase()
+            )
+        });
+    let key = homeboy_engine_primitives::content_hash::sha256_hex(
+        canonical.as_deref().unwrap_or(remote_url).as_bytes(),
+    );
     format!(
         "{}/{GIT_OBJECT_CACHE_DIR}/{}.git",
         super::util::parent_remote_path(remote_path),
@@ -326,6 +367,41 @@ const GIT_OBJECT_CACHE_DIR: &str = ".homeboy-git-cache";
 /// Bounds both the controller query and the runner-side cache refs.
 pub(super) const GIT_OBJECT_CACHE_REF_LIMIT: usize = 64;
 
+fn exact_commit_id(pin: &str) -> bool {
+    matches!(pin.len(), 40 | 64) && pin.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn seed_object_cache(
+    runner: &Runner,
+    cache: &str,
+    origin: &str,
+    sha: &str,
+    control: &WorkspaceControl,
+) -> Result<()> {
+    if crate::source_materialization::validate_lab_stack_repository(origin, &runner.id).is_err()
+        || crate::source_materialization::validate_runner_git_materialization(origin, &runner.id)
+            .is_err()
+    {
+        return Ok(());
+    }
+    let command = format!(
+        "cache={}; mkdir -p \"$(dirname \"$cache\")\" && {{ test -f \"$cache/HEAD\" || git init -q --bare \"$cache\"; }} && GIT_TERMINAL_PROMPT=0 SSH_ASKPASS_REQUIRE=never GIT_ALLOW_PROTOCOL=https:ssh git -C \"$cache\" -c http.lowSpeedLimit=1 -c http.lowSpeedTime=15 -c gc.auto=0 fetch --no-tags --no-write-fetch-head --no-recurse-submodules -- {} {}",
+        posix_quote_arg(cache), posix_quote_arg(origin), posix_quote_arg(&format!("+{sha}:refs/homeboy/{sha}")),
+    );
+    let step = "stage.lab.source_materialization.runner_fetch";
+    let started = std::time::Instant::now();
+    if let Err(error) = super::control::materialization_step(step, false, || {
+        control.shell(
+            &super::util::shell_command_for_runner(runner, &command)?,
+            "seed runner Git mirror",
+        )
+    }) {
+        control.checkpoint()?;
+        super::control::record_materialization_retry(step, 1, &error, started.elapsed());
+    }
+    Ok(())
+}
+
 pub(super) fn source_refs_covered_by_head(
     source: &Path,
     head: &str,
@@ -335,8 +411,7 @@ pub(super) fn source_refs_covered_by_head(
     refs.iter().all(|pin| {
         // Exact ancestor pins travel with HEAD. Named refs and other commits
         // still need the regular bundle path.
-        matches!(pin.len(), 40 | 64)
-            && pin.bytes().all(|byte| byte.is_ascii_hexdigit())
+        exact_commit_id(pin)
             && control
                 .output(
                     homeboy_core::git::git_command(
@@ -648,6 +723,10 @@ fn bundle_create_command(
     homeboy_core::git::git_command(cwd, &args, &[("GIT_NO_LAZY_FETCH".into(), "1".into())])
 }
 
+const BUNDLE_BUILD: &str = "stage.lab.source_materialization.bundle_build";
+const BUNDLE_CLOSURE: &str = "stage.lab.source_materialization.bundle_object_closure";
+const APPLY_BUNDLE: &str = "stage.lab.source_materialization.transfer_apply_verify";
+
 fn transfer_git_bundle(
     runner: &Runner,
     request: &ControllerGitBundleMaterializationRequest<'_>,
@@ -657,21 +736,25 @@ fn transfer_git_bundle(
     object_cache: &str,
     control: &WorkspaceControl,
 ) -> Result<String> {
-    let output = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-        .time::<_, homeboy_core::Error>(
-        "stage.lab.source_materialization.bundle_build",
-        || {
-            create_controller_bundle(
-                request.local_path,
-                bundle_path,
-                refs,
-                prerequisites,
-                "create git bundle",
-                control,
-            )
-        },
-    )?;
-    super::util::shell_output_failure(output, "create git bundle")?;
+    super::control::materialization_step(BUNDLE_CLOSURE, false, || {
+        hydrate_controller_bundle_range(request.local_path, refs, prerequisites, control)
+    })?;
+    let build_step = if prerequisites.is_empty() {
+        BUNDLE_BUILD
+    } else {
+        "stage.lab.source_materialization.delta_bundle_build"
+    };
+    super::control::materialization_step(build_step, false, || {
+        let output = create_controller_bundle(
+            request.local_path,
+            bundle_path,
+            refs,
+            prerequisites,
+            "create git bundle",
+            control,
+        )?;
+        super::util::shell_output_failure(output, "create git bundle")
+    })?;
     let sha256 = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
         .time::<_, homeboy_core::Error>(
         "stage.lab.source_materialization.bundle_hash",
@@ -697,9 +780,8 @@ fn transfer_git_bundle(
     let transfer_started = std::time::Instant::now();
     // Installation consumes the stream and verifies its digest on the runner;
     // these overlap and cannot honestly be reported as separate wall times.
-    homeboy_engine_primitives::phase_timing::PhaseTimer::current().time::<_, homeboy_core::Error>(
-        "stage.lab.source_materialization.transfer_apply_verify",
-        || match runner.kind {
+    super::control::materialization_step(APPLY_BUNDLE, control.materialization_retried(), || {
+        match runner.kind {
             RunnerKind::Local => materialize_git_bundle_piped_controlled(
                 bundle_path,
                 &format!("sh -c {}", posix_quote_arg(&install_command)),
@@ -731,8 +813,8 @@ fn transfer_git_bundle(
                     )
                 }
             }
-        },
-    )?;
+        }
+    })?;
     if let Ok(metadata) = std::fs::metadata(bundle_path) {
         record_bundle_throughput(runner, metadata.len(), transfer_started.elapsed());
     }
@@ -782,10 +864,30 @@ pub(super) fn hydrate_controller_bundle_objects_controlled(
     refs: &[String],
     control: &WorkspaceControl,
 ) -> Result<()> {
+    hydrate_controller_bundle_range(local_path, refs, &[], control)
+}
+
+pub(super) fn hydrate_controller_bundle_range(
+    local_path: &Path,
+    refs: &[String],
+    prerequisites: &[String],
+    control: &WorkspaceControl,
+) -> Result<()> {
     control.checkpoint()?;
-    repair_controller_bundle_commit_closure(local_path, refs, control)?;
+    if prerequisites.is_empty() {
+        repair_controller_bundle_commit_closure(local_path, refs, control)?;
+    }
+    let range: Vec<String> = refs
+        .iter()
+        .cloned()
+        .chain(prerequisites.iter().map(|sha| format!("^{sha}")))
+        .collect();
     if let Some(remote) = promisor_remote(local_path, control)? {
-        return hydrate_promisor_bundle_objects(local_path, &remote, refs, control);
+        return hydrate_promisor_bundle_objects(local_path, &remote, &range, control);
+    }
+    if !prerequisites.is_empty() {
+        // Bundle creation itself verifies the outgoing closure for full clones.
+        return Ok(());
     }
     // Spool the complete closure in owned scratch, retaining the producer's
     // precise failure identity without an uncancellable pipe-copy or an
@@ -1427,11 +1529,17 @@ pub(crate) fn git_bundle_install_command(
             WorkspaceMaterializationOperation::RecordBundleInObjectCache {
                 head: head.to_string(),
                 ref_limit: GIT_OBJECT_CACHE_REF_LIMIT,
+                required: !transfer.prerequisites.is_empty(),
             },
         )
-        .op(WorkspaceMaterializationOperation::CloneBundleToTemp {
-            borrow_cache: !transfer.prerequisites.is_empty(),
-            retain: transfer.retain.to_vec(),
+        .op(if transfer.prerequisites.is_empty() {
+            WorkspaceMaterializationOperation::CloneCompleteBundleToTemp
+        } else {
+            WorkspaceMaterializationOperation::CloneObjectCacheToTemp {
+                commits: std::iter::once(head.to_string())
+                    .chain(transfer.retain.iter().cloned())
+                    .collect(),
+            }
         })
         .finish_git_install(
             remote_url,
@@ -1463,7 +1571,7 @@ pub(crate) fn git_object_cache_install_command(
             "\"$tmp\"".to_string(),
         ]))
         .op(WorkspaceMaterializationOperation::CloneObjectCacheToTemp {
-            head: head.to_string(),
+            commits: vec![head.to_string()],
         })
         .finish_git_install(
             remote_url,

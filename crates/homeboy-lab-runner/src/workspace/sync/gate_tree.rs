@@ -358,15 +358,29 @@ pub(crate) fn sync_gate_tree(
     let mut cached = planned_tips(response)?;
     let mut seeded = false;
     if cached.len() < gate.commits().len() && can_seed(&gate.origin, &runner.id) {
-        let mut fetch = timer.start(format!("{phase}.runner_fetch"));
+        let step = format!("{phase}.runner_fetch");
+        let started = Instant::now();
+        let mut fetch = timer.start(step.clone());
         fetch.observe();
         let refreshed = refresh_plan(&runner, scratch.path(), &summary, control);
-        if let Ok(tips) = refreshed {
-            seeded = tips.iter().any(|tip| !cached.contains(tip));
-            cached = tips;
-        }
-        fetch.complete(!seeded);
+        let error = match refreshed {
+            Ok(tips) => {
+                seeded = tips.iter().any(|tip| !cached.contains(tip));
+                cached = tips;
+                (!seeded).then(|| io("origin did not supply additional pinned commits"))
+            }
+            Err(error) => Some(error),
+        };
+        fetch.complete(error.is_some());
         control.checkpoint()?;
+        if let Some(error) = error {
+            super::super::control::record_materialization_retry(
+                &step,
+                1,
+                &error,
+                started.elapsed(),
+            );
+        }
     }
     let bundle = timer.time_live(format!("{phase}.prepare.delta"), || -> Result<_> {
         let patch = fs::File::create(index.join("candidate.patch")).map_err(io)?;

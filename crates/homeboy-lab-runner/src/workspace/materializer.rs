@@ -13,21 +13,13 @@ pub(super) enum WorkspaceMaterializationOperation {
     RecordBundleInObjectCache {
         head: String,
         ref_limit: usize,
+        required: bool,
     },
-    /// Clone the transfer. A thin transfer borrows its prerequisites from the
-    /// object cache, then
-    /// copy every object reachable from `HEAD` and `retain` into the workspace
-    /// so it does not depend on the cache. Bundled refs that are not branches
-    /// (a pinned base, an extra fetch ref) are not refs in the clone, so they
-    /// are retained by commit for the copy.
-    CloneBundleToTemp {
-        borrow_cache: bool,
-        retain: Vec<String>,
-    },
-    /// Copy the closure of a commit the object cache already records into a
-    /// fresh repository, with no transfer.
+    CloneCompleteBundleToTemp,
+    /// Seed a private object store directly from the mirror, without upload-pack
+    /// or exposing unrelated candidate commits.
     CloneObjectCacheToTemp {
-        head: String,
+        commits: Vec<String>,
     },
     SetGitOrigin(String),
     CheckoutGitRef {
@@ -181,43 +173,36 @@ impl WorkspaceMaterializationOperation {
                 "test \"$(shasum -a 256 \"$bundle\" | awk '{{print $1}}')\" = {expected}",
                 expected = posix_quote_arg(expected)
             ),
-            // Record the verified transfer for later thin bundles. The cache is an
-            // optimization: failing to update it never fails materialization.
-            // The outer group scopes `|| true` so it cannot rescue an earlier
-            // failed step of the surrounding `&&` chain.
-            // Each head gets its own ref, so concurrent installs never contend
-            // for one ref lock; only the newest `ref_limit` refs are retained.
-            Self::RecordBundleInObjectCache { head, ref_limit } => format!(
-                "{{ {{ mkdir -p \"$(dirname \"$cache\")\" && {{ [ -d \"$cache\" ] || git init -q --bare \"$cache\"; }} && git -C \"$cache\" fetch -q --no-tags \"$bundle\" {refspec} && git -C \"$cache\" for-each-ref --sort=-committerdate --format='%(refname)' refs/homeboy/ | tail -n +{first_evicted} | while IFS= read -r ref; do git -C \"$cache\" update-ref -d \"$ref\"; done; }} >/dev/null 2>&1 || true; }}",
-                refspec = posix_quote_arg(&format!("+HEAD:refs/homeboy/{head}")),
-                first_evicted = ref_limit + 1,
-            ),
-            // Complete bundles never borrow from a possibly damaged cache.
-            // Thin clones pin retained commits while copying their closure.
-            Self::CloneBundleToTemp {
-                borrow_cache: false,
-                ..
-            } => "git clone --no-checkout \"$bundle\" \"$tmp\"".to_string(),
-            Self::CloneBundleToTemp { retain, .. } => {
-                let pins = retain
+            Self::RecordBundleInObjectCache {
+                head,
+                ref_limit,
+                required,
+            } => {
+                let update = format!(
+                    "mkdir -p \"$(dirname \"$cache\")\" && {{ [ -f \"$cache/HEAD\" ] || git init -q --bare \"$cache\"; }} && git -C \"$cache\" -c gc.auto=0 fetch -q --no-tags --no-write-fetch-head \"$bundle\" {refspec} && {{ git -C \"$cache\" for-each-ref --sort=-committerdate --format='%(refname)' refs/homeboy/ | tail -n +{first_evicted} | while IFS= read -r ref; do git -C \"$cache\" update-ref -d \"$ref\"; done; }}",
+                    refspec = posix_quote_arg(&format!("+HEAD:refs/homeboy/{head}")),
+                    first_evicted = ref_limit + 1,
+                );
+                if *required {
+                    format!("{{ {update}; }}")
+                } else {
+                    // A complete bundle never depends on a possibly damaged mirror.
+                    format!("{{ {{ {update}; }} || true; }}")
+                }
+            }
+            Self::CloneCompleteBundleToTemp => {
+                "git clone --no-checkout \"$bundle\" \"$tmp\"".to_string()
+            }
+            Self::CloneObjectCacheToTemp { commits } => {
+                let commits = commits
                     .iter()
-                    .enumerate()
-                    .map(|(index, commit)| {
-                        format!(
-                            " && git -C \"$tmp\" update-ref refs/homeboy-retain/{index} {commit}",
-                            commit = posix_quote_arg(commit)
-                        )
-                    })
-                    .collect::<String>();
+                    .map(|commit| posix_quote_arg(commit))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 format!(
-                    "git clone --no-checkout --reference-if-able \"$cache\" \"$bundle\" \"$tmp\" && if [ -f \"$tmp/.git/objects/info/alternates\" ]; then true{pins} && git -C \"$tmp\" repack -a -d -q && rm -f \"$tmp/.git/objects/info/alternates\" && git -C \"$tmp\" rev-list --objects --all >/dev/null && {{ git -C \"$tmp\" for-each-ref --format='%(refname)' refs/homeboy-retain/ | while IFS= read -r ref; do git -C \"$tmp\" update-ref -d \"$ref\"; done; }}; fi"
+                    "rm -rf \"$tmp\" && git init -q \"$tmp\" && pack_dir=\"$(cd \"$tmp/.git/objects/pack\" && pwd -P)\" && printf '%s\\n' {commits} | git -C \"$cache\" pack-objects --quiet --revs --window=0 --delta-base-offset \"$pack_dir/pack\" >/dev/null && git -C \"$tmp\" remote add origin \"$cache\""
                 )
             }
-            Self::CloneObjectCacheToTemp { head } => format!(
-                "rm -rf \"$tmp\" && git init -q \"$tmp\" && git -C \"$tmp\" remote add origin \"$cache\" && git -C \"$tmp\" fetch -q --no-tags origin {refspec} && git -C \"$tmp\" rev-list --objects {head} >/dev/null",
-                refspec = posix_quote_arg(&format!("refs/homeboy/{head}")),
-                head = posix_quote_arg(head),
-            ),
             Self::SetGitOrigin(remote_url) => format!(
                 "git -C \"$tmp\" remote set-url origin {remote_url}",
                 remote_url = posix_quote_arg(remote_url)

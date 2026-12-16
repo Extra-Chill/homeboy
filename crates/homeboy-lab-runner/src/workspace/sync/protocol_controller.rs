@@ -134,7 +134,13 @@ pub(super) fn sync_workspace_batch_in_roots(
     // Commit can detect a missing blob or Git cache entry before publish.
     // One fresh plan repairs blobs; the retry sends self-contained Git data.
     match sync_workspace_batch_once(roots, runner, requests.clone(), control, true) {
-        Err(error) if refetchable(&error) => {
+        Err(error) if refetchable(&error) && control.checkpoint().is_ok() => {
+            super::super::control::record_materialization_retry(
+                "stage.lab.source_materialization.transfer_apply_verify",
+                1,
+                &error,
+                Duration::from_millis(error.details["transfer_duration_ms"].as_u64().unwrap_or(0)),
+            );
             sync_workspace_batch_once(roots, runner, requests, control, false)
         }
         result => result,
@@ -562,15 +568,6 @@ fn sync_workspace_batch_once(
             continue;
         }
         super::super::git::validate_controller_git_bundle_source(local_path, control)?;
-        homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-            .time::<_, homeboy_core::Error>(
-                "stage.lab.source_materialization.bundle_object_closure",
-                || {
-                    super::super::git::hydrate_controller_bundle_objects_controlled(
-                        local_path, &refs, control,
-                    )
-                },
-            )?;
         let prerequisites = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
             .time::<_, homeboy_core::Error>(
             "stage.lab.source_materialization.delta_computation",
@@ -583,13 +580,28 @@ fn sync_workspace_batch_once(
                 super::super::git::bundle_prerequisites(local_path, &head, tips, control)
             },
         )?;
+        PhaseTimer::current().time(
+            "stage.lab.source_materialization.bundle_object_closure",
+            || {
+                super::super::git::hydrate_controller_bundle_range(
+                    local_path,
+                    &refs,
+                    &prerequisites,
+                    control,
+                )
+            },
+        )?;
         let bundle = transfer
             .path()
             .join(index.to_string())
             .join("workspace.bundle");
         let output = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
             .time::<_, homeboy_core::Error>(
-            "stage.lab.source_materialization.bundle_build",
+            if prerequisites.is_empty() {
+                "stage.lab.source_materialization.bundle_build"
+            } else {
+                "stage.lab.source_materialization.delta_bundle_build"
+            },
             || {
                 super::super::git::create_controller_bundle(
                     local_path,
@@ -648,20 +660,22 @@ fn sync_workspace_batch_once(
     let transfer_started = Instant::now();
     let committed = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
         .time::<_, homeboy_core::Error>("stage.lab.source_materialization.commit", || {
-            homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-                .time::<_, homeboy_core::Error>(
-                    "stage.lab.source_materialization.transfer_apply_verify",
-                    || {
-                        invoke(
-                            runner,
-                            transfer.path(),
-                            Some((&sources, &response.missing)),
-                            control,
-                        )
-                    },
-                )
+            super::super::control::materialization_step(
+                "stage.lab.source_materialization.transfer_apply_verify",
+                !reuse_cached_git,
+                || {
+                    invoke(
+                        runner,
+                        transfer.path(),
+                        Some((&sources, &response.missing)),
+                        control,
+                    )
+                },
+            )
         })
         .map_err(|mut error| {
+            error.details["transfer_duration_ms"] =
+                serde_json::json!(transfer_started.elapsed().as_millis() as u64);
             error.details["workspace_effect"] = serde_json::json!({
                 "runner_id": runner_id, "status": "commit_interrupted_or_unobserved",
                 "roots": plan.roots.iter().map(|root| &root.remote_path).collect::<Vec<_>>(),

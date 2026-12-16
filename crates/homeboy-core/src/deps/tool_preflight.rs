@@ -76,11 +76,11 @@ pub fn missing_dependency_tools(
     if let Ok(providers) =
         provider::resolve_dependency_providers_optional_with_control(&component, root, &control)
     {
-        for dependency_provider in providers {
-            let Ok(Some(plan)) = dependency_provider.hydration_plan(&component, root, &control)
-            else {
-                continue;
-            };
+        for plan in providers.into_iter().flat_map(|provider| {
+            provider
+                .hydration_plans(&component, root, &control)
+                .unwrap_or_default()
+        }) {
             planned = true;
             let program = required_program(&plan.install.program, &plan.install.args);
             let finding = std::iter::once(&plan.install.program)
