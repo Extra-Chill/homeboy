@@ -5096,19 +5096,22 @@ fn capture_declared_base_with_git_and_timeout(
             timeout,
         ));
     }
+    let reference = format!("refs/heads/{base_ref}");
     let sha = String::from_utf8_lossy(&observed.stdout)
-        .split_whitespace()
-        .next()
-        .filter(|sha| !sha.is_empty())
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .find_map(|(sha, name)| (name == reference && !sha.is_empty()).then_some(sha))
         .ok_or_else(|| {
-            Error::validation_invalid_argument(
+            let mut error = Error::validation_invalid_argument(
                 "base_ref",
                 format!(
                     "declared base `{base_ref}` was not found on origin before promotion gates"
                 ),
                 None,
                 None,
-            )
+            );
+            error.details["reason"] = serde_json::json!("origin_branch_missing");
+            error
         })?
         .to_string();
     fetch_declared_base_sha(worktree_path, base_ref, &sha, git, environment, timeout)?;
