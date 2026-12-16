@@ -166,13 +166,18 @@ fn preview_reports_the_staging_component_for_a_nested_worktree() {
         let primary = root.path().join("blocks-engine");
         let nested = primary.join("php-transformer");
         let worktree = root.path().join("blocks-engine@fix-issue-2194");
-        let remote_url = "https://example.test/org/blocks-engine.git";
+        let origin = root.path().join("blocks-engine.git");
+        crate::test_support::run_git_command(
+            root.path(),
+            &["init", "--quiet", "--bare", origin.to_str().unwrap()],
+        );
+        let remote_url = format!("file://localhost{}", origin.display());
         std::fs::create_dir_all(&nested).expect("nested component");
         for args in [
             vec!["init", "--quiet"],
             vec!["config", "user.email", "fixture@example.test"],
             vec!["config", "user.name", "Fixture"],
-            vec!["remote", "add", "origin", remote_url],
+            vec!["remote", "add", "origin", &remote_url],
         ] {
             assert!(std::process::Command::new("git")
                 .args(args)
@@ -214,6 +219,7 @@ fn preview_reports_the_staging_component_for_a_nested_worktree() {
             .status()
             .expect("worktree")
             .success());
+        crate::test_support::run_git_command(&primary, &["push", "--quiet", "origin", "main"]);
         let registrations = home.path().join(".config/homeboy/components");
         std::fs::create_dir_all(&registrations).expect("registrations");
         for (id, path) in [("blocks-engine", &primary), ("php-transformer", &nested)] {
