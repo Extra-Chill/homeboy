@@ -647,19 +647,25 @@ fn sync_workspace_batch_once(
     ));
     let transfer_started = Instant::now();
     let committed = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-        .time::<_, homeboy_core::Error>("stage.lab.source_materialization.commit", || {
-            homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-                .time::<_, homeboy_core::Error>(
-                    "stage.lab.source_materialization.transfer_apply_verify",
-                    || {
-                        invoke(
-                            runner,
-                            transfer.path(),
-                            Some((&sources, &response.missing)),
-                            control,
-                        )
-                    },
-                )
+        .time_live("stage.lab.source_materialization.commit", || {
+            homeboy_engine_primitives::phase_timing::PhaseTimer::current().time_live_classified(
+                "stage.lab.source_materialization.transfer_apply_verify",
+                || {
+                    invoke(
+                        runner,
+                        transfer.path(),
+                        Some((&sources, &response.missing)),
+                        control,
+                    )
+                },
+                |error| {
+                    if refetchable(error) {
+                        "runner cache miss; refetch required"
+                    } else {
+                        error.code.as_str()
+                    }
+                },
+            )
         })
         .map_err(|mut error| {
             error.details["workspace_effect"] = serde_json::json!({
@@ -784,6 +790,9 @@ pub(super) fn invoke(
                 })();
                 meter.update_span();
                 if let Some(phase) = &mut meter.phase {
+                    if let Err(error) = &streamed {
+                        phase.set_error(error.code.as_str());
+                    }
                     phase.complete(streamed.is_err());
                 }
                 streamed?;

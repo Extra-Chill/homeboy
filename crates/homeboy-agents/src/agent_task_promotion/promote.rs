@@ -2397,7 +2397,7 @@ fn run_promotion_gate_round(
     if let Some(run_id) = options.source_run_id.as_deref() {
         observation_store
             .phase_timer(run_id)
-            .time_with_outcome::<_, homeboy_core::Error>("gate", operation, |gates| {
+            .time_live_with_outcome::<_, homeboy_core::Error>("gate", operation, |gates| {
                 gates.status.gate_failed()
             })
     } else {
@@ -2784,8 +2784,9 @@ fn run_promotion_gates_inner(
         .map_or(worktree_path, |checkout| checkout.path.as_path());
     let mut setup_attempts = Vec::new();
     let mut run_setup = || {
-        homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-            .time::<_, homeboy_core::Error>("gate.destination_setup", || {
+        homeboy_engine_primitives::phase_timing::PhaseTimer::current().time_live_classified(
+            "gate.destination_setup",
+            || {
                 Ok(if lab_placement {
                     // A Lab gate runs in the runner's materialized workspace, so the
                     // controller checkout is never hydrated for Lab placement: the runner
@@ -2875,7 +2876,9 @@ fn run_promotion_gates_inner(
                     // materialization claim.
                     Vec::new()
                 })
-            })
+            },
+            |error| error.code.as_str(),
+        )
     };
     // Setup has no candidate verdict. Give transient infrastructure one warm
     // retry in this attempt, then project non-execution through the same gate
@@ -2888,13 +2891,14 @@ fn run_promotion_gates_inner(
         Ok(setup) => (setup, None),
         Err(error) => (setup_attempts, Some(error)),
     };
-    let _execution = homeboy_engine_primitives::phase_timing::PhaseTimer::current().into_guard(
+    let mut execution = homeboy_engine_primitives::phase_timing::PhaseTimer::current().into_guard(
         if lab_placement {
             "gate.lab_wait"
         } else {
             "gate.destination_execute"
         },
     );
+    execution.observe();
     let declared_gates = options
         .gates
         .verify

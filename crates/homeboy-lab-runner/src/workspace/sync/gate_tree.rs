@@ -361,9 +361,15 @@ pub(crate) fn sync_gate_tree(
         let mut fetch = timer.start(format!("{phase}.runner_fetch"));
         fetch.observe();
         let refreshed = refresh_plan(&runner, scratch.path(), &summary, control);
-        if let Ok(tips) = refreshed {
-            seeded = tips.iter().any(|tip| !cached.contains(tip));
-            cached = tips;
+        match refreshed {
+            Ok(tips) => {
+                seeded = tips.iter().any(|tip| !cached.contains(tip));
+                cached = tips;
+                if !seeded {
+                    fetch.set_error("runner fetch supplied no missing tips");
+                }
+            }
+            Err(error) => fetch.set_error(error.code.as_str()),
         }
         fetch.complete(!seeded);
         control.checkpoint()?;

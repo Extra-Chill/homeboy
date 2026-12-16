@@ -307,6 +307,13 @@ pub(crate) fn ci_receipt_status(mut ci: Value) -> Value {
 }
 
 fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
+    status_at(args, chrono::Utc::now)
+}
+
+pub(super) fn status_at(
+    args: StatusArgs,
+    clock: impl FnOnce() -> chrono::DateTime<chrono::Utc>,
+) -> CmdResult<Value> {
     if let Some(recipe_only) = recipe_only_status(&args.run_id, args.exact)? {
         return Ok((recipe_only, 0));
     }
@@ -363,11 +370,21 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
         if !args.exact {
             value["cook_id"] = record.metadata["cook_id"].clone();
         }
-        value["elapsed_seconds"] = json!(agent_task_service::cook_elapsed_seconds(
-            &record,
-            chrono::Utc::now(),
-        ));
+        let now = clock();
+        value["elapsed_seconds"] = json!(agent_task_service::cook_elapsed_seconds(&record, now));
         let provisional = agent_task_lifecycle::CookRunState::of(&record).is_provisional();
+        if let Ok(store) = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment() {
+            if let Some(timing) = agent_task_service::status_timing_in_store(
+                &store,
+                &record.run_id,
+                value["phase"].as_str(),
+                provisional || value["state"] == "running",
+                now,
+            ) {
+                value["current_step"] = json!(timing.current_step);
+                value["phase_elapsed_ms"] = json!(timing.phase_elapsed_ms);
+            }
+        }
         if provisional {
             attach_live_cook_observation(&mut value, &record);
             attach_timeline_phase(&mut value, &record);

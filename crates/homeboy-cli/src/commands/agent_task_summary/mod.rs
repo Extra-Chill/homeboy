@@ -1485,6 +1485,47 @@ fn render_batch_status_summary(payload: &Value) -> Option<String> {
     Some(summary)
 }
 
+fn status_timing_lines(payload: &Value) -> Vec<String> {
+    use homeboy::agents::agent_task_service::format_duration;
+
+    let mut lines = Vec::new();
+    let step = &payload["current_step"];
+    if let (Some(id), Some(ms)) = (step["id"].as_str(), step["elapsed_ms"].as_u64()) {
+        let prefix = match step["gate_activity"].as_str() {
+            Some("setup") => "verifying (gate setup)",
+            Some("execution") => "verifying (gate execution)",
+            Some(_) => "verifying",
+            None => step["phase"].as_str().unwrap_or("active"),
+        };
+        let mut line = format!("Step: {prefix}: {id} {}", format_duration(ms / 1000));
+        if let Some(retry) = step["retry"].as_u64().filter(|retry| *retry > 0) {
+            line.push_str(&format!(", retry {retry}"));
+            if let Some(error) = step["last_error"].as_str() {
+                line.push_str(&format!(" ({error})"));
+            }
+        }
+        lines.push(line);
+    }
+    let elapsed = [
+        "admission",
+        "materialize",
+        "setup",
+        "provider",
+        "verify",
+        "finalize",
+    ]
+    .into_iter()
+    .filter_map(|phase| {
+        let ms = payload["phase_elapsed_ms"][phase].as_u64()?;
+        Some(format!("{phase} {}", format_duration(ms / 1000)))
+    })
+    .collect::<Vec<_>>();
+    if !elapsed.is_empty() {
+        lines.push(format!("Time by phase: {}", elapsed.join(" · ")));
+    }
+    lines
+}
+
 fn render_status_summary(payload: &Value) -> Option<String> {
     let schema = string_value(payload, &["schema"])?;
     if schema == homeboy::agents::agent_task_service::COOK_STATUS_BATCH_SCHEMA {
@@ -1527,10 +1568,12 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         // instead of a superseded lifecycle phase (#20632).
         let phase = payload
             .get("current_phase")
+            .filter(|_| phase == "base_gates" || payload["current_step"].is_null())
             .and_then(homeboy::agents::agent_task_service::cook_timeline_phase_line)
             .unwrap_or_else(|| phase.to_string());
         lines.push(format!("Phase: {phase}{qualifier}"));
     }
+    lines.extend(status_timing_lines(payload));
     if string_value(payload, &["owner", "kind"]) == Some("cook_continuation") {
         if let Some(pid) = payload["live_phase"]["owner_pid"].as_u64() {
             lines.push(format!("Terminal continuation worker: PID {pid}"));

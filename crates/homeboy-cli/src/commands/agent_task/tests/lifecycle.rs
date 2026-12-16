@@ -5703,6 +5703,90 @@ fn status_reports_the_running_gate_phase_instead_of_a_stale_provider_start() {
 }
 
 #[test]
+fn status_subphase_snapshots() {
+    for (phase, elapsed, id, expected_step, expected_breakdown) in [
+        (
+            "materialize", 192, "stage.lab.source_materialization.transfer_apply_verify",
+            "Step: materialize: stage.lab.source_materialization.transfer_apply_verify 3m12s, retry 1 (runner cache miss; refetch required)",
+            "Time by phase: admission 1m00s · materialize 4m12s",
+        ),
+        (
+            "verify", 125, "gate.lab.materialize.transfer",
+            "Step: verifying (gate setup): gate.lab.materialize.transfer 2m05s",
+            "Time by phase: admission 1m00s · materialize 1m00s · provider 22m00s · verify 2m05s",
+        ),
+        (
+            "provider", 1320, "provider.command",
+            "Step: provider: provider.command 22m00s",
+            "Time by phase: admission 1m00s · materialize 1m00s · provider 22m00s",
+        ),
+    ] {
+        with_temp_home(|| {
+            let run_id = "run-cli-status-subphase";
+            agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).unwrap();
+            let now = chrono::Utc::now();
+            let at = |seconds| (now - chrono::Duration::seconds(seconds)).to_rfc3339();
+            agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+                record.submitted_at = at(1800);
+                record.set_state_for_test(RunExecutionState::Running);
+                if phase == "verify" {
+                    record.set_state_for_test(RunExecutionState::CandidateRecoverable);
+                    homeboy_agents::agent_task_service::set_cook_delivery_artifact_for_test(
+                        &mut record.metadata, "/promotion",
+                        json!({"status": "verification_pending", "task_id": "task-a"}),
+                    );
+                    record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
+                        agent_task_lifecycle::RunOwnerRole::Promotion, std::process::id(), None,
+                    ));
+                    record.metadata["promotion_progress"] = json!({
+                        "active": true, "phase": "gate", "started_at": at(elapsed), "updated_at": at(0),
+                    });
+                }
+            }).unwrap();
+            let observation = test_lifecycle_store().open_observation_initialized().unwrap();
+            let span = |id: &str, ago, status: &str, duration| {
+                json!({"id": id, "status": status, "started_at": at(ago), "duration_ms": duration})
+            };
+            let mut spans = vec![span("admit.queue", 1800, "ok", Some(60_000))];
+            let cause = if phase == "materialize" {
+                spans.push(span("stage.lab.source_materialization", elapsed + 60, "running", None));
+                let mut failed = span(id, elapsed + 60, "failed", Some(60_000));
+                failed["attributes"] = json!({"error": "runner cache miss; refetch required"});
+                spans.push(failed);
+                Some("runner cache miss; refetch required")
+            } else {
+                spans.push(span("stage.lab.source_materialization", 1600, "ok", Some(60_000)));
+                if phase == "verify" {
+                    spans.push(span("provider.command", elapsed + 1320, "ok", Some(1_320_000)));
+                    spans.push(span("gate", elapsed, "running", None));
+                    // A stale provider start must not shadow live gate setup.
+                    spans.push(span("provider.command", elapsed + 1, "running", None));
+                }
+                None
+            };
+            spans.push(span(id, elapsed, "running", None));
+            let report = serde_json::from_value(json!({"spans": spans})).unwrap();
+            observation.record_phase_spans(run_id, "fixture", &report).unwrap();
+            let (value, _) = crate::commands::agent_task::status::status_at(
+                StatusArgs { run_id: run_id.into(), exact: true, ..Default::default() },
+                || now,
+            ).unwrap();
+            let step = &value["current_step"];
+            assert_eq!(step["id"], id, "{value:#}");
+            assert_eq!(step["retry"], usize::from(cause.is_some()));
+            assert_eq!(step["last_error"], json!(cause));
+            assert_eq!(step["elapsed_ms"].as_u64().unwrap() / 1000, elapsed as u64);
+            assert_eq!(value["phase_elapsed_ms"]["admission"], 60_000);
+            let human = crate::commands::agent_task_summary::render_agent_task_summary(
+                crate::commands::agent_task_summary::AgentTaskSummaryKind::Status, &value,
+            ).unwrap();
+            let timing = human.lines().filter(|line| line.starts_with("Step: ") || line.starts_with("Time by phase: ")).collect::<Vec<_>>();
+            assert_eq!(timing, [expected_step, expected_breakdown]);
+        });
+    }
+}
+
+#[test]
 fn status_reports_base_gate_transfer_progress_before_command_start() {
     with_temp_home(|| {
         let run_id = "run-cli-status-base-gate-transfer";

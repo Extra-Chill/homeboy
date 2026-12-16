@@ -60,6 +60,9 @@ pub use cook_pre_provider_wait::{
     cook_pre_provider_wait, cook_pre_provider_wait_at, cook_pre_provider_wait_line,
     cook_runner_heartbeat_in_store, cook_runner_heartbeat_line,
 };
+mod status_timing;
+pub use status_timing::status_timing_in_store;
+
 mod cook_timeline_phase;
 pub use cook_timeline_phase::{
     cook_timeline_phase_at, cook_timeline_phase_in_store, cook_timeline_phase_line,
@@ -149,7 +152,9 @@ mod work_job;
 pub use crate::agent_task_promotion::AgentTaskPromotionRequest;
 pub(crate) use cook::review_form_from_aggregate;
 pub use cook::*;
-pub use cook_activity::{worktree_files_changed, CookActivityProbe, CookProviderActivity};
+pub use cook_activity::{
+    format_duration, worktree_files_changed, CookActivityProbe, CookProviderActivity,
+};
 pub use cook_adoption::*;
 pub use cook_baseline::*;
 pub use cook_budget::*;
