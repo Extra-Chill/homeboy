@@ -263,10 +263,8 @@ pub(super) enum PreArtifactInterruptionPhase {
     BeforeProviderStart,
     DuringProviderExecution,
     AfterProviderReturn,
-    /// The runner reported the attempt's remote command succeeded, so the
-    /// provider ran and published its aggregate, but none could be projected
-    /// from the runner result. A new attempt would repeat the paid provider
-    /// work and discard the candidate the runner result still holds.
+    /// The runner succeeded without projecting an authoritative aggregate.
+    /// Transport success alone does not prove that any work was retained.
     RunnerResultNotProjected,
 }
 
@@ -289,7 +287,7 @@ impl PreArtifactInterruptionPhase {
 pub(super) fn pre_artifact_interruption_phase(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> PreArtifactInterruptionPhase {
-    if runner_reported_success(record) {
+    if runner_result_projection_failed(record) {
         return PreArtifactInterruptionPhase::RunnerResultNotProjected;
     }
     let executions = record.metadata["provider_executions"]
@@ -306,6 +304,51 @@ pub(super) fn pre_artifact_interruption_phase(
     } else {
         PreArtifactInterruptionPhase::AfterProviderReturn
     }
+}
+
+pub(super) fn runner_result_projection_failed(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> bool {
+    record.state().is_terminal()
+        && record.totals.is_none()
+        && (agent_task_lifecycle::recorded_runner_projection_failure(record).is_some()
+            || runner_reported_success(record))
+}
+
+pub(super) fn runner_projection_recovery_step(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> Option<super::CookRecoveryStep> {
+    if !runner_result_projection_failed(record) {
+        return None;
+    }
+    Some(
+        if agent_task_lifecycle::retained_runner_projection(record) {
+            super::CookRecoveryStep::Reconcile
+        } else {
+            let diagnostic = agent_task_lifecycle::runner_projection_diagnostic(record);
+            super::CookRecoveryStep::NotRecoverable {
+                reason: diagnostic["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                operator_step: format!(
+                    "homeboy agent-task diagnose {}",
+                    homeboy_core::error::posix_quote_arg(&record.run_id)
+                ),
+            }
+        },
+    )
+}
+
+pub(super) fn runner_projection_note(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> Option<String> {
+    runner_result_projection_failed(record).then(|| {
+        agent_task_lifecycle::runner_projection_diagnostic(record)["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    })
 }
 
 /// Whether the runner job finished successfully and returned its remote

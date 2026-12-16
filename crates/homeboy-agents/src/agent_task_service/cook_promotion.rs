@@ -5537,7 +5537,20 @@ pub(crate) fn cook_failure_context_with_probe_policy(
     let stranded_job = record.as_ref().and_then(|record| {
         super::cook_recipe::stranded_continuation_job(lifecycle_store.job_ledger().as_ref(), record)
     });
-    let (phase, reason_code, diagnostic) = if let Some(job_id) = stranded_job.as_ref() {
+    let runner_projection = record
+        .as_ref()
+        .filter(|record| super::cook_admission::runner_result_projection_failed(record))
+        .map(agent_task_lifecycle::runner_projection_diagnostic);
+    let (phase, reason_code, diagnostic) = if let Some(diagnostic) = runner_projection {
+        (
+            "runner_result_not_projected".to_string(),
+            diagnostic["code"]
+                .as_str()
+                .unwrap_or("runner_result_not_projected")
+                .to_string(),
+            Some(diagnostic),
+        )
+    } else if let Some(job_id) = stranded_job.as_ref() {
         (
             "terminal_continuation".to_string(),
             "stranded_continuation".to_string(),

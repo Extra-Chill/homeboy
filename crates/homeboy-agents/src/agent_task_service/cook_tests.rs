@@ -1293,6 +1293,22 @@ fn unprojected_successful_runner_result_does_not_rerun_the_provider() {
                 Some("runner_result_not_projected")
             );
             assert_eq!(result.value.latest_run_id.as_deref(), Some(run_id.as_str()));
+            let note = result.value.stop_reason.as_deref().unwrap();
+            assert!(note.contains("not parseable JSON"), "{note}");
+            assert!(
+                note.contains("No recoverable runner result was retained"),
+                "{note}"
+            );
+            let (recovery, exit) = crate::agent_task_service::recover_cook(
+                &options.identity.cook_id,
+                Default::default(),
+                &crate::recovery_action::ControlPlaneRecoveryPerformer,
+            )
+            .unwrap();
+            assert_eq!(exit, 1);
+            assert!(
+                matches!(recovery.step, crate::agent_task_service::CookRecoveryStep::NotRecoverable { reason, .. } if reason == note)
+            );
             let recipe = super::super::load_recipe(&options.identity.cook_id).unwrap();
             assert_eq!(
                 recipe.attempts.len(),
@@ -1301,6 +1317,67 @@ fn unprojected_successful_runner_result_does_not_rerun_the_provider() {
             );
         });
     }
+}
+
+#[test]
+fn unprojected_successful_runner_result_replays_retained_aggregate() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let options = batch_cook_options(
+            "cook-retained-runner-result",
+            Arc::new(AcceptedDetachedAttemptDispatcher),
+        );
+        let run_id = &options.identity.initial_run_id;
+        let plan = &options.identity.initial_plan;
+        persist_initial_recipe(&options).unwrap();
+        agent_task_lifecycle::submit_plan(plan, Some(run_id)).unwrap();
+        let job_id = uuid::Uuid::new_v4();
+        let aggregate = review_form_aggregate(plan);
+        let record = agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+            record.set_state_for_test(RunExecutionState::Failed);
+            record.metadata["runner_id"] = serde_json::json!("homeboy-lab");
+            record.metadata["runner_job_id"] = serde_json::json!(job_id);
+            record.metadata["runner_job_status"] = serde_json::json!("succeeded");
+            record.observe_runner_job_events(&[homeboy_core::api_jobs::JobEvent {
+                sequence: 1,
+                job_id,
+                kind: homeboy_core::api_jobs::JobEventKind::Result,
+                timestamp_ms: 0,
+                message: None,
+                data: Some(serde_json::json!({
+                    "exit_code": 0,
+                    "stdout": serde_json::json!({"data": {"aggregate": aggregate}}).to_string(),
+                })),
+            }]);
+        })
+        .unwrap();
+        let note = runner_projection_note(&record).unwrap();
+        assert!(note.contains("A replayable result is retained"));
+        assert!(note.contains(&format!("homeboy agent-task recover {run_id}")));
+
+        let (recovery, exit) = crate::agent_task_service::recover_cook(
+            &options.identity.cook_id,
+            Default::default(),
+            &crate::recovery_action::ControlPlaneRecoveryPerformer,
+        )
+        .unwrap();
+        assert_eq!(exit, 0, "{recovery:?}");
+        assert_eq!(recovery.result.unwrap()["runner_result_projected"], true);
+        assert_eq!(
+            test_lifecycle_store()
+                .read_aggregate(run_id)
+                .unwrap()
+                .outcomes
+                .len(),
+            1
+        );
+        assert_eq!(
+            super::super::load_recipe(&options.identity.cook_id)
+                .unwrap()
+                .attempts
+                .len(),
+            1
+        );
+    });
 }
 
 /// A resource-guard stop fails the Cook without attempting a transport retry.
