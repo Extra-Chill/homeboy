@@ -62,7 +62,7 @@
     },
     {
       "id": "yarn",
-      "after_restore_script": "postinstall",
+      "after_restore_scripts": ["postinstall"],
       "download_cache": { "env": "YARN_CACHE_FOLDER", "berry_env": "YARN_GLOBAL_FOLDER" },
       "selection": {
         "priority": 2,
@@ -108,7 +108,7 @@
     },
     {
       "id": "npm",
-      "after_restore_script": "postinstall",
+      "after_restore_scripts": ["postinstall", "prepare"],
       "download_cache": { "env": "npm_config_cache" },
       "download_auth": { "env": "NPM_CONFIG_USERCONFIG", "file": ".npmrc", "as": "path" },
       "selection": {

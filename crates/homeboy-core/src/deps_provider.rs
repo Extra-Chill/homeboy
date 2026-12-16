@@ -648,24 +648,43 @@ impl AdapterDependencyProvider {
     fn after_restore(&self) -> Option<DependencyProviderCommand> {
         let root = &self.adapter.install_path;
         let manager = self.adapter.package_manager();
-        let script = manager.after_restore_script.as_deref()?;
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join("package.json")).ok()?).ok()?;
-        if !manifest["scripts"][script].is_string() {
-            return None;
-        }
         // A restore skips the root lifecycle scripts the install ran, so rerun
-        // the declared one (for example a postinstall that downloads assets).
+        // the declared ones the package defines, in install order (for example
+        // a postinstall that downloads assets, or an npm `prepare` that builds
+        // the workspace packages the gates import).
+        let scripts = manager
+            .after_restore_scripts
+            .iter()
+            .filter(|script| manifest["scripts"][script.as_str()].is_string())
+            .collect::<Vec<_>>();
         let program = match manager.id.as_str() {
             "yarn" if yarn_berry(root) => "yarn",
             "npm" => "npm",
             _ => return None,
         };
-        Some(DependencyProviderCommand::new(
-            program,
-            vec!["run".to_owned(), script.to_owned()],
-            root.clone(),
-        ))
+        let run = |script: &String| vec![program.to_owned(), "run".to_owned(), script.clone()];
+        match scripts.as_slice() {
+            [] => None,
+            [script] => Some(DependencyProviderCommand::new(
+                program,
+                vec!["run".to_owned(), (*script).clone()],
+                root.clone(),
+            )),
+            scripts => Some(DependencyProviderCommand::new(
+                "sh",
+                vec![
+                    "-c".to_owned(),
+                    scripts
+                        .iter()
+                        .map(|script| homeboy_engine_primitives::shell::quote_args(&run(script)))
+                        .collect::<Vec<_>>()
+                        .join(" && "),
+                ],
+                root.clone(),
+            )),
+        }
     }
 
     fn cache_layout(&self) -> Result<(Vec<DependencyInstallOutput>, Vec<PathBuf>)> {
@@ -1149,8 +1168,10 @@ struct AdapterProjectSignals {
 #[derive(Debug, Clone, Deserialize)]
 struct AdapterPackageManager {
     id: String,
+    /// Root lifecycle scripts to replay after an output-cache restore, in
+    /// the order the install runs them.
     #[serde(default)]
-    after_restore_script: Option<String>,
+    after_restore_scripts: Vec<String>,
     #[serde(default)]
     download_cache: Option<DependencyDownloadCache>,
     #[serde(default)]

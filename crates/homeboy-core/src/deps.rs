@@ -2409,7 +2409,7 @@ mod tests {
                 "package_managers":[
                     {"id":"pnpm","selection":{"priority":1,"files":["pnpm-lock.yaml"]},"commands":{"install":{"command":"pnpm install --frozen-lockfile"}},"package_identity":{"manifest":"package.json","name":"name","dependencies":["dependencies","devDependencies","peerDependencies","optionalDependencies"]},"outputs":[{"path":"node_modules","kind":"directory"}]},
                     {"id":"yarn","selection":{"priority":2,"files":["yarn.lock"]},"commands":{"install":{"command":"yarn install --frozen-lockfile"}},"package_identity":{"manifest":"package.json","name":"name","dependencies":["dependencies","devDependencies","peerDependencies","optionalDependencies"]},"outputs":[{"path":"node_modules","kind":"directory"}]},
-                    {"id":"npm","after_restore_script":"postinstall","selection":{"priority":3,"files":["package-lock.json"],"default":true},"commands":{"install":{"command":"npm ci"}},"package_identity":{"manifest":"package.json","name":"name","dependencies":["dependencies","devDependencies","peerDependencies","optionalDependencies"]},"outputs":[{"path":"node_modules","kind":"directory"}]}
+                    {"id":"npm","after_restore_scripts":["postinstall"],"selection":{"priority":3,"files":["package-lock.json"],"default":true},"commands":{"install":{"command":"npm ci"}},"package_identity":{"manifest":"package.json","name":"name","dependencies":["dependencies","devDependencies","peerDependencies","optionalDependencies"]},"outputs":[{"path":"node_modules","kind":"directory"}]}
                 ]
             }"#,
         )
@@ -2837,6 +2837,86 @@ esac
                 };
                 assert_eq!(argv[2], format!("{prefix}pnpm install --frozen-lockfile"));
             }
+        });
+    }
+
+    /// `npm ci` runs the root `prepare` script, which commonly builds the
+    /// workspace packages that tests import (`dist/`). A workspace hydrated
+    /// from the lockfile output cache must end up with the same build output
+    /// as one that installed, or every gate after a cache hit runs against an
+    /// unbuilt tree.
+    #[test]
+    fn npm_cache_restore_replays_the_root_prepare_build_the_install_ran() {
+        crate::test_support::with_isolated_home(|_| {
+            let bin = tempfile::tempdir().expect("bin dir");
+            let installs = bin.path().join("installs");
+            homeboy_test_support::write_executable(
+                bin.path().join("npm"),
+                &format!(
+                    "#!/bin/sh\nif test \"$1\" = --version; then echo 10.0.0; exit 0; fi\nif test \"$1 $2\" = 'run prepare'; then echo prepare >> {}.scripts; mkdir -p dist && echo built > dist/index.js; exit 0; fi\nif test \"$1\" = run; then echo \"$2\" >> {}.scripts; test \"$2\" = postinstall; exit; fi\nmkdir -p node_modules && echo dep > node_modules/dep && echo install >> {}\nmkdir -p dist && echo built > dist/index.js\n",
+                    installs.display(),
+                    installs.display(),
+                    installs.display()
+                ),
+                0o755,
+            )
+            .expect("fake npm");
+            let mut policy = hydration_policy(
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(Mutex::new(Vec::new())),
+            );
+            policy.environment.set.insert(
+                "PATH".to_string(),
+                format!(
+                    "{}:{}",
+                    bin.path().display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            );
+            let adapter: serde_json::Value = serde_json::from_str(include_str!(
+                "../../../extensions/nodejs/dependency-adapters/examples/nodejs.json"
+            ))
+            .unwrap();
+            let hydrate = || {
+                let workspace = tempfile::tempdir().expect("workspace");
+                std::fs::write(
+                    workspace.path().join("homeboy.json"),
+                    serde_json::json!({"id": "fixture", "deps": adapter}).to_string(),
+                )
+                .unwrap();
+                std::fs::write(
+                    workspace.path().join("package.json"),
+                    r#"{"name":"fixture","scripts":{"postinstall":"node patch.mjs","prepare":"tsc -b"},"dependencies":{"dep":"1.0.0"}}"#,
+                )
+                .unwrap();
+                std::fs::write(workspace.path().join("package-lock.json"), "lock").unwrap();
+                let outcome =
+                    hydrate_declared_dependencies(workspace.path(), "fixture", ".", &policy)
+                        .expect("hydration")
+                        .remove(0);
+                (outcome.status, outcome.reason, workspace)
+            };
+
+            let (status, reason, _) = hydrate();
+            assert_eq!(status, DependencyHydrationStatus::Succeeded, "{reason}");
+            let (status, reason, workspace) = hydrate();
+            assert_eq!(status, DependencyHydrationStatus::Reused, "{reason}");
+            assert_eq!(reason, "lockfile_output_cache_hit");
+            assert_eq!(
+                std::fs::read_to_string(&installs).unwrap().lines().count(),
+                1,
+                "the second workspace restored instead of installing"
+            );
+            assert_eq!(
+                std::fs::read_to_string(workspace.path().join("dist/index.js")).ok(),
+                Some("built\n".to_string()),
+                "the restored workspace has the build output `npm ci` would have produced"
+            );
+            assert_eq!(
+                std::fs::read_to_string(format!("{}.scripts", installs.display())).unwrap(),
+                "postinstall\nprepare\n",
+                "the restore replays the root lifecycle in install order"
+            );
         });
     }
 

@@ -163,7 +163,12 @@
             }
           }
         },
-        "after_restore_script": { "type": "string", "description": "Package script (Yarn Berry or npm) to rerun in the destination after an output-cache restore, because a restore skips the root lifecycle scripts the install ran." },
+        "after_restore_scripts": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string" },
+          "description": "Package scripts (Yarn Berry or npm) to rerun, in install order, in the destination after an output-cache restore, because a restore skips the root lifecycle scripts the install ran. Scripts the package does not define are skipped."
+        },
         "package_identity": { "$ref": "#/$defs/package_identity" },
         "outputs": {
           "type": "array",
