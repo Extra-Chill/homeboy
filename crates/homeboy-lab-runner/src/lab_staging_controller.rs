@@ -1287,7 +1287,7 @@ fn materialize_deferred_source<T>(
     let control = deferred_source_control(store, run_id, runner_id, plan);
     let result: Result<T> =
         homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-            .time::<_, homeboy_core::Error>("stage.lab.source_materialization", || {
+            .time_live::<_, homeboy_core::Error>("stage.lab.source_materialization", || {
                 control.checkpoint()?;
                 let value = materialize(&control)?;
                 control.checkpoint()?;
@@ -4480,18 +4480,28 @@ impl StageExecutionAdapter {
                             LabStagingStageEffect::Workspace(source_snapshot_id, workspace_id)
                         }
                         LabStagingPhase::MaterializeRuntime => {
-                            LabStagingStageEffect::Runtime(self.operations.materialize_runtime(
-                                request,
-                                &checkpoint,
-                                cancellation,
-                            )?)
+                            let runtime =
+                                homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                                    .time_live("stage.lab.runtime_materialization", || {
+                                        self.operations.materialize_runtime(
+                                            request,
+                                            &checkpoint,
+                                            cancellation,
+                                        )
+                                    })?;
+                            LabStagingStageEffect::Runtime(runtime)
                         }
                         LabStagingPhase::HydrateDependencies => {
-                            LabStagingStageEffect::Hydration(self.operations.hydrate_dependencies(
-                                request,
-                                &checkpoint,
-                                cancellation,
-                            )?)
+                            let hydration =
+                                homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                                    .time_live("stage.lab.hydrate", || {
+                                        self.operations.hydrate_dependencies(
+                                            request,
+                                            &checkpoint,
+                                            cancellation,
+                                        )
+                                    })?;
+                            LabStagingStageEffect::Hydration(hydration)
                         }
                         LabStagingPhase::DispatchRunner => LabStagingStageEffect::Dispatch(
                             self.operations

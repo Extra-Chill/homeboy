@@ -121,7 +121,11 @@ impl LabGateTransport for NativeLabGateTransport {
         let mut span = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
             .into_guard(phase)
             .with_child_run(Some(run_id.clone()));
+        span.observe();
         let result = execute_owned(cwd, request, supervision, &run_id);
+        if let Err(error) = &result {
+            span.set_error(error.code.as_str());
+        }
         span.complete(result.is_err());
         match result {
             Ok(receipt) => Ok(receipt),
@@ -720,8 +724,10 @@ struct GateWorkspace {
 
 impl Drop for GateWorkspace {
     fn drop(&mut self) {
-        homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-            .time_ok(self.cleanup_phase.clone(), || drop(self.handle.take()));
+        let mut timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+            .into_guard(self.cleanup_phase.clone());
+        timing.observe();
+        drop(self.handle.take());
     }
 }
 
@@ -1195,10 +1201,11 @@ fn execute_owned(
     let phase = gate_materialize_phase(request);
     let mut timer = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
     let mut resource_timing = timer.clone().into_guard(format!("{phase}.resources"));
-    resource_timing.observe();
     let mut materialization_timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
         .into_guard(phase)
         .with_child_run(Some(run_id.to_string()));
+    materialization_timing.observe();
+    resource_timing.observe();
     let resource_run = homeboy_core::engine::run_dir::RunDir::create()?;
     let resource_invocation = homeboy_core::engine::invocation::InvocationGuard::acquire(
         &resource_run,
@@ -1226,7 +1233,7 @@ fn execute_owned(
         require_environment_features(&request.runner_id, &sealed.required_features, &advertised)?;
     }
     let sealed_provenance = sealed.provenance;
-    let input_store = timer.time(format!("{phase}.cache_hydration"), || {
+    let input_store = timer.time_live(format!("{phase}.cache_hydration"), || {
         materialize_gate_inputs(&runner, &request.environment.data_inputs)
     })?;
     // This non-secret descriptor makes an empty closure a normal owned
@@ -1301,7 +1308,7 @@ fn execute_owned(
     for spec in &mut at_files {
         spec.require_private();
     }
-    timer.time(format!("{phase}.transfer.private_inputs"), || {
+    timer.time_live(format!("{phase}.transfer.private_inputs"), || {
         crate::lab::offload::materialize_lab_at_files_on_runner(&request.runner_id, &at_files)
     })?;
     control.checkpoint().map_err(gate_materialization_error)?;
@@ -1475,7 +1482,8 @@ fn execute_owned(
     let waiting_since = std::cell::Cell::new(None::<chrono::DateTime<chrono::Utc>>);
     let activity = LabGateActivity::default();
     let mut runner_phase = None;
-    let mut hydration = None;
+    let mut runner_step: Option<homeboy_engine_primitives::phase_timing::PhaseGuard<'static>> =
+        None;
     let on_status = |job: &homeboy_core::api_jobs::Job,
                      waiting_for: Option<&str>,
                      admission: &serde_json::Value,
@@ -1514,7 +1522,9 @@ fn execute_owned(
         }
         if changed || waiting_for.is_some() {
             runner_phase = None;
-            hydration = None;
+            if let Some(mut step) = runner_step.take() {
+                step.complete(true);
+            }
         }
         let previous_phase = runner_phase;
         runner_phase = events
@@ -1529,14 +1539,26 @@ fn execute_owned(
             })
             .map(|phase| phase == "gate.lab.command")
             .or(runner_phase);
-        if runner_phase == Some(false) && hydration.is_none() && !job.status.is_terminal() {
-            let mut guard = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-                .into_wall_guard("gate.lab.materialize.dependency_hydration_observation");
-            guard.observe();
-            hydration = Some(guard);
-        } else if runner_phase == Some(true) || job.status.is_terminal() {
-            if let Some(mut guard) = hydration.take() {
-                guard.complete(runner_phase != Some(true));
+        if runner_phase != previous_phase || job.status.is_terminal() {
+            if let Some(mut step) = runner_step.take() {
+                let hydrated = previous_phase == Some(false) && runner_phase == Some(true);
+                step.complete(
+                    !hydrated && job.status != homeboy_core::api_jobs::JobStatus::Succeeded,
+                );
+            }
+        }
+        if !job.status.is_terminal() && runner_step.is_none() {
+            if let Some(command_started) = runner_phase {
+                let step = if command_started {
+                    "gate.lab.command"
+                } else {
+                    "gate.lab.materialize.dependency_hydration_observation"
+                };
+                let mut guard = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                    .into_wall_guard(step)
+                    .with_child_run(Some(run_id.to_string()));
+                guard.observe();
+                runner_step = Some(guard);
             }
         }
         let elapsed = job_start.elapsed_through(job.status);
@@ -1546,12 +1568,11 @@ fn execute_owned(
             if current.as_ref().is_none_or(|(timed, _)| *timed != phase) {
                 // Close the previous wait before timing the next one.
                 drop(current.take());
-                *current = Some((
-                    phase,
-                    homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-                        .into_guard(phase)
-                        .with_child_run(Some(run_id.to_string())),
-                ));
+                let mut guard = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                    .into_guard(phase)
+                    .with_child_run(Some(run_id.to_string()));
+                guard.observe();
+                *current = Some((phase, guard));
             }
             if waiting_since.get().is_none() {
                 waiting_since.set(Some(chrono::Utc::now()));

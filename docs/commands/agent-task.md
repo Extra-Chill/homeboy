@@ -391,6 +391,14 @@ A baseline gate is reported as running only after its command starts.
 When recorded, `attempts[]` includes per-attempt
 `queued_ms`, `agent_ms`, `gate_ms`, `slowest_gate_phase`, `finalize_ms`, and
 `outcome`. Reused gate verdicts add no execution time; absent timings are not zero.
+`status` also reports `current_step` when a live span is recorded. It contains
+`id`, `elapsed_ms` for this execution of the step, `retry` (zero on the first
+try), and `last_error` for a preceding failure. `--human` names the active
+step and separates verify gate setup from command execution. `phase_elapsed_ms`
+breaks down recorded wall time into admission, materialize, setup, provider,
+verify, and finalize. Overlapping spans count once; gaps and phases without
+recorded evidence are not estimated.
+
 Each attempt's `phase_steps` groups recorded `{id, wall_ms}` entries by phase
 (`admission`, `gates`, `materialize`, `setup`, `agent`, `gate`, `finalize`),
 longest first. Overlapping spans count once: a more specific step within a

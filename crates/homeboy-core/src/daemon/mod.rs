@@ -7201,8 +7201,8 @@ mod tests {
                 .unwrap();
             let runner = events
                 .iter()
-                .filter_map(|event| event.data.as_ref()?.get("phase_spans"))
-                .next()
+                .rev()
+                .find_map(|event| event.data.as_ref()?.get("phase_spans"))
                 .unwrap();
             let mut parent: homeboy_engine_primitives::phase_timing::PhaseTimingReport =
                 serde_json::from_value(runner.clone()).unwrap();

@@ -342,17 +342,45 @@ impl PhaseTimer {
         self.time_with_outcome(id, run, |_| false)
     }
 
+    /// Publish a live start, then record the result with a caller-owned,
+    /// bounded diagnostic (not raw command output) on failure.
+    pub fn time_live_classified<T, E>(
+        &mut self,
+        id: impl Into<String>,
+        operation: impl FnOnce() -> Result<T, E>,
+        classify: impl FnOnce(&E) -> &'static str,
+    ) -> Result<T, E> {
+        let mut guard = self.start(id);
+        guard.observe();
+        let result = operation();
+        if let Err(error) = &result {
+            guard.set_error(classify(error));
+        }
+        guard.complete(result.is_err());
+        result
+    }
+
+    /// Publish the start of a phase whose returned value may encode failure.
+    pub fn time_live_with_outcome<T, E>(
+        &mut self,
+        id: impl Into<String>,
+        operation: impl FnOnce() -> Result<T, E>,
+        failed: impl FnOnce(&T) -> bool,
+    ) -> Result<T, E> {
+        let mut guard = self.start(id);
+        guard.observe();
+        let result = operation();
+        guard.complete(result.as_ref().map(failed).unwrap_or(true));
+        result
+    }
+
     /// Time a phase and publish its start before work begins.
     pub fn time_live<T, E>(
         &mut self,
         id: impl Into<String>,
         operation: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
-        let mut guard = self.start(id);
-        guard.observe();
-        let result = operation();
-        guard.complete(result.is_err());
-        result
+        self.time_live_with_outcome(id, operation, |_| false)
     }
 
     /// Time an infallible closure as a single phase.
@@ -441,6 +469,11 @@ impl PhaseGuard<'_> {
     ) -> Self {
         self.attributes.insert(key.into(), value.into());
         self
+    }
+
+    pub fn set_error(&mut self, classification: &'static str) {
+        self.attributes
+            .insert("error".into(), classification.into());
     }
 
     pub fn set_transfer_progress(&mut self, progress: TransferProgress) {

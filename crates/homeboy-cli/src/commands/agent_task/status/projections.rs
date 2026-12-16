@@ -319,6 +319,8 @@ pub(super) fn compact_control_plane_status(value: Value) -> Value {
         "state": bounded_control_plane_value(value.get("state").unwrap_or(&Value::Null)),
         "phase": bounded_control_plane_value(value.get("phase").unwrap_or(&Value::Null)),
         "elapsed_seconds": value["elapsed_seconds"],
+        "current_step": value["current_step"],
+        "phase_elapsed_ms": value["phase_elapsed_ms"],
         "cook_id": value["cook_id"],
         "execution_step_wait": bounded_control_plane_value(&value["execution_step_wait"]),
         "local_dispatch_wait": bounded_control_plane_value(&value["local_dispatch_wait"]),

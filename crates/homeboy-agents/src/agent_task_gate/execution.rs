@@ -718,9 +718,16 @@ pub(super) fn run_gate_argv(
         queued: execution.queued + wait,
         ..execution
     };
+    let phase = if visibility == AgentTaskGateVisibility::Private
+        && reveal_policy != AgentTaskGateRevealPolicy::FullEvidence
+    {
+        format!("gate.gate-{index}")
+    } else {
+        gate_phase_name(None, command, index)
+    };
     let mut report = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-        .time_with_outcome(
-            &gate_phase_name(None, command, index),
+        .time_live_with_outcome(
+            phase,
             || {
                 run_gate_argv_local(
                     cwd,

@@ -347,6 +347,23 @@ impl RunnerExecWork {
             super::runner_exec_telemetry::Capture::start(request, &plan.cwd, custody.dir())
         });
         let execute_started = std::time::Instant::now();
+        let started_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let mut start = timer.clone();
+        start.record_ok(
+            "stage.lab.observe.runner.execute",
+            std::time::Duration::ZERO,
+        );
+        let mut start = start.into_report();
+        start.spans[0].started_at.clone_from(&started_at);
+        start.spans[0].status = homeboy_engine_primitives::phase_timing::PhaseStatus::Running;
+        start.spans[0].duration_ms = None;
+        if let Err(error) = job.progress(json!({ "phase_spans": start })) {
+            crate::log_status!(
+                "observe",
+                "runner timing start publication failed: {}",
+                error
+            );
+        }
         let process_output = runner_exec_driver::execute_exec(
             &plan,
             &execution_context,
@@ -368,6 +385,7 @@ impl RunnerExecWork {
             timer.record_failed("stage.lab.observe.runner.execute", command_elapsed);
         }
         let mut report = timer.into_report();
+        report.spans[0].started_at = started_at;
         report.spans[0].usage = process_output
             .as_ref()
             .ok()
