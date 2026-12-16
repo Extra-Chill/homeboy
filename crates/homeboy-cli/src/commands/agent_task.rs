@@ -16,6 +16,7 @@ pub(crate) mod candidate;
 pub(crate) mod candidate_location;
 pub mod capacity;
 pub mod contract;
+pub(crate) mod cook_base_freshness;
 pub mod cook_batch;
 mod cook_batch_manifest;
 pub(crate) mod cook_materialization;

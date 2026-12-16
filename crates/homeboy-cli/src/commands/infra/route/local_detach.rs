@@ -147,19 +147,26 @@ pub(super) fn bound_supervisor_job_id() -> Option<String> {
 pub(crate) fn emit_cook_receipt(
     cook_id: &str,
     output_file: Option<&str>,
+    warning: Option<&crate::commands::agent_task::cook_base_freshness::BaseBehindWarning>,
 ) -> homeboy::core::Result<()> {
     let status_command = format!("homeboy agent-task status {cook_id}");
-    let receipt = format!(
-        "{}\n",
-        json!({"task_id": cook_id, "status_command": status_command})
-    );
+    let mut payload = json!({"task_id": cook_id, "status_command": status_command});
+    if let Some(warning) = warning {
+        payload["warnings"] = json!([warning]);
+    }
+    let receipt = format!("{payload}\n");
     if let Some(path) = output_file {
         write_output_file(path, &receipt)?;
     }
     // `--human` reads the same two facts as a line of text, so a launch is
     // never silent to an operator shell, TTY or not (#20476).
     let stdout_text = if crate::commands::utils::response::human_output() {
-        format!("Cook {cook_id} submitted; follow it: {status_command}\n")
+        use crate::commands::agent_task::cook_base_freshness::warning_lines;
+        let mut lines = vec![format!(
+            "Cook {cook_id} submitted; follow it: {status_command}"
+        )];
+        lines.extend(warning_lines(&payload));
+        format!("{}\n", lines.join("\n"))
     } else {
         receipt
     };
@@ -484,7 +491,11 @@ fn intercept_local_detached_cook_once(
             admission.record(controller_client.start(&job_id))?;
         }
         admission.release();
-        emit_cook_receipt(&admitted.run_id, output_file)?;
+        emit_cook_receipt(
+            &admitted.run_id,
+            output_file,
+            cook.base_behind_warning.as_ref(),
+        )?;
         return Ok(Some(0));
     }
     if let Some(reason) = submission.pending_admission {

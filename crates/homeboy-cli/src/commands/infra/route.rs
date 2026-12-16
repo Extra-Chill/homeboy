@@ -85,8 +85,11 @@ pub(crate) fn allocate_cli_cook_id(
 }
 
 /// Announce a submitted Cook's ID before admission.
-pub(crate) fn emit_cli_cook_receipt(cook_id: &str) -> homeboy::core::Result<()> {
-    local_detach::emit_cook_receipt(cook_id, None)
+pub(crate) fn emit_cli_cook_receipt(
+    cook_id: &str,
+    warning: Option<&crate::commands::agent_task::cook_base_freshness::BaseBehindWarning>,
+) -> homeboy::core::Result<()> {
+    local_detach::emit_cook_receipt(cook_id, None, warning)
 }
 
 pub(crate) fn new_cook_id() -> String {

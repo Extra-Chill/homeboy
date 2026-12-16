@@ -50,6 +50,167 @@ fn fixture_command(
     command
 }
 
+#[test]
+fn cook_base_freshness_warns_in_preview_and_submission() {
+    let (home, repository, repo, path) = preflight_fixture();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["branch", "-M", "trunk"]);
+    for remote in ["origin", "upstream"] {
+        let bare = repository.path().join(format!("{remote}.git"));
+        git(&["init", "--bare", "-b", "trunk", bare.to_str().unwrap()]);
+        git(&["remote", "add", remote, bare.to_str().unwrap()]);
+    }
+    git(&["push", "origin", "trunk"]);
+    let origin_tip = git(&["rev-parse", "HEAD"]);
+    for n in 1..=3 {
+        git(&["commit", "--allow-empty", "-m", &format!("upstream {n}")]);
+    }
+    git(&["push", "upstream", "trunk"]);
+    // Leave the origin tracking ref stale in the *other* direction. The
+    // warning must compare advertised tips, not the cached local refs.
+    git(&["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+    git(&["update-ref", "refs/remotes/upstream/trunk", &origin_tip]);
+
+    let cook = |extra: &[&str]| {
+        fixture_command(home.path(), &repo, &path)
+            .args([
+                "--placement",
+                "local",
+                "agent-task",
+                "cook",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--base",
+                "trunk",
+                "--head",
+                "fix/base-freshness",
+                "--prompt",
+                "Check fork freshness",
+                "--no-finalize",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let preview = |threshold: &str| {
+        let output = cook(&["--preview", "--base-behind-threshold", threshold]);
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let sync = "git fetch upstream refs/heads/trunk && git push origin FETCH_HEAD:refs/heads/trunk";
+    let message = "origin/trunk is 3 commits behind upstream/trunk";
+    let expected = serde_json::json!([{
+        "code": "base_behind_upstream", "message": message, "behind_by": 3, "sync_command": sync,
+    }]);
+    assert_eq!(preview("2")["data"]["warnings"], expected);
+    for threshold in ["3", "4"] {
+        assert_eq!(
+            preview(threshold)["data"]["warnings"],
+            serde_json::json!([])
+        );
+    }
+    let human = cook(&["--preview", "--human", "--base-behind-threshold", "2"]);
+    assert!(human.status.success(), "{human:?}");
+    let human = String::from_utf8(human.stdout).unwrap();
+    assert!(human.contains(message) && human.contains(sync), "{human}");
+
+    // The submit receipt precedes gate preflight. Refuse an invalid gate
+    // afterwards so this test does not start a provider or controller job.
+    let submit = cook(&["--base-behind-threshold", "2", "--verify", UNRUNNABLE_GATE]);
+    assert!(!submit.status.success(), "{submit:?}");
+    let stdout = String::from_utf8(submit.stdout).unwrap();
+    let receipt: Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
+    assert!(receipt["task_id"].is_string(), "{receipt}");
+    assert_eq!(receipt["warnings"], expected);
+    assert_eq!(
+        git(&["ls-remote", "origin", "refs/heads/trunk"]),
+        format!("{origin_tip}\trefs/heads/trunk")
+    );
+    git(&["remote", "remove", "upstream"]);
+    assert_eq!(preview("2")["data"]["warnings"], serde_json::json!([]));
+
+    #[cfg(unix)]
+    {
+        // Keep Git traffic local but give the remotes GitHub identities. Use a
+        // fresh clone so the parent's tip is absent and the API must compare it.
+        let fork = "https://github.com/fork-owner/repo.git";
+        let parent = "https://github.com/parent-owner/repo.git";
+        let origin_path = repository.path().join("origin.git");
+        let upstream_path = repository.path().join("upstream.git");
+        let clone = repository.path().join("fork-checkout");
+        git(&[
+            "clone",
+            origin_path.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ]);
+        for (url, bare) in [(fork, origin_path), (parent, upstream_path)] {
+            git(&[
+                "-C",
+                clone.to_str().unwrap(),
+                "config",
+                &format!("url.{}.insteadOf", bare.display()),
+                url,
+            ]);
+        }
+        git(&[
+            "-C",
+            clone.to_str().unwrap(),
+            "remote",
+            "set-url",
+            "origin",
+            fork,
+        ]);
+        let parent_tip = git(&["rev-parse", "HEAD"]);
+        homeboy_test_support::write_executable(
+            &home.path().join("bin/gh"),
+            &format!(r#"#!/bin/sh
+case "$1 $2" in
+  'api repos/fork-owner/repo') printf '%s' '{{"parent":{{"owner":{{"login":"parent-owner"}},"clone_url":"{parent}"}}}}' ;;
+  'api repos/fork-owner/repo/compare/{origin_tip}...parent-owner:{parent_tip}?per_page=1') printf '%s' '{{"ahead_by":3,"behind_by":0}}' ;;
+  *) exit 99 ;;
+esac
+"#),
+            0o755,
+        ).unwrap();
+        let output = fixture_command(home.path(), &clone, &path)
+            .args([
+                "--placement",
+                "local",
+                "agent-task",
+                "cook",
+                "--repo",
+                clone.to_str().unwrap(),
+                "--head",
+                "fix/fork-freshness",
+                "--prompt",
+                "Check fork freshness",
+                "--no-finalize",
+                "--preview",
+                "--base-behind-threshold",
+                "2",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let preview: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            preview["data"]["warnings"],
+            serde_json::json!([{
+                "code": "base_behind_upstream", "message": message, "behind_by": 3,
+                "sync_command": "gh repo sync fork-owner/repo --branch trunk",
+            }])
+        );
+    }
+}
+
 const UNRUNNABLE_GATE: &str = "homeboy review test missing-preflight-component";
 
 fn assert_unrunnable_gate_refusal(text: &str) {

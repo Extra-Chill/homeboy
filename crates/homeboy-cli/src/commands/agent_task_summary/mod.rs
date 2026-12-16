@@ -1134,6 +1134,7 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
     {
         lines.push(format!("Warning: {warning}"));
     }
+    lines.extend(crate::commands::agent_task::cook_base_freshness::warning_lines(payload));
     let base_check = resolved.pointer("/gates/base_check");
     if let Some(reason) = base_check
         .filter(|check| check["status"] == "deferred")

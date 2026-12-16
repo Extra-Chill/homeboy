@@ -2188,6 +2188,13 @@ pub struct AgentTaskCookArgs {
     /// compatibility default when the provider has not materialized a checkout.
     #[arg(long, value_name = "BRANCH")]
     pub base: Option<String>,
+    /// Warn if the origin base is more than this many commits behind its parent.
+    #[arg(long, value_name = "COMMITS", default_value_t = super::super::super::cook_base_freshness::DEFAULT_BASE_BEHIND_THRESHOLD)]
+    pub base_behind_threshold: u64,
+    /// Controller-side warning for the detached submission receipt.
+    #[arg(skip)]
+    pub(crate) base_behind_warning:
+        Option<super::super::super::cook_base_freshness::BaseBehindWarning>,
     /// Immutable authoritative base selected by Cook preview. Hidden because
     /// this is controller replay state, not a user-facing branch selector.
     #[arg(

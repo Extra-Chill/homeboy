@@ -567,22 +567,36 @@ pub(super) fn issue_closing_pull_requests(
     number: &str,
     url: &str,
 ) -> homeboy::core::Result<Vec<String>> {
+    issue_closing_pull_requests_with_deadline(owner, repo, number, url, None)
+}
+
+fn issue_closing_pull_requests_with_deadline(
+    owner: &str,
+    repo: &str,
+    number: &str,
+    url: &str,
+    deadline: Option<std::time::Instant>,
+) -> homeboy::core::Result<Vec<String>> {
     const QUERY: &str = "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){issue(number:$number){closedByPullRequestsReferences(first:20,includeClosedPrs:false){nodes{url state}}}}}";
     let output = task_url_github_lookup(
-        homeboy_core::git::GhClient::for_host("github.com").output(&[
-            "api",
-            "graphql",
-            "-f",
-            &format!("query={QUERY}"),
-            "-f",
-            &format!("owner={owner}"),
-            "-f",
-            &format!("repo={repo}"),
-            "-F",
-            &format!("number={number}"),
-            "--jq",
-            ".data.repository.issue.closedByPullRequestsReferences.nodes",
-        ]),
+        task_url_gh_output(
+            &homeboy_core::git::GhClient::for_host("github.com"),
+            &[
+                "api",
+                "graphql",
+                "-f",
+                &format!("query={QUERY}"),
+                "-f",
+                &format!("owner={owner}"),
+                "-f",
+                &format!("repo={repo}"),
+                "-F",
+                &format!("number={number}"),
+                "--jq",
+                ".data.repository.issue.closedByPullRequestsReferences.nodes",
+            ],
+            deadline,
+        ),
         "issue's linked PRs",
         url,
     )?;
@@ -616,6 +630,13 @@ pub(super) fn pull_request_in_repository(url: &str, owner: &str, repo: &str) -> 
 
 /// Resolve linked PRs from the issue, not from a guessed branch name.
 pub(super) fn resolve_cook_issue(args: &mut AgentTaskCookArgs) -> homeboy::core::Result<()> {
+    resolve_cook_issue_with_deadline(args, None)
+}
+
+pub(super) fn resolve_cook_issue_with_deadline(
+    args: &mut AgentTaskCookArgs,
+    deadline: Option<std::time::Instant>,
+) -> homeboy::core::Result<()> {
     let Some(url) = args
         .dispatch
         .task_url
@@ -646,7 +667,7 @@ pub(super) fn resolve_cook_issue(args: &mut AgentTaskCookArgs) -> homeboy::core:
         ));
     };
     let prs: std::collections::BTreeSet<String> =
-        issue_closing_pull_requests(owner, repo, number, &url)?
+        issue_closing_pull_requests_with_deadline(owner, repo, number, &url, deadline)?
             .into_iter()
             .collect();
     if prs.len() > 1 {
@@ -782,6 +803,13 @@ pub(super) fn preflight_pull_request_branch_claim(
 }
 
 pub(super) fn resolve_cook_pull_request(args: &mut AgentTaskCookArgs) -> homeboy::core::Result<()> {
+    resolve_cook_pull_request_with_deadline(args, None)
+}
+
+pub(super) fn resolve_cook_pull_request_with_deadline(
+    args: &mut AgentTaskCookArgs,
+    deadline: Option<std::time::Instant>,
+) -> homeboy::core::Result<()> {
     let Some(url) = args
         .dispatch
         .task_url
@@ -823,7 +851,7 @@ pub(super) fn resolve_cook_pull_request(args: &mut AgentTaskCookArgs) -> homeboy
         base,
         head,
         head_sha,
-    } = cook_pull_request_refs(url)?;
+    } = cook_pull_request_refs_with_deadline(url, deadline)?;
     // A pull request given directly with a --head other than its own head is
     // context for a fresh branch, not the branch this Cook reworks (#20442).
     let routed_fresh = args
@@ -994,7 +1022,26 @@ pub(super) struct CookPullRequestRefs {
     pub(super) head_sha: Option<String>,
 }
 
+#[cfg(test)]
 pub(super) fn cook_pull_request_refs(url: &str) -> homeboy::core::Result<CookPullRequestRefs> {
+    cook_pull_request_refs_with_deadline(url, None)
+}
+
+fn task_url_gh_output(
+    client: &homeboy_core::git::GhClient,
+    args: &[&str],
+    deadline: Option<std::time::Instant>,
+) -> homeboy::core::Result<std::process::Output> {
+    match deadline {
+        Some(deadline) => client.output_until(args, deadline),
+        None => client.output(args),
+    }
+}
+
+fn cook_pull_request_refs_with_deadline(
+    url: &str,
+    deadline: Option<std::time::Instant>,
+) -> homeboy::core::Result<CookPullRequestRefs> {
     let invalid_url = || {
         homeboy::core::Error::validation_invalid_argument(
             "task_url",
@@ -1011,12 +1058,11 @@ pub(super) fn cook_pull_request_refs(url: &str) -> homeboy::core::Result<CookPul
     let endpoint = format!("repos/{}/{}/pulls/{number}", repo.owner, repo.repo);
     // The PR's base repository supplies its default branch in the same response.
     let output = task_url_github_lookup(
-        homeboy_core::git::GhClient::for_repo(&repo).output(&[
-            "api",
-            &endpoint,
-            "--hostname",
-            &repo.host,
-        ]),
+        task_url_gh_output(
+            &homeboy_core::git::GhClient::for_repo(&repo),
+            &["api", &endpoint, "--hostname", &repo.host],
+            deadline,
+        ),
         "canonical pull request refs",
         url,
     )?;
