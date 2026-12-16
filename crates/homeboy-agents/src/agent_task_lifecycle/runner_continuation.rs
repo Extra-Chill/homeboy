@@ -175,6 +175,12 @@ pub trait RunnerContinuationProvider: Send + Sync {
         Ok(None)
     }
 
+    /// Try to restore an admitted job's transport. Implementations should
+    /// back off across callers; `false` leaves job ownership unconfirmed.
+    fn reconnect_runner(&self, _runner_id: &str) -> bool {
+        false
+    }
+
     /// Whether the runner currently reports a live connection.
     fn is_runner_connected(&self, runner_id: &str) -> bool;
 

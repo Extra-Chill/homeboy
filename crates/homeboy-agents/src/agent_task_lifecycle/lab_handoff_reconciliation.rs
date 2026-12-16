@@ -213,9 +213,9 @@ pub(crate) fn expire_unaccepted_lab_handoff_in_store(
 /// There is deliberately no ambient wrapper. Both outcomes this dispatches to
 /// write: the snapshot branch commits a binding, a live-progress update, or a
 /// terminal aggregate, and the confirmed-absence branch replaces the record
-/// with a terminal pre-execution failure. Its only caller is `reconcile_status_in_store`
-/// in `lifecycle_ops`, which already holds the store whose record it is
-/// reconciling. An ambient form would exist only to let a rooted status decide
+/// with a terminal pre-execution failure. Status convergence and the stale
+/// run sweep already hold the store whose record they are reconciling.
+/// An ambient form would exist only to let a rooted status decide
 /// liveness against one installation's record and commit the result into
 /// another's (#7505).
 ///
@@ -241,9 +241,8 @@ pub(crate) fn reconcile_runner_job_state_in_store(
     if observe_terminal_runner_record_in_store(lifecycle_store, record, true)? {
         return Ok(());
     }
-    match super::runner_continuation::with_runner_continuation(|p| {
-        p.reconcile_runner_job(&runner_id, &job_id)
-    }) {
+    let (evidence, disconnected) = read_in_flight_runner_job(&runner_id, &job_id);
+    match evidence {
         super::runner_continuation::RunnerJobReconciliation::Snapshot(snapshot) => {
             reconcile_runner_job_snapshot_in_store(lifecycle_store, record, &snapshot)
         }
@@ -283,9 +282,6 @@ pub(crate) fn reconcile_runner_job_state_in_store(
             project_ledger_terminal_in_store(lifecycle_store, record, state, &error.details)
         }
         super::runner_continuation::RunnerJobReconciliation::UnconfirmedAbsence => {
-            let disconnected = super::runner_continuation::with_runner_continuation(|p| {
-                !p.is_runner_connected(&runner_id)
-            });
             if disconnected && !persist_disconnect {
                 record.annotate_runner_disconnected();
             } else if disconnected {
@@ -308,6 +304,100 @@ pub(crate) fn reconcile_runner_job_state_in_store(
             Ok(())
         }
     }
+}
+
+/// Retry the same job after reconnect. A failed reconnect cannot establish
+/// job absence or change the job's owner.
+fn read_in_flight_runner_job(
+    runner_id: &str,
+    job_id: &str,
+) -> (super::runner_continuation::RunnerJobReconciliation, bool) {
+    use super::runner_continuation::{with_runner_continuation, RunnerJobReconciliation};
+
+    with_runner_continuation(|provider| {
+        let evidence = provider.reconcile_runner_job(runner_id, job_id);
+        if !matches!(evidence, RunnerJobReconciliation::UnconfirmedAbsence)
+            || provider.is_runner_connected(runner_id)
+        {
+            return (evidence, false);
+        }
+        if provider.reconnect_runner(runner_id) {
+            (provider.reconcile_runner_job(runner_id, job_id), false)
+        } else {
+            (evidence, true)
+        }
+    })
+}
+
+/// Reconnect and read the current gate's runner job, not the provider job
+/// or another gate's receipt. The live continuation must verify and persist
+/// the gate receipt before declaring the child terminal: that state allows
+/// workspace pruning to remove the receipt from the runner.
+pub(crate) fn reconcile_live_gate_job_in_store(
+    store: &AgentTaskLifecycleStore,
+    record: &AgentTaskRunRecord,
+) -> Result<Option<Value>> {
+    let progress = &record.metadata["promotion_progress"];
+    if progress["active"] != true {
+        return Ok(None);
+    }
+    let Some((job_id, owner)) = progress["runner_job_id"]
+        .as_str()
+        .and_then(|id| record.owned_gate_jobs.get_key_value(id))
+    else {
+        return Ok(None);
+    };
+    let (evidence, _) = read_in_flight_runner_job(&owner.runner_id, job_id);
+    let super::runner_continuation::RunnerJobReconciliation::Snapshot(snapshot) = evidence else {
+        return Ok(None);
+    };
+    if !snapshot.job.status.is_terminal() || snapshot.job.id.to_string() != *job_id {
+        return Ok(None);
+    }
+    let current = store.read_record(&record.run_id)?;
+    let progress = &current.metadata["promotion_progress"];
+    if progress["active"] != true || progress["runner_job_id"].as_str() != Some(job_id) {
+        return Ok(None);
+    }
+    // Receipt verification stays with the owner. Wait briefly for its
+    // durable artifact rather than racing its transfer or running the gate.
+    let observations = store.open_observation_readonly()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let receipt = loop {
+        let receipt = observations
+            .list_artifacts(&owner.child_run_id)?
+            .into_iter()
+            .find(|artifact| {
+                artifact.kind == "admitted-lab-gate-receipt"
+                    && artifact.metadata_json["runner_job_id"].as_str() == Some(job_id)
+            });
+        if receipt.is_some()
+            || homeboy_core::foreground_wait::stop_requested().is_some()
+            || std::time::Instant::now() >= deadline
+            || !store
+                .read_record(&record.run_id)?
+                .cook_continuation_work()
+                .is_some_and(|work| work.live_claim())
+        {
+            break receipt;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    };
+    let message = if receipt.is_some() {
+        "The continuation collected the finished gate's receipt."
+    } else {
+        "The runner job finished; the controller has not recorded its gate receipt yet."
+    };
+    Ok(Some(json!({
+        "status": "runner_job_terminal",
+        "message": message,
+        "run_id": record.run_id,
+        "runner_id": owner.runner_id,
+        "job_id": job_id,
+        "runner_job_status": snapshot.job.status,
+        "receipt_ref": receipt.map(|artifact| format!("homeboy://run/{}/artifact/{}", artifact.run_id, artifact.id)),
+        "status_command": format!("homeboy agent-task status {} --watch", homeboy_core::error::posix_quote_arg(&record.run_id)),
+    })))
 }
 
 /// Commit terminal read authority without issuing a cancellation to the runner.

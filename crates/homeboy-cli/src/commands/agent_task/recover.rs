@@ -164,6 +164,9 @@ fn recover_action(args: RecoverArgs) -> CmdResult<Value> {
                 return Ok((cancel_pending_refusal(receipt), 1));
             }
         }
+        if let Some(receipt) = agent_task_service::reconcile_recovery_runner_step(&id)? {
+            return Ok((receipt, 0));
+        }
         // A live driver's gate still queued on the Lab moves to the requested
         // placement on the same attempt (#20563).
         if recovery.regate {

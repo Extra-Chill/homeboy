@@ -352,6 +352,55 @@ pub(crate) fn reach_runner(runner_id: &str) -> Result<()> {
     )
 }
 
+/// One non-sleeping reconnect attempt for admitted work. Pollers share the
+/// cooldown per runner, so a fleet sweep and a foreground gate cannot each
+/// hammer the same disconnected host. Never converge binaries mid-job.
+pub(crate) fn reconnect_in_flight_runner(runner_id: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+
+    // No timestamp while another caller owns the attempt.
+    type Retry = (Option<Instant>, Duration);
+    static RETRIES: LazyLock<Mutex<HashMap<String, Retry>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let delay = {
+        let mut retries = RETRIES.lock().unwrap_or_else(|error| error.into_inner());
+        let now = Instant::now();
+        let retry = retries
+            .entry(runner_id.to_owned())
+            .or_insert((Some(now), Duration::from_secs(1)));
+        if retry.0.is_none_or(|next| now < next) {
+            return false;
+        }
+        retry.0 = None;
+        retry.1
+    };
+    let connected = reach_runner(runner_id)
+        .or_else(|error| {
+            // The old lease may have been replaced. Only connect can verify
+            // and adopt the new lease; a raw tunnel retry cannot do that.
+            if TransportFailure::of(&error) == Some(TransportFailure::IdentityMismatch) {
+                connect_until_connected(runner_id)
+            } else {
+                Err(error)
+            }
+        })
+        .is_ok();
+    let mut retries = RETRIES.lock().unwrap_or_else(|error| error.into_inner());
+    if connected {
+        retries.remove(runner_id);
+    } else {
+        retries.insert(
+            runner_id.to_owned(),
+            (
+                Some(Instant::now() + delay),
+                (delay * 2).min(Duration::from_secs(30)),
+            ),
+        );
+    }
+    connected
+}
+
 /// [`reach_runner`] with its three effects injected, so the choice between
 /// re-establishing the transport and the no-session `connect` is testable.
 pub(crate) fn reach_runner_with(

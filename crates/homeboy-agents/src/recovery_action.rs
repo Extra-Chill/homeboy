@@ -181,7 +181,12 @@ fn execute_step(id: &str, parameters: RecoverParameters) -> Result<(Value, i32)>
         );
     }
     if !parameters.preflight {
-        if let Some(receipt) = service::recovery_step_in_flight(id)? {
+        let run_id =
+            service::resolve_cook_continuation_run_id(id).unwrap_or_else(|_| id.to_owned());
+        if let Some(receipt) = service::reconcile_recovery_runner_step(&run_id)? {
+            return Ok((receipt, 0));
+        }
+        if let Some(receipt) = service::recovery_step_in_flight(&run_id)? {
             if parameters.regate {
                 return Err(service::regate_step_in_flight(&receipt));
             }

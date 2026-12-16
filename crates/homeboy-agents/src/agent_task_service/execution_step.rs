@@ -514,6 +514,37 @@ pub fn regate_step_in_flight(receipt: &Value) -> Error {
     error
 }
 
+/// Give an accepted runner result precedence over a recovery refusal. This
+/// is a mutating recovery action, not part of the status ownership read.
+pub fn reconcile_recovery_runner_step(run_id: &str) -> Result<Option<Value>> {
+    use crate::agent_task_lifecycle as lifecycle;
+
+    let store = AgentTaskLifecycleStore::from_environment()?;
+    let Ok(record) = store.read_record(run_id) else {
+        return Ok(None);
+    };
+    if super::live_cook_continuation(&record).is_some()
+        && record.metadata["promotion_progress"]["active"] == true
+    {
+        return lifecycle::reconcile_live_gate_job_in_store(&store, &record);
+    }
+    if record.state().is_terminal() || !lifecycle::CookRunState::accepted_lab_handoff(&record) {
+        return Ok(None);
+    }
+    let current = lifecycle::reconcile_status_in_store(&store, run_id, Default::default(), true)?;
+    let current = current.record;
+    Ok(current.state().is_terminal().then(|| {
+        json!({
+            "status": "runner_job_terminal",
+            "run_id": current.run_id,
+            "state": current.state(),
+            "runner_id": current.runner_id(),
+            "job_id": current.runner_job_id(),
+            "runner_job_status": current.metadata["runner_job_status"],
+        })
+    }))
+}
+
 /// Read ownership before planning or attempting any Cook driver lock.
 pub fn recovery_step_in_flight(run_id: &str) -> Result<Option<Value>> {
     let store = AgentTaskLifecycleStore::from_environment()?;

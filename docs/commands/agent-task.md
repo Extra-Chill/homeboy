@@ -1641,9 +1641,16 @@ and it cannot be combined with `--wait`, `--preflight` or
 `--cancel-step`. `agent-task status <run_id>` follows the step to its
 terminal result.
 
-A repeated recovery reports `step_in_flight` rather than waiting for
-the owner; its `next_actions` name status/watch, `--cancel-step` and
-`--replace --reason <TEXT>`. `recover <id> --cancel-step` stops the
+A repeated recovery reports `step_in_flight` while the owner is still
+working; its `next_actions` name status/watch, `--cancel-step` and
+`--replace --reason <TEXT>`. If an accepted Lab job is already terminal,
+recovery reconciles its result instead. When a live Cook continuation owns
+the gate, it collects and verifies the receipt without starting another gate;
+recovery reports `runner_job_terminal` and links the receipt once available.
+The controller retries a lost Lab transport with backoff while it follows
+the accepted job, so no manual `runner connect` is needed when access returns.
+
+`recover <id> --cancel-step` stops the
 in-flight recovery step through its daemon job (the step child
 receives SIGTERM, withdraws queued or running runner work and releases
 its operation lease) and waits up to five minutes for it to finish,
