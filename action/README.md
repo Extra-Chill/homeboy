@@ -163,6 +163,10 @@ The starting source SHA is checked for staleness once; subsequent releases build
 on earlier bump commits. No releasable commits is a successful skip. Failures do
 not stop later components, but fail the job at the end. Release-commit pushes
 are not filtered in this mode, allowing a later run to catch up missed releases.
+A component whose newest GitHub Release has no assets while the release before
+it did (for example after a transient GitHub error mid-upload) is finished at
+its tag with `release-head` after the other components, and reported with
+`repaired: true`.
 
 `release-results` is a JSON list of
 `{component, released, version, tag, bump, skipped_reason}`. The same JSON is

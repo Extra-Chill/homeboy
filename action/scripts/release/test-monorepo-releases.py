@@ -109,6 +109,7 @@ class MonorepoTests(unittest.TestCase):
                 git('commit', '-qm', 'feat: change')
                 env = dict(os.environ, RELEASE_INPUTS=json.dumps({'components': 'all'}),
                            GITHUB_OUTPUT=str(Path(tmp, 'output')), RUNNER_TEMP=tmp)
+                env.pop('GITHUB_REPOSITORY', None)  # no release API lookups
                 subprocess.run(['python3', str(SCRIPT), 'generate'], env=env, check=True)
                 action = json.loads(Path('.homeboy-monorepo/action.yml').read_text())
                 release_steps = [s for s in action['runs']['steps'] if 'uses' in s]
@@ -123,6 +124,73 @@ class MonorepoTests(unittest.TestCase):
                 rows = json.loads(Path(tmp, 'homeboy-monorepo-releases.json').read_text())
                 self.assertEqual([r['component'] for r in rows], ['changed', 'quiet', 'untagged'])
                 self.assertEqual(rows[1]['skipped_reason'], 'no-releasable-commits')
+            finally:
+                os.chdir(old)
+
+    def test_unchanged_component_whose_release_lost_its_assets_is_finished_at_its_tag(self):
+        old = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            try:
+                git = lambda *a: subprocess.run(['git', *a], check=True, capture_output=True)
+                git('init', '-q', '-b', 'main')
+                git('config', 'user.email', 't@example.test')
+                git('config', 'user.name', 'T')
+                for directory in ('broken', 'assetless', 'healthy'):
+                    Path(directory).mkdir()
+                    Path(directory, 'homeboy.json').write_text(json.dumps({'id': directory}))
+                git('add', '.')
+                git('commit', '-qm', 'init')
+                for name in ('broken', 'assetless', 'healthy'):
+                    git('tag', f'{name}-v1.0.0')
+                Path('broken/file.php').write_text('<?php')
+                Path('assetless/file.txt').write_text('x')
+                Path('healthy/file.php').write_text('<?php')
+                git('add', '.')
+                git('commit', '-qm', 'fix: ship')
+                for name in ('broken', 'assetless', 'healthy'):
+                    git('tag', f'{name}-v1.0.1')
+                # broken: v1.0.1 lost its zip (a 502 mid-upload), v1.0.0 had one.
+                # assetless: never publishes assets. healthy: has its asset.
+                counts = {'broken-v1.0.1': 0, 'broken-v1.0.0': 1, 'assetless-v1.0.1': 0,
+                          'assetless-v1.0.0': 0, 'healthy-v1.0.1': 1, 'healthy-v1.0.0': 1}
+                bin_dir = Path(tmp, 'bin')
+                bin_dir.mkdir()
+                gh = bin_dir / 'gh'
+                gh.write_text('#!/usr/bin/env python3\nimport json, sys\n'
+                              f'counts = {json.dumps(counts)}\n'
+                              'tag = sys.argv[2].rsplit("/", 1)[1]\n'
+                              'print(counts[tag])\n')
+                gh.chmod(0o755)
+                env = dict(os.environ, RELEASE_INPUTS=json.dumps({'components': 'all'}),
+                           GITHUB_OUTPUT=str(Path(tmp, 'output')), RUNNER_TEMP=tmp,
+                           GITHUB_REPOSITORY='owner/repo',
+                           PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+                subprocess.run(['python3', str(SCRIPT), 'generate'], env=env, check=True,
+                               capture_output=True)
+                steps = json.loads(Path('.homeboy-monorepo/action.yml').read_text())['runs']['steps']
+                release_steps = [s for s in steps if 'uses' in s]
+                self.assertEqual([s['with']['component'] for s in release_steps], ['broken'])
+                self.assertEqual(release_steps[0]['with']['release-head'], 'true')
+                names = [s.get('name', s.get('id')) for s in steps]
+                self.assertEqual(names, ['Check out broken-v1.0.1 to finish it', 'component_1',
+                                         'Record broken', 'Return to main', 'aggregate'])
+                self.assertIn('refs/tags/broken-v1.0.1', steps[0]['run'])
+                self.assertEqual(steps[3]['if'], '${{ always() }}')
+                self.assertEqual(steps[2]['env']['REPAIRED_TAG'], 'broken-v1.0.1')
+                subprocess.run(['python3', str(SCRIPT), 'record'], check=True,
+                               env=dict(env, **{**steps[2]['env'], 'OUTCOME': 'success',
+                                                'RELEASED': 'true', 'RELEASE_VERSION': '1.0.1',
+                                                'RELEASE_TAG': '', 'SKIPPED_REASON': ''}))
+                self.assertEqual(subprocess.run(['python3', str(SCRIPT), 'finish'], env=env,
+                                                capture_output=True).returncode, 0)
+                rows = {r['component']: r for r in
+                        json.loads(Path(tmp, 'homeboy-monorepo-releases.json').read_text())}
+                self.assertTrue(rows['broken']['released'])
+                self.assertTrue(rows['broken']['repaired'])
+                self.assertEqual(rows['broken']['tag'], 'broken-v1.0.1')
+                for name in ('assetless', 'healthy'):
+                    self.assertEqual(rows[name]['skipped_reason'], 'no-releasable-commits')
             finally:
                 os.chdir(old)
 
