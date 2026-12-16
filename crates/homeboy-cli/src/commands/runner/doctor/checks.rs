@@ -182,27 +182,108 @@ pub(crate) fn homeboy_version_skew_checks(
     handshake: &homeboy_lab_contract::LabCapabilityHandshake,
     runner_id: &str,
 ) -> Vec<RunnerCheck> {
-    [
-        ("homeboy.controller_daemon", "controller", &handshake.controller, "daemon", &handshake.daemon),
-        ("homeboy.daemon_command", "daemon", &handshake.daemon, "homeboy_path", &handshake.runner_command),
-    ].into_iter().map(|(id, left_name, left, right_name, right)| {
-        let left = normalize_homeboy_build_identity(&left.build_identity);
-        let right = normalize_homeboy_build_identity(&right.build_identity);
-        let details = BTreeMap::from([
-            (format!("{left_name}_build_identity"), left.to_string()),
-            (format!("{right_name}_build_identity"), right.to_string()),
-        ]);
-        if !left.is_empty() && left == right {
-            ok_with_details(id, format!("{left_name} Homeboy {left} matches {right_name} Homeboy {right}"), details)
-        } else {
-            error(id, format!("{left_name} Homeboy {left} differs from {right_name} Homeboy {right}"), Some(format!(
-                "Converge the configured binary and daemon with `homeboy runner refresh-homeboy {} --ref v{local_version}`; upgrade the controller first if the runner is newer, or use runner dev-sync for unreleased builds",
-                posix_quote_arg(runner_id),
-            )), details).with_action(RunnerRepairAction::RefreshHomeboy {
-                git_ref: Some(format!("v{local_version}")), allow_downgrade: false,
-            })
-        }
-    }).collect()
+    vec![
+        controller_daemon_skew_check(handshake, runner_id),
+        daemon_command_check(local_version, handshake, runner_id),
+    ]
+}
+
+fn daemon_command_check(
+    local_version: &str,
+    handshake: &homeboy_lab_contract::LabCapabilityHandshake,
+    runner_id: &str,
+) -> RunnerCheck {
+    const ID: &str = "homeboy.daemon_command";
+    let daemon = normalize_homeboy_build_identity(&handshake.daemon.build_identity);
+    let command = normalize_homeboy_build_identity(&handshake.runner_command.build_identity);
+    let details = BTreeMap::from([
+        ("daemon_build_identity".to_string(), daemon.to_string()),
+        (
+            "homeboy_path_build_identity".to_string(),
+            command.to_string(),
+        ),
+    ]);
+    if !daemon.is_empty() && daemon == command {
+        return ok_with_details(
+            ID,
+            format!("daemon Homeboy {daemon} matches homeboy_path Homeboy {command}"),
+            details,
+        );
+    }
+    error(
+        ID,
+        format!("daemon Homeboy {daemon} differs from homeboy_path Homeboy {command}"),
+        Some(format!(
+            "Converge the configured binary and daemon with `homeboy runner refresh-homeboy {} --ref v{local_version}`; upgrade the controller first if the runner is newer, or use runner dev-sync for unreleased builds",
+            posix_quote_arg(runner_id),
+        )),
+        details,
+    )
+    .with_action(RunnerRepairAction::RefreshHomeboy {
+        git_ref: Some(format!("v{local_version}")),
+        allow_downgrade: false,
+    })
+}
+
+/// Controller/daemon skew comes from the shared runner skew verdict, so doctor,
+/// `runner list`, `agent-task capacity`, and the Cook refusal agree on which
+/// side differs and how to converge.
+fn controller_daemon_skew_check(
+    handshake: &homeboy_lab_contract::LabCapabilityHandshake,
+    runner_id: &str,
+) -> RunnerCheck {
+    const ID: &str = "homeboy.controller_daemon";
+    let controller = normalize_homeboy_build_identity(&handshake.controller.build_identity);
+    let daemon = normalize_homeboy_build_identity(&handshake.daemon.build_identity);
+    let details = BTreeMap::from([
+        (
+            "controller_build_identity".to_string(),
+            controller.to_string(),
+        ),
+        ("daemon_build_identity".to_string(), daemon.to_string()),
+    ]);
+    let Some(skew) = runner::RunnerVersionSkew::compare(controller, daemon) else {
+        return error(
+            ID,
+            format!(
+                "controller Homeboy {controller} and daemon Homeboy {daemon} could not be compared"
+            ),
+            Some("Restore runner connectivity and re-run doctor".to_string()),
+            details,
+        );
+    };
+    let contract = |identity: &homeboy_lab_contract::LabRuntimeIdentity| {
+        identity
+            .lab_contract_version
+            .unwrap_or(homeboy_lab_contract::LAB_CONTRACT_VERSION)
+    };
+    let skew = if contract(&handshake.controller) != contract(&handshake.daemon) {
+        skew.with_lab_contract_mismatch()
+    } else {
+        skew
+    };
+    let Some(explanation) = skew.explanation(runner_id) else {
+        return ok_with_details(
+            ID,
+            format!("controller Homeboy {controller} matches daemon Homeboy {daemon}"),
+            details,
+        );
+    };
+    let check = error(
+        ID,
+        format!("skew={skew}: {explanation}"),
+        skew.next_action(runner_id),
+        details,
+    );
+    // Only a daemon behind the controller's release converges by refreshing
+    // the runner; any other skew is converged on the controller side.
+    match skew.runner_refresh_ref() {
+        Some(git_ref) => check.with_action(RunnerRepairAction::RefreshHomeboy {
+            git_ref: Some(git_ref),
+            allow_downgrade: false,
+        }),
+        None => check,
+    }
 }
 
 fn normalize_homeboy_build_identity(identity: &str) -> &str {

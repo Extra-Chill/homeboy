@@ -581,7 +581,7 @@ pub use session::{
     RunnerMutationArtifacts, RunnerNamedWorkspaceLease, RunnerRecoveryState, RunnerResult,
     RunnerSession, RunnerSessionRole, RunnerSessionState, RunnerStaleDaemonWarning,
     RunnerStaleRuntimePath, RunnerStatusReport, RunnerTunnelMode, RunnerTunnelProcessStartIdentity,
-    RunnerVersionSkew, RunnerWorkspaceLease, RunnerWorkspaceLeaseSet,
+    RunnerVersionSkew, RunnerVersionSkewState, RunnerWorkspaceLease, RunnerWorkspaceLeaseSet,
 };
 pub use tool_registry::{RunnerToolRegistry, RunnerToolSpec};
 pub use transport::RunnerTransport;
@@ -955,6 +955,20 @@ fn resolve_reserved_runner_alias(id: &str) -> Result<Option<String>> {
     }
 
     Err(Error::runner_not_found(id.to_string(), lab_runner_ids))
+}
+
+/// Configured Lab runners whose recorded daemon is skewed from this
+/// controller, with the shared skew verdict. Reads persisted sessions only, so
+/// a refusal can name the skew without another admission probe.
+pub fn configured_lab_runner_version_skews() -> Vec<(String, RunnerVersionSkew)> {
+    configured_lab_runner_ids()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|runner_id| {
+            let skew = persisted_status(&runner_id).ok()?.version_skew()?;
+            skew.is_skewed().then_some((runner_id, skew))
+        })
+        .collect()
 }
 
 fn configured_lab_runner_ids() -> Result<Vec<String>> {
@@ -1362,8 +1376,17 @@ fn lab_runner_admission_candidate(
             admission_warning
                 .map(|warning| format!("{}: {}", warning.mismatch_predicate, warning.message))
         },
-        admission_remediation: admission_warning
-            .map(|warning| warning.safe_recovery_commands().join(" && ")),
+        // Exact-build drift the runner refresh cannot converge (the
+        // controller is behind, or on another build of the runner's release)
+        // takes the shared skew verdict's controller-side action.
+        admission_remediation: controller_warning
+            .as_ref()
+            .and_then(|_| status.version_skew())
+            .filter(|skew| skew.is_skewed() && skew.runner_refresh_ref().is_none())
+            .and_then(|skew| skew.next_action(runner_id))
+            .or_else(|| {
+                admission_warning.map(|warning| warning.safe_recovery_commands().join(" && "))
+            }),
         active_jobs: status.capacity_held_job_count(),
         queued_jobs: status.queued_job_count(),
         active_jobs_available: status.active_job_state == RunnerActiveJobState::Available,
@@ -2523,6 +2546,28 @@ mod tests {
             })
             .unwrap_or_default();
         format!("{major}.{minor}.{}", patch.wrapping_add(1))
+    }
+
+    /// Exact-version admission refusing a runner already on the release of
+    /// the controller's version (the controller is a different build) must
+    /// not tell the operator to refresh the runner to that release.
+    #[test]
+    fn exact_build_refusal_on_the_same_release_converges_on_the_controller() {
+        let controller = "homeboy 0.554.18+e1d3bf4e1ed9";
+        let mut status = skewed_runner_status("0.554.18".to_string());
+        status.session.as_mut().unwrap().homeboy_build_identity =
+            Some("homeboy 0.554.18+a382ec300c65".to_string());
+
+        let readiness =
+            crate::controller_identity::with_converging_controller(Some(controller), || {
+                runner_readiness_for_status(&status, &test_policy(Some(2), true))
+            });
+
+        assert!(readiness.available_runner_ids.is_empty());
+        assert_eq!(
+            readiness.remediation_commands,
+            vec!["homeboy upgrade --version v0.554.18".to_string()]
+        );
     }
 
     #[test]

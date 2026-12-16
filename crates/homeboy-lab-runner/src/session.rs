@@ -598,13 +598,22 @@ pub struct RunnerStatusReport {
     pub session_path: String,
 }
 
-/// Release skew between the controller CLI and the runner daemon. This is
-/// independent of whether the daemon matches its configured build.
+/// Build skew between the controller CLI and the runner daemon: which side
+/// differs, how, and the action that converges them. This is the one verdict
+/// `runner list`, `runner status`, `agent-task capacity`, `runner doctor`, and
+/// the detached Cook refusal read. It is independent of whether the daemon
+/// matches its configured build.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RunnerVersionSkew {
     pub state: RunnerVersionSkewState,
     pub controller_version: String,
     pub daemon_version: String,
+    /// Exact builds, recorded only when the releases match but the builds do
+    /// not (`build_differs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_build: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_build: Option<String>,
     /// Whether the two releases still speak the same Lab contract. Compatible
     /// release skew is informational; only incompatible skew warrants a
     /// warning on every Cook status (#20635).
@@ -638,20 +647,41 @@ pub enum RunnerVersionSkewState {
     None,
     ControllerBehind,
     DaemonBehind,
+    /// Same release, different builds (for example a `main` build against
+    /// the published release). The Lab contract decides compatibility.
+    BuildDiffers,
 }
 
 impl RunnerVersionSkew {
-    pub fn compare(controller_version: &str, daemon_version: &str) -> Option<Self> {
-        let state = match homeboy_core::build_identity::compare(controller_version, daemon_version)?
-        {
+    /// Compare two build identities (`[homeboy ]<version>[+<commit>]`). Builds
+    /// are compared only when both sides name a commit; a bare version on
+    /// either side compares releases only.
+    pub fn compare(controller_build: &str, daemon_build: &str) -> Option<Self> {
+        use homeboy_core::build_identity;
+        let controller_identity = build_identity::parse(controller_build)?;
+        let daemon_identity = build_identity::parse(daemon_build)?;
+        let state = match build_identity::compare(controller_build, daemon_build)? {
+            std::cmp::Ordering::Equal
+                if controller_identity.git_commit.is_some()
+                    && daemon_identity.git_commit.is_some()
+                    && !build_identity::same_build(controller_build, daemon_build) =>
+            {
+                RunnerVersionSkewState::BuildDiffers
+            }
             std::cmp::Ordering::Equal => RunnerVersionSkewState::None,
             std::cmp::Ordering::Less => RunnerVersionSkewState::ControllerBehind,
             std::cmp::Ordering::Greater => RunnerVersionSkewState::DaemonBehind,
         };
         let (controller, daemon) = (
-            homeboy_core::build_identity::build_version(controller_version)?,
-            homeboy_core::build_identity::build_version(daemon_version)?,
+            build_identity::build_version(controller_build)?,
+            build_identity::build_version(daemon_build)?,
         );
+        let builds = matches!(state, RunnerVersionSkewState::BuildDiffers).then(|| {
+            (
+                build_identity::canonical(controller_build).to_string(),
+                build_identity::canonical(daemon_build).to_string(),
+            )
+        });
         let compatibility = if controller.0 != daemon.0 {
             RunnerVersionSkewCompatibility::MajorVersion
         } else if controller.1.abs_diff(daemon.1) > MAX_COMPATIBLE_MINOR_SKEW {
@@ -661,8 +691,10 @@ impl RunnerVersionSkew {
         };
         Some(Self {
             state,
-            controller_version: controller_version.to_string(),
-            daemon_version: daemon_version.to_string(),
+            controller_version: controller_identity.version,
+            daemon_version: daemon_identity.version,
+            controller_build: builds.as_ref().map(|(controller, _)| controller.clone()),
+            daemon_build: builds.map(|(_, daemon)| daemon),
             compatibility,
         })
     }
@@ -684,6 +716,9 @@ impl RunnerVersionSkew {
         self.is_skewed() && self.compatibility != RunnerVersionSkewCompatibility::Compatible
     }
 
+    /// The command that converges the two sides. A same-release build skew
+    /// cannot converge by refreshing the runner to that release (it may
+    /// already run it), so the controller installs the release instead.
     pub fn next_action(&self, runner_id: &str) -> Option<String> {
         match self.state {
             RunnerVersionSkewState::None => None,
@@ -692,7 +727,42 @@ impl RunnerVersionSkew {
                 "homeboy runner refresh-homeboy {}",
                 homeboy_engine_primitives::shell::shell_arg(runner_id)
             )),
+            RunnerVersionSkewState::BuildDiffers => Some(format!(
+                "homeboy upgrade --version {}",
+                crate::homeboy_refresh::release_ref(&self.daemon_version)
+            )),
         }
+    }
+
+    /// The release a runner refresh converges to, present only when
+    /// refreshing the runner is the converging action (its daemon is behind
+    /// the controller's release).
+    pub fn runner_refresh_ref(&self) -> Option<String> {
+        matches!(self.state, RunnerVersionSkewState::DaemonBehind)
+            .then(|| crate::homeboy_refresh::release_ref(&self.controller_version))
+    }
+
+    /// Operator prose naming which side differs, how, and how to converge.
+    pub fn explanation(&self, runner_id: &str) -> Option<String> {
+        let next = self.next_action(runner_id)?;
+        let runner = homeboy_engine_primitives::shell::shell_arg(runner_id);
+        Some(match self.state {
+            RunnerVersionSkewState::None => return None,
+            RunnerVersionSkewState::ControllerBehind => format!(
+                "controller Homeboy {} is behind runner `{runner_id}` daemon Homeboy {}; upgrade the controller with `{next}`",
+                self.controller_version, self.daemon_version
+            ),
+            RunnerVersionSkewState::DaemonBehind => format!(
+                "runner `{runner_id}` daemon Homeboy {} is behind controller Homeboy {}; refresh the runner with `{next}`",
+                self.daemon_version, self.controller_version
+            ),
+            RunnerVersionSkewState::BuildDiffers => format!(
+                "controller Homeboy {} and runner `{runner_id}` daemon Homeboy {} are different builds of release {}; refreshing the runner to that release does not converge them. Install the release on the controller with `{next}`, or run the controller's build on the runner with `homeboy runner dev-sync {runner} --homeboy-source <checkout of the controller build>`",
+                self.controller_build.as_deref().unwrap_or(&self.controller_version),
+                self.daemon_build.as_deref().unwrap_or(&self.daemon_version),
+                crate::homeboy_refresh::release_ref(&self.daemon_version),
+            ),
+        })
     }
 }
 
@@ -702,6 +772,16 @@ impl std::fmt::Display for RunnerVersionSkew {
             RunnerVersionSkewState::None => return f.write_str("none"),
             RunnerVersionSkewState::ControllerBehind => ("controller_behind", '<'),
             RunnerVersionSkewState::DaemonBehind => ("daemon_behind", '>'),
+            RunnerVersionSkewState::BuildDiffers => {
+                return write!(
+                    f,
+                    "build_differs ({} != {})",
+                    self.controller_build
+                        .as_deref()
+                        .unwrap_or(&self.controller_version),
+                    self.daemon_build.as_deref().unwrap_or(&self.daemon_version)
+                )
+            }
         };
         write!(
             f,
@@ -713,19 +793,30 @@ impl std::fmt::Display for RunnerVersionSkew {
 
 impl RunnerStatusReport {
     pub fn version_skew(&self) -> Option<RunnerVersionSkew> {
-        let controller_version = homeboy_product_identity::product_version();
-        let daemon_version = self
+        let controller = crate::controller_identity::compatibility_controller_identity();
+        // Prefer the exact build, so a same-release build skew is visible.
+        let daemon = self
             .daemon_freshness
             .as_ref()
-            .and_then(|freshness| freshness.daemon_version.as_deref())
+            .and_then(|freshness| {
+                freshness
+                    .daemon_build_identity
+                    .as_deref()
+                    .or(freshness.daemon_version.as_deref())
+            })
             .or_else(|| {
                 // Compact multi-runner status only reads persisted sessions.
                 self.session
                     .as_ref()
                     .filter(|session| self.connected && session.remote_daemon_lease_id.is_some())
-                    .map(|session| session.homeboy_version.as_str())
+                    .map(|session| {
+                        session
+                            .homeboy_build_identity
+                            .as_deref()
+                            .unwrap_or(session.homeboy_version.as_str())
+                    })
             })?;
-        let skew = RunnerVersionSkew::compare(controller_version, daemon_version)?;
+        let skew = RunnerVersionSkew::compare(&controller.display, daemon)?;
         let contract_mismatch = self
             .daemon_freshness
             .as_ref()
@@ -1397,6 +1488,56 @@ mod status_serialization_tests {
         );
         assert_eq!(verdict.observed_at.as_deref(), Some("2026-09-24T00:00:01Z"));
         assert!(verdict.observation_age_ms.is_some_and(|age| age > 0));
+    }
+
+    /// A `main` controller build against the lab's release of the same
+    /// version is skew (not `none`), stays compatible, and converges by
+    /// installing the release on the controller, never by refreshing the
+    /// runner to the release it already runs.
+    #[test]
+    fn same_release_build_skew_names_both_builds_and_a_converging_action() {
+        let controller = "homeboy 0.554.18+e1d3bf4e1ed9985da8eba67f14a2c22abfd10066";
+        let daemon = "homeboy 0.554.18+a382ec300c656ece695612b30f8a282310f01819";
+        let mut report = base_report();
+        report.daemon_freshness = Some(DaemonFreshnessReport {
+            daemon_version: Some("0.554.18".to_string()),
+            daemon_build_identity: Some(daemon.to_string()),
+            ..fresh_daemon_freshness()
+        });
+        let skew = crate::controller_identity::with_converging_controller(Some(controller), || {
+            report.version_skew()
+        })
+        .expect("comparable builds");
+
+        assert!(skew.is_skewed());
+        assert!(!skew.warrants_warning(), "same Lab contract is compatible");
+        assert_eq!(
+            skew.to_string(),
+            "build_differs (0.554.18+e1d3bf4e1ed9985da8eba67f14a2c22abfd10066 != 0.554.18+a382ec300c656ece695612b30f8a282310f01819)"
+        );
+        assert_eq!(
+            skew.next_action("homeboy-lab").as_deref(),
+            Some("homeboy upgrade --version v0.554.18")
+        );
+        let explanation = skew.explanation("homeboy-lab").expect("skewed");
+        assert!(
+            explanation.contains("homeboy runner dev-sync homeboy-lab"),
+            "{explanation}"
+        );
+        assert!(!explanation.contains("refresh-homeboy"), "{explanation}");
+
+        // Release skew keeps its existing verdicts.
+        let behind = RunnerVersionSkew::compare("homeboy 0.554.17+aaa", daemon).unwrap();
+        assert_eq!(
+            behind.to_string(),
+            "controller_behind (0.554.17 < 0.554.18)"
+        );
+        let same = RunnerVersionSkew::compare(daemon, daemon).unwrap();
+        assert!(!same.is_skewed());
+        // A bare version on either side compares releases only.
+        assert!(!RunnerVersionSkew::compare(controller, "0.554.18")
+            .unwrap()
+            .is_skewed());
     }
 
     #[test]

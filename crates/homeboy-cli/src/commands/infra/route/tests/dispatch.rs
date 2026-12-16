@@ -2567,6 +2567,52 @@ fn detached_cook_without_a_lab_runner_does_not_fall_back_to_local_execution() {
         .contains("controller-local execution was not authorized"));
 }
 
+/// The refusal names the controller/daemon build skew and the action that
+/// converges it, not only that controller-local execution was not authorized.
+#[test]
+fn detached_cook_refusal_names_the_version_skew_and_its_fix() {
+    let cli = Cli::parse_from([
+        "homeboy",
+        "agent-task",
+        "cook",
+        "--to-worktree",
+        "fixture@remote",
+        "--verify",
+        "true",
+        "--prompt",
+        "queue this remotely",
+    ]);
+    let skew = crate::runner::runners::RunnerVersionSkew::compare(
+        "homeboy 0.554.18+e1d3bf4e1ed9",
+        "homeboy 0.554.18+a382ec300c65",
+    )
+    .expect("comparable builds");
+
+    let error = super::detached_cook_without_lab_runner(
+        &crate::cli_runtime::placement_directive(&cli, None, false),
+        &[("homeboy-lab".to_string(), skew)],
+    );
+
+    assert!(error
+        .message
+        .contains("controller-local execution was not authorized"));
+    assert!(
+        error
+            .message
+            .contains("skew=build_differs (0.554.18+e1d3bf4e1ed9 != 0.554.18+a382ec300c65)"),
+        "{}",
+        error.message
+    );
+    assert!(error
+        .message
+        .contains("homeboy runner dev-sync homeboy-lab"));
+    let tried = serde_json::to_string(&error.details).expect("details");
+    assert!(
+        tried.contains("homeboy upgrade --version v0.554.18"),
+        "{tried}"
+    );
+}
+
 #[test]
 fn lab_cook_retry_refuses_terminal_unmaterialized_admission_without_a_workspace() {
     crate::test_support::with_isolated_home(|_| {
