@@ -201,5 +201,24 @@ check "dest restored after failed probe" "server { listen 80; }" "$(cat "$DEST")
 check "unreachable probe reports one status" 1 \
     "$(grep -c 'expected 200, observed 000)' "$ROOT/out")"
 
+# ---------------------------------------------------------------------------
+# Reconciled drift: the live edit was committed to the trust ref
+# ---------------------------------------------------------------------------
+
+write_conf
+printf '# reconciled hand edit\n' >> "$DEST"
+cp "$DEST" "$REPO/deploy/site.conf"
+git -C "$REPO" add -A
+git -C "$REPO" commit --quiet -m "reconcile the live hand edit"
+before_reloads=$(reload_count)
+check "reconciled drift is converged" 0 "$(run site)"
+check "reconciled drift reports already current" 1 "$(grep -c 'already current' "$ROOT/out")"
+check "reconciled drift does not reload" "$before_reloads" "$(reload_count)"
+check "reconciled drift records state for the next run" 0 "$(run site)"
+
+printf '# unreviewed edit\n' >> "$DEST"
+check "unreconciled drift still blocks apply" 3 "$(run site)"
+check "unreconciled edit preserved" "# unreviewed edit" "$(tail -n1 "$DEST")"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]
