@@ -1166,6 +1166,7 @@ mod tests {
                     task_id: plan.tasks[0].task_id.clone(),
                     status: crate::agent_task::AgentTaskOutcomeStatus::Succeeded,
                     candidate: Some(crate::agent_task::AgentTaskCandidate {
+                        excluded_dependency_paths: 0,
                         base_sha: "base".into(),
                         candidate_sha: "commit".into(),
                         tree_sha: "tree".into(),

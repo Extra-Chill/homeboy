@@ -702,9 +702,11 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
             let component = load_component_with_deadline(&lint_args.comp, deadline)?;
             // CI can lint a merge checkout while selecting committed files from
             // the PR head. Locally, the scope includes working-tree edits.
-            let diff_head = std::env::var("HOMEBOY_LINT_DIFF_HEAD")
-                .ok()
-                .filter(|head| !head.is_empty());
+            let diff_head = super::utils::args::gate_diff_head().or_else(|| {
+                std::env::var("HOMEBOY_LINT_DIFF_HEAD")
+                    .ok()
+                    .filter(|head| !head.is_empty())
+            });
             lint_args.changed.lab.since.precomputed_changed_files =
                 guarded_review_lint_scope(&component, &lint_args, diff_head.as_deref())?;
             let result = prepare_local_review_dependencies(&component, &None, deadline, false)
@@ -1902,7 +1904,9 @@ fn preflight_review_scope(
         // Probe once at the umbrella level so review can short-circuit before
         // extension setup, include a stable changed-file count in its artifact,
         // and pass the same resolved scope to each internal stage.
-        let precomputed_changed_files = resolve_review_scope(&changed, &source_path, None)?;
+        let diff_head = super::utils::args::gate_diff_head();
+        let precomputed_changed_files =
+            resolve_review_scope(&changed, &source_path, diff_head.as_deref())?;
         let changed_file_count = precomputed_changed_files.as_ref().map(Vec::len);
 
         Ok(ReviewExecutionContext {

@@ -2026,6 +2026,7 @@ mod tests {
                             attempt: 1,
                             task_id: "task".to_string(),
                             candidate: crate::agent_task::AgentTaskCandidate {
+                                excluded_dependency_paths: 0,
                                 base_sha: "base".into(),
                                 candidate_sha: "candidate".into(),
                                 tree_sha: "tree".into(),

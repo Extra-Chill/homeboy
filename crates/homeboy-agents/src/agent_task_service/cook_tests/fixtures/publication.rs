@@ -57,6 +57,7 @@ pub(super) fn normal_cook_promotion_fixture(cancel_gate: bool) {
         git(&["add", "tracked.txt"]);
         git(&["commit", "-m", "harvested candidate"]);
         let candidate = crate::agent_task::AgentTaskCandidate {
+            excluded_dependency_paths: 0,
             base_sha: admitted_head.clone(),
             candidate_sha: homeboy_test_support::git::output(path, &["rev-parse", "HEAD"]),
             tree_sha: homeboy_test_support::git::output(path, &["rev-parse", "HEAD^{tree}"]),

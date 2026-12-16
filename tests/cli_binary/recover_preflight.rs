@@ -186,6 +186,7 @@ fn published_cook_status_names_the_pushed_commit_and_verified_target() {
         .mutate_record(run_id, |record| {
             record.candidate = Some(
                 homeboy_lab_contract::agent_task_outcome::AgentTaskCandidate {
+                    excluded_dependency_paths: 0,
                     base_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
                     candidate_sha: "dddddddddddddddddddddddddddddddddddddddd".to_string(),
                     tree_sha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string(),

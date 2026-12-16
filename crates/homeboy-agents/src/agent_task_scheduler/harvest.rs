@@ -526,6 +526,7 @@ pub(crate) fn replay_agent_delta(
         upstream_commits: advance.commits.clone(),
         paths,
         candidate: Box::new(crate::agent_task::AgentTaskCandidate {
+            excluded_dependency_paths: 0,
             base_sha: advance.tip.clone(),
             candidate_sha: change.to_string(),
             tree_sha,
@@ -653,6 +654,7 @@ fn candidate_from_committed_head(
     };
     pin_candidate_ref(root, run_id, &candidate_sha)?;
     Ok(Some(crate::agent_task::AgentTaskCandidate {
+        excluded_dependency_paths: 0,
         base_sha: base.to_string(),
         candidate_sha,
         tree_sha: tree,
@@ -732,9 +734,15 @@ fn candidate_from_workspace_with_parent(
     run_git_trimmed_with_env(root, &["read-tree", "HEAD"], index_env)?;
     run_git_trimmed_with_env(root, &["add", "--all", "--", "."], index_env)?;
     let worktree_tree = run_git_trimmed_with_env(root, &["write-tree"], index_env)?;
+    let (worktree_tree, excluded_dependency_paths) =
+        match crate::agent_task_dependency_paths::DependencyPaths::load(root)? {
+            Some(manifest) => manifest.filter(root, &worktree_tree)?,
+            None => (worktree_tree, 0),
+        };
     // A clean committed destination is already an immutable candidate; do not
     // manufacture an empty child commit merely because the provider was a no-op.
-    if parent.is_none()
+    if excluded_dependency_paths == 0
+        && parent.is_none()
         && pending.is_empty()
         && worktree_tree == run_git_trimmed(root, &["rev-parse", "HEAD^{tree}"])?
     {
@@ -765,6 +773,7 @@ fn candidate_from_workspace_with_parent(
     let candidate_sha = write_candidate_commit(root, &tree, &parents, &head, commit)?;
     pin_candidate_ref(root, run_id, &candidate_sha)?;
     Ok(Some(crate::agent_task::AgentTaskCandidate {
+        excluded_dependency_paths,
         base_sha: base.to_string(),
         candidate_sha,
         tree_sha: tree,
@@ -1408,6 +1417,58 @@ mod committed_harvest_tests {
             .unwrap();
             assert!(promotion.finalization_eligible(), "{promotion:?}");
             assert!(!workspace.join("install-ran").exists());
+        });
+    }
+
+    #[test]
+    fn harvest_excludes_hydration_but_keeps_provider_edits_in_the_same_subtree() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let temp = tempfile::tempdir().unwrap();
+            let (workspace, _) = candidate_attempt_repo(temp.path());
+            std::fs::write(workspace.join("homeboy.json"), serde_json::json!({
+                "id": "fixture", "deps": {"provider": "fixture", "commands": {"install": {"argv": ["sh", "-c",
+                    "printf lock > sodium_compat/composer.lock; printf changed > sodium_compat/vendor/tracked.php; touch sodium_compat/vendor/setup.php sodium_compat/vendor/edited.php"]}}}
+            }).to_string()).unwrap();
+            std::fs::create_dir_all(workspace.join("sodium_compat/vendor")).unwrap();
+            std::fs::write(
+                workspace.join("sodium_compat/vendor/tracked.php"),
+                "original",
+            )
+            .unwrap();
+            git(&workspace, &["add", "."]);
+            git(&workspace, &["commit", "-m", "dependency fixture"]);
+            let base = git(&workspace, &["rev-parse", "HEAD"]);
+            let mut request = gate_feedback_request(&workspace, String::new());
+            let scratch = tempfile::tempdir().unwrap();
+            let attempt =
+                prepare_attempt_workspace(&mut request, Some(&base), None, scratch.path())
+                    .unwrap()
+                    .unwrap();
+            let root = attempt.root();
+            assert!(root.join("sodium_compat/vendor/setup.php").is_file());
+            std::fs::write(
+                root.join("sodium_compat/vendor/edited.php"),
+                "provider edit",
+            )
+            .unwrap();
+            std::fs::write(root.join("file.txt"), "provider edit").unwrap();
+            git(root, &["add", "--all"]);
+            git(root, &["commit", "-m", "provider committed all files"]);
+            let candidate = candidate_from_workspace(root, &base, "dependency-fixture", None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(candidate.excluded_dependency_paths, 3);
+            assert_eq!(
+                git(
+                    root,
+                    &["diff", "--name-only", &base, &candidate.candidate_sha]
+                ),
+                "file.txt\nsodium_compat/vendor/edited.php"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("sodium_compat/vendor/tracked.php")).unwrap(),
+                "changed"
+            );
         });
     }
 
@@ -3379,6 +3440,7 @@ mod committed_harvest_tests {
         let running = committed_harvest_running_task(temp.path(), &workspace, None, base);
         let mut outcome = committed_harvest_preflight_outcome(running.task_id.clone());
         outcome.candidate = Some(crate::agent_task::AgentTaskCandidate {
+            excluded_dependency_paths: 0,
             base_sha: "provider".to_string(),
             candidate_sha: "asserted".to_string(),
             tree_sha: "candidate".to_string(),

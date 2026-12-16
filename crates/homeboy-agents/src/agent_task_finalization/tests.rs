@@ -131,6 +131,7 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
         }
         Ok((
             crate::agent_task::AgentTaskCandidate {
+                excluded_dependency_paths: 0,
                 base_sha: base.into(),
                 candidate_sha: "candidate-sha".into(),
                 tree_sha: "candidate-tree".into(),

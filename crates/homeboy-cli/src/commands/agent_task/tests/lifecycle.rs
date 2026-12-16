@@ -8764,6 +8764,7 @@ fn cook_status_follows_recovery_attempt_instead_of_historical_candidate() {
         for (run, sha) in [(first, "a".repeat(40)), (second, "b".repeat(40))] {
             agent_task_lifecycle::rewrite_record_for_test(run, |record| {
                 record.candidate = Some(homeboy::agents::agent_task::AgentTaskCandidate {
+                    excluded_dependency_paths: 0,
                     base_sha: "c".repeat(40),
                     candidate_sha: sha.clone(),
                     tree_sha: "d".repeat(40),
@@ -9806,6 +9807,7 @@ fn succeeded_attempt_without_declared_gate_evidence_names_it_in_status_and_diagn
         agent_task_lifecycle::rewrite_record_for_test(run, |record| {
             record.set_state_for_test(RunExecutionState::Succeeded);
             record.candidate = Some(homeboy::agents::agent_task::AgentTaskCandidate {
+                excluded_dependency_paths: 0,
                 base_sha: "c".repeat(40),
                 candidate_sha: "a".repeat(40),
                 tree_sha: "d".repeat(40),

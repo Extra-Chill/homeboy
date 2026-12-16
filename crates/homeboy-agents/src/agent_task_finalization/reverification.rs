@@ -255,6 +255,7 @@ pub(super) fn reconcile_with_target(
         });
     }
     let mut replayed = AgentTaskCandidate {
+        excluded_dependency_paths: candidate.excluded_dependency_paths,
         base_sha: live.to_string(),
         candidate_sha: original_commit.to_string(),
         tree_sha: tree,

@@ -332,7 +332,15 @@ fn prepare_lab_offload_workspace_stage_inner(
                 batched_extras = Some((extras, mapping));
                 return Ok((primary.expect("primary root"), 0));
             }
-            crate::workspace::sync_workspace(runner_id, sync_options, control)
+            // Prepared source views can contain dependency writes from a
+            // different job. Cook needs the unhydrated admission baseline.
+            let cook = cook_owns_dependency_setup(&offload_args, request.durable_agent_task_plan);
+            crate::workspace::sync_workspace_with_prepared_source(
+                runner_id,
+                sync_options,
+                control,
+                !cook,
+            )
         },
     )?
     .0;

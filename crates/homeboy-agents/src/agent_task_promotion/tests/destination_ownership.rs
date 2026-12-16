@@ -40,6 +40,7 @@ fn cook_recovery_two_cooks_refuses_foreign_destination_and_preserves_staged_tree
         git(&b, &["add", "file"]);
         git(&b, &["commit", "-qm", "Cook B candidate"]);
         let candidate = crate::agent_task::AgentTaskCandidate {
+            excluded_dependency_paths: 0,
             base_sha: base.clone(),
             candidate_sha: git_head(&b, "HEAD"),
             tree_sha: git_head(&b, "HEAD^{tree}"),

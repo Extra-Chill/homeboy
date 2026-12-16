@@ -331,6 +331,7 @@ fn declared_gate_without_evidence_never_reads_succeeded_or_verified() {
         json!({ "cook_id": "cook-gated" }),
     );
     no_promotion.candidate = Some(crate::agent_task::AgentTaskCandidate {
+        excluded_dependency_paths: 0,
         base_sha: "base".to_string(),
         candidate_sha: "432244a4bfd3".to_string(),
         tree_sha: "tree".to_string(),

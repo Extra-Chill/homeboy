@@ -67,6 +67,7 @@ pub(crate) fn current_workspace_candidate(
         )?
     };
     Ok(crate::agent_task::AgentTaskCandidate {
+        excluded_dependency_paths: 0,
         base_sha: head,
         candidate_sha: commit,
         tree_sha: tree,

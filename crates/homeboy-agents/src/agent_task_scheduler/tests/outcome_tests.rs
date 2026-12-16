@@ -440,6 +440,7 @@ fn candidate_commit_survives_policy_denial_and_missing_review_form_for_fresh_rev
     );
     denied.failure_classification = Some(AgentTaskFailureClassification::PolicyDenied);
     denied.candidate = Some(crate::agent_task::AgentTaskCandidate {
+        excluded_dependency_paths: 0,
         base_sha: "base".into(),
         candidate_sha: "commit".into(),
         tree_sha: "tree".into(),
@@ -532,6 +533,7 @@ fn missing_only_review_form_is_deferred_to_the_cook_loop() {
     );
     let mut outcome = outcome("form-task".to_string(), AgentTaskOutcomeStatus::Failed);
     outcome.candidate = Some(crate::agent_task::AgentTaskCandidate {
+        excluded_dependency_paths: 0,
         base_sha: "base".into(),
         candidate_sha: "candidate".into(),
         tree_sha: "tree".into(),
