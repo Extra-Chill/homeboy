@@ -254,6 +254,12 @@ impl DaemonJobOwner {
 #[derive(Default)]
 pub(crate) struct SupervisorJobs {
     live: Option<BTreeSet<Uuid>>,
+    /// The daemon generation serving now and its job ledger, which decide
+    /// whether a controller job's own generation is gone.
+    daemon: Option<(
+        homeboy_core::daemon::DaemonStatus,
+        homeboy_core::api_jobs::JobLedgerReader,
+    )>,
 }
 
 impl SupervisorJobs {
@@ -261,7 +267,39 @@ impl SupervisorJobs {
     pub(crate) fn observed(live: impl IntoIterator<Item = Uuid>) -> Self {
         Self {
             live: Some(live.into_iter().collect()),
+            daemon: None,
         }
+    }
+
+    /// The staging controller job that owns `record`'s pre-provider phase,
+    /// when the daemon generation that ran it is gone. Its in-process
+    /// controller died with that daemon, so no heartbeat the record still
+    /// carries proves anything is advancing it.
+    pub(crate) fn orphaned_controller_job(
+        &self,
+        record: &AgentTaskRunRecord,
+    ) -> Option<homeboy_core::daemon::OrphanedDaemonJob> {
+        let (status, ledger) = self.daemon.as_ref()?;
+        if record.state().is_terminal() || !record.is_controller_pre_provider_phase() {
+            return None;
+        }
+        let job_id = Uuid::parse_str(record.lab_staging_controller_job_id()?).ok()?;
+        match status.job_ownership(ledger, job_id) {
+            homeboy_core::daemon::DaemonJobOwnership::Orphaned(orphaned) => Some(*orphaned),
+            _ => None,
+        }
+    }
+
+    /// Supervisor evidence of the daemon serving `store`'s roots.
+    pub(crate) fn read_in_store(store: &super::AgentTaskLifecycleStore) -> Self {
+        let jobs_path = store.observation_db_path();
+        Self::read_at(
+            homeboy_core::daemon::read_status_at_paths(
+                homeboy_core::paths::daemon_state_file_in_root(store.roots().config()),
+                jobs_path.clone(),
+            ),
+            Ok(jobs_path),
+        )
     }
 
     pub(crate) fn has_live_supervisor(&self, record: &AgentTaskRunRecord) -> bool {
@@ -281,9 +319,14 @@ impl SupervisorJobs {
         status: homeboy_core::Result<homeboy_core::daemon::DaemonStatus>,
         path: homeboy_core::Result<std::path::PathBuf>,
     ) -> Self {
-        use homeboy_core::api_jobs::{JobStatus, JobStore};
+        use homeboy_core::api_jobs::{JobLedgerReader, JobStatus, JobStore};
+        let status = status.ok();
+        let daemon = status.clone().zip(
+            path.as_ref()
+                .ok()
+                .and_then(|path| JobLedgerReader::open(path).ok()),
+        );
         let lease = status
-            .ok()
             .filter(|daemon| daemon.reachable && daemon.fresh)
             .and_then(|daemon| daemon.state.map(|state| state.lease_id));
         let store = path
@@ -303,6 +346,7 @@ impl SupervisorJobs {
                     .map(|job| job.id)
                     .collect()
             }),
+            daemon,
         }
     }
 }

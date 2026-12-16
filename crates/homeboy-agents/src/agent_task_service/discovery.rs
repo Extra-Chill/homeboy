@@ -1198,7 +1198,10 @@ fn discovery_run(
     let last_update_age_minutes = age_minutes(last_update.as_deref(), now);
     let source = run_source(&record);
     let liveness = live.map(|live| classify_liveness(&record, now, live));
-    let stale_reason = liveness_stale_reason(&record, liveness);
+    let stale_reason = live
+        .and_then(|live| live.orphaned_controller_job(&record))
+        .map(|orphaned| orphaned.reason())
+        .or_else(|| liveness_stale_reason(&record, liveness));
     let stale = stale_reason.is_some().then_some(true);
 
     // Runner metadata describes execution placement, not necessarily lifecycle

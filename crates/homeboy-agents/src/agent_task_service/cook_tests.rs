@@ -7476,6 +7476,190 @@ fn recover_removed_runner_settles_and_dispatches_in_one_call() {
     });
 }
 
+/// A Cook whose staging controller job was active when its daemon stopped is
+/// orphaned: nothing advances it, whatever heartbeat it last wrote. `status`
+/// and `diagnose` name the stopped daemon, and `recover` settles the orphan
+/// and retries instead of calling the Cook in flight.
+#[test]
+fn recover_redispatches_a_cook_whose_controller_daemon_stopped() {
+    use crate::agent_task_service::{CookRecoveryPerformer, CookRecoveryStep};
+    use std::io::{Read, Write};
+    struct Recovery;
+    impl CookRecoveryPerformer for Recovery {
+        fn preflight_continue_cook(&self, _: &str, _: bool) -> Result<(Value, i32)> {
+            unreachable!()
+        }
+        fn retry(&self, run: &str) -> Result<(Value, i32)> {
+            let record = agent_task_lifecycle::exact_record(run)?;
+            assert_eq!(record.state(), RunExecutionState::Cancelled);
+            assert_ne!(
+                record.metadata["cancellation_provenance"]["cause"],
+                "operator_requested"
+            );
+            Ok((
+                serde_json::json!({"run_id": format!("{run}-retry"), "status": "queued"}),
+                0,
+            ))
+        }
+        fn reconcile(&self, _: &str) -> Result<(Value, i32)> {
+            unreachable!("an orphaned attempt holds no promotion claim")
+        }
+        fn adopt(&self, _: &str, _: &str) -> Result<(Value, i32)> {
+            unreachable!()
+        }
+    }
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let store = test_lifecycle_store();
+        let cook = "cook-orphaned-controller";
+        let mut options = batch_cook_options(cook, Arc::new(AcceptedDetachedAttemptDispatcher));
+        options.retry_policy.max_attempts = 2;
+        persist_initial_recipe(&options).unwrap();
+        super::super::materialize_initial_cook_attempt(&options).unwrap();
+        let run = options.identity.initial_run_id.clone();
+
+        // The staging job the stopped daemon generation admitted and owned.
+        let job = homeboy_core::test_support::ControllerJobHarness::durable_queued(
+            Arc::new(homeboy_core::daemon::step_job::StepJobDriver),
+            serde_json::to_value(homeboy_core::daemon::step_job::StepJobRequest::new(
+                "orphaned-staging",
+                "/bin/true",
+                Vec::new(),
+                "/tmp",
+                Default::default(),
+                homeboy_core::daemon::step_job::STEP_RECEIPT_CONSUMER,
+            ))
+            .unwrap(),
+            &store.observation_db_path(),
+            "stopped-lease",
+        )
+        .unwrap()
+        .job()
+        .unwrap();
+        let state_path = homeboy_core::paths::daemon_state_file().unwrap();
+        std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            homeboy_core::paths::daemon_termination_file().unwrap(),
+            serde_json::to_vec(&homeboy_core::daemon::DaemonTerminationEvidence {
+                classification: homeboy_core::daemon::DaemonTerminationClassification::CleanStop,
+                observed_at: "2026-12-16T17:32:03Z".into(),
+                lease_id: Some("stopped-lease".into()),
+                pid: Some(32346),
+                binary_identity: None,
+                active_jobs: 1,
+                resource_evidence: String::new(),
+                os_evidence: String::new(),
+                stop_requested: true,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // A later generation's lease routes the cancel of the job it never
+        // ran, as a real successor daemon does.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let job_id = job.id;
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut request = [0_u8; 4096];
+                let count = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..count]);
+                let body = if request
+                    .starts_with(&format!("POST /controller/jobs/{job_id}/cancel "))
+                {
+                    serde_json::json!({"success": true, "data": {"body": {"success": true, "job": {
+                        "id": job_id, "operation": "agent_task", "status": "cancelled",
+                        "created_at_ms": 1, "updated_at_ms": 2, "event_count": 1
+                    }}}})
+                } else {
+                    serde_json::json!({"success": false})
+                }
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        std::fs::write(
+            &state_path,
+            serde_json::to_vec(&homeboy_core::daemon::DaemonState {
+                schema: homeboy_core::daemon::DAEMON_LEASE_SCHEMA.to_string(),
+                lease_id: "serving-lease".to_string(),
+                startup_token: String::new(),
+                address: address.to_string(),
+                pid: std::process::id(),
+                state_path: state_path.display().to_string(),
+                started_at: "now".to_string(),
+                last_seen_at: "now".to_string(),
+                build_identity: homeboy_core::build_identity::current(),
+                lab_contract_version: homeboy_lab_contract::LAB_CONTRACT_VERSION,
+                service_manager: None,
+                executable: homeboy_core::daemon::ExecutableIdentity::of(
+                    &std::env::current_exe().unwrap(),
+                )
+                .unwrap(),
+                runtime_paths: homeboy_core::daemon::DaemonRuntimeSnapshot {
+                    pressure: None,
+                    pressure_thresholds: Default::default(),
+                    loaded_at: "now".to_string(),
+                    paths: Vec::new(),
+                },
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // The attempt still carries a fresh source-materialization heartbeat
+        // the dead controller wrote just before its daemon stopped.
+        agent_task_lifecycle::rewrite_record_for_test(&run, |record| {
+            record.set_detached_handoff_for_test(None);
+            record.metadata["phase"] = serde_json::json!("source_materialization");
+            record.metadata["lab_staging_controller_job_id"] =
+                serde_json::json!(job_id.to_string());
+            record.updated_at = Some(chrono::Utc::now().to_rfc3339());
+        })
+        .unwrap();
+        assert_eq!(
+            agent_task_lifecycle::exact_record(&run).unwrap().state(),
+            RunExecutionState::Queued
+        );
+
+        let plan = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
+        assert_eq!(plan.step, CookRecoveryStep::Reconcile, "{plan:?}");
+        let context =
+            crate::agent_task_service::cook_failure_context(cook, Some(&run), &plan.status)
+                .unwrap();
+        assert_eq!(context.reason_code, "orphaned_controller_job");
+        let message = context.diagnostic.as_ref().unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            message.starts_with(
+                "daemon stopped-lease (pid 32346) stopped at 2026-12-16T17:32:03Z with the job active"
+            ),
+            "{message}"
+        );
+        assert!(message.ends_with("is still queued and no daemon is serving"));
+
+        let (report, exit) =
+            crate::agent_task_service::recover_cook(cook, Default::default(), &Recovery).unwrap();
+        assert_eq!(exit, 0, "{report:?}");
+        assert_eq!(
+            report.step,
+            CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            },
+            "{report:?}"
+        );
+        assert_eq!(report.run_id, format!("{run}-retry"));
+    });
+}
+
 fn retryable_pre_provider_cook(cook_id: &str, max_attempts: u32) -> CookRequest {
     let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
     options.identity.initial_run_id = format!("{cook_id}-attempt-1");

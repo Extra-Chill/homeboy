@@ -29,12 +29,7 @@ pub fn live_cook_baseline_paths(store: &AgentTaskLifecycleStore) -> Result<HashS
         ));
     }
     let mut runs = BTreeSet::new();
-    let jobs_path = store.observation_db_path();
-    let daemon = homeboy_core::paths::daemon_state_file_in_root(store.roots().config());
-    let supervisor = super::run_owner::SupervisorJobs::read_at(
-        homeboy_core::daemon::read_status_at_paths(daemon, jobs_path.clone()),
-        Ok(jobs_path),
-    );
+    let supervisor = super::run_owner::SupervisorJobs::read_in_store(store);
     let now = chrono::Utc::now();
     for record in records {
         // A stale remote owner cannot be disproved from the controller. Keep

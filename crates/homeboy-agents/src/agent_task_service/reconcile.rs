@@ -247,7 +247,10 @@ impl ReconcileEvidence {
         let actionable = !record.state().is_terminal() && liveness.is_reconcilable();
         Self {
             liveness,
-            stale_reason: liveness_stale_reason(record, Some(liveness)),
+            stale_reason: live_supervisors
+                .orphaned_controller_job(record)
+                .map(|orphaned| orphaned.reason())
+                .or_else(|| liveness_stale_reason(record, Some(liveness))),
             orphaned_admission: agent_task_lifecycle::has_orphaned_unmaterialized_cook_admission(
                 record,
             ),

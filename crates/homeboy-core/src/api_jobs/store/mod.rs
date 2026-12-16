@@ -116,6 +116,17 @@ impl JobLedgerReader {
                 .map(|stored| stored.job),
         )
     }
+
+    /// Read one durable job with the daemon scope that admitted it.
+    pub(crate) fn scoped_job(&self, job_id: Uuid) -> Result<Option<(Job, Option<DaemonScope>)>> {
+        let Some(connection) = self.connection.as_ref() else {
+            return Ok(None);
+        };
+        Ok(
+            sql_store::read_job_readonly(connection, &self.path, job_id, false)?
+                .map(|stored| (stored.job, stored.daemon_scope)),
+        )
+    }
 }
 
 impl JobStore {

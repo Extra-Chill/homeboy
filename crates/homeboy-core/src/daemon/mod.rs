@@ -43,6 +43,8 @@ mod controller_terminal_regression;
 mod daemon_lease;
 #[cfg(test)]
 mod drain_queue_tests;
+mod job_ownership;
+pub use job_ownership::{DaemonJobOwnership, OrphanedDaemonJob};
 pub mod lifecycle_plan;
 
 mod controller_supervisor;
@@ -1584,8 +1586,11 @@ pub fn read_status_at_paths(path: PathBuf, jobs_path: PathBuf) -> Result<DaemonS
 }
 
 pub(crate) fn read_termination_evidence() -> Result<Option<DaemonTerminationEvidence>> {
-    let path = paths::daemon_termination_file()?;
-    match fs::read_to_string(&path) {
+    read_termination_evidence_at(&paths::daemon_termination_file()?)
+}
+
+fn read_termination_evidence_at(path: &Path) -> Result<Option<DaemonTerminationEvidence>> {
+    match fs::read_to_string(path) {
         Ok(body) => serde_json::from_str(&body).map(Some).map_err(|error| {
             Error::internal_json(error.to_string(), Some(format!("parse {}", path.display())))
         }),
