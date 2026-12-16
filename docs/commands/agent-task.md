@@ -72,6 +72,11 @@ the PR's base unchanged. Preview's route line names it, for example
 `Route: rework PR #42 on base slice/foo`. An explicit `--base` or `--head` that
 disagrees with the PR is refused, naming both branches.
 
+For a checkout with `origin`, preview and submission check that an explicit
+`--base` names a live branch on that remote before admitting any work. Use the
+branch name, such as `--base trunk`, rather than a remote-tracking name such as
+`upstream/trunk`, unless `upstream/trunk` is itself a branch on `origin`.
+
 When the task worktree for the PR head was already retired, a PR-URL Cook
 re-materializes a fresh checkout of the PR's current head on the same handle
 and publishes to the same branch and PR; `--preview` reports the destination
