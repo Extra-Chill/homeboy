@@ -65,18 +65,22 @@ are command execution, and `file://` would point back at attacker-writable disk.
 
 ## What it does on every apply
 
-1. Refuse if the live file has drifted from the hash last applied. A hand edit
-   is load-bearing until proven otherwise; silently overwriting it is how two
-   copies of a config diverge in the first place. Clear a refusal with
-   `--adopt` once the live state is reconciled or accepted.
-2. Snapshot the current file into `/var/lib/homeboy-edge/snapshots/`.
-3. Install the new content, then run `VALIDATE_CMD`.
-4. Run `RELOAD_CMD`, then every `PROBE` (three attempts, two seconds apart),
+1. If the live file already equals the content at the selected commit, record
+   it and stop: nothing is validated or reloaded. This is how drift is
+   reconciled: commit the live content to the trust ref and the next apply
+   converges on its own, with no `--adopt`.
+2. Otherwise, refuse if the live file has drifted from the hash last applied. A
+   hand edit is load-bearing until proven otherwise; silently overwriting it is
+   how two copies of a config diverge in the first place. Clear a refusal by
+   committing the live state, or with `--adopt` to accept it as-is.
+3. Snapshot the current file into `/var/lib/homeboy-edge/snapshots/`.
+4. Install the new content, then run `VALIDATE_CMD`.
+5. Run `RELOAD_CMD`, then every `PROBE` (three attempts, two seconds apart),
    comparing the observed HTTP status to the expected one. The optional third
    field is passed to `curl --resolve`, to probe the origin directly rather than
    whatever a CDN has cached.
-5. Roll back, revalidate, and reload again if any step past the write fails.
-6. Record the applied hash and log before/after hashes to syslog.
+6. Roll back, revalidate, and reload again if any step past the write fails.
+7. Record the applied hash and log before/after hashes to syslog.
 
 Applying content identical to what is live is a no-op: state is recorded, and
 nothing is reloaded.
@@ -96,7 +100,8 @@ nothing is reloaded.
 `scripts/test-homeboy-edge-apply.sh` runs on Linux against a local fixture
 repository and asserts the properties that matter: hostile content written into
 a checkout is ignored, unmerged commits are refused, validation and probe
-failures roll back, and drift blocks an apply until adopted.
+failures roll back, drift blocks an apply until adopted or reconciled, and
+reconciled drift converges without a reload.
 
 ## Operational notes
 
