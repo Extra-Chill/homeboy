@@ -20,22 +20,7 @@ fn fixture() -> HermeticTestContext {
         ("cook-blocked", "gamma", ISSUE, 4),
         ("cook-older", "delta", ISSUE, 2),
     ] {
-        let run_id = format!("{cook_id}-attempt-1");
-        let mut plan = AgentTaskPlan::new(
-            format!("{cook_id}-plan"),
-            vec![serde_json::from_value(json!({
-                "task_id": "provider",
-                "executor": {"backend": "fixture"},
-                "instructions": "durable read fixture"
-            }))
-            .unwrap()],
-        );
-        plan.group_key = Some(repo.to_string());
-        plan.tasks[0].workspace.task_url = Some(task_url.to_string());
-        store
-            .submit_plan_with_runtime_admission(&plan, &run_id, |_| Ok(json!({})))
-            .unwrap();
-        record_cook_attempt_in_store(&store, cook_id, 1, &run_id).unwrap();
+        let run_id = submit_cook(&store, cook_id, repo, task_url);
         store
             .mutate_record(&run_id, |record| {
                 record.submitted_at = format!("2099-01-0{day}T00:00:00Z");
@@ -73,6 +58,31 @@ fn fixture() -> HermeticTestContext {
         }
     }
     context
+}
+
+fn submit_cook(
+    store: &AgentTaskLifecycleStore,
+    cook_id: &str,
+    repo: &str,
+    task_url: &str,
+) -> String {
+    let run_id = format!("{cook_id}-attempt-1");
+    let mut plan = AgentTaskPlan::new(
+        format!("{cook_id}-plan"),
+        vec![serde_json::from_value(json!({
+            "task_id": "provider",
+            "executor": {"backend": "fixture"},
+            "instructions": "durable read fixture"
+        }))
+        .unwrap()],
+    );
+    plan.group_key = Some(repo.to_string());
+    plan.tasks[0].workspace.task_url = Some(task_url.to_string());
+    store
+        .submit_plan_with_runtime_admission(&plan, &run_id, |_| Ok(json!({})))
+        .unwrap();
+    record_cook_attempt_in_store(store, cook_id, 1, &run_id).unwrap();
+    run_id
 }
 
 #[test]
@@ -120,9 +130,9 @@ fn human_status_and_latest_cooks() {
         stdout
     };
     let blocked = "waiting: held by pressure: load 24.74 >= 18.00; clears when pressure drops below its admission threshold, ETA <= 240s; position 1; est. 4m; holder: cook-holder";
-    let running = run(&["status", "cook-active"]);
-    let waiting = run(&["status", "cook-blocked"]);
-    let published = run(&["status", COOK]);
+    let running = run(&["status", "cook-active", "--human"]);
+    let waiting = run(&["status", "cook-blocked", "--human"]);
+    let published = run(&["status", COOK, "--human"]);
     let latest = run(&["list", "--limit", "3"]);
     assert_eq!(running, "cook-active running running local - -\n");
     assert_eq!(
@@ -138,6 +148,55 @@ fn human_status_and_latest_cooks() {
     assert_eq!(
         json["data"]["local_dispatch_wait"]["pressure"]["load1"],
         24.74
+    );
+}
+
+/// Piped status is for machines: it prints the JSON envelope, never the
+/// human row, and carries the row's state, phase, and wait reason.
+#[test]
+fn piped_status_prints_the_json_envelope_with_phase_and_wait_reason() {
+    let context = fixture();
+    let status = |cook_id: &str| -> Value {
+        let output = context
+            .command(TestBinary::HomeboyFixture)
+            .args(["--placement", "local", "agent-task", "status", cook_id])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_str(&stdout)
+            .unwrap_or_else(|error| panic!("status stdout is not JSON ({error}): {stdout}"))
+    };
+
+    let blocked = status("cook-blocked");
+    assert_eq!(blocked["operation"], "status");
+    assert_eq!(blocked["data"]["state"], "running");
+    assert_eq!(blocked["data"]["phase"], "queued_local_pressure");
+    assert_eq!(
+        blocked["data"]["wait_reason"],
+        "held by pressure: load 24.74 >= 18.00; clears when pressure drops below its admission threshold, ETA <= 240s; position 1; est. 4m; holder: cook-holder"
+    );
+
+    // A Cook queued at source materialization that no driver owns.
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let run_id = submit_cook(&store, "cook-materializing", "epsilon", ISSUE);
+    store
+        .mutate_record(&run_id, |record| {
+            record.metadata["cook_progress"] = json!({"phase": "source_materialization"});
+            true
+        })
+        .unwrap();
+    let queued = status("cook-materializing");
+    assert_eq!(queued["data"]["state"], "queued");
+    assert_eq!(queued["data"]["phase"], "source_materialization");
+    assert!(queued["data"]["wait_reason"].is_null(), "{queued}");
+    assert_eq!(
+        queued["data"]["reason"],
+        "The Cook is queued at source_materialization but no live driver owns it."
     );
 }
 

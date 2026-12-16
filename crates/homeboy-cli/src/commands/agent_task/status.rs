@@ -249,6 +249,10 @@ fn status_once(args: StatusArgs) -> CmdResult<Value> {
     ) {
         value["local_admission"] = wait;
     }
+    // The wait reason the human status line prints, for machine readers.
+    value["wait_reason"] = json!(crate::commands::agent_task_summary::status_wait_reason(
+        &value
+    ));
     Ok((value, code))
 }
 
