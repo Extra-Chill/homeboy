@@ -2,6 +2,11 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.29.3] - 2026-12-16
+
+### Fixed
+- finish monorepo releases that lost their assets
+
 ## [2.29.2] - 2026-12-05
 
 ### Changed
