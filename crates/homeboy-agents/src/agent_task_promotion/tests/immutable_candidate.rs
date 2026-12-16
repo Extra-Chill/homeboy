@@ -61,6 +61,7 @@ fn fixture(
     test(
         &repo,
         AgentTaskCandidate {
+            excluded_dependency_paths: 0,
             base_sha,
             candidate_sha,
             tree_sha,
@@ -382,6 +383,7 @@ fn regate_reapplies_rebased_pr_candidate() {
             &["update-ref", "refs/homeboy/candidates/test", &candidate_sha],
         );
         let candidate = AgentTaskCandidate {
+            excluded_dependency_paths: 0,
             base_sha: published.clone(),
             candidate_sha,
             tree_sha: candidate.tree_sha,
@@ -514,6 +516,7 @@ fn a_gate_failed_cooks_leftovers_do_not_block_another_cooks_recovery() {
         let mut rework = request(
             repo,
             Some(AgentTaskCandidate {
+                excluded_dependency_paths: 0,
                 base_sha: candidate.base_sha.clone(),
                 candidate_sha: rework_sha,
                 tree_sha: rework_tree,
@@ -708,6 +711,7 @@ fn gate_feedback_applies_after_a_failed_gate_restores_its_workspace() {
             let mut retry = request(
                 repo,
                 Some(AgentTaskCandidate {
+                    excluded_dependency_paths: 0,
                     base_sha: candidate.base_sha.clone(),
                     candidate_sha: sha,
                     tree_sha: tree,

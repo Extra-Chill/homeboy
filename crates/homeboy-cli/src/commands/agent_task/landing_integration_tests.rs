@@ -43,6 +43,7 @@ fn publish(cook: &str, number: usize) {
             task_id: "task-a".into(),
             status: AgentTaskOutcomeStatus::Succeeded,
             candidate: Some(AgentTaskCandidate {
+                excluded_dependency_paths: 0,
                 base_sha: "base-0".into(),
                 candidate_sha: format!("pub-{number}"),
                 tree_sha: "candidate-tree".into(),

@@ -11,6 +11,7 @@
 //! This root stays thin: it owns the shared passthrough sentinel and re-exports
 //! the surface the rest of the `runner` module consumes.
 
+pub(crate) use agent_task_specs::agent_task_subcommand_is;
 mod agent_task_specs;
 mod at_files;
 mod envelope;
