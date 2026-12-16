@@ -29,13 +29,55 @@ def discover():
     return rows
 
 
-def last_tag(identity):
-    """The newest <id>-vX.Y.Z tag reachable from HEAD, or None."""
+def release_tags(identity):
+    """<id>-vX.Y.Z tags reachable from HEAD, newest first."""
     found = subprocess.run(
         ['git', 'tag', '--merged', 'HEAD', '--list', f'{identity}-v*', '--sort=-v:refname'],
         capture_output=True, text=True)
-    tags = found.stdout.split() if found.returncode == 0 else []
+    return found.stdout.split() if found.returncode == 0 else []
+
+
+def last_tag(identity):
+    """The newest <id>-vX.Y.Z tag reachable from HEAD, or None."""
+    tags = release_tags(identity)
     return tags[0] if tags else None
+
+
+def release_asset_count(tag):
+    """Asset count of the GitHub Release for tag, or None when unknown."""
+    repository = os.environ.get('GITHUB_REPOSITORY', '')
+    if not repository:
+        return None
+    try:
+        found = subprocess.run(
+            ['gh', 'api', f'repos/{repository}/releases/tags/{tag}', '--jq', '.assets | length'],
+            capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if found.returncode != 0:
+        return None
+    try:
+        return int(found.stdout.strip())
+    except ValueError:
+        return None
+
+
+def incomplete_release(identity):
+    """The newest tag when its GitHub Release lost its assets, else None.
+
+    A transient GitHub error mid-upload can leave a published release with no
+    assets (homeboy#20725). The tag exists, so the component looks unchanged and
+    would be skipped forever while release-sourced deploys refuse the release.
+    Only a release whose predecessor did carry assets counts, so components that
+    never publish assets are left alone. Unknown API state never triggers a repair.
+    """
+    tags = release_tags(identity)
+    if len(tags) < 2:
+        return None
+    if release_asset_count(tags[0]) != 0:
+        return None
+    previous = release_asset_count(tags[1])
+    return tags[0] if previous else None
 
 
 def unchanged_since_release(row):
@@ -65,13 +107,9 @@ def generate():
     (directory / 'components.json').write_text(json.dumps(rows))
     steps = []
     script = 'python3 .homeboy-action/scripts/release/run-monorepo-releases.py'
-    for index, row in enumerate(rows):
-        if unchanged_since_release(row):
-            (directory / f'result-{index}.json').write_text(json.dumps({
-                'failed': False,
-                'result': {'component': row['component'], 'released': False, 'version': '',
-                           'tag': '', 'bump': '', 'skipped_reason': 'no-releasable-commits'}}))
-            continue
+    repairs = []
+
+    def release_steps(index, row, repair_tag=None):
         step_id = f'component_{index}'
         action_inputs = {key: inputs.get(key, '') for key in (
             'args', 'extension', 'extension-ref', 'php-version', 'node-version',
@@ -86,18 +124,51 @@ def generate():
             'npm-token': '${{ env.MONOREPO_NPM_TOKEN }}',
             'app-token': '${{ env.MONOREPO_APP_TOKEN }}',
         })
+        if repair_tag:
+            action_inputs['release-head'] = True
         # Composite inputs are strings, including booleans from workflow_call.
         action_inputs = {k: str(v).lower() if isinstance(v, bool) else v
                          for k, v in action_inputs.items()}
-        steps.append({'id': step_id, 'uses': './.homeboy-action',
-                      'continue-on-error': True, 'with': action_inputs})
+        out = []
+        if repair_tag:
+            out.append({'name': f'Check out {repair_tag} to finish it', 'shell': 'bash',
+                        'if': '${{ !cancelled() }}',
+                        'run': f'git checkout --quiet --detach "refs/tags/{repair_tag}"'})
+        out.append({'id': step_id, 'uses': './.homeboy-action',
+                    'continue-on-error': True, 'with': action_inputs})
         env = {'COMPONENT_INDEX': str(index), 'COMPONENT_ID': row['component'],
                'OUTCOME': '${{ steps.' + step_id + '.outcome }}'}
         for key in ('released', 'release-version', 'release-tag', 'release-bump-type',
                     'skipped-reason'):
             env[key.upper().replace('-', '_')] = '${{ steps.' + step_id + '.outputs.' + key + ' }}'
-        steps.append({'name': 'Record ' + row['component'], 'if': '${{ !cancelled() }}',
-                      'shell': 'bash', 'env': env, 'run': script + ' record'})
+        if repair_tag:
+            env['REPAIRED_TAG'] = repair_tag
+        out.append({'name': 'Record ' + row['component'], 'if': '${{ !cancelled() }}',
+                    'shell': 'bash', 'env': env, 'run': script + ' record'})
+        if repair_tag:
+            out.append({'name': f'Return to {branch}', 'shell': 'bash', 'if': '${{ always() }}',
+                        'run': f'git checkout --quiet "{branch}"'})
+        return out
+
+    branch = subprocess.run(['git', 'rev-parse', '--abbrev-ref', 'HEAD'],
+                            capture_output=True, text=True).stdout.strip() or 'HEAD'
+    for index, row in enumerate(rows):
+        if unchanged_since_release(row):
+            repair_tag = incomplete_release(row['component'])
+            if repair_tag:
+                print(f'{row["component"]}: release {repair_tag} has no assets; finishing it '
+                      'at its tag after the other components', file=sys.stderr)
+                repairs.append((index, row, repair_tag))
+                continue
+            (directory / f'result-{index}.json').write_text(json.dumps({
+                'failed': False,
+                'result': {'component': row['component'], 'released': False, 'version': '',
+                           'tag': '', 'bump': '', 'skipped_reason': 'no-releasable-commits'}}))
+            continue
+        steps.extend(release_steps(index, row))
+    # Repairs move the shared checkout to an old tag, so they run last.
+    for index, row, repair_tag in repairs:
+        steps.extend(release_steps(index, row, repair_tag))
     steps.append({'id': 'aggregate', 'if': '${{ !cancelled() }}', 'shell': 'bash',
                   'run': script + ' finish'})
     action = {'name': 'Serial monorepo releases', 'description': 'Release all tracked components',
@@ -117,6 +188,9 @@ def record():
               'bump': os.environ.get('RELEASE_BUMP_TYPE', ''),
               'skipped_reason': ('release-failed' if failed else
                                  os.environ.get('SKIPPED_REASON', ''))}
+    if os.environ.get('REPAIRED_TAG'):
+        result['repaired'] = True
+        result['tag'] = result['tag'] or os.environ['REPAIRED_TAG']
     Path(f".homeboy-monorepo/result-{os.environ['COMPONENT_INDEX']}.json").write_text(
         json.dumps({'failed': failed, 'result': result}))
 

@@ -145,6 +145,7 @@
       "bash tests/phpstan-component-level-keeps-wordpress-smoke.sh",
       "bash tests/release-scripts-smoke.sh",
       "bash tests/release-provenance-contract-smoke.sh",
+      "bash tests/release-publish-upload-retry-smoke.sh",
       "bash tests/validation-dependencies-smoke.sh",
       "bash tests/validation-dependency-unresolved-fatal-smoke.sh",
       "node tests/wordpress-fuzz-runtime-capabilities-smoke.js",

@@ -234,6 +234,8 @@ jobs:
           SOURCE_SHA: ${{ steps.source.outputs.source-sha }}
           RELEASE_BRANCH: ${{ inputs.release-branch || 'main' }}
           RELEASE_INPUTS: ${{ toJSON(inputs) }}
+          # Read-only release lookups: finish releases that lost their assets.
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
         run: |
           set -euo pipefail
           git checkout -B "${RELEASE_BRANCH#refs/heads/}" "$SOURCE_SHA"
