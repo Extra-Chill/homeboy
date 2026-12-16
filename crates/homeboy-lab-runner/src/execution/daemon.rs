@@ -2432,13 +2432,13 @@ pub(crate) fn observe_daemon_job_until_terminal_with(
         runner_job_id,
         cancelled,
         || {
-            let status = super::super::status(runner_id)?;
+            let status = crate::connection::persisted_status(runner_id)?;
             Ok(status
                 .session
                 .filter(|_| status.connected)
                 .and_then(|session| session.local_url))
         },
-        || refreshed_daemon_endpoint(runner_id),
+        || reconnect_observation_endpoint(runner_id),
     )?;
     let mut queued_owner_heartbeat = QueuedOwnerHeartbeat::default();
     let mut followed_job_id = runner_job_id.to_string();
@@ -2507,14 +2507,14 @@ pub(crate) fn observe_daemon_job_until_terminal_with(
             }
             Ok(job)
         },
-        || refreshed_daemon_endpoint(runner_id),
+        || reconnect_observation_endpoint(runner_id),
     )?;
     let (events, _) = daemon_read_resilient_with_endpoint_reload(
         &endpoint,
         |endpoint| fetch_daemon_events(&client, endpoint, &followed_job_id),
         &followed_job_id,
         "reading events for",
-        || refreshed_daemon_endpoint(runner_id),
+        || reconnect_observation_endpoint(runner_id),
     )?;
     Ok(DaemonTerminalObservation { job, events })
 }
@@ -3029,6 +3029,19 @@ impl Drop for JobOwnerTransport {
         if let Some(session) = self.temporary.get_mut().take() {
             crate::connection::close_transport(&session);
         }
+    }
+}
+
+fn reconnect_observation_endpoint(runner_id: &str) -> Result<Option<String>> {
+    // Prefer the recorded lease. If it is unreachable, use connect's
+    // live-daemon adoption path and retry the same durable job ID.
+    if crate::connection::reconnect_in_flight_runner(runner_id) {
+        refreshed_daemon_endpoint(runner_id)
+    } else {
+        // Keep the existing observation deadline and cancellation policy.
+        Err(crate::connection::no_current_daemon_session_error(
+            runner_id,
+        ))
     }
 }
 

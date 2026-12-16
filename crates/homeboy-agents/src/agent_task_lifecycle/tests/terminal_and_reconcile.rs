@@ -1260,6 +1260,103 @@ fn foreground_terminal_daemon_projection_finishes_success_and_failure_runs_once(
 }
 
 #[test]
+fn runner_disconnect_adopts_terminal_receipt() {
+    use homeboy_core::api_jobs::{JobStatus, RunnerJobLogSnapshot};
+
+    struct DroppedTransport {
+        job: Arc<Mutex<RunnerJobLogSnapshot>>,
+        // None is down; Some(false) can reconnect; Some(true) is connected.
+        transport: Arc<Mutex<Option<bool>>>,
+    }
+
+    impl RunnerContinuationProvider for DroppedTransport {
+        fn runner_job_log_snapshot(
+            &self,
+            runner_id: &str,
+            job_id: &str,
+        ) -> Result<RunnerJobLogSnapshot> {
+            assert_eq!(runner_id, "homeboy-lab");
+            if !self.is_runner_connected(runner_id) {
+                return Err(Error::internal_unexpected("transport down"));
+            }
+            let snapshot = self.job.lock().unwrap().clone();
+            assert_eq!(snapshot.job.id.to_string(), job_id);
+            Ok(snapshot)
+        }
+
+        fn is_runner_connected(&self, _: &str) -> bool {
+            *self.transport.lock().unwrap() == Some(true)
+        }
+
+        fn reconnect_runner(&self, runner_id: &str) -> bool {
+            assert_eq!(runner_id, "homeboy-lab");
+            let mut transport = self.transport.lock().unwrap();
+            if transport.is_none() {
+                return false;
+            }
+            *transport = Some(true);
+            true
+        }
+
+        fn run_continuation_exec(&self, _: &str, _: &str, _: &[String], _: &str) -> Result<i32> {
+            panic!("reconciliation must not submit replacement work")
+        }
+    }
+
+    with_isolated_home(|_| {
+        let store = test_lifecycle_store();
+        let run_id = "agent-task-disconnected-child";
+        let mut aggregate = succeeded_aggregate(&test_plan());
+        aggregate.totals.succeeded = 0;
+        aggregate.totals.failed = 1;
+        aggregate.outcomes[0].status = AgentTaskOutcomeStatus::Failed;
+        aggregate.outcomes[0].summary = Some("runner gate verdict".into());
+        let mut terminal = terminal_child_snapshot(&aggregate);
+        terminal.job.status = JobStatus::Failed;
+        let job_id = terminal.job.id.to_string();
+        record_detached_lab_run_in_store(
+            &store,
+            DetachedLabRunRecord {
+                run_id,
+                runner_id: "homeboy-lab",
+                runner_job_id: &job_id,
+                remote_workspace: "/runner/workspace/repo",
+                remote_command: &["homeboy".into(), "agent-task".into()],
+            },
+        )
+        .expect("accepted Lab job");
+        let mut running = terminal.clone();
+        running.job.status = JobStatus::Running;
+        running.events.clear();
+        let job = Arc::new(Mutex::new(running));
+        let transport = Arc::new(Mutex::new(Some(true)));
+        let _provider = RunnerContinuationTestGuard::install(Box::new(DroppedTransport {
+            job: Arc::clone(&job),
+            transport: Arc::clone(&transport),
+        }));
+        let reconcile = || {
+            reconcile_status_in_store(&store, run_id, Default::default(), true)
+                .expect("reconcile original accepted job")
+                .record
+        };
+        assert_eq!(reconcile().state(), RunExecutionState::Running);
+        *transport.lock().unwrap() = None;
+        *job.lock().unwrap() = terminal;
+        assert!(reconcile().runner_disconnected());
+        assert!(store.read_aggregate(run_id).is_err());
+
+        // Network access returns, but no controller tunnel exists until the
+        // next reconciliation pass reconnects on its own.
+        *transport.lock().unwrap() = Some(false);
+        let record = reconcile();
+        assert_eq!(record.state(), RunExecutionState::Failed);
+        assert_eq!(record.runner_job_id(), Some(job_id.as_str()));
+        assert!(!record.runner_disconnected());
+        assert_eq!(store.read_aggregate(run_id).unwrap(), aggregate);
+    });
+}
+
+#[test]
 fn scoped_reconcile_repairs_authoritative_terminal_runner_projection_idempotently() {
     with_isolated_home(|_| {
         let run_id = "cook-9773-attempt-1-caller-loss";

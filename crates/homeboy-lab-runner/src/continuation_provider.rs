@@ -6,7 +6,7 @@
 //! execution, and evidence functions.
 
 use homeboy_agents::agent_task_lifecycle::{
-    RunnerAuthority, RunnerContinuationProvider, RunnerJobReconciliation, RunnerLiveJobAuthority,
+    RunnerAuthority, RunnerContinuationProvider, RunnerLiveJobAuthority,
 };
 use homeboy_core::api_jobs::RunnerJobLogSnapshot;
 use std::time::Duration;
@@ -140,13 +140,6 @@ impl RunnerContinuationProvider for RunnerContinuation {
         super::evidence::runner_job_log_snapshot(runner_id, job_id)
     }
 
-    fn reconcile_runner_job(&self, runner_id: &str, job_id: &str) -> RunnerJobReconciliation {
-        match self.runner_job_log_snapshot(runner_id, job_id) {
-            Ok(snapshot) => RunnerJobReconciliation::Snapshot(Box::new(snapshot)),
-            Err(error) => RunnerJobReconciliation::from_read_error(error),
-        }
-    }
-
     fn runner_run_record(
         &self,
         runner_id: &str,
@@ -188,12 +181,16 @@ impl RunnerContinuationProvider for RunnerContinuation {
         )
     }
 
+    fn reconnect_runner(&self, runner_id: &str) -> bool {
+        super::connection::reconnect_in_flight_runner(runner_id)
+    }
+
     fn is_runner_connected(&self, runner_id: &str) -> bool {
         // Preserve the original lifecycle semantics: only an affirmative
         // `connected == false` should be treated as disconnected. A status
         // *error* (transient lookup failure) must NOT annotate the run as
         // disconnected, so assume connected when the status can't be read.
-        super::connection::status(runner_id)
+        super::connection::persisted_status(runner_id)
             .map(|report| report.connected)
             .unwrap_or(true)
     }
