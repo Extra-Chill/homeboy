@@ -835,6 +835,12 @@ pub fn adopt_cook_candidate(
         }));
     }
     if options.finalization.no_finalize {
+        let reason = super::cook_delivery::deliver_local_candidate(
+            lifecycle_store,
+            cook_id,
+            &record.run_id,
+            &promotion,
+        )?;
         lifecycle_store.finish_candidate_adoption(&record.run_id, None, true)?;
         return Ok(stores.report(CookReportInput {
             cook_id: cook_id.to_string(),
@@ -842,10 +848,7 @@ pub fn adopt_cook_candidate(
             disposition: CookDisposition::Terminal,
             attempts: vec![attempt],
             finalization: None,
-            stop_reason: Some(
-                "adopted candidate passed deterministic gates; recipe skips finalization"
-                    .to_string(),
-            ),
+            stop_reason: Some(reason.to_string()),
             exit_code: 0,
             invocation_latest_run_id: Some(record.run_id.as_str()),
         }));

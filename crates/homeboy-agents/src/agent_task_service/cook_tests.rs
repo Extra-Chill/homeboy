@@ -21842,15 +21842,20 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
                 .verify,
             options.gates.verify
         );
-        assert_eq!(
-            homeboy_test_support::git::output(&destination, &["rev-parse", "HEAD"]),
-            tip
-        );
         let repaired = super::super::persisted_promotion_for_attempt(&successor.run_id)
             .unwrap()
             .unwrap();
         assert!(repaired.applied_with_passing_verdict());
-        assert_eq!(repaired.candidate.unwrap().base_sha, tip);
+        let candidate = repaired.candidate.unwrap();
+        assert_eq!(candidate.base_sha, tip);
+        // The repair runs from the pinned tip, then --no-finalize delivers
+        // the verified repair to the local branch instead of leaving it staged.
+        for reference in ["HEAD", "refs/heads/cook"] {
+            assert_eq!(
+                homeboy_test_support::git::output(&destination, &["rev-parse", reference]),
+                candidate.candidate_sha
+            );
+        }
     });
 }
 

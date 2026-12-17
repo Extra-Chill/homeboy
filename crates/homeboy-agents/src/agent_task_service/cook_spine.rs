@@ -2641,7 +2641,7 @@ fn observe_cook_attempt(
                     attempt,
                     run_id: run_id.clone(),
                     run_state: format!("{:?}", record.state()),
-                    promotion: Some(promotion),
+                    promotion: Some(promotion.clone()),
                     feedback: Some(feedback.clone()),
                 });
                 let (status, stop_reason, exit_code) = match feedback.status {
@@ -2650,7 +2650,9 @@ fn observe_cook_attempt(
                         {
                             (
                                 CookStatus::GreenNoFinalize,
-                                "loaded the terminal persisted promotion; --no-finalize skipped commit, push, and PR finalization",
+                                super::cook_delivery::deliver_local_candidate(
+                                    lifecycle_store, &cook_id, &run_id, &promotion,
+                                )?,
                                 0,
                             )
                         }
