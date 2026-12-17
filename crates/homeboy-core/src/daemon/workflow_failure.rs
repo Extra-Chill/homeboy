@@ -1,32 +1,40 @@
 //! Build failure fingerprints at the workflow driver boundary, not during advance.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::LazyLock;
 
 use regex::Regex;
 
 use crate::workflow::advance::FailureFingerprint;
 
-/// Read only the start of stderr. A missing exit code or diagnostic is not
-/// evidence of a repeated failure (e.g. a timeout or an old combined log).
+const MAX_SCAN_BYTES: u64 = 64 * 1024;
+
+/// A missing exit code or diagnostic is not evidence of a repeated failure
+/// (e.g. a timeout or an old combined log).
 pub(super) fn fingerprint(job_id: &str) -> Option<FailureFingerprint> {
-    const MAX_SCAN_BYTES: u64 = 64 * 1024;
     let exit_code = super::step_job::recorded_step_exit_code(job_id)?;
     let dir = super::step_job::step_job_dir(job_id).ok()?;
-    let mut bytes = Vec::new();
-    File::open(super::workflow_exec_logs::stderr_path(&dir))
-        .ok()?
-        .take(MAX_SCAN_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_SCAN_BYTES {
-        let end = bytes[..MAX_SCAN_BYTES as usize]
-            .iter()
-            .rposition(|b| *b == b'\n')?;
-        bytes.truncate(end + 1);
+    let stderr = File::open(super::workflow_exec_logs::stderr_path(&dir)).ok()?;
+    fingerprint_stderr(exit_code, stderr)
+}
+
+fn fingerprint_stderr(exit_code: i32, mut stderr: File) -> Option<FailureFingerprint> {
+    let truncated = stderr.metadata().ok()?.len() > MAX_SCAN_BYTES;
+    let mut read_limit = MAX_SCAN_BYTES;
+    if truncated {
+        // Include one byte before the tail to detect a cut exactly at a line boundary.
+        read_limit += 1;
+        stderr.seek(SeekFrom::End(-(read_limit as i64))).ok()?;
     }
-    let error_line = normalized_error_line(&String::from_utf8_lossy(&bytes))?;
+    let mut bytes = Vec::new();
+    stderr.take(read_limit).read_to_end(&mut bytes).ok()?;
+    let start = if truncated {
+        bytes.iter().position(|b| *b == b'\n')? + 1
+    } else {
+        0
+    };
+    let error_line = normalized_error_line(&String::from_utf8_lossy(&bytes[start..]))?;
     Some(FailureFingerprint {
         exit_code,
         error_line,
@@ -56,8 +64,8 @@ fn normalized_error_line(stderr: &str) -> Option<String> {
         )).unwrap()
     });
     let stderr = ANSI.replace_all(stderr, "");
-    // Prefer a diagnostic over runtime banners, source excerpts and stack frames.
-    let lines = || stderr.lines().map(str::trim);
+    // Prefer the terminal diagnostic over earlier progress and trailing stack frames.
+    let lines = || stderr.lines().rev().map(str::trim);
     let line = lines()
         .find(|line| ERROR.is_match(line))
         .or_else(|| lines().find(|line| !line.is_empty()))?;
@@ -71,10 +79,11 @@ fn normalized_error_line(stderr: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
-    fn normalizes_first_error_instead_of_banners_or_stack_frames() {
-        let a = "Node.js\n/tmp/one.js:10\n\x1b[31m[2026-01-01T01:02:03.4Z] Error: spawn E2BIG /tmp/one.js request_id=one-123\x1b[0m\nError: secondary";
+    fn normalizes_last_error_instead_of_progress_or_stack_frames() {
+        let a = "predicate failed on candidate\n/tmp/one.js:10\n\x1b[31m[2026-01-01T01:02:03.4Z] Error: spawn E2BIG /tmp/one.js request_id=one-123\x1b[0m\n    at spawn (/tmp/one.js:12)\nNode.js";
         let b =
             "[2026-10-10T04:05:06+05:00] Error: spawn E2BIG C:\\temp\\two.js request_id=two-456";
         assert_eq!(
@@ -90,6 +99,46 @@ mod tests {
         assert_eq!(
             normalized_error_line("Error: open src/lib.rs:40:2").as_deref(),
             Some("Error: open")
+        );
+    }
+
+    #[test]
+    fn different_terminal_errors_outrank_repeated_progress_in_long_logs() {
+        let progress = "[triage] predicate failed on candidate\n";
+        let fingerprint = |error: &str| {
+            let mut stderr = tempfile::tempfile().unwrap();
+            let long_progress = progress.repeat(MAX_SCAN_BYTES as usize / progress.len() + 1);
+            write!(
+                stderr,
+                "{long_progress}{error}\n    at spawn (runner.js:12)\n"
+            )
+            .unwrap();
+            stderr.rewind().unwrap();
+            fingerprint_stderr(7, stderr).unwrap()
+        };
+        let first = fingerprint("Error: spawn E2BIG");
+        let second = fingerprint("Error: connection reset");
+        assert_eq!(first.error_line, "Error: spawn E2BIG");
+        assert_eq!(second.error_line, "Error: connection reset");
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn tail_discards_only_a_partial_first_line() {
+        let tail = format!(
+            "Error: invalid input\n{}",
+            " ".repeat(MAX_SCAN_BYTES as usize - "Error: invalid input\n".len())
+        );
+        let fingerprint = |prefix: &str| {
+            let mut stderr = tempfile::tempfile().unwrap();
+            write!(stderr, "{prefix}{tail}").unwrap();
+            stderr.rewind().unwrap();
+            fingerprint_stderr(7, stderr)
+        };
+        assert!(fingerprint("progress: ").is_none());
+        assert_eq!(
+            fingerprint("progress\n").unwrap().error_line,
+            "Error: invalid input"
         );
     }
 }

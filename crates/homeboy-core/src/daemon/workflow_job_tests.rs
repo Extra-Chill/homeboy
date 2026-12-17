@@ -686,7 +686,9 @@ fn repeated_stderr_failure_stops_workflow_retries() {
                 "schema": "homeboy/workflow/v1",
                 "id": "repeated-failure",
                 "steps": [{"id": "check", "retry": {"max": 2}, "exec": sh(
-                    "echo 'Error: this is stdout'; echo \"Error: spawn E2BIG in /tmp/$$.js\" >&2; exit 7"
+                    "echo 'Error: this is stdout'; \
+                     awk 'BEGIN {for (i = 0; i < 2000; i++) print \"[triage] predicate failed on candidate\"}' >&2; \
+                     echo \"Error: spawn E2BIG in /tmp/$$.js\" >&2; exit 7"
                 )}]
             }),
             home.path(),
