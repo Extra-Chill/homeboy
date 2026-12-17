@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.3.3] - 2026-12-17
+
+### Changed
+- seed a persistent runner Git mirror for thin transfers and record materialization retries
+
 ## [4.3.2] - 2026-12-16
 
 ### Fixed
