@@ -13,6 +13,12 @@ pub(crate) struct RunsLogsArgs {
     /// Resume events after this opaque cursor.
     #[arg(long, value_name = "CURSOR")]
     pub cursor: Option<String>,
+    /// Start at the oldest retained event, then page forward with --cursor.
+    #[arg(long, conflicts_with = "cursor")]
+    pub from_start: bool,
+    /// Show routine runner and gate heartbeats in addition to activity and transitions.
+    #[arg(long)]
+    pub include_heartbeats: bool,
 }
 
 /// Read the existing review observation payload without adding generic run metadata keys.
@@ -74,7 +80,11 @@ pub(crate) fn logs(args: RunsLogsArgs) -> CmdResult<Value> {
             ));
         }
     }
-    let events =
-        homeboy::agents::agent_task_service::logs_from_cursor(&args.run_id, cursor.as_ref())?;
+    let events = homeboy::agents::agent_task_service::logs_from_cursor(
+        &args.run_id,
+        cursor.as_ref(),
+        args.from_start,
+        args.include_heartbeats,
+    )?;
     Ok((serde_json::to_value(events).unwrap_or(Value::Null), 0))
 }

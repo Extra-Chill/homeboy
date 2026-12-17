@@ -44,6 +44,20 @@ impl<'de> serde::Deserialize<'de> for AgentTaskRunRecord {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderActivitySnapshot {
+    pub sub_phase: String,
+    pub sampled_at: chrono::DateTime<chrono::Utc>,
+    pub elapsed_ms: u64,
+    pub last_activity: String,
+    pub last_activity_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_tool_call: Option<String>,
+    pub tool_call_count: u64,
+    pub turn_count: u64,
+    pub files_changed: Option<usize>,
+    pub phase_elapsed_ms: std::collections::BTreeMap<String, u64>,
+}
+
 pub const AGENT_TASK_RECORD_HEALTH_SCHEMA: &str = "homeboy/agent-task-record-health/v1";
 pub const AGENT_TASK_LAB_RUNTIME_RECOVERY_SCHEMA: &str =
     "homeboy/agent-task-lab-runtime-recovery/v1";
@@ -279,6 +293,9 @@ pub struct AgentTaskRunRecord {
     pub artifact_refs: Vec<AgentTaskArtifactRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_handles: Vec<AgentTaskRunProviderHandle>,
+    /// Latest bounded observation of the active provider, independent of liveness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_activity: Option<Box<ProviderActivitySnapshot>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_executor_evidence: Option<AgentTaskLatestExecutorEvidence>,
     #[serde(default)]
@@ -806,6 +823,7 @@ impl AgentTaskRunRecord {
             steers: Vec::new(),
             artifact_refs: Vec::new(),
             provider_handles: Vec::new(),
+            provider_activity: None,
             latest_executor_evidence: None,
             lifecycle: RunLifecycleRecord::with_execution_state(RunExecutionState::Queued),
             lab_handoff: None,

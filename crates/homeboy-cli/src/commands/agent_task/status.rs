@@ -565,6 +565,10 @@ fn cook_outcome_record(
 
 fn attach_live_cook_observation(value: &mut Value, record: &AgentTaskRunRecord) {
     value["provisional"] = json!(true);
+    attach_provider_activity(value, record);
+    if value["provider_activity"].is_object() {
+        value["phase"] = json!("provider_execution");
+    }
     if let Some(phase) = agent_task_lifecycle::cook_live_phase(record) {
         value["live_phase"] = json!(phase);
     }
@@ -572,6 +576,25 @@ fn attach_live_cook_observation(value: &mut Value, record: &AgentTaskRunRecord) 
     if let Some(stall) = agent_task_lifecycle::cook_continuation_stall(record) {
         value["continuation_stall"] = json!(stall);
     }
+}
+
+fn attach_provider_activity(value: &mut Value, record: &AgentTaskRunRecord) {
+    if record.state().is_terminal() || record.metadata["phase"] == "provider_done" {
+        return;
+    }
+    let Some(mut activity) = record.provider_activity.as_deref().cloned() else {
+        return;
+    };
+    let now = chrono::Utc::now();
+    let age_ms = |ts| now.signed_duration_since(ts).num_milliseconds().max(0) as u64;
+    let last_activity_age_ms = age_ms(activity.last_activity_at.unwrap_or(activity.sampled_at));
+    let elapsed_since_sample = age_ms(activity.sampled_at);
+    activity.elapsed_ms = activity.elapsed_ms.saturating_add(elapsed_since_sample);
+    if let Some(ms) = activity.phase_elapsed_ms.get_mut(&activity.sub_phase) {
+        *ms = ms.saturating_add(elapsed_since_sample);
+    }
+    value["provider_activity"] = json!(activity);
+    value["provider_activity"]["last_activity_age_ms"] = json!(last_activity_age_ms);
 }
 
 /// The phase the run's timeline shows running when the projected phase is

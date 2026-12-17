@@ -4923,15 +4923,17 @@ pub fn event_page(
     events: Vec<homeboy_control_plane_contract::ControlPlaneEvent>,
     cursor: Option<&homeboy_control_plane_contract::EventCursor>,
 ) -> Result<homeboy_control_plane_contract::ControlPlaneEventPage, ControlPlaneError> {
-    event_page_for_stream(run, events, cursor, EVENT_STREAM_DURABLE_PROGRESS)
+    event_page_with_filter(run, events, cursor, false, |_| true)
 }
 
-fn event_page_for_stream(
+pub(crate) fn event_page_with_filter(
     run: RunId,
     events: Vec<homeboy_control_plane_contract::ControlPlaneEvent>,
-    cursor: Option<&homeboy_control_plane_contract::EventCursor>,
-    stream: &str,
+    cursor: Option<&EventCursor>,
+    tail: bool,
+    include: impl Fn(&homeboy_control_plane_contract::ControlPlaneEvent) -> bool,
 ) -> Result<homeboy_control_plane_contract::ControlPlaneEventPage, ControlPlaneError> {
+    let stream = EVENT_STREAM_DURABLE_PROGRESS;
     use homeboy_control_plane_contract::{ControlPlaneEventPage, CONTROL_PLANE_EVENT_PAGE_SCHEMA};
 
     let (earliest_sequence, latest_sequence) = validate_event_stream(&run, &events)?;
@@ -4956,12 +4958,28 @@ fn event_page_for_stream(
             "control-plane event cursor is ahead of the retained stream",
         ));
     }
-    let mut remaining = events.into_iter().filter(|event| event.sequence > after);
+    let skip = if tail && cursor.is_none() {
+        events
+            .iter()
+            .filter(|event| include(event))
+            .count()
+            .saturating_sub(EVENT_PAGE_BOUND)
+    } else {
+        0
+    };
+    let mut remaining = events
+        .into_iter()
+        .filter(|event| event.sequence > after && include(event))
+        .skip(skip);
     let page_events: Vec<_> = remaining.by_ref().take(EVENT_PAGE_BOUND).collect();
     let has_more = remaining.next().is_some();
-    let next_cursor = page_events
-        .last()
-        .map(|event| encode_event_cursor_for_stream(&run, event.sequence, stream))
+    let next_sequence = if has_more {
+        page_events.last().map(|event| event.sequence)
+    } else {
+        latest_sequence
+    };
+    let next_cursor = next_sequence
+        .map(|sequence| encode_event_cursor_for_stream(&run, sequence, stream))
         .or_else(|| cursor.cloned().map(Ok))
         .transpose()?;
 

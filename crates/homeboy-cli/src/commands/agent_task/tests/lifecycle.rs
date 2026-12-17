@@ -5138,6 +5138,8 @@ fn logs_carry_gate_lifecycle_events_for_a_run_that_reached_the_gate_phase() {
         let (value, exit_code) = logs(RunsLogsArgs {
             run_id: run_id.to_string(),
             cursor: None,
+            from_start: false,
+            include_heartbeats: false,
         })
         .expect("logs resolve");
 
@@ -5610,6 +5612,22 @@ fn diagnose_keeps_running_runner_ownership_as_observation_not_root_cause() {
             record.updated_at = Some(chrono::Utc::now().to_rfc3339());
             record.metadata["runner_id"] = json!("homeboy-lab");
             record.metadata["cook_progress"] = json!({ "phase": "provider_start" });
+            record.metadata["phase"] = json!("provider_execution");
+            record.provider_activity = Some(
+                serde_json::from_value(json!({
+                    "sub_phase": "tool",
+                    "sampled_at": chrono::Utc::now(),
+                    "last_activity_at": chrono::Utc::now(),
+                    "last_activity": "tool started",
+                    "last_tool_call": "edit src/foo.php",
+                    "files_changed": 2,
+                    "elapsed_ms": 1500,
+                    "phase_elapsed_ms": {"tool": 500},
+                    "tool_call_count": 1,
+                    "turn_count": 1,
+                }))
+                .unwrap(),
+            );
         })
         .expect("persist running runner ownership");
 
@@ -5619,6 +5637,30 @@ fn diagnose_keeps_running_runner_ownership_as_observation_not_root_cause() {
         })
         .expect("diagnose running runner ownership");
 
+        assert_eq!(diagnosis["state"], "running");
+        assert_eq!(diagnosis["phase"], "provider_execution");
+        assert_eq!(diagnosis["diagnosis_outcome"], "cook_in_flight");
+        assert_eq!(diagnosis["provider_activity"]["sub_phase"], "tool");
+        assert!(diagnosis["provider_activity"]["last_activity_age_ms"].is_number());
+        let (status, _) = status(StatusArgs {
+            run_id: run_id.into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            status["provider_activity"]["last_tool_call"],
+            "edit src/foo.php"
+        );
+        assert_eq!(status["provider_activity"]["files_changed"], 2);
+        let human = crate::commands::agent_task_summary::render_agent_task_summary(
+            crate::commands::agent_task_summary::AgentTaskSummaryKind::StatusLine,
+            &status,
+        )
+        .unwrap();
+        assert!(
+            human.contains("last tool: edit src/foo.php · 2 files changed"),
+            "{human}"
+        );
         assert!(diagnosis["root_cause"].is_null());
         assert_eq!(diagnosis["runner_diagnostic_probe"]["performed"], false);
         assert_eq!(
@@ -5824,6 +5866,8 @@ fn controller_proxy_status_and_logs_resolve_before_runner_child_is_known() {
         let (logs_value, logs_exit) = logs(RunsLogsArgs {
             run_id: "run-cli-controller-proxy".to_string(),
             cursor: None,
+            from_start: false,
+            include_heartbeats: false,
         })
         .expect("controller logs resolve");
 
@@ -5831,6 +5875,83 @@ fn controller_proxy_status_and_logs_resolve_before_runner_child_is_known() {
         assert_eq!(logs_exit, 0);
         assert_eq!(status_value["state"], "queued");
         assert_eq!(logs_value["run"], "run-cli-controller-proxy");
+    });
+}
+
+#[test]
+fn logs_filter_heartbeats_and_page_from_preserved_start() {
+    use homeboy_control_plane_contract::{
+        ControlPlaneEventAppendRequest, ControlPlaneEventSource, RunId,
+        CONTROL_PLANE_EVENT_APPEND_REQUEST_SCHEMA,
+    };
+    with_temp_home(|| {
+        let run_id = "run-cli-paged-logs";
+        agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).unwrap();
+        let run = RunId::new(run_id).unwrap();
+        let store = homeboy::core::observation::ObservationStore::open_initialized().unwrap();
+        for index in 0..105 {
+            let digest = format!("{index:064x}");
+            let (kind, phase) = match index {
+                103 => ("runner.progress", "heartbeat"),
+                104 => ("gate.heartbeat", "gate"),
+                _ => ("runner.progress", "materialization"),
+            };
+            let request = ControlPlaneEventAppendRequest {
+                schema: CONTROL_PLANE_EVENT_APPEND_REQUEST_SCHEMA.into(),
+                idempotency_key: digest.clone(),
+                actor: "controller".into(),
+                kind: kind.into(),
+                source: ControlPlaneEventSource {
+                    component: "lab-runner".into(),
+                    instance: None,
+                },
+                occurred_at: None,
+                task: None,
+                attempt: None,
+                execution: None,
+                data: json!({"phase": phase, "index": index}),
+                artifacts: vec![],
+                evidence: vec![],
+            };
+            store
+                .append_control_plane_event(&run, &request, &digest, &digest)
+                .unwrap();
+        }
+        let read = |cursor, from_start, include_heartbeats| {
+            logs(RunsLogsArgs {
+                run_id: run_id.into(),
+                cursor,
+                from_start,
+                include_heartbeats,
+            })
+            .unwrap()
+            .0
+        };
+        let tail = read(None, false, false);
+        assert_eq!(tail["events"][99]["data"]["index"], 102);
+        assert!(!tail["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |event| event["data"]["phase"] == "heartbeat" || event["kind"] == "gate.heartbeat"
+            ));
+        let included = read(None, false, true);
+        assert_eq!(included["events"][98]["data"]["phase"], "heartbeat");
+        assert_eq!(included["events"][99]["kind"], "gate.heartbeat");
+        let first = read(None, true, false);
+        assert_eq!(first["events"][0]["sequence"], 1);
+        assert_eq!(first["has_more"], true);
+        let next = read(
+            first["next_cursor"].as_str().map(str::to_owned),
+            false,
+            false,
+        );
+        assert_eq!(next["has_more"], false);
+        assert_eq!(
+            next["events"].as_array().unwrap().last().unwrap()["data"]["index"],
+            102
+        );
     });
 }
 
@@ -6161,6 +6282,8 @@ fn logs_return_canonical_events_while_diagnostics_stay_on_diagnose_and_review() 
         let (logs_value, _) = logs(RunsLogsArgs {
             run_id: run_id.to_string(),
             cursor: None,
+            from_start: false,
+            include_heartbeats: false,
         })
         .expect("logs loaded");
         let (diagnose_value, _) = diagnose(DiagnoseArgs {

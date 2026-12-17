@@ -47,7 +47,7 @@ pub use control_plane_actions::{
     ControlPlaneResourceProjection,
 };
 pub use control_plane_events::{
-    PreparedControlPlaneEventAppend, CONTROL_PLANE_EVENT_RETENTION_LIMIT,
+    is_log_heartbeat, PreparedControlPlaneEventAppend, CONTROL_PLANE_EVENT_RETENTION_LIMIT,
 };
 pub use runs::{
     AgentTaskOrchestrationCandidates, RunMetadataRevision, DEFAULT_RUN_PAGE_LIMIT,

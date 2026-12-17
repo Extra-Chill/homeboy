@@ -51,7 +51,7 @@ homeboy runs friction [--last <duration|N>] [--component <id>]
 homeboy runs hotspots <run-id>... [--limit <count>]
 homeboy runs hotspots --coverage <run-id>... [--limit <count>]
 homeboy runs hotspots --baseline-run <run-id> --candidate-run <run-id> [--limit <count>]
-homeboy runs logs <run-id> [--cursor <cursor>]
+homeboy runs logs <run-id> [--from-start | --cursor <cursor>] [--include-heartbeats]
 homeboy runs show <run-id> [--human | --format json | --json]
 homeboy runs evidence <run-id> [--proof|--dossier] [--full] [--kind <kind>] [--task <task-id>] [--failure-only] [--format json|--json] [-q <jsonpath>...]
 homeboy runs artifacts <run-id> [--runner <runner-id>] [--pull] [--pull-dir <dir>] [--limit <count>] [--offset <count>] [--full]
@@ -119,7 +119,7 @@ category to collect them.
 
 ### Durable logs
 
-`homeboy runs logs <run-id> [--cursor <cursor>]` reads the canonical durable `ControlPlaneEventPage` through the agent-task service, not the observation store. Run and Cook IDs resolve exactly as in other durable lifecycle reads. Resume with the opaque cursor returned by the page. The command preserves the compact human log summary and the canonical JSON payload; no task filter or limit flag is exposed.
+`homeboy runs logs <run-id>` returns the latest page of retained events for a run or Cook. Routine runner and gate heartbeats are hidden unless you pass `--include-heartbeats`; runner phase changes are still shown. To read from the oldest retained event, pass `--from-start`, then pass the returned `next_cursor` to `--cursor` while `has_more` is true, keeping the same heartbeat option. Retention is bounded: early controller events such as staging transitions are preserved separately from recent events, but payloads already pruned from older runs cannot be recovered.
 
 ### Failure digest
 

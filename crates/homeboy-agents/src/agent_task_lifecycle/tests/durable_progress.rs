@@ -532,7 +532,18 @@ fn live_runner_snapshot_projects_logs_and_appends_progress_once() {
         data: Some(json!({
             "provider": "openai/gpt-5.6-terra",
             "phase": "implementing",
-            "activity": "editing lifecycle projection"
+            "activity": "editing lifecycle projection",
+            "metadata": {"provider_activity": {
+                "sampled_at": "2026-01-01T00:00:00Z",
+                "last_activity": "tool started",
+                "last_tool_call": "edit src/foo.php",
+                "sub_phase": "tool",
+                "elapsed_ms": 500,
+                "tool_call_count": 1,
+                "turn_count": 0,
+                "files_changed": 2,
+                "phase_elapsed_ms": {"tool": 500},
+            }},
         })),
     }];
 
@@ -561,6 +572,24 @@ fn live_runner_snapshot_projects_logs_and_appends_progress_once() {
     assert_eq!(
         progress.data["transport"]["provider"],
         "openai/gpt-5.6-terra"
+    );
+
+    assert_eq!(
+        record
+            .provider_activity
+            .as_ref()
+            .unwrap()
+            .last_tool_call
+            .as_deref(),
+        Some("edit src/foo.php")
+    );
+    snapshot.events[0].sequence = 2;
+    snapshot.events[0].data = Some(json!({"phase": "heartbeat"}));
+    reconcile_runner_job_snapshot_in_store(&lifecycle_store, &mut record, &snapshot).unwrap();
+    assert_eq!(record.metadata["phase"], "implementing");
+    assert_eq!(
+        record.provider_activity.as_ref().unwrap().files_changed,
+        Some(2)
     );
 
     let before = durable_events(&lifecycle_store, &record.run_id).len();

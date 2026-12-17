@@ -63,7 +63,7 @@ pub use records::{
 pub use run_failure_causes::{nested_failure_causes_from_run_detail, RunFailureCause};
 pub use store::coordination;
 pub use store::{
-    directory_tree_sha256, is_control_plane_lease_conflict_message,
+    directory_tree_sha256, is_control_plane_lease_conflict_message, is_log_heartbeat,
     AgentTaskOrchestrationCandidates, ArtifactListFilter, ArtifactListPage, ArtifactPublication,
     ArtifactPublicationType, BoundedArtifactProjection, ControlPlaneResourceProjection,
     ObservationDbStatus, ObservationStore, PreparedControlPlaneEventAppend, RunMetadataRevision,

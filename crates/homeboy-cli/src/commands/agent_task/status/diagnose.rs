@@ -366,6 +366,16 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             "root_cause_identified",
             format!("{}: {}", diagnostic.class, diagnostic.message),
         ),
+        (None, reason) if state_label == "running" => (
+            "cook_in_flight",
+            format!(
+                "Run {} is in progress (state: {state_label}){}",
+                record.run_id,
+                reason
+                    .map(|reason| format!(": {reason}"))
+                    .unwrap_or_default()
+            ),
+        ),
         (None, Some(reason)) => ("cook_state_explained", format!("{state_label}: {reason}")),
         (None, None) => (
             "no_root_cause_found",
@@ -505,8 +515,19 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         "lab_snapshot_failure": lab_snapshot_failure,
         "next_commands": next_commands,
     });
-    if let Some(phase) = agent_task_lifecycle::cook_live_phase(&record) {
-        value["live_phase"] = json!(phase);
+    if cook_state.is_provisional() {
+        attach_live_cook_observation(&mut value, &record);
+        if value["phase"].is_null() {
+            value["phase"] = record
+                .metadata
+                .get("phase")
+                .cloned()
+                .unwrap_or_else(|| value["live_phase"]["phase"].clone());
+        }
+        value["elapsed_seconds"] = json!(agent_task_service::cook_elapsed_seconds(
+            &record,
+            chrono::Utc::now(),
+        ));
     }
     if let Some(stall) = continuation_stall {
         value["continuation_stall"] = json!(stall);
