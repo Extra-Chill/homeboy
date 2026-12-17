@@ -46,6 +46,7 @@ fn foreach_per_item_pipelines_without_changing_join() {
                     error: None,
                     output: Some(json!(format!("result-{index}"))),
                     run_id: None,
+                    failure_fingerprint: None,
                     usage: None,
                 }),
                 now,
@@ -104,6 +105,7 @@ fn foreach_failure_keeps_item_error_and_first_failure_reason() {
                 outcome: None,
                 output: None,
                 run_id: None,
+                failure_fingerprint: None,
                 usage: None,
             }),
             1,
@@ -155,6 +157,7 @@ fn foreach_with_a_terminally_failed_item_still_fails_beside_recoverable_ones() {
                 outcome: Some(outcome.to_string()),
                 output: None,
                 run_id: None,
+                failure_fingerprint: None,
                 usage: None,
             }),
             1,
@@ -284,6 +287,7 @@ fn succeeded_steps_and_items_discard_process_errors() {
                 error: Some("process exited 1".into()),
                 output: None,
                 run_id: None,
+                failure_fingerprint: None,
                 usage: None,
             }),
             1,
@@ -345,6 +349,12 @@ fn projection(state: &InstanceState) -> Value {
             }
             if let Some(error) = &step.error {
                 projected["error"] = json!(error);
+            }
+            if let Some(fingerprint) = &step.failure_fingerprint {
+                projected["failure_fingerprint"] = json!(fingerprint);
+            }
+            if let Some(reason) = step.retry_stopped {
+                projected["retry_stopped"] = json!(reason);
             }
             (id.clone(), projected)
         }).collect::<BTreeMap<_, _>>(),
@@ -517,6 +527,7 @@ fn world(submission: &StepSubmission) -> StepResult {
         outcome,
         output,
         run_id,
+        failure_fingerprint: None,
         usage: None,
     }
 }
@@ -597,6 +608,7 @@ fn fan_out_scenario() -> Scenario {
                 .map(|_| if failed { "failed" } else { "succeeded" }.to_string()),
             output,
             run_id,
+            failure_fingerprint: None,
             usage: None,
         }
     }
@@ -729,6 +741,7 @@ fn drive(scenario: &Scenario, crash: Option<(usize, Crash)>) -> Ledger {
                     outcome: None,
                     output: None,
                     run_id: None,
+                    failure_fingerprint: None,
                     usage: None,
                 });
                 continue;
@@ -914,6 +927,7 @@ fn terminal_instances_ignore_every_event() {
             outcome: None,
             output: None,
             run_id: None,
+            failure_fingerprint: None,
             usage: None,
         }),
         Event::Cancel { reason: None },

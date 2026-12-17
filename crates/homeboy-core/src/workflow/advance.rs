@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::definition::{Join, StepDefinition, StepKind, WorkflowDefinition};
+use super::definition::{Join, Retry, RetryRepeat, StepDefinition, StepKind, WorkflowDefinition};
 use super::gate::GateFacts;
 use super::template::{self, TemplateValues};
 
@@ -84,6 +84,19 @@ pub enum StepPhase {
     Done,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryStop {
+    RepeatedFailure,
+}
+
+/// The child exit code and its first recognizable error line, normalized by the driver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureFingerprint {
+    pub exit_code: i32,
+    pub error_line: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepState {
     #[serde(default)]
@@ -119,6 +132,11 @@ pub struct StepState {
     pub blocker_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<String>,
+    /// Fingerprint of the last finished attempt, including while a retry runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_fingerprint: Option<FailureFingerprint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_stopped: Option<RetryStop>,
     /// What the step's last finished attempt consumed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<homeboy_engine_primitives::resource_usage::ResourceUsage>,
@@ -157,6 +175,10 @@ pub struct ItemState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_fingerprint: Option<FailureFingerprint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_stopped: Option<RetryStop>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<homeboy_engine_primitives::resource_usage::ResourceUsage>,
 }
 
@@ -176,6 +198,8 @@ impl ItemState {
             error: None,
             blocker_code: None,
             recovery: None,
+            failure_fingerprint: None,
+            retry_stopped: None,
             usage: None,
         }
     }
@@ -207,6 +231,8 @@ impl StepState {
             error: None,
             blocker_code: None,
             recovery: None,
+            failure_fingerprint: None,
+            retry_stopped: None,
             usage: None,
             items: Vec::new(),
         }
@@ -358,9 +384,47 @@ pub struct StepResult {
     pub output: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_fingerprint: Option<FailureFingerprint>,
     /// What the step's job consumed, recorded when it finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<homeboy_engine_primitives::resource_usage::ResourceUsage>,
+}
+
+enum RetryDecision {
+    Finish,
+    Stop(RetryStop),
+    RetryAfter(Option<u64>),
+}
+
+fn retry_decision(
+    retry: Option<&Retry>,
+    attempt: u32,
+    outcome: &str,
+    previous: &mut Option<FailureFingerprint>,
+    result: &StepResult,
+) -> RetryDecision {
+    let current = result
+        .failure_fingerprint
+        .as_ref()
+        .filter(|_| outcome == "failed");
+    let repeated = current.is_some() && current == previous.as_ref();
+    *previous = current.cloned();
+    let Some(retry) =
+        retry.filter(|retry| attempt <= retry.max && retry.on.iter().any(|on| on == outcome))
+    else {
+        return RetryDecision::Finish;
+    };
+    if repeated && retry.repeat == RetryRepeat::Stop {
+        return RetryDecision::Stop(RetryStop::RepeatedFailure);
+    }
+    RetryDecision::RetryAfter(
+        retry
+            .backoff
+            .as_deref()
+            .and_then(|raw| crate::duration::parse_duration_parts(raw).ok())
+            .map(|duration| duration.as_millis() as u64),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -628,6 +692,7 @@ impl Machine<'_> {
             // Not awaited: a replayed or superseded result.
             return;
         };
+        let retry = self.step_definition(&id).retry.clone();
         let step = self.step(&id);
         let outcome = if step.timed_out && result.status == FinishedStatus::Cancelled {
             "timed_out".to_string()
@@ -645,23 +710,23 @@ impl Machine<'_> {
         step.output = result.output.clone();
         step.run_id = result.run_id.clone();
         step.usage = result.usage.clone();
-        let attempt = step.attempt;
-        let retry = self.step_definition(&id).retry.clone();
-        if let Some(retry) = retry {
-            if attempt <= retry.max && retry.on.contains(&outcome) {
-                let backoff = retry
-                    .backoff
-                    .as_deref()
-                    .and_then(|raw| crate::duration::parse_duration_parts(raw).ok())
-                    .map(|duration| duration.as_millis() as u64);
+        match retry_decision(
+            retry.as_ref(),
+            step.attempt,
+            &outcome,
+            &mut step.failure_fingerprint,
+            result,
+        ) {
+            RetryDecision::RetryAfter(backoff) => {
                 // The finished attempt is no longer awaited, even if the
                 // budget refuses the retry.
-                let step = self.step(&id);
                 step.phase = StepPhase::Pending;
                 step.outcome = Some(outcome);
                 self.launch(&id, backoff.map(|backoff| self.now_ms + backoff));
                 return;
             }
+            RetryDecision::Stop(reason) => step.retry_stopped = Some(reason),
+            RetryDecision::Finish => {}
         }
         self.settle(&id, outcome);
     }
@@ -724,19 +789,22 @@ impl Machine<'_> {
         item.run_id = result.run_id.clone();
         item.usage = result.usage.clone();
         item.outcome = Some(outcome.clone());
-        if let Some(retry) = retry {
-            if item.attempt <= retry.max && retry.on.contains(&outcome) {
+        match retry_decision(
+            retry.as_ref(),
+            item.attempt,
+            &outcome,
+            &mut item.failure_fingerprint,
+            result,
+        ) {
+            RetryDecision::RetryAfter(backoff) => {
                 item.phase = StepPhase::Pending;
-                let backoff = retry
-                    .backoff
-                    .as_deref()
-                    .and_then(|raw| crate::duration::parse_duration_parts(raw).ok())
-                    .map(|duration| duration.as_millis() as u64);
                 self.launch_item(id, index, backoff.map(|backoff| self.now_ms + backoff));
                 return;
             }
+            RetryDecision::Stop(reason) => item.retry_stopped = Some(reason),
+            RetryDecision::Finish => {}
         }
-        self.step(id).items[index].phase = StepPhase::Done;
+        item.phase = StepPhase::Done;
     }
 
     /// Cancel every awaited step job and end the instance as cancelled.

@@ -75,6 +75,7 @@ mod stop;
 pub mod storage_maintenance;
 pub mod workflow_cadence;
 mod workflow_exec_logs;
+mod workflow_failure;
 pub mod workflow_job;
 mod workflow_notify;
 pub use artifact_download::ArtifactDownload;

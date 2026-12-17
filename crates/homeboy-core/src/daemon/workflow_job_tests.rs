@@ -673,6 +673,42 @@ fn failed_step_cause_reaches_the_workflow_status() {
     });
 }
 
+#[test]
+fn repeated_stderr_failure_stops_workflow_retries() {
+    with_isolated_home(|home| {
+        let store = JobStore::open_without_reconciliation(
+            home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
+        )
+        .unwrap()
+        .with_daemon_lease("workflow-repeat-test".to_string());
+        let request = request(
+            json!({
+                "schema": "homeboy/workflow/v1",
+                "id": "repeated-failure",
+                "steps": [{"id": "check", "retry": {"max": 2}, "exec": sh(
+                    "echo 'Error: this is stdout'; echo \"Error: spawn E2BIG in /tmp/$$.js\" >&2; exit 7"
+                )}]
+            }),
+            home.path(),
+        );
+        let job_id = admit(&store, &request);
+        crate::daemon::start_controller_job(job_id, &store).unwrap();
+        assert_eq!(wait_terminal(&store, job_id, 30).status, JobStatus::Failed);
+
+        let status = workflow_status(&store, &request.instance).unwrap();
+        let step = &status["steps"]["check"];
+        assert_eq!(step["attempt"], 2);
+        assert_eq!(step["retry_stopped"], "repeated_failure");
+        assert_eq!(
+            step["failure_fingerprint"],
+            json!({
+                "exit_code": 7,
+                "error_line": "Error: spawn E2BIG in"
+            })
+        );
+    });
+}
+
 /// A step whose output is over the limit fails the workflow with the byte
 /// count instead of succeeding with an output downstream steps read as empty.
 #[test]

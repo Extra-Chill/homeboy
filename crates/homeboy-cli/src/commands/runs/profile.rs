@@ -157,6 +157,7 @@ mod tests {
                     outcome: None,
                     output: None,
                     run_id: None,
+                    failure_fingerprint: None,
                     usage: (job.status == homeboy::core::api_jobs::JobStatus::Succeeded)
                         .then_some(usage),
                 });

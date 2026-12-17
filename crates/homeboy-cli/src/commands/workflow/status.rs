@@ -176,6 +176,7 @@ mod tests {
                         "children": urls.iter().map(|url| json!({"issue_url": url})).collect::<Vec<_>>()
                     })),
                     run_id: None,
+                    failure_fingerprint: None,
                     usage: None,
                 }),
                 1,
@@ -240,6 +241,7 @@ mod tests {
                         outcome: run_id.as_ref().map(|_| "succeeded".to_string()),
                         output,
                         run_id,
+                        failure_fingerprint: None,
                         usage: None,
                     }),
                     at,

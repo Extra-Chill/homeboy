@@ -1030,8 +1030,14 @@ fn step_result(
         .finished_at_ms
         .unwrap_or(job.updated_at_ms)
         .saturating_sub(started_ms);
+    let failed = outcome
+        .as_deref()
+        .map_or(status == FinishedStatus::Failed, |value| value == "failed");
     Some(StepResult {
         key: key.to_string(),
+        failure_fingerprint: failed
+            .then(|| super::workflow_failure::fingerprint(&job_id))
+            .flatten(),
         error,
         status,
         blocker_code: blocker_code.filter(|_| oversize.is_none()),
@@ -1479,6 +1485,7 @@ pub fn step_request(
     let mut step = StepJobRequest::new(submission.key.clone(), program, args, cwd, env, consumer);
     step.root_durable_run_id = Some(request.instance.clone());
     step.capture_streams = matches!(submission.kind, SubmissionKind::Exec { .. });
+    step.capture_stderr = !step.capture_streams;
     if let Some(run_id) = linked_run {
         step = step
             .without_capacity_slot()
@@ -1593,6 +1600,8 @@ pub fn projection(state: &InstanceState, store: Option<&JobStore>) -> Value {
                 "launched": !step.reused && step.attempt > 0,
                 "attempt": step.attempt,
                 "outcome": step.outcome,
+                "failure_fingerprint": step.failure_fingerprint,
+                "retry_stopped": step.retry_stopped,
                 "output": step.output,
                 "key": step.key,
                 "job": step.key.as_deref().map(job_of).unwrap_or(Value::Null),
@@ -1606,6 +1615,8 @@ pub fn projection(state: &InstanceState, store: Option<&JobStore>) -> Value {
                     "phase": item.phase,
                     "attempt": item.attempt,
                     "outcome": item.outcome,
+                    "failure_fingerprint": item.failure_fingerprint,
+                    "retry_stopped": item.retry_stopped,
                     "key": item.key,
                     "job": item.key.as_deref().map(job_of).unwrap_or(Value::Null),
                     "run_id": item.run_id,
