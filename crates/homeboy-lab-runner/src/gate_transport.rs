@@ -1614,7 +1614,8 @@ fn execute_owned(
     let cancelled = || {
         // A job still queued here started nothing; an operator who re-placed
         // the gate withdraws it so the gate runs at its new placement (#20563).
-        let cancelled = gate_stop_requested(supervision)
+        let cancelled = stop_requested.get()
+            || gate_stop_requested(supervision)
             || (!job_start.admitted()
                 && supervision
                     .is_some_and(|policy| policy.replaces_lab_runner(&request.runner_id)));
@@ -1645,14 +1646,8 @@ fn execute_owned(
             // The job is still the runner's to finish. Both workspaces stay
             // retained for reconciliation (see `GateWorkspace::admitted`), and
             // the gate is deferred, not failed.
-            let mut error = error;
-            error.retryable = Some(true);
-            error.details["job_id"] = serde_json::json!(job_id);
-            error.details["stage"] = serde_json::json!("terminal_wait");
-            error.details["gate_disposition"] = serde_json::json!("unavailable");
-            error.details["accepted_job_unsettled"] = serde_json::json!(true);
-            return Err(error.with_hint(format!(
-                "Lab gate job `{job_id}` was left running after the controller lost its daemon transport. Reconnect with `homeboy runner connect {}` and recover the run to read its result.",
+            return Err(gate_observation_error(error.with_retryable(true), job_id).with_hint(format!(
+                "Lab gate job `{job_id}` may still be running after the controller lost its daemon transport. Reconnect with `homeboy runner connect {}` and recover the run to read its result.",
                 request.runner_id
             )));
         }
@@ -1907,22 +1902,13 @@ fn settle_terminal_gate_job(
         ));
     }
     let mut receipt: LabGateReceipt = decode_gate_json("gate_receipt", &bytes, private)?;
-    request.verify_receipt(&receipt)?;
-    if (receipt.report.status == homeboy_agents::agent_task_gate::AgentTaskGateStatus::Succeeded
-        || receipt
-            .readiness
-            .as_ref()
-            .and_then(|value| value.get("status"))
-            .and_then(serde_json::Value::as_str)
-            == Some("ready"))
-        && (terminal.job.status != homeboy_core::api_jobs::JobStatus::Succeeded
-            || result.get("exit_code").and_then(serde_json::Value::as_i64) != Some(0))
-    {
-        return Err(Error::invalid_argument(
-            "gate.receipt",
-            "passing gate artifact conflicts with the authoritative terminal job outcome",
-        ));
-    }
+    request.verify_terminal_receipt(
+        &receipt,
+        &terminal.job,
+        job_id,
+        job.controller_run_id,
+        result.get("exit_code").and_then(serde_json::Value::as_i64),
+    )?;
     if receipt.report.status != homeboy_agents::agent_task_gate::AgentTaskGateStatus::Unavailable
         && !request.preflight_only
     {
@@ -1930,22 +1916,6 @@ fn settle_terminal_gate_job(
             job.sealed_provenance,
             &receipt.report.environment.extension_inputs,
         )?;
-    }
-    if receipt
-        .execution_context
-        .pointer("/context/runner_job_id")
-        .and_then(serde_json::Value::as_str)
-        != Some(job_id)
-        || receipt
-            .execution_context
-            .pointer("/context/controller_run_id")
-            .and_then(serde_json::Value::as_str)
-            != Some(job.controller_run_id)
-    {
-        return Err(Error::invalid_argument(
-            "gate.receipt",
-            "Lab gate receipt belongs to a different accepted runner job",
-        ));
     }
     let actual_sources = serde_json::to_value(&receipt.report.environment.extension_inputs)
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
@@ -2239,6 +2209,7 @@ fn gate_observation_error(mut error: Error, job_id: &str) -> Error {
     // After admission, a lost or retryable transport is an observation gap,
     // not a gate outcome or a configuration refusal.
     let transport_lost = crate::daemon_health::runner_daemon_health_failure(&error).is_some()
+        || error.code == homeboy_core::ErrorCode::RunnerControllerDisconnected
         || error.retryable == Some(true);
     if transport_lost {
         error.code = homeboy_core::ErrorCode::RunnerLabTransportFailure;

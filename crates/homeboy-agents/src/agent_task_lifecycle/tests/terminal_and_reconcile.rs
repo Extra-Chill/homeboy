@@ -1357,6 +1357,115 @@ fn runner_disconnect_adopts_terminal_receipt() {
 }
 
 #[test]
+fn gate_terminal_wait_adopts_succeeded_receipt_after_disconnect() {
+    use crate::agent_task_gate::placement::{
+        LabGateReceipt, LabGateRequest, LAB_GATE_RECEIPT_SCHEMA,
+    };
+    use crate::agent_task_gate::AgentTaskGateStatus;
+    use homeboy_core::api_jobs::{JobStatus, RunnerJobLogSnapshot};
+    use homeboy_core::runner_job_execution_context::RunnerJobExecutionContext;
+
+    struct GateTransport {
+        state: Mutex<GateTransportState>,
+        terminal: RunnerJobLogSnapshot,
+    }
+
+    enum GateTransportState {
+        DisconnectedWhileRunning,
+        FinishedWhileDisconnected,
+        Reconnected,
+    }
+
+    impl RunnerContinuationProvider for GateTransport {
+        fn runner_job_log_snapshot(
+            &self,
+            runner_id: &str,
+            job_id: &str,
+        ) -> Result<RunnerJobLogSnapshot> {
+            assert_eq!(runner_id, "homeboy-lab");
+            assert_eq!(job_id, self.terminal.job.id.to_string());
+            let mut state = self.state.lock().unwrap();
+            match *state {
+                GateTransportState::Reconnected => Ok(self.terminal.clone()),
+                _ => {
+                    *state = GateTransportState::FinishedWhileDisconnected;
+                    Err(Error::internal_unexpected("transport down"))
+                }
+            }
+        }
+
+        fn is_runner_connected(&self, _: &str) -> bool {
+            matches!(*self.state.lock().unwrap(), GateTransportState::Reconnected)
+        }
+
+        fn reconnect_runner(&self, runner_id: &str) -> bool {
+            assert_eq!(runner_id, "homeboy-lab");
+            let mut state = self.state.lock().unwrap();
+            assert!(matches!(
+                *state,
+                GateTransportState::FinishedWhileDisconnected
+            ));
+            *state = GateTransportState::Reconnected;
+            true
+        }
+
+        fn run_continuation_exec(&self, _: &str, _: &str, _: &[String], _: &str) -> Result<i32> {
+            panic!("terminal_wait must not resubmit the gate")
+        }
+    }
+
+    let request: LabGateRequest = serde_json::from_value(json!({
+        "schema": "homeboy/agent-task-lab-gate-request/v2",
+        "runner_id": "homeboy-lab", "candidate": {"kind": "non_git", "disposition": "fixture"},
+        "index": 1, "argv": ["true"], "label": "gate", "visibility": "visible",
+        "reveal_policy": "full_evidence", "environment": {}, "package_artifacts": [],
+        "timeout_seconds": 30, "no_progress_timeout_seconds": 30,
+    }))
+    .unwrap();
+    let mut terminal = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
+    let job_id = terminal.job.id.to_string();
+    let context = RunnerJobExecutionContext::direct_daemon(
+        Some("lab-gate-reconnect"),
+        &request.runner_id,
+        &job_id,
+        "homeboy",
+        "reservation",
+    )
+    .unwrap();
+    let receipt = json!({
+        "schema": LAB_GATE_RECEIPT_SCHEMA, "request_sha256": request.identity().unwrap(),
+        "candidate": request.candidate, "execution_context": context.evidence_record().unwrap(),
+        "report": {"id": "gate-1", "status": "succeeded", "command": ["true"], "exit_code": 0},
+    });
+    terminal.events[0].kind = JobEventKind::Result;
+    terminal.events[0].data = Some(json!({"exit_code": 0, "receipt": receipt}));
+
+    // The original gate finishes during the outage. No snapshot is readable
+    // until the provider restores the transport in terminal_wait.
+    let _provider = RunnerContinuationTestGuard::install(Box::new(GateTransport {
+        state: Mutex::new(GateTransportState::DisconnectedWhileRunning),
+        terminal,
+    }));
+    let observed = read_in_flight_gate_job(&request.runner_id, &job_id)
+        .expect("terminal_wait reconciles the gate")
+        .expect("reconnect makes the original job readable");
+    assert_eq!(observed.job.status, JobStatus::Succeeded);
+    let receipt: LabGateReceipt =
+        serde_json::from_value(observed.events[0].data.as_ref().unwrap()["receipt"].clone())
+            .unwrap();
+    request
+        .verify_terminal_receipt(
+            &receipt,
+            &observed.job,
+            &job_id,
+            "lab-gate-reconnect",
+            observed.events[0].data.as_ref().unwrap()["exit_code"].as_i64(),
+        )
+        .unwrap();
+    assert_eq!(receipt.report.status, AgentTaskGateStatus::Succeeded);
+}
+
+#[test]
 fn scoped_reconcile_repairs_authoritative_terminal_runner_projection_idempotently() {
     with_isolated_home(|_| {
         let run_id = "cook-9773-attempt-1-caller-loss";

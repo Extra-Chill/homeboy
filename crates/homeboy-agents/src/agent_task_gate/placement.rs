@@ -649,6 +649,42 @@ impl LabGateRequest {
         }
         Ok(())
     }
+
+    /// Bind a verified receipt to the exact job and its authoritative outcome.
+    pub fn verify_terminal_receipt(
+        &self,
+        receipt: &LabGateReceipt,
+        job: &homeboy_core::api_jobs::Job,
+        expected_job_id: &str,
+        controller_run_id: &str,
+        exit_code: Option<i64>,
+    ) -> Result<()> {
+        self.verify_receipt(receipt)?;
+        if (receipt.report.status == AgentTaskGateStatus::Succeeded
+            || receipt
+                .readiness
+                .as_ref()
+                .and_then(|value| value["status"].as_str())
+                == Some("ready"))
+            && (job.status != homeboy_core::api_jobs::JobStatus::Succeeded || exit_code != Some(0))
+        {
+            return Err(Error::invalid_argument(
+                "gate.receipt",
+                "passing gate artifact conflicts with the authoritative terminal job outcome",
+            ));
+        }
+        let context = &receipt.execution_context["context"];
+        if job.id.to_string() != expected_job_id
+            || context["runner_job_id"].as_str() != Some(expected_job_id)
+            || context["controller_run_id"].as_str() != Some(controller_run_id)
+        {
+            return Err(Error::invalid_argument(
+                "gate.receipt",
+                "Lab gate receipt belongs to a different accepted runner job",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Controller and runner Homeboy versions that differ.

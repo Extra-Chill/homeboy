@@ -2427,6 +2427,31 @@ pub(crate) fn observe_daemon_job_until_terminal_with(
         .map_err(|error| {
             Error::internal_unexpected(format!("build daemon observer client: {error}"))
         })?;
+    let mut queued_owner_heartbeat = QueuedOwnerHeartbeat::default();
+    let followed_job_id = std::cell::RefCell::new(runner_job_id.to_string());
+    let reconciled = std::cell::RefCell::new(None);
+    let reload = || {
+        let job_id = followed_job_id.borrow();
+        let Some(snapshot) =
+            homeboy_agents::agent_task_lifecycle::read_in_flight_gate_job(runner_id, &job_id)?
+        else {
+            return Err(crate::connection::no_current_daemon_session_error(
+                runner_id,
+            ));
+        };
+        // Retain terminal evidence from the same job read that confirmed
+        // recovery; do not require a second successful read of its events.
+        let endpoint = refreshed_daemon_endpoint(runner_id)?;
+        // A cancelled queued job may have been replaced by the daemon;
+        // keep the normal observer's replacement check for that case.
+        if matches!(
+            snapshot.job.status,
+            JobStatus::Succeeded | JobStatus::Failed
+        ) {
+            reconciled.replace(Some(snapshot));
+        }
+        Ok(endpoint)
+    };
     let endpoint = initial_observation_endpoint(
         runner_id,
         runner_job_id,
@@ -2438,19 +2463,21 @@ pub(crate) fn observe_daemon_job_until_terminal_with(
                 .filter(|_| status.connected)
                 .and_then(|session| session.local_url))
         },
-        || reconnect_observation_endpoint(runner_id),
+        reload,
     )?;
-    let mut queued_owner_heartbeat = QueuedOwnerHeartbeat::default();
-    let mut followed_job_id = runner_job_id.to_string();
     let (job, endpoint) = follow_daemon_job_to_terminal(
         endpoint,
         runner_job_id,
         budget,
         cancelled,
         |endpoint| {
+            if let Some(snapshot) = reconciled.borrow().as_ref() {
+                on_status(&snapshot.job, None, &Value::Null, &snapshot.events)?;
+                return Ok(snapshot.job.clone());
+            }
             let (job, admission) = read_followed_gate_job(
                 runner_id,
-                &followed_job_id,
+                &followed_job_id.borrow(),
                 gate_run_id,
                 |id| read_daemon_job_with_admission(&client, endpoint, id),
                 || {
@@ -2462,12 +2489,13 @@ pub(crate) fn observe_daemon_job_until_terminal_with(
                     Ok(canonical_daemon_body(&data, "daemon job inventory")?.clone())
                 },
             )?;
-            if job.id.to_string() != followed_job_id {
-                followed_job_id = job.id.to_string();
+            let observed_id = job.id.to_string();
+            if observed_id != *followed_job_id.borrow() {
+                followed_job_id.replace(observed_id.clone());
                 queued_owner_heartbeat = QueuedOwnerHeartbeat::default();
             }
             let waiting_for = if job.status == JobStatus::Queued {
-                queued_owner_heartbeat.beat(&client, endpoint, &followed_job_id);
+                queued_owner_heartbeat.beat(&client, endpoint, &observed_id);
                 Some(
                     admission["pending_admission_reason"]
                         .as_str()
@@ -2484,7 +2512,7 @@ pub(crate) fn observe_daemon_job_until_terminal_with(
             let events = if job.status != JobStatus::Queued
                 && (!job.status.is_terminal() || gate_run_id.is_some())
             {
-                fetch_daemon_events(&client, endpoint, &followed_job_id).ok()
+                fetch_daemon_events(&client, endpoint, &observed_id).ok()
             } else {
                 None
             };
@@ -2507,16 +2535,26 @@ pub(crate) fn observe_daemon_job_until_terminal_with(
             }
             Ok(job)
         },
-        || reconnect_observation_endpoint(runner_id),
+        reload,
     )?;
-    let (events, _) = daemon_read_resilient_with_endpoint_reload(
+    let job_id = followed_job_id.borrow().clone();
+    let (terminal, _) = daemon_read_resilient_with_endpoint_reload(
         &endpoint,
-        |endpoint| fetch_daemon_events(&client, endpoint, &followed_job_id),
-        &followed_job_id,
+        |endpoint| match reconciled.borrow_mut().take() {
+            Some(snapshot) => Ok(DaemonTerminalObservation {
+                job: snapshot.job,
+                events: snapshot.events,
+            }),
+            None => Ok(DaemonTerminalObservation {
+                job: job.clone(),
+                events: fetch_daemon_events(&client, endpoint, &job_id)?,
+            }),
+        },
+        &job_id,
         "reading events for",
-        || reconnect_observation_endpoint(runner_id),
+        reload,
     )?;
-    Ok(DaemonTerminalObservation { job, events })
+    Ok(terminal)
 }
 
 pub(super) fn read_followed_gate_job(
@@ -2656,7 +2694,16 @@ where
                     Err(reload_error) if reattach_failure_is_transient(&reload_error) => {}
                     Err(reload_error) => return Err(reload_error),
                 }
-                DAEMON_POLL_RETRY_BACKOFF
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if sleep_daemon_wait_unless_cancelled(
+                    DAEMON_POLL_RETRY_BACKOFF.min(remaining),
+                    cancelled,
+                ) {
+                    return Err(daemon_terminal_wait_cancelled_error(runner_job_id));
+                }
+                // Read once more even if reload used up the budget: it may
+                // have recovered the terminal result, not just the endpoint.
+                continue;
             }
             Err(error) => return Err(error),
         };
@@ -2703,8 +2750,11 @@ where
     Connected: Fn() -> Result<Option<String>>,
     Reload: Fn() -> Result<Option<String>>,
 {
-    if let Some(endpoint) = connected_endpoint()? {
-        return Ok(endpoint);
+    match connected_endpoint() {
+        Ok(Some(endpoint)) => return Ok(endpoint),
+        Ok(None) => {}
+        Err(error) if reattach_failure_is_transient(&error) => {}
+        Err(error) => return Err(error),
     }
     let deadline = Instant::now() + DAEMON_POLL_TRANSIENT_GRACE;
     let mut backoff = DAEMON_POLL_RETRY_BACKOFF;
@@ -2810,13 +2860,14 @@ where
     }
 }
 pub(super) fn daemon_poll_transport_was_lost(error: &Error) -> bool {
-    matches!(
-        error
-            .details
-            .pointer("/daemon_transport_error/kind")
-            .and_then(Value::as_str),
-        Some("connect" | "timeout" | "request" | "body_decode")
-    )
+    error.code == ErrorCode::RunnerControllerDisconnected
+        || matches!(
+            error
+                .details
+                .pointer("/daemon_transport_error/kind")
+                .and_then(Value::as_str),
+            Some("connect" | "timeout" | "request" | "body_decode")
+        )
 }
 
 /// Failed reattachment is not an authoritative job outcome. In particular,
@@ -3029,19 +3080,6 @@ impl Drop for JobOwnerTransport {
         if let Some(session) = self.temporary.get_mut().take() {
             crate::connection::close_transport(&session);
         }
-    }
-}
-
-fn reconnect_observation_endpoint(runner_id: &str) -> Result<Option<String>> {
-    // Prefer the recorded lease. If it is unreachable, use connect's
-    // live-daemon adoption path and retry the same durable job ID.
-    if crate::connection::reconnect_in_flight_runner(runner_id) {
-        refreshed_daemon_endpoint(runner_id)
-    } else {
-        // Keep the existing observation deadline and cancellation policy.
-        Err(crate::connection::no_current_daemon_session_error(
-            runner_id,
-        ))
     }
 }
 
