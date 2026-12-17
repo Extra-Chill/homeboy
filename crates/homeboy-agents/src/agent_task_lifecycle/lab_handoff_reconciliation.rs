@@ -329,6 +329,27 @@ fn read_in_flight_runner_job(
     })
 }
 
+/// Return the original gate job's snapshot through the shared reconnect path.
+/// A ledger terminal status alone cannot supply a verifiable gate receipt.
+pub fn read_in_flight_gate_job(
+    runner_id: &str,
+    job_id: &str,
+) -> Result<Option<homeboy_core::api_jobs::RunnerJobLogSnapshot>> {
+    use super::runner_continuation::RunnerJobReconciliation;
+
+    match read_in_flight_runner_job(runner_id, job_id).0 {
+        RunnerJobReconciliation::Snapshot(snapshot) if snapshot.job.id.to_string() == job_id => {
+            Ok(Some(*snapshot))
+        }
+        RunnerJobReconciliation::Snapshot(_) => Err(Error::internal_unexpected(format!(
+            "runner returned a different job while reconciling Lab gate `{job_id}`"
+        ))),
+        RunnerJobReconciliation::LedgerAbsent(error)
+        | RunnerJobReconciliation::LedgerTerminal(_, error) => Err(error),
+        RunnerJobReconciliation::UnconfirmedAbsence => Ok(None),
+    }
+}
+
 /// Reconnect and read the current gate's runner job, not the provider job
 /// or another gate's receipt. The live continuation must verify and persist
 /// the gate receipt before declaring the child terminal: that state allows
@@ -347,11 +368,10 @@ pub(crate) fn reconcile_live_gate_job_in_store(
     else {
         return Ok(None);
     };
-    let (evidence, _) = read_in_flight_runner_job(&owner.runner_id, job_id);
-    let super::runner_continuation::RunnerJobReconciliation::Snapshot(snapshot) = evidence else {
+    let Ok(Some(snapshot)) = read_in_flight_gate_job(&owner.runner_id, job_id) else {
         return Ok(None);
     };
-    if !snapshot.job.status.is_terminal() || snapshot.job.id.to_string() != *job_id {
+    if !snapshot.job.status.is_terminal() {
         return Ok(None);
     }
     let current = store.read_record(&record.run_id)?;
