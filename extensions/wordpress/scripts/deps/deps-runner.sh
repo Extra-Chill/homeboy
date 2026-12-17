@@ -122,9 +122,15 @@ const plan = {
   command: ['bash', process.env.HOMEBOY_WORDPRESS_DEPS_RUNNER, 'install'],
   download_cache: { env: 'HOMEBOY_WORDPRESS_DOWNLOAD_CACHE' },
 };
-// Only key standalone Composer installs. Mixed installs can also run npm
-// lifecycle hooks and materialize local workspace dependencies.
-if (has('composer.json') && has('composer.lock') && !has('package.json')) {
+const read = (file) => JSON.parse(fs.readFileSync(path.join(project, file), 'utf8'));
+const steps = [];
+const step = (manager) => ({
+  package_manager: manager,
+  command: [...plan.command, manager],
+  download_cache: plan.download_cache,
+});
+const php = step('composer');
+if (has('composer.json') && has('composer.lock')) {
   const composer = JSON.parse(fs.readFileSync(path.join(project, 'composer.json'), 'utf8'));
   const lock = JSON.parse(fs.readFileSync(path.join(project, 'composer.lock'), 'utf8'));
   const packages = [...(lock.packages || []), ...(lock['packages-dev'] || [])];
@@ -133,11 +139,33 @@ if (has('composer.json') && has('composer.lock') && !has('package.json')) {
       (!composer.config?.['vendor-dir'] || composer.config['vendor-dir'] === 'vendor') &&
       !packages.some((pkg) => pkg.type === 'composer-plugin' || pkg.dist?.type === 'path') &&
       !installHooks.some((hook) => composer.scripts?.[hook])) {
-    plan.cache_key_files = ['composer.json', 'composer.lock'];
-    plan.outputs = [{ kind: 'directory', path: 'vendor' }];
+    php.cache_key_files = ['composer.json', 'composer.lock'];
+    php.outputs = [{ kind: 'directory', path: 'vendor' }];
   }
 }
-process.stdout.write(JSON.stringify(plan) + '\n');
+if (has('composer.json')) steps.push(php);
+if (has('package.json')) {
+  const js = step('npm');
+  if (has('package-lock.json')) {
+    const manifest = read('package.json');
+    const lock = read('package-lock.json');
+    const settings = JSON.parse(process.env.HOMEBOY_SETTINGS_JSON || '{}');
+    const local = settings.local_workspace_dependencies;
+    const hooks = ['preinstall', 'install', 'postinstall', 'prepublish', 'preprepare', 'prepare', 'postprepare', 'predependencies', 'dependencies', 'postdependencies'];
+    if (!manifest.workspaces && (!local || (Array.isArray(local) && !local.length)) &&
+        !has('binding.gyp') && !hooks.some((hook) => manifest.scripts?.[hook]) &&
+        lock.packages && !Object.values(lock.packages).some((pkg) => pkg.link || /^(file:|link:)/.test(pkg.resolved || ''))) {
+      js.cache_key_files = ['package.json', 'package-lock.json'];
+      js.outputs = [{ kind: 'directory', path: 'node_modules' }];
+    }
+  }
+  steps.push(js);
+}
+if (steps.length === 1 && php.cache_key_files) {
+  plan.cache_key_files = php.cache_key_files;
+  plan.outputs = php.outputs;
+}
+process.stdout.write(JSON.stringify({ ...plan, steps }) + '\n');
 NODE
 }
 
@@ -167,12 +195,12 @@ run_composer_install() (
 
 run_install() {
     local ran=0
-    if has_composer; then
+    if [[ -z "$PACKAGE_FILTER" || "$PACKAGE_FILTER" == composer ]] && has_composer; then
         echo "Installing WordPress PHP dependencies with composer" >&2
         run_composer_install
         ran=1
     fi
-    if has_package_json; then
+    if [[ -z "$PACKAGE_FILTER" || "$PACKAGE_FILTER" == npm ]] && has_package_json; then
         local command
         command="$(npm_install_command)"
         echo "Installing WordPress JavaScript dependencies: ${command}" >&2

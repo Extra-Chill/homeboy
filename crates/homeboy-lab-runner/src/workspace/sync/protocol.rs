@@ -380,10 +380,7 @@ pub(super) fn materialization_commit_controlled(
                     "install cached Git metadata",
                 )?;
                 if !output.status.success() {
-                    return Err(io(format!(
-                        "{}: runner Git cache could not supply source",
-                        super::blobs::REFETCH
-                    )));
+                    return child_output(output, super::blobs::REFETCH).map(|()| unreachable!());
                 }
             } else {
                 let command = super::super::git::git_bundle_install_command(
@@ -409,7 +406,12 @@ pub(super) fn materialization_commit_controlled(
                     fs::File::open(&bundle).materialization("open", &bundle, "runner")?,
                     "install materialization Git metadata",
                 )?;
-                child_output(output, "install materialization Git metadata")?;
+                let action = if git.prerequisites.is_empty() {
+                    "install materialization Git metadata"
+                } else {
+                    "install thin Git bundle: retry plan to refetch"
+                };
+                child_output(output, action)?;
             }
         }
         if root.prepared_git {

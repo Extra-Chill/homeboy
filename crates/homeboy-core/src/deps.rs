@@ -647,16 +647,18 @@ impl DependencySetupCommand {
     }
 }
 
-fn provider_hydration_plan(
+fn provider_hydration_plans(
     provider: &provider::DependencyProvider,
     component: &Component,
     path: &Path,
     restrict_to_target: bool,
     control: &CooperativeControl,
-) -> Result<Option<provider::DependencyProviderHydrationPlan>> {
+) -> Result<Vec<provider::DependencyProviderHydrationPlan>> {
     Ok(provider
-        .hydration_plan(component, path, control)?
-        .filter(|plan| !restrict_to_target || plan.install.cwd.starts_with(path)))
+        .hydration_plans(component, path, control)?
+        .into_iter()
+        .filter(|plan| !restrict_to_target || plan.install.cwd.starts_with(path))
+        .collect())
 }
 
 /// Inspect the same provider plans the hydration executor consumes, without
@@ -674,26 +676,25 @@ pub fn plan_declared_dependency_setup(
         provider::resolve_dependency_providers_optional_with_control(&component, path, &control)?;
     let mut commands = Vec::new();
     for provider in providers {
-        let Some(plan) =
-            provider_hydration_plan(&provider, &component, path, restrict_to_target, &control)?
-        else {
-            continue;
-        };
-        let step = |action, command: &provider::DependencyProviderCommand| {
-            DependencySetupCommand::new(
-                &plan.provider_id,
-                action,
-                &command.argv(),
-                &command.cwd,
-                checkout,
-            )
-        };
-        if let Some(reusable) = &plan.reusable {
-            commands.push(step("assess_reusable_state", &reusable.command));
-        }
-        commands.push(step("install", &plan.install));
-        if let Some(replay) = &plan.after_restore {
-            commands.push(step("after_restore", replay));
+        for plan in
+            provider_hydration_plans(&provider, &component, path, restrict_to_target, &control)?
+        {
+            let step = |action, command: &provider::DependencyProviderCommand| {
+                DependencySetupCommand::new(
+                    &plan.provider_id,
+                    action,
+                    &command.argv(),
+                    &command.cwd,
+                    checkout,
+                )
+            };
+            if let Some(reusable) = &plan.reusable {
+                commands.push(step("assess_reusable_state", &reusable.command));
+            }
+            commands.push(step("install", &plan.install));
+            if let Some(replay) = &plan.after_restore {
+                commands.push(step("after_restore", replay));
+            }
         }
     }
     Ok(commands)
@@ -733,33 +734,44 @@ fn hydrate_declared_dependencies_unlocked(
     let mut secrets = HydrationSecrets::default();
     let mut candidate_plans = None;
 
-    for provider in providers {
+    let mut providers = providers.into_iter();
+    let mut pending = std::collections::VecDeque::<(
+        provider::DependencyProviderHydrationPlan,
+        Vec<(String, String)>,
+    )>::new();
+    loop {
         if hydration_deadline_expired(policy, deadline) {
             outcomes.push(deadline_hydration_outcome(policy, workspace, package_root));
             break;
         }
-        let (plan, mut environment) =
-            match run_with_hydration_deadline(policy, deadline, |control| {
-                let plan = provider_hydration_plan(
+        let Some((plan, mut environment)) = pending.pop_front() else {
+            let Some(provider) = providers.next() else {
+                break;
+            };
+            let Some(plans) = run_with_hydration_deadline(policy, deadline, |control| {
+                let plans = provider_hydration_plans(
                     &provider,
                     &component,
                     path,
                     policy.restrict_to_target,
                     control,
                 )?;
-                plan.map(|plan| {
-                    let environment = provider.hydration_environment(&component, path)?;
-                    Ok((plan, environment))
-                })
-                .transpose()
-            })? {
-                Some(Some(plan)) => plan,
-                Some(None) => continue,
-                None => {
-                    outcomes.push(deadline_hydration_outcome(policy, workspace, package_root));
-                    break;
+                if plans.is_empty() {
+                    return Ok(Vec::new());
                 }
+                let environment = provider.hydration_environment(&component, path)?;
+                Ok(plans
+                    .into_iter()
+                    .map(|plan| (plan, environment.clone()))
+                    .collect::<Vec<_>>())
+            })?
+            else {
+                outcomes.push(deadline_hydration_outcome(policy, workspace, package_root));
+                break;
             };
+            pending.extend(plans);
+            continue;
+        };
         if hydration_deadline_expired(policy, deadline) {
             outcomes.push(deadline_hydration_outcome(policy, workspace, package_root));
             break;
@@ -1994,7 +2006,7 @@ pub fn dependency_install_plan_for_component(
     let mut steps = Vec::new();
     for provider in providers {
         let control = CooperativeControl::unbounded();
-        if let Some(plan) = provider.hydration_plan(&component, &resolved_path, &control)? {
+        for plan in provider.hydration_plans(&component, &resolved_path, &control)? {
             steps.push(DependencyInstallPlanStep {
                 provider_id: plan.provider_id,
                 adapter_id: plan.adapter_id,
@@ -2698,7 +2710,8 @@ esac
                 .hydration_environment(&component, &consumer)
                 .unwrap();
             let mut plan = provider
-                .hydration_plan(&component, &consumer, &CooperativeControl::unbounded())
+                .hydration_plans(&component, &consumer, &CooperativeControl::unbounded())
+                .map(|plans| plans.into_iter().next())
                 .unwrap()
                 .unwrap();
             plan.install.cwd = root.path().to_path_buf();

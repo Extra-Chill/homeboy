@@ -250,25 +250,24 @@ impl DependencyProvider {
         ])
     }
 
-    pub(crate) fn hydration_plan(
+    pub(crate) fn hydration_plans(
         &self,
         component: &Component,
         path: &Path,
         control: &CooperativeControl,
-    ) -> Result<Option<DependencyProviderHydrationPlan>> {
+    ) -> Result<Vec<DependencyProviderHydrationPlan>> {
         if control.is_cancelled() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let context = DependencyProviderContext { component, path };
-        match self {
-            DependencyProvider::Manifest(provider) => provider.hydration_plan(context, control),
-            DependencyProvider::Adapter(provider) => provider.hydration_plan(context, control),
-            DependencyProvider::Extension(provider) => provider.hydration_plan(context, control),
-            // Component-owned ecosystems can declare this standalone contract
-            // through the local manifest provider. Do not invoke component deps
-            // scripts speculatively: they may not support planning actions.
-            DependencyProvider::ComponentScript(_) => Ok(None),
-        }
+        let plan = match self {
+            Self::Manifest(provider) => provider.hydration_plan(context, control),
+            Self::Adapter(provider) => provider.hydration_plan(context, control),
+            Self::Extension(provider) => return provider.hydration_plans(context, control),
+            // Do not invoke component scripts speculatively: they may not support planning.
+            Self::ComponentScript(_) => Ok(None),
+        }?;
+        Ok(plan.into_iter().collect())
     }
 }
 
@@ -2017,13 +2016,13 @@ impl ExtensionDependencyProvider {
         }))
     }
 
-    fn hydration_plan(
+    fn hydration_plans(
         &self,
         context: DependencyProviderContext<'_>,
         control: &CooperativeControl,
-    ) -> Result<Option<DependencyProviderHydrationPlan>> {
+    ) -> Result<Vec<DependencyProviderHydrationPlan>> {
         if control.is_cancelled() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let status = self.status_controlled(
             DependencyProviderStatusRequest {
@@ -2034,27 +2033,47 @@ impl ExtensionDependencyProvider {
         )?;
         let args = vec!["install-command".to_string()];
         if control.is_cancelled() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let output = self.run_controlled(context.component, context.path, &args, control)?;
-        let declaration: ExtensionInstallCommandOutput =
+        let declaration: ExtensionInstallPlanOutput =
             parse_extension_output(&output.stdout, "deps install-command")?;
+        let declarations = match declaration {
+            ExtensionInstallPlanOutput::Steps { steps } => steps,
+            ExtensionInstallPlanOutput::Single(step) => vec![step],
+        };
+        declarations
+            .into_iter()
+            .filter_map(|declaration| {
+                self.resolve_install_step(context.path, &status.package_manager, declaration)
+                    .transpose()
+            })
+            .collect()
+    }
+
+    fn resolve_install_step(
+        &self,
+        path: &Path,
+        provider: &str,
+        mut declaration: ExtensionInstallCommandOutput,
+    ) -> Result<Option<DependencyProviderHydrationPlan>> {
         let use_adapter_layout = declaration.use_adapter_layout;
-        let Some(mut plan) = hydration_plan_from_extension_output(
-            status.package_manager,
-            context.path,
-            declaration,
-        )?
+        let provider = declaration
+            .package_manager
+            .take()
+            .unwrap_or_else(|| provider.to_string());
+        let Some(mut plan) = hydration_plan_from_extension_output(provider, path, declaration)?
         else {
             return Ok(None);
         };
         if use_adapter_layout {
-            if let Some(adapter) = AdapterDependencyProvider::load(context.path)?
-                .into_iter()
-                .find(|adapter| {
-                    adapter.adapter.package_manager().id == plan.provider_id
-                        && adapter.adapter.install_path == plan.install.cwd
-                })
+            if let Some(adapter) =
+                AdapterDependencyProvider::load(path)?
+                    .into_iter()
+                    .find(|adapter| {
+                        adapter.adapter.package_manager().id == plan.provider_id
+                            && adapter.adapter.install_path == plan.install.cwd
+                    })
             {
                 (plan.outputs, plan.cache_key_files) = adapter.cache_layout()?;
                 plan.adapter_id = Some(adapter.adapter.id.clone());
@@ -2295,8 +2314,19 @@ struct ExtensionStatusOutput {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ExtensionInstallPlanOutput {
+    Steps {
+        steps: Vec<ExtensionInstallCommandOutput>,
+    },
+    Single(ExtensionInstallCommandOutput),
+}
+
+#[derive(Debug, Deserialize)]
 struct ExtensionInstallCommandOutput {
     command: Vec<String>,
+    #[serde(default)]
+    package_manager: Option<String>,
     #[serde(default)]
     use_adapter_layout: bool,
     #[serde(default)]
@@ -2547,7 +2577,7 @@ esac
 
         let control = CooperativeControl::unbounded();
         let plan = provider
-            .hydration_plan(
+            .hydration_plans(
                 DependencyProviderContext {
                     component: &component,
                     path: &component_path,
@@ -2555,7 +2585,7 @@ esac
                 &control,
             )
             .unwrap()
-            .unwrap();
+            .remove(0);
         assert_eq!(
             plan.install.argv(),
             vec!["fixture-pm", "install", "--locked"]

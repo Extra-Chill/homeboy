@@ -62,6 +62,65 @@ pub fn enter(context: Option<Context>) -> Scope {
     }
 }
 
+pub fn record_materialization_retry(
+    step: &str,
+    attempt: u32,
+    error: &crate::Error,
+    duration: std::time::Duration,
+) {
+    use homeboy_control_plane_contract::{
+        cook_summary::{MaterializationRetry, MATERIALIZATION_RETRY_EVENT_KIND},
+        ControlPlaneEventAppendRequest, ControlPlaneEventSource, RunId,
+        CONTROL_PLANE_EVENT_APPEND_REQUEST_SCHEMA,
+    };
+    let Some((path, run_id)) = current() else {
+        return;
+    };
+    let retry = MaterializationRetry {
+        step: step.to_string(),
+        attempt,
+        error_class: error.code.as_str().to_string(),
+        message: crate::redaction::redact_string(&error.attributed_message())
+            .chars()
+            .take(2048)
+            .collect(),
+        duration_ms: duration.as_millis() as u64,
+    };
+    let result = (|| -> crate::Result<()> {
+        let run = RunId::new(run_id)
+            .map_err(|error| crate::Error::internal_unexpected(error.to_string()))?;
+        let digest =
+            homeboy_engine_primitives::content_hash::sha256_hex(uuid::Uuid::new_v4().as_bytes());
+        let request = ControlPlaneEventAppendRequest {
+            schema: CONTROL_PLANE_EVENT_APPEND_REQUEST_SCHEMA.to_string(),
+            idempotency_key: format!("materialization-retry:{digest}"),
+            actor: "homeboy:materialization".into(),
+            kind: MATERIALIZATION_RETRY_EVENT_KIND.into(),
+            source: ControlPlaneEventSource {
+                component: "materialization".into(),
+                instance: None,
+            },
+            occurred_at: None,
+            task: None,
+            attempt: None,
+            execution: None,
+            data: serde_json::to_value(retry).expect("materialization retry serializes"),
+            artifacts: vec![],
+            evidence: vec![],
+        };
+        ObservationStore::open_initialized_at(&path)?
+            .append_control_plane_event(&run, &request, &digest, &digest)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        crate::log_status!(
+            "observe",
+            "materialization retry persistence failed: {}",
+            error
+        );
+    }
+}
+
 pub fn for_run(store: &ObservationStore, run_id: &str) -> Scope {
     enter(Some((
         store.database_path().to_path_buf(),

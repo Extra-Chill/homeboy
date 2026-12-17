@@ -103,6 +103,18 @@ impl CookDeliveryItem {
     }
 }
 
+pub const MATERIALIZATION_RETRY_EVENT_KIND: &str = "materialization.retry";
+
+/// A failed materialization step for which Homeboy attempted a fallback.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaterializationRetry {
+    pub step: String,
+    pub attempt: u32,
+    pub error_class: String,
+    pub message: String,
+    pub duration_ms: u64,
+}
+
 /// The stable summary of one Cook run. Every field is always serialized; an
 /// unknown value is `null`, never absent.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -147,6 +159,8 @@ pub struct CookSummary {
     /// until a terminal notification was attempted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notification: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub materialization_retries: Vec<MaterializationRetry>,
 }
 
 impl CookSummary {
@@ -174,6 +188,7 @@ impl CookSummary {
             why_no_pr,
             delivery: Vec::new(),
             notification: None,
+            materialization_retries: Vec::new(),
         }
         .bounded()
     }
@@ -230,6 +245,11 @@ impl CookSummary {
                 truncate_chars_including_suffix(reason, COOK_SUMMARY_DELIVERY_TEXT_MAX_CHARS, "...")
             });
         }
+        let excess = self.materialization_retries.len().saturating_sub(4);
+        self.materialization_retries.drain(..excess);
+        for retry in &mut self.materialization_retries {
+            retry.message = truncate_chars_including_suffix(&retry.message, 320, "...");
+        }
         while self.serialized_len() > COOK_SUMMARY_MAX_BYTES {
             if let Some(gate) = self
                 .gates
@@ -255,7 +275,10 @@ impl CookSummary {
             {
                 gate.reason = None;
             } else if self.gates.pop().is_none() && self.delivery.pop().is_none() {
-                break;
+                if self.materialization_retries.is_empty() {
+                    break;
+                }
+                self.materialization_retries.remove(0);
             }
         }
         self
@@ -352,6 +375,7 @@ mod tests {
                 reason: Some("out of scope".to_string()),
             }],
             notification: Some("rejected: invalid_route".to_string()),
+            materialization_retries: Vec::new(),
         };
         summary.validate().expect("valid");
         let mut long = summary.clone();

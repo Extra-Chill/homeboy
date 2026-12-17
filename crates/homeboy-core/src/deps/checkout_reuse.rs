@@ -23,11 +23,10 @@ pub(super) fn candidate_plans(
         )?;
         Ok(providers
             .into_iter()
-            .filter_map(|provider| {
+            .flat_map(|provider| {
                 provider
-                    .hydration_plan(&component, path, control)
-                    .ok()
-                    .flatten()
+                    .hydration_plans(&component, path, control)
+                    .unwrap_or_default()
             })
             .collect())
     })

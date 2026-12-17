@@ -664,10 +664,26 @@ fn controller_git_bundle_transfers_only_commits_missing_from_runner_cache() {
         let cold = materialize(&workspace("cold"), &first);
         assert!(cold.prerequisites.is_empty());
 
+        let observations = homeboy_core::observation::ObservationStore::open_initialized_at(
+            runner_root.path().join("timing.db"),
+        )
+        .unwrap();
+        let run = observations
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("test").build())
+            .unwrap();
+        let _timing = homeboy_core::observation::phase_context::for_run(&observations, &run.id);
+
         // A later head carries only what the runner lacks.
         let second = commit("second.txt");
         let warm = materialize(&workspace("warm"), &second);
         assert_eq!(warm.prerequisites, vec![first.clone()]);
+        let phases = observations.phase_spans(&run.id).unwrap();
+        assert!(phases
+            .span("stage.lab.source_materialization.delta_bundle_build")
+            .is_some());
+        assert!(phases
+            .span("stage.lab.source_materialization.bundle_build")
+            .is_none());
         let warm_workspace = workspace("warm");
         let warm_path = Path::new(&warm_workspace);
         assert_eq!(
@@ -745,22 +761,25 @@ fn controller_git_bundle_transfers_only_commits_missing_from_runner_cache() {
             "https://github.com/Extra-Chill/homeboy.git",
         ));
         let third = commit("third.txt");
-        fs::remove_dir_all(&cache).expect("drop runner cache");
-        git(
-            cache.parent().unwrap(),
-            &["init", "-q", "--bare", cache.to_str().unwrap()],
-        );
-        let loose = |sha: &str| Path::new("objects").join(&sha[..2]).join(&sha[2..]);
-        fs::create_dir_all(cache.join(loose(&second)).parent().unwrap()).unwrap();
-        fs::copy(
-            source.path().join(".git").join(loose(&second)),
-            cache.join(loose(&second)),
-        )
-        .expect("keep only the advertised commit object");
-        git(
-            &cache,
-            &["update-ref", &format!("refs/homeboy/{second}"), &second],
-        );
+        let drop_cached_closure = || {
+            fs::remove_dir_all(&cache).expect("drop runner cache");
+            git(
+                cache.parent().unwrap(),
+                &["init", "-q", "--bare", cache.to_str().unwrap()],
+            );
+            let loose = |sha: &str| Path::new("objects").join(&sha[..2]).join(&sha[2..]);
+            fs::create_dir_all(cache.join(loose(&second)).parent().unwrap()).unwrap();
+            fs::copy(
+                source.path().join(".git").join(loose(&second)),
+                cache.join(loose(&second)),
+            )
+            .expect("keep only the advertised commit object");
+            git(
+                &cache,
+                &["update-ref", &format!("refs/homeboy/{second}"), &second],
+            );
+        };
+        drop_cached_closure();
         // The cache advertises `second` but cannot serve its closure: the
         // reuse fails closed and the commit is transferred instead.
         let unserved = materialize(&workspace("unserved"), &second);
@@ -772,8 +791,31 @@ fn controller_git_bundle_transfers_only_commits_missing_from_runner_cache() {
             ),
             second
         );
+        // The complete transfer above repaired the cache. Drop its closure
+        // again to exercise the thin-transfer fallback for the newer head.
+        drop_cached_closure();
         let fallback = materialize(&workspace("lost"), &third);
         assert!(fallback.prerequisites.is_empty());
+        let events = observations
+            .control_plane_event_stream(
+                &homeboy_control_plane_contract::RunId::new(run.id.as_str()).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        let retry = events
+            .iter()
+            .find(|event| {
+                event.kind == "materialization.retry"
+                    && event.data["step"]
+                        == "stage.lab.source_materialization.transfer_apply_verify"
+            })
+            .expect("the failed thin transfer must be visible in the run event stream");
+        assert_eq!(retry.data["attempt"], 1);
+        assert!(
+            retry.data["message"].as_str().unwrap().contains("error"),
+            "{}",
+            retry.data
+        );
         assert_eq!(
             homeboy_test_support::git::output(
                 Path::new(&workspace("lost")),

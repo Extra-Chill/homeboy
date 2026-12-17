@@ -8,6 +8,38 @@ use homeboy_core::cooperative_control::CooperativeControl;
 use homeboy_core::error::{Error, Result};
 use homeboy_engine_primitives::command::{self, ExecutionOwner};
 
+/// Preserve the failure and its original duration before attempting fallback.
+pub(super) fn record_materialization_retry(
+    step: &str,
+    attempt: u32,
+    error: &Error,
+    duration: Duration,
+) {
+    homeboy_core::observation::phase_context::record_materialization_retry(
+        step, attempt, error, duration,
+    );
+}
+
+pub(super) fn materialization_step<T>(
+    step: &str,
+    retried: bool,
+    run: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let mut span = homeboy_engine_primitives::phase_timing::PhaseTimer::current().into_guard(step);
+    let started = Instant::now();
+    let result = run().map_err(|mut error| {
+        error.details["materialization_step"] = serde_json::json!(step);
+        error.details["materialization_duration_ms"] =
+            serde_json::json!(started.elapsed().as_millis() as u64);
+        error
+    });
+    if retried && result.is_ok() {
+        span = span.with_attribute("recovered_after_retry", true);
+    }
+    span.complete(result.is_err() || retried);
+    result
+}
+
 /// Invocation-owned control. No ambient cancellation state is consulted by
 /// filesystem traversal; ordinary reusable workspace callers remain unbounded.
 #[derive(Clone, Default)]
@@ -19,6 +51,7 @@ pub struct WorkspaceControl {
     started: Option<Instant>,
     transfer_phase: Option<String>,
     gate_transfer_evidence: Option<(&'static str, u64)>,
+    materialization_retried: bool,
 }
 
 impl WorkspaceControl {
@@ -75,6 +108,15 @@ impl WorkspaceControl {
 
     pub(crate) fn gate_transfer_evidence(&self) -> Option<(&'static str, u64)> {
         self.gate_transfer_evidence
+    }
+
+    pub(super) fn with_materialization_retry(mut self, retried: bool) -> Self {
+        self.materialization_retried = retried;
+        self
+    }
+
+    pub(super) fn materialization_retried(&self) -> bool {
+        self.materialization_retried
     }
 
     pub(crate) fn stage(&self, name: &str) {
