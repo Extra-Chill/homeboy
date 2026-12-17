@@ -34,7 +34,9 @@ Each selected SSH runner goes through the same runner-binary convergence as `hom
 
 Outside an upgrade, `homeboy runner connect <runner>` runs this same convergence against the current controller, so it is the normal way to bring a single runner up to date. `homeboy runner refresh-homeboy` is for explicit refs (`--ref`), selecting an existing binary (`--select`), downgrades (`--allow-downgrade`), dev builds (`runner dev-sync`), and the manual fallback below when convergence failed.
 
-Each convergence outcome maps onto the runner's upgrade entry like this:
+Runners without a configured `homeboy_path` are left out of binary convergence. A configured local runner's pin is repointed only after the controller executable on disk matches the upgrade target's build identity. The discovered `host-daemon` gets its path from its live lease, so its executable is handled by the controller's resident-daemon lifecycle, not by runner config. If the local pin cannot be repointed, upgrade logs the reason and skips it without marking runner convergence partial.
+
+Each SSH convergence outcome maps onto the runner's upgrade entry like this:
 
 | Convergence status | Entry |
 | --- | --- |
@@ -65,7 +67,7 @@ binaries unchanged.
 - `--force`: Force upgrade even if already at the latest version; does not cancel active work.
 - `--skip-extensions`: Skip automatic extension updates.
 - `--upgrade-runner`: Select configured runners to converge with the controller upgrade. Repeat to target multiple runners.
-- `--runner-only`: Preserve the controller and refresh only runners: those selected with `--upgrade-runner`, or every connected runner when none is selected. The response explicitly reports this partial scope and the exact controller-plus-runner convergence command. A controller upgrade hands its runner phase to the newly installed binary this way, so runner convergence follows the installed release's policy rather than the replaced binary's.
+- `--runner-only`: Preserve the controller and refresh only runners: those selected with `--upgrade-runner`, or connected SSH runners and configured local pins when none is selected. The response explicitly reports this partial scope and the exact controller-plus-runner convergence command. A controller upgrade hands its runner phase to the newly installed binary this way, so runner convergence follows the installed release's policy rather than the replaced binary's.
 - `--method`: Override install method detection (`homebrew|source|binary`).
 - `--version <TAG>`: Pin the published release to install (`v0.332.0` or `0.332.0`). When `--method` is omitted, this infers `--method binary` and reports that choice before mutation. An explicit incompatible method is rejected. A pin also implies `--force` at the release gate so a deliberate downgrade is not discarded as "already at latest".
 

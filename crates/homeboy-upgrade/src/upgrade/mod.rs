@@ -19,7 +19,9 @@ pub use admission::{
     controller_upgrade_admission, register_controller_upgrade_admission_provider,
     ControllerUpgradeAdmission, ControllerUpgradeAdmissionProvider, ControllerUpgradeBlocker,
 };
-pub use execution::{controller_source_checkout, RELEASE_INSTALLER_SCRIPT};
+pub use execution::{
+    controller_source_checkout, verified_controller_binary, RELEASE_INSTALLER_SCRIPT,
+};
 pub use helpers::{
     current_build_version, current_version, detect_install_method, fetch_latest_version,
     run_upgrade_with_operation, start_installed_daemon,

@@ -21,15 +21,13 @@ pub fn preflight_configured_runners_for_upgrade(
             continue;
         }
 
-        let homeboy_path = runner
-            .settings
-            .homeboy_path
-            .clone()
-            .unwrap_or_else(|| "homeboy".to_string());
-        if let Some(detail) = runner_manifest_preflight(runner, &homeboy_path, candidate_version) {
+        let Some(homeboy_path) = configured_binary_pin(runner) else {
+            continue;
+        };
+        if let Some(detail) = runner_manifest_preflight(runner, homeboy_path, candidate_version) {
             failures.push(runner_upgrade_failure_entry(
                 &runner.id,
-                homeboy_path,
+                homeboy_path.to_string(),
                 None,
                 1,
                 detail,
@@ -370,8 +368,12 @@ pub fn upgrade_configured_runners(
     let runners = if runner_targets.is_empty() {
         runner::list()?
             .into_iter()
-            .filter(|runner| {
-                crate::connection::status(&runner.id).is_ok_and(|status| status.is_connected())
+            .filter(|runner| configured_binary_pin(runner).is_some())
+            .filter(|runner| match runner.kind {
+                RunnerKind::Local => true,
+                RunnerKind::Ssh => {
+                    crate::connection::status(&runner.id).is_ok_and(|status| status.is_connected())
+                }
             })
             .collect()
     } else {
@@ -443,6 +445,22 @@ pub(crate) fn upgrade_runners(
     let mut exec = within_deadline(deadline, &mut exec);
 
     for runner in runners {
+        let Some(pin) = configured_binary_pin(runner) else {
+            continue;
+        };
+        if runner.kind == RunnerKind::Local {
+            match converge_local_runner_binary(runner, pin, &target) {
+                Ok(Some(entry)) => updated.push(entry),
+                Ok(None) => (),
+                Err(error) => homeboy_core::log_status!(
+                    "upgrade",
+                    "  {} local binary convergence skipped: {}",
+                    runner.id,
+                    error.message
+                ),
+            }
+            continue;
+        }
         let entry = upgrade_runner_with_executor(
             runner,
             extension_updates,
@@ -459,6 +477,73 @@ pub(crate) fn upgrade_runners(
     }
 
     (updated, skipped)
+}
+
+fn configured_binary_pin(runner: &Runner) -> Option<&str> {
+    runner
+        .settings
+        .homeboy_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+}
+
+/// Repoint a persisted local pin without touching the old binary or a daemon.
+/// A discovered host-daemon pin belongs to its live lease, not runner config;
+/// the controller's resident-daemon convergence owns that executable.
+fn converge_local_runner_binary(
+    runner: &Runner,
+    pin: &str,
+    target: &BuildIdentity,
+) -> Result<Option<RunnerUpgradeEntry>> {
+    use homeboy_core::{config, paths::PathRoots};
+    let roots = PathRoots::from_environment()?;
+    if !config::exists_in_root::<Runner>(roots.config(), &runner.id) {
+        return Ok(None);
+    }
+    let Some(binary) = homeboy_upgrade::upgrade::verified_controller_binary(target)? else {
+        homeboy_core::log_status!(
+            "upgrade",
+            "  {} local binary convergence skipped: could not locate {} on disk",
+            runner.id,
+            target.display
+        );
+        return Ok(None);
+    };
+    let homeboy_path = binary.into_os_string().into_string().map_err(|_| {
+        homeboy_core::Error::internal_unexpected("controller executable path is not UTF-8")
+    })?;
+    let upgraded = pin != homeboy_path;
+    if upgraded {
+        config::merge_from_json_in_root::<Runner>(
+            roots.config(),
+            Some(&runner.id),
+            &serde_json::json!({"homeboy_path": homeboy_path}).to_string(),
+            &[],
+        )?;
+    }
+    Ok(Some(RunnerUpgradeEntry {
+        runner_id: runner.id.clone(),
+        homeboy_path,
+        success: true,
+        upgraded,
+        previous_version: None,
+        new_version: Some(target.version.trim_start_matches('v').to_string()),
+        bare_homeboy_version: None,
+        path_drift: None,
+        recovery_commands: Vec::new(),
+        extensions_synced: Vec::new(),
+        extensions_skipped: Vec::new(),
+        extensions_failed: Vec::new(),
+        stale_daemon: None,
+        daemon_previous_version: None,
+        daemon_new_version: None,
+        service_binaries: Vec::new(),
+        path_binaries: Vec::new(),
+        readopted_jobs: 0,
+        exit_code: 0,
+        detail: format!("local runner pin selects {}", target.display),
+    }))
 }
 
 /// The controller release configured runners converge to: the controller
@@ -484,7 +569,7 @@ pub(crate) struct RunnerBinaryStep {
 /// afterwards (an install repoints it at the new release slot).
 fn converge_configured_runner_binary(runner: &Runner, target: &BuildIdentity) -> RunnerBinaryStep {
     let convergence =
-        crate::connection::binary_convergence::converge_runner_binary(&runner.id, target);
+        crate::connection::binary_convergence::converge_ssh_runner_binary(runner, target);
     let homeboy_path = runner::load(&runner.id)
         .map(|runner| configured_homeboy_path(&runner))
         .unwrap_or_else(|_| configured_homeboy_path(runner));
@@ -671,6 +756,58 @@ mod upgrade_runner_tests {
                 homeboy_path: "/slot/homeboy".to_string(),
             },
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upgrade_runners_local_pinned_binary_converges_without_partial_failure() {
+        use homeboy_core::{config, paths::PathRoots};
+        use std::os::unix::fs::PermissionsExt;
+
+        crate::test_support::with_isolated_home(|home| {
+            let controller = home.path().join("homeboy");
+            std::fs::write(
+                &controller,
+                format!("#!/bin/sh\nprintf '%s\\n' '{INSTALLED}'\n"),
+            )
+            .expect("write controller fixture");
+            std::fs::set_permissions(&controller, std::fs::Permissions::from_mode(0o755))
+                .expect("make fixture executable");
+            // The test harness is not an installed controller, so discovery uses PATH.
+            std::env::set_var("PATH", home.path());
+
+            let mut local = crate::builtin_local_runner();
+            local.id = "local-pinned".to_string();
+            local.settings.homeboy_path = Some("~/old-slot/homeboy".to_string());
+            let roots = PathRoots::from_environment().expect("test roots");
+            config::save_in_root(roots.config(), &local).expect("save configured runner");
+
+            let (updated, skipped) = upgrade_configured_runners(
+                Some(INSTALLED),
+                &[local.id.clone(), "local".to_string()],
+                &[],
+                None,
+            )
+            .expect("upgrade local runner");
+            assert!(
+                skipped.is_empty(),
+                "local runner made upgrade partial: {skipped:?}"
+            );
+            let [entry] = updated.as_slice() else {
+                panic!("expected one converged local runner: {updated:?}");
+            };
+            assert!(entry.success && entry.upgraded);
+            assert_eq!(entry.new_version.as_deref(), Some("0.401.0"));
+            assert!(entry.recovery_commands.is_empty());
+            assert_eq!(
+                runner::load(&local.id)
+                    .expect("reload pin")
+                    .settings
+                    .homeboy_path
+                    .as_deref(),
+                controller.to_str()
+            );
+        });
     }
 
     #[test]

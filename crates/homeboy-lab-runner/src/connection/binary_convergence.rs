@@ -17,10 +17,10 @@
 
 use homeboy_product_identity::BuildIdentity;
 
-use super::remote_daemon::{remote_homeboy_identity, resolve_ssh_runner};
-use super::{load, remote_runner_homeboy_path};
+use super::remote_daemon::{remote_homeboy_identity, ssh_runner_connection};
+use super::remote_runner_homeboy_path;
 use crate::homeboy_refresh::{install_controller_release, ControllerReleaseInstall};
-use crate::{RunnerBinaryConvergence, RunnerBinaryConvergenceStatus};
+use crate::{Runner, RunnerBinaryConvergence, RunnerBinaryConvergenceStatus};
 
 /// The configured remote binary, as its identity probe reported it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,22 +29,22 @@ pub(crate) struct ObservedRemoteBinary {
     pub(crate) build_identity: Option<String>,
 }
 
-/// Converge `runner_id`'s configured binary on the `controller` release.
+/// Converge an SSH runner's configured binary on the `controller` release.
 /// Never fails: every outcome, including an install failure, is reported so
 /// the caller decides what follows from whichever binary is configured
 /// afterwards.
-pub(crate) fn converge_runner_binary(
-    runner_id: &str,
+pub(crate) fn converge_ssh_runner_binary(
+    runner: &Runner,
     controller: &BuildIdentity,
 ) -> RunnerBinaryConvergence {
     converge_runner_binary_with(
         controller,
-        || configured_remote_binary(runner_id),
-        || install_controller_release(runner_id, controller),
+        || configured_remote_binary(runner),
+        || install_controller_release(&runner.id, controller),
     )
 }
 
-/// [`converge_runner_binary`] with its observations and install injected.
+/// [`converge_ssh_runner_binary`] with its observations and install injected.
 pub(crate) fn converge_runner_binary_with(
     controller: &BuildIdentity,
     remote: impl FnOnce() -> Result<ObservedRemoteBinary, String>,
@@ -149,13 +149,10 @@ fn controller_release_version(controller: &BuildIdentity) -> Option<semver::Vers
         .filter(|version| version.pre.is_empty() && version.build.is_empty())
 }
 
-fn configured_remote_binary(runner_id: &str) -> Result<ObservedRemoteBinary, String> {
-    let runner = load(runner_id).map_err(|error| error.message)?;
-    let homeboy = remote_runner_homeboy_path(&runner, "runner binary convergence")
+fn configured_remote_binary(runner: &Runner) -> Result<ObservedRemoteBinary, String> {
+    let homeboy = remote_runner_homeboy_path(runner, "runner binary convergence")
         .map_err(|error| error.message)?;
-    let Some((_, _, client)) = resolve_ssh_runner(&runner).map_err(|error| error.message)? else {
-        return Err("binary convergence applies to SSH runners only".to_string());
-    };
+    let (_, _, client) = ssh_runner_connection(runner).map_err(|error| error.message)?;
     let identity = remote_homeboy_identity(&client, homeboy)?;
     Ok(ObservedRemoteBinary {
         version: identity.version,
@@ -269,6 +266,6 @@ mod tests {
     fn refresh_reconnect_never_reenters_convergence() {
         let refresh = include_str!("../homeboy_refresh.rs");
         assert!(!refresh.contains("connect_converging_binary"));
-        assert!(!refresh.contains("converge_runner_binary"));
+        assert!(!refresh.contains("converge_ssh_runner_binary"));
     }
 }
