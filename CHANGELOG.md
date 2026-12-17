@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.555.1] - 2026-12-17
+
+### Changed
+- seed a persistent runner Git mirror for thin transfers and record materialization retries
+
 ## [0.555.0] - 2026-12-17
 
 ### Added
