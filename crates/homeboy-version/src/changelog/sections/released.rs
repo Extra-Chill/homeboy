@@ -20,6 +20,8 @@ pub struct ChangelogEntry {
     #[serde(rename = "type")]
     pub entry_type: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<String>,
 }
 
 fn parse_version(value: &str, field: &str) -> Result<semver::Version> {
@@ -49,16 +51,26 @@ fn released_sections(content: &str) -> Vec<(semver::Version, Vec<ChangelogEntry>
             .and_then(|version| Some((semver::Version::parse(&version).ok()?, version)));
         if let Some((semver, version)) = parsed {
             let mut entry_type = UNCATEGORIZED_TYPE.to_string();
-            let mut entries = Vec::new();
-            for line in &lines[index + 1..end] {
-                let line = line.trim();
+            let mut entries: Vec<ChangelogEntry> = Vec::new();
+            let mut subsection_start = 0;
+            for raw_line in &lines[index + 1..end] {
+                let line = raw_line.trim();
                 if let Some(subsection) = line.strip_prefix("### ") {
                     entry_type = subsection.trim().to_string();
+                    subsection_start = entries.len();
                 } else if let Some(text) = line.strip_prefix("- ").or(line.strip_prefix("* ")) {
+                    let text = text.trim().to_string();
+                    if raw_line.starts_with(char::is_whitespace) {
+                        if let Some(parent) = entries[subsection_start..].last_mut() {
+                            parent.details.push(text);
+                            continue;
+                        }
+                    }
                     entries.push(ChangelogEntry {
                         version: version.clone(),
                         entry_type: entry_type.clone(),
-                        text: text.trim().to_string(),
+                        text,
+                        details: Vec::new(),
                     });
                 }
             }
@@ -109,6 +121,9 @@ pub fn render_entries_markdown(entries: &[ChangelogEntry]) -> String {
             out.push_str(&format!("### {}\n", entry.entry_type));
         }
         out.push_str(&format!("- {}\n", entry.text));
+        for detail in &entry.details {
+            out.push_str(&format!("  - {detail}\n"));
+        }
         current = Some((&entry.version, &entry.entry_type));
     }
     out
@@ -123,6 +138,14 @@ mod tests {
 ## [0.173.1] - 2026-12-09\n### Fixed\n- reject tracker emails\n\n\
 ## [0.173.0] - 2026-12-08\n### Changed\n- rename importer\n\n\
 ## [0.172.11] - 2026-12-01\n### Fixed\n- older fix\n";
+
+    const NESTED_CHANGELOG: &str = concat!(
+        "## [1.2.0]\n",
+        "### Changed\n",
+        "- Update homeboy to 0.554.21\n",
+        "  - recover Cooks whose controller daemon stopped with the job active\n",
+        "  - accept object-cache checkouts when snapshots exclude .git\n",
+    );
 
     fn versions(entries: &[ChangelogEntry]) -> Vec<(&str, &str, &str)> {
         entries
@@ -166,6 +189,61 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn range_keeps_nested_bullets_as_ordered_details() {
+        let entries = entries_in_range(NESTED_CHANGELOG, Some("1.1.0"), Some("1.2.0")).unwrap();
+        assert_eq!(
+            versions(&entries),
+            vec![("1.2.0", "Changed", "Update homeboy to 0.554.21")]
+        );
+        assert_eq!(
+            serde_json::to_value(&entries[0]).unwrap(),
+            serde_json::json!({
+                "version": "1.2.0",
+                "type": "Changed",
+                "text": "Update homeboy to 0.554.21",
+                "details": [
+                    "recover Cooks whose controller daemon stopped with the job active",
+                    "accept object-cache checkouts when snapshots exclude .git"
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn markdown_round_trips_nested_bullets() {
+        let entries = entries_in_range(NESTED_CHANGELOG, None, None).unwrap();
+        let markdown = render_entries_markdown(&entries);
+        assert_eq!(markdown, NESTED_CHANGELOG);
+        assert_eq!(entries_in_range(&markdown, None, None).unwrap(), entries);
+    }
+
+    #[test]
+    fn indented_bullet_without_a_parent_in_its_subsection_is_top_level() {
+        let changelog =
+            "## [1.2.0]\n### Added\n- feature\n### Fixed\n  * fix\n\t*  detail  \n* another fix\n";
+        let entries = entries_in_range(changelog, None, None).unwrap();
+        assert_eq!(
+            versions(&entries),
+            vec![
+                ("1.2.0", "Added", "feature"),
+                ("1.2.0", "Fixed", "fix"),
+                ("1.2.0", "Fixed", "another fix"),
+            ]
+        );
+        assert_eq!(entries[1].details, ["detail"]);
+        assert!(entries[0].details.is_empty());
+        assert!(entries[2].details.is_empty());
+    }
+
+    #[test]
+    fn entries_without_details_keep_their_json_shape() {
+        let json = serde_json::json!({"version": "1.2.0", "type": "Fixed", "text": "fix"});
+        let entry: ChangelogEntry = serde_json::from_value(json.clone()).unwrap();
+        assert!(entry.details.is_empty());
+        assert_eq!(serde_json::to_value(entry).unwrap(), json);
     }
 
     #[test]
