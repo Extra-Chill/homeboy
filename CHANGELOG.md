@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.555.0] - 2026-12-17
+
+### Added
+- Show live provider activity and make run logs easier to page
+
+### Fixed
+- verify local delivery after Cook conflict recovery
+
 ## [0.554.24] - 2026-12-17
 
 ### Fixed
