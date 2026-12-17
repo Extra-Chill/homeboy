@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.554.23] - 2026-12-17
+
+### Fixed
+- adopt gate receipts after runner reconnect
+
 ## [0.554.22] - 2026-12-17
 
 ### Fixed
