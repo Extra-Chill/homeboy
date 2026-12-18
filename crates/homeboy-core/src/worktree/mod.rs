@@ -73,12 +73,19 @@ pub fn create(options: WorktreeCreateOptions) -> Result<WorktreeCreateOutput> {
     create_with_store(options, &metadata_dir()?)
 }
 
+pub(crate) fn create_with_start(
+    options: WorktreeCreateOptions,
+    pinned_start: Option<&str>,
+) -> Result<WorktreeCreateOutput> {
+    store_ops::create_at_with_store(options, &metadata_dir()?, None, pinned_start)
+}
+
 /// Create a managed linked worktree at an explicit destination using the native lifecycle.
 pub fn create_at(
     options: WorktreeCreateOptions,
     destination: &Path,
 ) -> Result<WorktreeCreateOutput> {
-    store_ops::create_at_with_store(options, &metadata_dir()?, Some(destination))
+    store_ops::create_at_with_store(options, &metadata_dir()?, Some(destination), None)
 }
 
 pub fn adopt(options: WorktreeAdoptOptions) -> Result<WorktreeAdoptOutput> {

@@ -5792,7 +5792,7 @@ fn red_base_gate_stops_cook_before_native_workspace_or_provider_starts() {
 }
 
 #[test]
-fn pending_cook_ensures_native_destination_after_durable_admission_idempotently() {
+fn pending_issue_cook_ensures_native_destination_at_declared_base_pin() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let recipe_context = homeboy_core::test_support::HermeticTestContext::new();
         let recipe_store = CookRecipeStore::new(recipe_context.path_roots());
@@ -5822,6 +5822,7 @@ fn pending_cook_ensures_native_destination_after_durable_admission_idempotently(
             ],
         );
         homeboy_test_support::git::run(&source, &["push", "--quiet", "-u", "origin", "main"]);
+        let pin = homeboy_test_support::git::output(&source, &["rev-parse", "HEAD"]);
         let upstream = tempfile::tempdir().expect("upstream checkout");
         homeboy_test_support::git::run(
             &std::env::current_dir().unwrap(),
@@ -5848,19 +5849,18 @@ fn pending_cook_ensures_native_destination_after_durable_admission_idempotently(
             &["commit", "--quiet", "-m", "advance base"],
         );
         homeboy_test_support::git::run(upstream.path(), &["push", "--quiet"]);
-        let moving_base = String::from_utf8(
-            homeboy_test_support::git::GitFixture::new(upstream.path())
-                .execute(&["rev-parse", "HEAD"])
-                .stdout,
-        )
-        .expect("moving base SHA is UTF-8")
-        .trim()
-        .to_string();
+        homeboy_test_support::git::run(&source, &["fetch", "origin"]);
+        let moving_base = homeboy_test_support::git::output(&source, &["rev-parse", "origin/main"]);
+        assert_ne!(moving_base, pin);
         let cook_id = "native-provision";
         let run_id = "native-provision-run";
         let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
         options.identity.initial_run_id = run_id.to_string();
         options.workspace.to_worktree = "fixture@native-provision".to_string();
+        options.identity.initial_plan.tasks[0].workspace.task_url =
+            Some("https://example.test/issues/8017".into());
+        options.identity.initial_plan.metadata["cook_prepared_base_sha"] =
+            Value::String(pin.clone());
         options.identity.initial_plan.metadata["cook_provision"] = serde_json::json!({
             "action": "lookup_pending",
             "kind": "provider",
@@ -5888,33 +5888,31 @@ fn pending_cook_ensures_native_destination_after_durable_admission_idempotently(
                 .is_none()
         );
 
-        materialize_pending_cook_workspace(&lifecycle_store, &mut options)
+        materialize_pending_cook_workspace(&recipe_store, &lifecycle_store, &mut options)
             .expect("ensure native Cook destination");
         assert_eq!(
             options.workspace.task_base_sha.as_deref(),
-            Some(moving_base.as_str())
+            Some(pin.as_str())
+        );
+        assert_eq!(
+            recipe_store.load_recipe(cook_id).unwrap().finalization["task_base_sha"],
+            pin
         );
         let first_path = options
             .workspace
             .source_worktree_path
             .clone()
             .expect("bound native destination");
-        materialize_pending_cook_workspace(&lifecycle_store, &mut options)
+        let head = || homeboy_test_support::git::output(&first_path, &["rev-parse", "HEAD"]);
+        assert_eq!(head(), pin, "creation itself must start at the pin");
+        materialize_pending_cook_workspace(&recipe_store, &lifecycle_store, &mut options)
             .expect("re-admit native Cook destination");
-        validate_cook_workspace(&options)
-            .expect("native destination converges during the first post-materialization preflight");
-        validate_cook_workspace(&options).expect(
-            "native destination remains valid during the second post-materialization preflight",
-        );
-        let destination_head = String::from_utf8(
-            homeboy_test_support::git::GitFixture::new(&first_path)
-                .execute(&["rev-parse", "HEAD"])
-                .stdout,
-        )
-        .expect("native destination SHA is UTF-8")
-        .trim()
-        .to_string();
-        assert_eq!(destination_head, moving_base);
+        // A previously created destination can have the newer upstream commit
+        // even when the local tracking ref no longer shows it.
+        homeboy_test_support::git::run(&first_path, &["merge", "--ff-only", &moving_base]);
+        homeboy_test_support::git::run(&source, &["update-ref", "refs/remotes/origin/main", &pin]);
+        validate_cook_workspace(&options).expect("admit upstream-only history and restore the pin");
+        assert_eq!(head(), pin);
 
         let record = homeboy_core::worktree::resolve_if_present(&options.workspace.to_worktree)
             .expect("native lookup")
@@ -6433,7 +6431,7 @@ fn a_second_cook_provisioning_a_destination_a_live_cook_claimed_follows_it() {
         let lifecycle_store = test_lifecycle_store();
         recipes.persist_initial_recipe(&first).unwrap();
         materialize_initial_cook_attempt_with_stores(&recipes, &lifecycle_store, &first).unwrap();
-        materialize_pending_cook_workspace(&lifecycle_store, &mut first).unwrap();
+        materialize_pending_cook_workspace(&recipes, &lifecycle_store, &mut first).unwrap();
         let lock_path = homeboy_core::paths::homeboy_data()
             .unwrap()
             .join("agent-task-cooks")

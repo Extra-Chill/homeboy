@@ -5135,11 +5135,12 @@ fn capture_declared_base_with_git_and_timeout(
     }))
 }
 
+/// Materialize the pinned base and return the upstream tip used to verify it.
 pub(crate) fn materialize_declared_base_sha(
     worktree_path: &Path,
     base_ref: &str,
     sha: &str,
-) -> Result<()> {
+) -> Result<String> {
     fetch_declared_base_sha(
         worktree_path,
         base_ref,
@@ -5157,7 +5158,7 @@ fn fetch_declared_base_sha(
     git: &str,
     environment: &[(String, String)],
     timeout: Duration,
-) -> Result<()> {
+) -> Result<String> {
     // Never let a destination/diff boundary masquerade as origin's base tip.
     // Validate before any fetch can mutate the shared remote-tracking ref.
     let observed = run_declared_base_git(
@@ -5239,7 +5240,7 @@ fn fetch_declared_base_sha(
                     timeout,
                 )?;
                 if ancestor.status.success() {
-                    return Ok(());
+                    return Ok(advertised_sha.to_string());
                 }
             }
         }
@@ -5289,7 +5290,7 @@ fn fetch_declared_base_sha(
         },
     )?;
     let Some(fetch) = fetch else {
-        return Ok(());
+        return Ok(sha.to_string());
     };
     if !fetch.status.success() {
         return Err(declared_base_git_failure(
@@ -5302,7 +5303,7 @@ fn fetch_declared_base_sha(
             timeout,
         ));
     }
-    Ok(())
+    Ok(sha.to_string())
 }
 
 /// How long a base fetch waits for remote-tracking authority held by a live
