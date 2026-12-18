@@ -48,11 +48,15 @@ published in these views.
 ## Cook base admission
 
 Before dispatching a provider, Cook checks the ordinary deterministic gates
-on its pinned base, using the same check as batch preflight. A red gate ends
-Cook with `baseline red: <gate command> on <base sha>` and the output tail
-allowed by the gate's reveal policy. Declare a check the change is expected to
-turn from red to green as `--repro`; comparison benchmarks also keep their
-separate base/candidate contract.
+on its pinned base, using the same check as batch preflight. Under the default
+`new-failures-only` policy, a red test gate with a complete set of structured
+failure IDs is recorded as `baseline_red` and deferred to candidate comparison.
+Other red gates still stop Cook before dispatch, as do red gates under `strict`
+or `require-pass`. The refusal explains when the test runner could not identify
+all failing tests. The baseline verdict and Cook summary show the available IDs
+subject to the gate's reveal policy. Declare a check the change is expected to
+turn from red to green as `--repro`; comparison benchmarks keep their separate
+base/candidate contract.
 
 Within a workflow instance, baseline preflight verdicts are shared by
 repository, base commit, gate and execution inputs, under a per-gate lock.
@@ -69,8 +73,9 @@ the gate receipt: `classification` is `gate_already_red_on_baseline` when every
 candidate failure also fails on the base, or `candidate_broke_gate` otherwise,
 with complete `base_failures` and `head_failures` lists and the set difference
 in `new_failures` (the intersection is `inherited_failures`).
-Only new failures block; inherited failures keep their failed exit code and the
-gate is reported as an accepted inherited failure.
+When both runs identify their test failures from complete structured results,
+only new failures block. Inherited failures keep their failed exit code and are
+reported as accepted inherited failures, not passing tests.
 
 When the initial comparison would blame the candidate, Cook performs one extra
 run on each side under the same timeout and recorded gate inputs. Only failures

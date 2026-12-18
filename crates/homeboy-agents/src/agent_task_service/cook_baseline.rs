@@ -299,8 +299,8 @@ fn replay_gate_policy(
     policy
 }
 
-// Older observations may have run in the package directory.
-const BASELINE_RECORDS: &str = "cook-gate-baseline-v2";
+// Older observations lack structured test completeness and stable identities.
+const BASELINE_RECORDS: &str = "cook-gate-baseline-v3";
 
 #[derive(Serialize, Deserialize)]
 struct BaselineFacts {
@@ -311,6 +311,10 @@ struct BaselineFacts {
     failure_fingerprint: String,
     #[serde(default)]
     failure_records: Vec<String>,
+    #[serde(default)]
+    incomplete_test_failures: bool,
+    #[serde(default)]
+    complete_test_failures: bool,
     package_artifacts: Vec<AgentTaskGatePackageArtifactProvenance>,
     #[serde(default)]
     output_tail: String,
@@ -322,6 +326,7 @@ struct BaselineFacts {
 
 impl BaselineFacts {
     fn from_gate(gate: &AgentTaskGateReport) -> Self {
+        let complete_test_failures = gate.complete_structured_test_failures();
         Self {
             run_id: None,
             exit_code: gate.exit_code,
@@ -335,7 +340,18 @@ impl BaselineFacts {
                     .map(|e| e.diagnostics.as_slice())
                     .unwrap_or_default(),
             ),
-            failure_records: {
+            incomplete_test_failures: gate.status == AgentTaskGateStatus::Failed
+                && gate.structured_test_failure_count().is_some()
+                && !complete_test_failures,
+            complete_test_failures,
+            failure_records: if complete_test_failures {
+                let mut records = homeboy_core::extension::test::failure_digest::parse_test_failure_digest(&gate.stderr)
+                    .into_iter()
+                    .map(|test| format!("test:{}", test.id))
+                    .collect::<Vec<_>>();
+                records.sort();
+                records
+            } else {
                 let mut records =
                     crate::agent_task_gate::failure_records(&gate.stdout, &gate.stderr);
                 if let Some(evidence) = &gate.failure_evidence {
@@ -451,6 +467,9 @@ impl BaselineFacts {
         let comparable_records =
             !self.failure_records.is_empty() && !candidate.failure_records.is_empty();
         let matches = gate.status == AgentTaskGateStatus::Failed
+            && !self.incomplete_test_failures
+            && !candidate.incomplete_test_failures
+            && (!candidate.complete_test_failures || self.complete_test_failures)
             && !candidate.invalid_declaration
             && !self.invalid_declaration
             && ((self.status == AgentTaskGateStatus::Failed
@@ -650,7 +669,11 @@ fn refine_gate_comparison(
     }
     // Do not excuse a named/opaque mismatch. A failed run with no identities
     // cannot establish that a named failure disappeared.
-    let named = !candidate.failure_records.is_empty()
+    let named = !candidate.incomplete_test_failures
+        && !candidate_second.incomplete_test_failures
+        && !baseline.incomplete_test_failures
+        && !baseline_second.incomplete_test_failures
+        && !candidate.failure_records.is_empty()
         && !candidate_second.failure_records.is_empty()
         && (!baseline.failure_records.is_empty()
             || !baseline_second.failure_records.is_empty()
@@ -675,6 +698,7 @@ fn refine_gate_comparison(
         .extend(baseline.failure_records.iter().cloned());
     baseline_second.failure_records.sort();
     baseline_second.failure_records.dedup();
+    baseline_second.complete_test_failures |= baseline.complete_test_failures;
     baseline_second.apply_candidate(
         gate,
         base_sha,
@@ -739,7 +763,8 @@ fn base_admission_key(
 /// Cooks on one component and base share a single base run under the
 /// admission lock.
 ///
-/// A red base stops provider work regardless of candidate comparison policy.
+/// A red base stops provider work unless the admission policy can defer its
+/// named failures to candidate comparison.
 #[cfg(test)]
 pub(crate) fn admit_base_gates(
     options: &super::cook::CookRequest,
@@ -793,16 +818,23 @@ pub(super) fn base_admission_commands(gates: &VerifyGateOptions) -> impl Iterato
         .chain(&gates.private_verify)
 }
 
-pub(super) fn baseline_red_reason(gate: &Value, base_sha: &str) -> Option<String> {
-    (gate["status"] == "baseline_red").then(|| {
-        let command = baseline_failure_name(gate);
-        let error = baseline_failure_error(gate);
-        let exit_code = gate["facts"]["exit_code"].as_i64().unwrap_or(1);
-        format!(
-            "baseline red: {command} on {base_sha} (exit {exit_code}): {}",
-            error.as_deref().unwrap_or("no output available")
-        )
-    })
+pub(super) fn baseline_red_reason(
+    gate: &Value,
+    base_sha: &str,
+    policy: BaselinePolicy,
+) -> Option<String> {
+    if gate["status"] != "baseline_red"
+        || (policy == BaselinePolicy::NewFailuresOnly && gate["complete_test_failures"] == true)
+    {
+        return None;
+    }
+    let command = baseline_failure_name(gate);
+    let error = baseline_failure_error(gate);
+    let exit_code = gate["facts"]["exit_code"].as_i64().unwrap_or(1);
+    Some(format!(
+        "baseline red: {command} on {base_sha} (exit {exit_code}): {}",
+        error.as_deref().unwrap_or("no output available")
+    ))
 }
 
 fn first_output_line(output: &str) -> Option<&str> {
@@ -819,15 +851,31 @@ pub(crate) fn baseline_failure_name(gate: &Value) -> &str {
 }
 
 pub(crate) fn baseline_failure_error(gate: &Value) -> Option<String> {
-    gate["first_error_line"]
-        .as_str()
-        .or_else(|| gate["summary_line"].as_str())
-        .map(str::to_owned)
-        .or_else(|| {
-            let tail = gate["facts"]["output_tail"].as_str()?;
-            super::gate_failure::gate_notification_error(tail)
-                .or_else(|| first_output_line(tail).map(str::to_owned))
-        })
+    let ids = gate["failing_tests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    let error = if ids.is_empty() {
+        gate["first_error_line"]
+            .as_str()
+            .or_else(|| gate["summary_line"].as_str())
+            .map(str::to_owned)
+    } else {
+        Some(format!("failing tests: {}", ids.join(", ")))
+    };
+    if gate["incomplete_test_failures"] == true {
+        let missing = "could not identify all failing tests from structured results";
+        return Some(
+            error.map_or_else(|| missing.to_owned(), |error| format!("{missing}; {error}")),
+        );
+    }
+    error.or_else(|| {
+        let tail = gate["facts"]["output_tail"].as_str()?;
+        super::gate_failure::gate_notification_error(tail)
+            .or_else(|| first_output_line(tail).map(str::to_owned))
+    })
 }
 
 fn admission_identity(
@@ -940,7 +988,9 @@ pub(super) fn workflow_red_base(
     for (command, visible) in commands {
         let key = admission_gate_key(&identity, &base_sha, gates, &environment, command, visible);
         if let Some(record) = store.coordination_record(BASELINE_RECORDS, &key)? {
-            if let Some(reason) = baseline_red_reason(&record.payload, &base_sha) {
+            if let Some(reason) =
+                baseline_red_reason(&record.payload, &base_sha, gates.baseline_policy)
+            {
                 return Ok(Some((record.payload, reason)));
             }
         }
@@ -1124,9 +1174,11 @@ fn observe_base_gates(
                     let mut reused = gate;
                     reused["state"] = serde_json::json!("reused");
                     progress(reused);
-                    let red = record.payload["status"] == "baseline_red";
+                    let stop = stop_on_red
+                        && baseline_red_reason(&record.payload, base_sha, gates.baseline_policy)
+                            .is_some();
                     results.push(record.payload);
-                    if red && stop_on_red {
+                    if stop {
                         break;
                     }
                     continue;
@@ -1233,7 +1285,28 @@ fn observe_base_gates(
                     } else { None },
                     "facts": if reveal_output { payload } else { serde_json::json!({"exit_code": gate.exit_code}) },
                 });
+                if red {
+                    observation["complete_test_failures"] = serde_json::json!(
+                        !facts.invalid_declaration
+                            && facts.mutation_summary.is_none()
+                            && facts.complete_test_failures
+                    );
+                    observation["incomplete_test_failures"] = serde_json::json!(
+                        facts.incomplete_test_failures
+                            || (facts.failure_records.is_empty()
+                                && (command.is_none()
+                                    || command.as_deref().is_some_and(
+                                        crate::agent_task_gate::is_component_review_test
+                                    )))
+                    );
+                }
                 if red && reveal_output {
+                    observation["failing_tests"] = serde_json::json!(gate
+                        .failure_evidence
+                        .iter()
+                        .flat_map(|evidence| &evidence.failed_tests)
+                        .map(|test| &test.id)
+                        .collect::<Vec<_>>());
                     observation["failing_statement"] = serde_json::json!(gate.failing_statement);
                     observation["first_error_line"] =
                         serde_json::json!(super::gate_failure::recognized_gate_error(&format!(
@@ -1282,8 +1355,10 @@ fn observe_base_gates(
                         expires_at_ms: None,
                     },
                 )?;
+                let stop = stop_on_red
+                    && baseline_red_reason(&observation, base_sha, gates.baseline_policy).is_some();
                 results.push(observation);
-                if red && stop_on_red {
+                if stop {
                     break;
                 }
             }
@@ -1312,8 +1387,9 @@ fn observe_base_gates(
 /// before any provider work (#16888). The checkout carries
 /// `origin/<base_branch>` at the base, as every gate checkout does. Repro and
 /// bench gates are excluded, as in base admission: they are expected to
-/// differ on base. The first gate that is red on base is an error naming its
-/// last error line; otherwise each gate's duration is returned.
+/// differ on base. A blocking red gate returns an error naming the gate and
+/// its last output line; otherwise each observation retains its own verdict
+/// and duration.
 pub fn check_gates_on_base(
     repository_root: &std::path::Path,
     gates: &VerifyGateOptions,
@@ -1336,20 +1412,24 @@ pub fn check_gates_on_base(
     )?;
     let mut results = Vec::new();
     for gate in observations.as_array().into_iter().flatten() {
-        if gate["status"] != "passed" {
-            let id = gate["gate"].as_str().unwrap_or("gate");
-            let message = if gate["status"] == "baseline_red" {
-                let last_line = gate["facts"]["output_tail"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .lines()
-                    .map(str::trim)
-                    .rfind(|line| !line.is_empty())
-                    .unwrap_or("no output");
-                format!("gate {id} is red on base {base_sha}: {last_line}")
-            } else {
-                format!("gate {id} did not produce a verdict on base {base_sha}")
-            };
+        let id = gate["gate"].as_str().unwrap_or("gate");
+        let refusal = if baseline_red_reason(gate, base_sha, gates.baseline_policy).is_some() {
+            let last_line = gate["facts"]["output_tail"]
+                .as_str()
+                .unwrap_or_default()
+                .lines()
+                .map(str::trim)
+                .rfind(|line| !line.is_empty())
+                .unwrap_or("no output");
+            Some(format!("gate {id} is red on base {base_sha}: {last_line}"))
+        } else if gate["status"] == "inconclusive" {
+            Some(format!(
+                "gate {id} did not produce a verdict on base {base_sha}"
+            ))
+        } else {
+            None
+        };
+        if let Some(message) = refusal {
             let mut error = Error::validation_invalid_argument("verify", message, None, None)
                 .with_hint("Fix the gate so it passes on base, or declare a gate the change must turn green as --repro.");
             error.details["base_gate"] = serde_json::json!({
@@ -1359,7 +1439,8 @@ pub fn check_gates_on_base(
             return Err(error);
         }
         results.push(serde_json::json!({
-            "gate": gate["gate"], "status": "passed", "duration_ms": gate["duration_ms"],
+            "gate": gate["gate"], "status": gate["status"], "duration_ms": gate["duration_ms"],
+            "failing_tests": gate["failing_tests"],
         }));
     }
     Ok(serde_json::json!({ "base": base_branch, "base_sha": base_sha, "gates": results }))
@@ -1417,6 +1498,7 @@ pub fn preview_gates_on_base(
                 "gate": gate["gate"], "command": gate["command"],
                 "status": gate["status"], "duration_ms": gate["duration_ms"],
                 "summary_line": gate["summary_line"], "exit_code": gate["facts"]["exit_code"],
+                "failing_tests": gate["failing_tests"],
             })
         })
         .collect();

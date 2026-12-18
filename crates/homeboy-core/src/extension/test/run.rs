@@ -1913,13 +1913,13 @@ fn run_main_test_workflow_inner(
         run_declared_result_parser(component, context, spec, &output.stdout, run_dir)?;
     }
 
-    let test_counts =
-        parse_test_results_file_with_spec(&results_file, result_parse)?.or_else(|| {
-            result_parse
-                .as_ref()
-                .and_then(|spec| parse_test_results_text_with_spec(&output.stdout, spec))
-                .or_else(|| parse_test_results_text(&output.stdout))
-        });
+    let structured_counts = parse_test_results_file_with_spec(&results_file, result_parse)?;
+    let test_counts = structured_counts.clone().or_else(|| {
+        result_parse
+            .as_ref()
+            .and_then(|spec| parse_test_results_text_with_spec(&output.stdout, spec))
+            .or_else(|| parse_test_results_text(&output.stdout))
+    });
     // Duration capture. Advisory throughout: it is derived from evidence that
     // already exists, it is attached to its own field, and nothing below reads
     // it when deciding status, exit code, or baseline comparison. A slow test
@@ -1989,18 +1989,19 @@ fn run_main_test_workflow_inner(
     // enrichment and attach the parse problem as a secondary diagnostic. (#8489)
     let (mut failure_analysis_input, sidecar_diagnostic) =
         parse_optional_failure_sidecar(&failures_file);
-    if failure_analysis_input.is_none() && !output.success {
-        failure_analysis_input = parse_compiler_failures(&output.stdout, &output.stderr);
-    }
     // Name the failing tests on stderr after the run. The JSON result lists
     // every executed test id and can be far larger than a caller's bounded
     // output tail, which would otherwise hide the failures (#18130).
     if !output.success {
-        if let Some(input) = failure_analysis_input.as_ref() {
-            for line in super::failure_digest::render_test_failure_digest(input) {
-                eprintln!("{line}");
-            }
+        for line in super::failure_digest::test_failure_evidence_lines(
+            structured_counts.as_ref(),
+            failure_analysis_input.as_ref(),
+        ) {
+            eprintln!("{line}");
         }
+    }
+    if failure_analysis_input.is_none() && !output.success {
+        failure_analysis_input = parse_compiler_failures(&output.stdout, &output.stderr);
     }
     let mut findings = failure_analysis_input
         .as_ref()

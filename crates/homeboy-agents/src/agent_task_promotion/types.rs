@@ -120,16 +120,11 @@ impl AgentTaskPromotionReport {
         blocking.peek().is_some() && blocking.all(AgentTaskGateReport::environment_unavailable)
     }
 
-    /// Gates that failed on the candidate and failed the same way on the
-    /// immutable base (#19943).
+    /// Inherited failures that still block finalization (#19943).
     pub fn baseline_red_gates(&self) -> impl Iterator<Item = &AgentTaskGateReport> {
-        self.deterministic_gates.iter().filter(|gate| {
+        self.finalization_blocking_gates().filter(|gate| {
             gate.status == AgentTaskGateStatus::AcceptedInheritedFailure
-                && gate.baseline_comparison.as_ref().is_some_and(|comparison| {
-                    comparison.result
-                        == crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed
-                        && comparison.matches_candidate_failure
-                })
+                && matches_baseline_failure(gate)
         })
     }
 
@@ -453,9 +448,31 @@ fn promotion_report_schema() -> String {
     AGENT_TASK_PROMOTION_REPORT_SCHEMA.to_string()
 }
 
-/// A gate that fails on the immutable base does not verify the candidate
-/// (#19943): an accepted inherited failure keeps its baseline-red evidence but
-/// never crosses the finalization boundary.
+fn matches_baseline_failure(gate: &AgentTaskGateReport) -> bool {
+    gate.baseline_comparison.as_ref().is_some_and(|comparison| {
+        comparison.result == crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed
+            && comparison.matches_candidate_failure
+    })
+}
+
+/// Only a green gate or an inherited failure with a complete structured test
+/// digest can verify the candidate. Opaque inherited failures remain red.
 fn gate_finalization_eligible(gate: &AgentTaskGateReport) -> bool {
-    gate.status == AgentTaskGateStatus::Succeeded && gate.exit_code == 0
+    (gate.status == AgentTaskGateStatus::Succeeded && gate.exit_code == 0)
+        || (gate.status == AgentTaskGateStatus::AcceptedInheritedFailure
+            && gate.exit_code != 0
+            && gate.termination == crate::agent_task_gate::AgentTaskGateTermination::Completed
+            && gate.workspace_mutation.is_none()
+            && !gate.environment_unavailable()
+            && gate.complete_structured_test_failures()
+            && matches_baseline_failure(gate)
+            && gate.baseline_comparison.as_ref().is_some_and(|comparison| {
+                comparison
+                    .failure_attribution
+                    .as_ref()
+                    .is_some_and(|attribution| {
+                        attribution.new_failures.is_empty()
+                            && !attribution.inherited_failures.is_empty()
+                    })
+            }))
 }

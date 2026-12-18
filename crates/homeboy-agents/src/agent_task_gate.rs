@@ -1907,6 +1907,42 @@ const MAX_GATE_DIAGNOSTIC_SIDECAR_BYTES: u64 = 64 * 1024;
 const MAX_CARGO_SELECTION_RECOVERY_CANDIDATES: usize = 8;
 
 impl AgentTaskGateReport {
+    /// A structured test runner's failed count, retained separately from its
+    /// potentially huge stdout envelope. Older and ordinary shell gates have
+    /// no structured count contract.
+    pub(crate) fn structured_test_failure_count(&self) -> Option<usize> {
+        use homeboy_core::extension::test::failure_digest::TEST_FAILURE_COUNT_PREFIX;
+        self.stderr.lines().rev().find_map(|line| {
+            line.trim()
+                .strip_prefix(TEST_FAILURE_COUNT_PREFIX)?
+                .parse()
+                .ok()
+        })
+    }
+
+    /// A complete bounded digest, not just a sample of failed tests.
+    pub(crate) fn complete_structured_test_failures(&self) -> bool {
+        use homeboy_core::extension::test::failure_digest::{
+            parse_test_failure_digest, TEST_FAILURES_HEADER_PREFIX, TEST_FAILURE_COUNT_PREFIX,
+        };
+        self.structured_test_failure_count().is_some_and(|count| {
+            let mut lines = self.stderr.lines().map(str::trim);
+            let mut headers = lines
+                .clone()
+                .filter(|line| line.starts_with(TEST_FAILURES_HEADER_PREFIX));
+            let header = format!("{TEST_FAILURES_HEADER_PREFIX} {count} failed test(s)");
+            count > 0
+                && headers.next() == Some(header.as_str())
+                && headers.next().is_none()
+                && lines
+                    .by_ref()
+                    .filter(|line| line.starts_with(TEST_FAILURE_COUNT_PREFIX))
+                    .count()
+                    == 1
+                && parse_test_failure_digest(&self.stderr).len() == count
+        })
+    }
+
     /// The gate's reviewer-facing name: its [`gate_label`], else its
     /// positional id (`gate-N`).
     pub fn display_name(&self) -> &str {
