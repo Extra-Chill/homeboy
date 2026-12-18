@@ -232,6 +232,9 @@ pub struct StepJobRequest {
     /// Keep separate streams for workflow exec artifacts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub capture_streams: bool,
+    /// Keep stderr separate from step.log for workflow failure fingerprints.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub capture_stderr: bool,
     #[serde(default, skip_serializing_if = "StepWait::is_empty")]
     pub wait: StepWait,
 }
@@ -266,6 +269,7 @@ impl StepJobRequest {
             allows_terminal_linked_run: false,
             root_durable_run_id: None,
             capture_streams: false,
+            capture_stderr: false,
             wait: StepWait::default(),
         }
     }
@@ -1128,6 +1132,11 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
     let (log, log_err) = if request.capture_streams {
         let [stdout, stderr] = super::workflow_exec_logs::stream_paths(&dir);
         (open_log(&stdout)?, open_log(&stderr)?)
+    } else if request.capture_stderr {
+        (
+            open_log(&log_path)?,
+            open_log(&super::workflow_exec_logs::stderr_path(&dir))?,
+        )
     } else {
         (open_log(&log_path)?, open_log(&log_path)?)
     };
@@ -1267,9 +1276,19 @@ fn finish(job_id: &str, checkpoint: StepJobCheckpoint) -> Result<Value> {
     match checkpoint.exit_code {
         Some(0) => Ok(checkpoint.result()),
         Some(code) => {
-            let cause = step_job_dir(job_id)
-                .ok()
-                .and_then(|dir| step_failure_cause_from_log(&dir.join(STEP_LOG_FILE)));
+            let cause = step_job_dir(job_id).ok().and_then(|dir| {
+                step_failure_cause_from_log(&dir.join(STEP_LOG_FILE)).or_else(|| {
+                    checkpoint
+                        .request
+                        .capture_stderr
+                        .then(|| {
+                            step_failure_cause_from_log(&super::workflow_exec_logs::stderr_path(
+                                &dir,
+                            ))
+                        })
+                        .flatten()
+                })
+            });
             let mut error = Error::internal_unexpected(match &cause {
                 Some(cause) => format!("step child exited with status {code}: {cause}"),
                 None => format!("step child exited with status {code}"),
@@ -1920,6 +1939,7 @@ const STEP_JOB_REQUEST_FIELDS: &[&str] = &[
     "allows_terminal_linked_run",
     "root_durable_run_id",
     "capture_streams",
+    "capture_stderr",
     "wait",
 ];
 

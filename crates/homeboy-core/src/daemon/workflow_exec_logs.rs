@@ -15,7 +15,11 @@ const STREAMS: [&str; 2] = ["stdout", "stderr"];
 const MAX_LOG_BYTES: usize = 1024 * 1024;
 
 pub(super) fn stream_paths(dir: &Path) -> [PathBuf; 2] {
-    STREAMS.map(|stream| dir.join(format!("{stream}.log")))
+    [dir.join("stdout.log"), stderr_path(dir)]
+}
+
+pub(super) fn stderr_path(dir: &Path) -> PathBuf {
+    dir.join("stderr.log")
 }
 
 pub(super) fn failure_details(instance: &str, step: &str, job_id: &str) -> Result<String> {

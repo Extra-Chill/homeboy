@@ -332,6 +332,22 @@ pub struct Retry {
     pub on: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backoff: Option<String>,
+    #[serde(default, skip_serializing_if = "RetryRepeat::is_default")]
+    pub repeat: RetryRepeat,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryRepeat {
+    #[default]
+    Stop,
+    Retry,
+}
+
+impl RetryRepeat {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 fn default_retry_on() -> Vec<String> {
