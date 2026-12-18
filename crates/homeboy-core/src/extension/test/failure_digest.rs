@@ -11,10 +11,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::TestAnalysisInput;
+use super::{TestAnalysisInput, TestCounts};
 
 /// Prefix of the header line announcing how many tests failed.
 pub const TEST_FAILURES_HEADER_PREFIX: &str = "[test-failures]";
+/// The structured result's failure count, independent of runtime inventory.
+pub const TEST_FAILURE_COUNT_PREFIX: &str = "[test-failure-count] ";
 /// Prefix of one failed-test line; the remainder is a compact JSON object.
 pub const TEST_FAILURE_LINE_PREFIX: &str = "[test-failure] ";
 /// Maximum failed tests listed individually.
@@ -78,6 +80,22 @@ pub fn render_test_failure_digest(input: &TestAnalysisInput) -> Vec<String> {
         if let Ok(json) = serde_json::to_string(&entry) {
             lines.push(format!("{TEST_FAILURE_LINE_PREFIX}{json}"));
         }
+    }
+    lines
+}
+
+/// Transport structured results past the gate's stdout cap. Keep the reported
+/// count even if the sidecar is missing or incomplete.
+pub fn test_failure_evidence_lines(
+    counts: Option<&TestCounts>,
+    failures: Option<&TestAnalysisInput>,
+) -> Vec<String> {
+    let mut lines = counts
+        .map(|counts| format!("{TEST_FAILURE_COUNT_PREFIX}{}", counts.failed))
+        .into_iter()
+        .collect::<Vec<_>>();
+    if let Some(failures) = failures {
+        lines.extend(render_test_failure_digest(failures));
     }
     lines
 }

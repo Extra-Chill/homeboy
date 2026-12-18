@@ -225,8 +225,7 @@ pub struct AgentTaskCookLoopFailureDiagnostic {
 pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoopReport {
     let failed_gates: Vec<AgentTaskCookLoopGateFailure> = options
         .promotion_report
-        .deterministic_gates
-        .iter()
+        .finalization_blocking_gates()
         .filter(|gate| {
             matches!(
                 gate.status,

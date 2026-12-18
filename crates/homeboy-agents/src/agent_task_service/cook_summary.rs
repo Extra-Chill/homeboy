@@ -398,8 +398,32 @@ fn summary_gates(
     record: &AgentTaskRunRecord,
     delivery: Option<&CookDelivery>,
 ) -> Vec<CookSummaryGate> {
-    let Some(delivery) = delivery else {
-        return Vec::new();
+    let Some(delivery) = delivery.filter(|delivery| !delivery.gates.is_empty()) else {
+        return record.metadata["cook_gate_baseline"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(COOK_SUMMARY_GATE_LIMIT)
+            .filter_map(|gate| {
+                Some(CookSummaryGate {
+                    name: gate["label"]
+                        .as_str()
+                        .or_else(|| gate["gate"].as_str())?
+                        .to_owned(),
+                    state: gate["status"].as_str()?.to_owned(),
+                    failing_tests: gate["failing_tests"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .take(COOK_SUMMARY_FAILING_TEST_LIMIT)
+                        .map(str::to_owned)
+                        .collect(),
+                    reason: super::cook_baseline::baseline_failure_error(gate),
+                    bench_compare: None,
+                })
+            })
+            .collect();
     };
     // Resolve an externalized report: the raw artifact is then only a
     // payload reference with no gates in it.

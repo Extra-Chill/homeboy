@@ -2475,7 +2475,12 @@ where
                 existing,
             );
         controller_pre_execution_recovery = execution_runner_id.is_none() && pre_execution_recovery;
-        for key in ["cook_id", "cook_attempt", "cook_progress"] {
+        for key in [
+            "cook_id",
+            "cook_attempt",
+            "cook_progress",
+            "cook_gate_baseline",
+        ] {
             if let Some(value) = existing.metadata.get(key) {
                 record.metadata[key] = value.clone();
             }
