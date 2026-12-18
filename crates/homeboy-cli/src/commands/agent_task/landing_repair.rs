@@ -24,6 +24,20 @@ pub(super) struct Repair {
 }
 
 impl Repair {
+    /// The failure a recorded `repair` event asked the Cook to fix.
+    fn again(event: &Value) -> Self {
+        Self {
+            key: event["detail"]["failure"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+            feedback: event["detail"]["feedback"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+        }
+    }
+
     pub(super) fn conflicts(feedback: &str) -> Self {
         Self {
             key: "merge_conflicts".into(),
@@ -187,6 +201,61 @@ pub(super) fn repair(child: &mut Child, args: &ShipArgs, sha: &str, repair: Repa
         text: &repair.feedback,
     })
     .map_err(|error| Error::internal_unexpected(format!("Cook repair blocked: {}", error.message)))
+}
+
+/// A repair retry ended without publishing to the PR, so its SHA exists on no
+/// remote branch. The retry spends one `--max-updates`; within budget ship asks
+/// the Cook to repair the same failure again from the retry, past it the child
+/// blocks with the retry's `why_no_pr`.
+pub(super) fn retry_unpublished(
+    child: &mut Child,
+    args: &ShipArgs,
+    sha: &str,
+    max_updates: usize,
+    why: &str,
+) -> Result<()> {
+    let run = child.run.clone();
+    let failure = |reason: &str| {
+        Error::internal_unexpected(format!(
+            "retry_failed: repair retry {run} ended without publishing to the PR: {why}; {reason}"
+        ))
+    };
+    let exhausted = format!("the update budget ({max_updates}) is exhausted");
+    let last_repair = child
+        .events
+        .iter()
+        .rposition(|event| event["action"] == "repair");
+    if let Some(failed) = child.events.iter().rposition(|event| {
+        event["action"] == "retry_failed" && event["detail"]["run"] == run.as_str()
+    }) {
+        // A repair re-requested after this retry failed is observed, never
+        // queued again.
+        return match last_repair.filter(|requested| *requested > failed) {
+            Some(requested) => {
+                let again = Repair::again(&child.events[requested]);
+                repair(child, args, sha, again)
+            }
+            None => Err(failure(&exhausted)),
+        };
+    }
+    let within_budget = child.updates_spent() < max_updates;
+    child.record(
+        "retry_failed",
+        json!({"run": run, "sha": sha, "why_no_pr": why}),
+    )?;
+    if !within_budget {
+        return Err(failure(&exhausted));
+    }
+    let Some(requested) = last_repair else {
+        return Err(failure("no repair request to retry"));
+    };
+    let again = Repair::again(&child.events[requested]);
+    repair(child, args, sha, again).map_err(|error| {
+        failure(&format!(
+            "re-requesting the repair failed: {}",
+            error.message
+        ))
+    })
 }
 
 /// Keep waiting while the queued repair can still reach a provider; block
@@ -526,8 +595,11 @@ esac
             assert_eq!(child.count("rebound"), 1);
 
             lifecycle::rewrite_record_for_test("run-2", |record| {
-                record.metadata["cook_delivery"] =
-                    gated_cook(json!({"publication_sha": "repaired"}))["cook_delivery"].take();
+                let mut delivery = gated_cook(json!({"publication_sha": "repaired"}));
+                delivery["cook_delivery"]["delivery"]["publication"] = json!({
+                    "status": "published", "published": true, "draft": false, "pr_url": url,
+                });
+                record.metadata["cook_delivery"] = delivery["cook_delivery"].take();
             })
             .unwrap();
             // GitHub can still show the old SHA while the Cook is in flight.
