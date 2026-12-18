@@ -106,6 +106,17 @@ impl Child {
     fn count(&self, action: &str) -> usize {
         self.events.iter().filter(|e| e["action"] == action).count()
     }
+    /// Attempts to give the PR a new head: ship's base updates and repair
+    /// retries that ended without publishing. Both spend `--max-updates`.
+    fn updates_spent(&self) -> usize {
+        self.count("update") + self.count("retry_failed")
+    }
+    /// Whether the bound run is a repair retry this child rebound onto.
+    fn bound_to_retry(&self) -> bool {
+        self.events
+            .iter()
+            .any(|e| e["action"] == "rebound" && e["detail"]["new_run"] == self.run.as_str())
+    }
     fn record(&mut self, action: &str, detail: Value) -> Result<()> {
         let event = json!({"action": action, "pr": self.url, "detail": detail});
         let store =
@@ -379,6 +390,21 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
     }
     child.rebind(selected.run_id)?;
     let record = homeboy::agents::agent_task_lifecycle::exact_record(&child.run)?;
+    // A repair retry's own SHA exists only in its workspace until it
+    // publishes; never ask GitHub about it.
+    if child.bound_to_retry() {
+        let summary = homeboy::agents::agent_task_service::cook_summary_for_run(&child.run)
+            .ok_or_else(|| Error::internal_unexpected("repair retry record is unreadable"))?;
+        if summary.pr_url.is_none() {
+            return match summary.why_no_pr {
+                None => child.record(
+                    "waiting",
+                    json!({"reason": AWAITING_COOK_PUBLICATION, "sha": sha}),
+                ),
+                Some(why) => repair::retry_unpublished(child, args, sha, max_updates, &why),
+            };
+        }
+    }
     let pushed = pushed_publication_sha(&record.metadata);
     if pushed != Some(sha) {
         let state = CookRunState::of(&record);
@@ -446,7 +472,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
                 json!({"reason": "base update requested; awaiting new head", "sha": sha}),
             );
         }
-        if child.count("update") >= max_updates {
+        if child.updates_spent() >= max_updates {
             return Err(Error::internal_unexpected(format!(
                 "stale_base: head {sha} is behind base {base} and the base update budget is exhausted"
             )));
@@ -830,8 +856,12 @@ esac
                 lifecycle::submit_plan(&plan, Some(run)).unwrap();
                 lifecycle::record_cook_attempt_in_store(&store, "cook", attempt, run).unwrap();
                 lifecycle::rewrite_record_for_test(run, |record| {
-                    record.metadata["cook_delivery"] =
-                        gated_cook(json!({"publication_sha": sha}))["cook_delivery"].clone();
+                    let mut delivery = gated_cook(json!({"publication_sha": sha}));
+                    delivery["cook_delivery"]["delivery"]["publication"] = json!({
+                        "status": "published", "published": true, "draft": false,
+                        "pr_url": "https://github.com/o/r/pull/1",
+                    });
+                    record.metadata["cook_delivery"] = delivery["cook_delivery"].take();
                 })
                 .unwrap();
             }
