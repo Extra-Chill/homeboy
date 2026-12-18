@@ -818,12 +818,17 @@ pub(super) fn base_admission_commands(gates: &VerifyGateOptions) -> impl Iterato
         .chain(&gates.private_verify)
 }
 
+/// Red base evidence for a gate that has a base prerequisite.
+pub(crate) fn red_base_prerequisite(gate: &Value) -> bool {
+    gate["status"] == "baseline_red" && gate["baseline_policy"] != "require-pass"
+}
+
 pub(super) fn baseline_red_reason(
     gate: &Value,
     base_sha: &str,
     policy: BaselinePolicy,
 ) -> Option<String> {
-    if gate["status"] != "baseline_red"
+    if !red_base_prerequisite(gate)
         || (policy == BaselinePolicy::NewFailuresOnly && gate["complete_test_failures"] == true)
     {
         return None;
@@ -932,6 +937,14 @@ fn admission_gate_key(
         visible,
         gates.private_gate_reveal,
     ]);
+    if let Some(policy) =
+        gates.gate_baseline_override(command.filter(|_| visible).map(String::as_str))
+    {
+        input
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!(policy));
+    }
     if command.is_some_and(|command| crate::agent_task_gate::is_component_review_test(command)) {
         // Fixed-budget test observations cannot admit or refuse a gate with
         // the new derived deadline, even when its outer budget is unchanged.
@@ -1285,6 +1298,14 @@ fn observe_base_gates(
                     } else { None },
                     "facts": if reveal_output { payload } else { serde_json::json!({"exit_code": gate.exit_code}) },
                 });
+                if let Some(policy) = gates.gate_baseline_override(
+                    declared
+                        .get(index)
+                        .filter(|_| visible)
+                        .map(|command| command.as_str()),
+                ) {
+                    observation["baseline_policy"] = serde_json::json!(policy);
+                }
                 if red {
                     observation["complete_test_failures"] = serde_json::json!(
                         !facts.invalid_declaration
@@ -1431,7 +1452,7 @@ pub fn check_gates_on_base(
         };
         if let Some(message) = refusal {
             let mut error = Error::validation_invalid_argument("verify", message, None, None)
-                .with_hint("Fix the gate so it passes on base, or declare a gate the change must turn green as --repro.");
+                .with_hint("Fix the gate so it passes on base, or declare an acceptance gate with --verify-require-pass (or --repro when it must fail on base).");
             error.details["base_gate"] = serde_json::json!({
                 "gate": id, "base": base_branch, "base_sha": base_sha,
                 "exit_code": gate["facts"]["exit_code"], "duration_ms": gate["duration_ms"],
@@ -1440,7 +1461,7 @@ pub fn check_gates_on_base(
         }
         results.push(serde_json::json!({
             "gate": gate["gate"], "status": gate["status"], "duration_ms": gate["duration_ms"],
-            "failing_tests": gate["failing_tests"],
+            "failing_tests": gate["failing_tests"], "baseline_policy": gate["baseline_policy"],
         }));
     }
     Ok(serde_json::json!({ "base": base_branch, "base_sha": base_sha, "gates": results }))
@@ -1498,7 +1519,7 @@ pub fn preview_gates_on_base(
                 "gate": gate["gate"], "command": gate["command"],
                 "status": gate["status"], "duration_ms": gate["duration_ms"],
                 "summary_line": gate["summary_line"], "exit_code": gate["facts"]["exit_code"],
-                "failing_tests": gate["failing_tests"],
+                "failing_tests": gate["failing_tests"], "baseline_policy": gate["baseline_policy"],
             })
         })
         .collect();
@@ -1638,7 +1659,7 @@ pub(crate) fn recorded_base_explains_failure(
     base_sha: &str,
     declared: &VerifyGateOptions,
 ) -> bool {
-    if declared.baseline_policy == BaselinePolicy::RequirePass
+    if comparison_policy(gate, declared) == BaselinePolicy::RequirePass
         || !awaits_base_comparison(gate, declared)
     {
         return false;
@@ -1682,7 +1703,24 @@ pub(crate) fn awaits_base_comparison(
         })
 }
 
-/// `--baseline-policy require-pass`: the base comparison still runs and stays
+fn comparison_policy(gate: &AgentTaskGateReport, declared: &VerifyGateOptions) -> BaselinePolicy {
+    gate.baseline_policy.unwrap_or_else(|| {
+        let program = gate
+            .invocation()
+            .ok()
+            .and_then(|invocation| match invocation {
+                AgentTaskGateInvocation::LegacyShell { .. }
+                    if gate.visibility == AgentTaskGateVisibility::Visible =>
+                {
+                    Some(invocation.reviewer_command())
+                }
+                _ => None,
+            });
+        declared.gate_baseline_policy(program.as_deref())
+    })
+}
+
+/// Under `require-pass` the base comparison still runs and stays
 /// on the gate as evidence, but a base that fails the same way never excuses
 /// the candidate. The gate stays failed and is attributed to the candidate,
 /// so the Cook spends its attempt budget repairing it like any regression.
@@ -1691,11 +1729,12 @@ fn withhold_inherited_acceptance(
     before: Vec<AgentTaskGateReport>,
     gates: &mut [AgentTaskGateReport],
 ) {
-    if declared.baseline_policy != BaselinePolicy::RequirePass {
-        return;
-    }
     for (gate, failed) in gates.iter_mut().zip(before) {
-        if gate.status != AgentTaskGateStatus::AcceptedInheritedFailure {
+        let policy = comparison_policy(&failed, declared);
+        gate.baseline_policy = Some(policy);
+        if policy != BaselinePolicy::RequirePass
+            || gate.status != AgentTaskGateStatus::AcceptedInheritedFailure
+        {
             continue;
         }
         let mut comparison = gate.baseline_comparison.take();
@@ -1707,6 +1746,7 @@ fn withhold_inherited_acceptance(
             ));
         }
         *gate = failed;
+        gate.baseline_policy = Some(policy);
         gate.baseline_comparison = comparison;
     }
 }
@@ -2289,6 +2329,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({})).expect("default gate options");
         first.verify = vec![program.into()];
         first.input_sources = vec![AgentTaskGateInputSource {
+            require_pass: false,
             label: None,
             visibility: AgentTaskGateVisibility::Visible,
             source_kind: "file".into(),
@@ -3153,16 +3194,28 @@ mod tests {
         let ordinary = "cd packages/missing-component && cargo test";
         let bench = "cd packages/missing-component && homeboy workload compare --kind bench --cook-gate --base base --head WORKTREE";
         let (excuse, require_pass) = (BaselinePolicy::NewFailuresOnly, BaselinePolicy::RequirePass);
-        // (command, repro, policy, compared, inherited)
-        for (command, repro, policy, compared, inherited) in [
-            (ordinary, Vec::new(), excuse, true, true),
-            (ordinary, Vec::new(), require_pass, true, false),
-            (ordinary, vec![ordinary.to_string()], excuse, false, false),
-            (bench, Vec::new(), excuse, false, false),
+        // (command, repro, policy, must_pass, compared, inherited)
+        for (command, repro, policy, must_pass, compared, inherited) in [
+            (ordinary, Vec::new(), excuse, false, true, true),
+            (ordinary, Vec::new(), require_pass, false, true, false),
+            (ordinary, Vec::new(), excuse, true, true, false),
+            (
+                ordinary,
+                vec![ordinary.to_string()],
+                excuse,
+                false,
+                false,
+                false,
+            ),
+            (bench, Vec::new(), excuse, false, false, false),
         ] {
             let declared = VerifyGateOptions {
                 repro,
                 baseline_policy: policy,
+                input_sources: must_pass
+                    .then(|| crate::agent_task_gate::must_pass_source(command))
+                    .into_iter()
+                    .collect(),
                 ..VerifyGateOptions::default()
             };
             homeboy_core::test_support::with_isolated_home(|_| {
@@ -3237,6 +3290,7 @@ mod tests {
 
                 let gate = &promotion.deterministic_gates[0];
                 if compared && !inherited {
+                    assert_eq!(gate.baseline_policy, Some(require_pass));
                     assert_eq!(gate.status, AgentTaskGateStatus::Failed, "{gate:#?}");
                     let comparison = gate.baseline_comparison.as_ref().expect("comparison");
                     assert_eq!(

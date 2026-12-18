@@ -98,9 +98,9 @@ pub fn scope_plain_lint_gates(
                 continue;
             };
             let declared = digest(program);
-            if let Some(source) = input_sources
+            for source in input_sources
                 .iter_mut()
-                .find(|source| source.visibility == visibility && source.sha256 == declared)
+                .filter(|source| source.visibility == visibility && source.sha256 == declared)
             {
                 source.sha256 = digest(&scoped);
                 source.size_bytes = scoped.len() as u64;

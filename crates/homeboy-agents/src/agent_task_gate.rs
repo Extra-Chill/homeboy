@@ -136,7 +136,7 @@ struct GateExecution<'a> {
 /// field group lives in exactly one place.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VerifyGateOptions {
-    /// Stop before provider dispatch when any base gate is red.
+    /// Default baseline policy for gates without an explicit override.
     #[serde(default)]
     pub baseline_policy: BaselinePolicy,
     /// Defer full verification to required PR checks after local gates pass.
@@ -244,6 +244,13 @@ pub struct AgentTaskGateInputSource {
     /// Reviewer-chosen gate name declared with `--verify-label`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Require this visible gate program to pass on the candidate, without a base prerequisite.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_pass: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl AgentTaskGateInputSource {
@@ -272,6 +279,20 @@ impl AgentTaskGateInputSource {
 
     fn describes_program(&self, program: &str) -> bool {
         self.sha256 == format!("sha256:{:x}", Sha256::digest(program.as_bytes()))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn must_pass_source(program: &str) -> AgentTaskGateInputSource {
+    AgentTaskGateInputSource {
+        visibility: AgentTaskGateVisibility::Visible,
+        source_kind: "inline".into(),
+        path: None,
+        sha256: format!("sha256:{:x}", Sha256::digest(program.as_bytes())),
+        size_bytes: program.len() as u64,
+        redaction_policy: AgentTaskGateRevealPolicy::FullEvidence,
+        label: None,
+        require_pass: true,
     }
 }
 
@@ -703,6 +724,25 @@ pub(crate) fn foreground_cancellable(mut supervision: GateSupervision) -> GateSu
 }
 
 impl VerifyGateOptions {
+    /// Effective policy for a gate, using its declaration before command binding.
+    pub fn gate_baseline_policy(&self, visible_program: Option<&str>) -> BaselinePolicy {
+        self.gate_baseline_override(visible_program)
+            .unwrap_or(self.baseline_policy)
+    }
+
+    /// Explicit baseline override, if declared for this visible program.
+    pub fn gate_baseline_override(&self, visible_program: Option<&str>) -> Option<BaselinePolicy> {
+        visible_program
+            .is_some_and(|program| {
+                self.input_sources.iter().any(|source| {
+                    source.require_pass
+                        && source.visibility == AgentTaskGateVisibility::Visible
+                        && source.describes_program(program)
+                })
+            })
+            .then_some(BaselinePolicy::RequirePass)
+    }
+
     /// Advisory only: extension lint contracts can change, and `--locked` or
     /// workspace selection may be stronger than the extension's clippy gate.
     /// Never disclose private gate commands in an admission warning.
@@ -1133,6 +1173,9 @@ pub struct AgentTaskGateReport {
     /// This visible gate is the candidate copy of an admission repro.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) repro_candidate: bool,
+    /// Effective baseline policy for this declared gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_policy: Option<BaselinePolicy>,
     /// The same command's result against the immutable base when candidate
     /// adoption needs to distinguish inherited failures from regressions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2065,6 +2108,7 @@ impl AgentTaskGateReport {
             cargo_selection: None,
             skip_reason: None,
             repro_candidate: false,
+            baseline_policy: None,
             baseline_comparison: None,
             baseline_status: None,
             candidate_checkout: None,
@@ -2142,6 +2186,7 @@ impl AgentTaskGateReport {
             cargo_selection: None,
             skip_reason: Some(skip_reason),
             repro_candidate: false,
+            baseline_policy: None,
             baseline_comparison: None,
             baseline_status: None,
             candidate_checkout: None,

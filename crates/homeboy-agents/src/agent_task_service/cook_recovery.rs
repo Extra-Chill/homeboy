@@ -4841,6 +4841,7 @@ mod tests {
         let scoped = crate::agent_task_gate::lint_scope::cook_scoped_lint_gate(plain).unwrap();
         let explicit = "homeboy review lint fixture --changed-since origin/main";
         let source = |program: &str| crate::agent_task_gate::AgentTaskGateInputSource {
+            require_pass: false,
             label: None,
             visibility: crate::agent_task_gate::AgentTaskGateVisibility::Visible,
             source_kind: "inline".into(),

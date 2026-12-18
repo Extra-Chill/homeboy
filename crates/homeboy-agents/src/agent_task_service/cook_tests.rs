@@ -4960,6 +4960,74 @@ fn baseline_notification_names_the_third_verify_command_and_its_first_error() {
 }
 
 #[test]
+fn declared_base_must_pass_failure_does_not_block_dispatch_but_ordinary_failure_does() {
+    use crate::agent_task_gate::must_pass_source;
+
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let (_remote, _source, root, destination) = behind_explicit_cwd_destination();
+        let _capacity =
+            homeboy_core::observation::disk_budget::test_seam::ample_disk_capacity_for_test(
+                root.path(),
+            );
+        let dispatches = Arc::new(AtomicUsize::new(0));
+        let lifecycle = test_lifecycle_store();
+        let recipes = CookRecipeStore::for_lifecycle_store(&lifecycle);
+        let acceptance = "echo acceptance-red >&2; exit 1";
+        let ordinary = "echo ordinary-red >&2; exit 1";
+        for (id, include_ordinary) in [("mixed-opaque", true), ("must-pass-only", false)] {
+            let mut options = batch_cook_options(
+                id,
+                Arc::new(BatchAttemptDispatcher {
+                    barrier: Arc::new(Barrier::new(1)),
+                    entered: dispatches.clone(),
+                    fail: true,
+                }),
+            );
+            options.workspace.to_worktree = destination.display().to_string();
+            options.workspace.source_worktree_path = Some(destination.clone());
+            options.identity.initial_plan.tasks[0].workspace.root =
+                Some(destination.display().to_string());
+            options.identity.initial_plan.tasks[0].metadata =
+                serde_json::json!({"worktree_provision": {"kind": "explicit_cwd"}});
+            options.gates.verify = vec![acceptance.into()];
+            options.gates.input_sources = vec![must_pass_source(acceptance)];
+            if include_ordinary {
+                options.gates.verify.push(ordinary.into());
+            }
+            options.gates.hydrate_dependencies = false;
+            options.gates.gate_environment.hydrate_dependencies = false;
+            let run_id = options.identity.initial_run_id.clone();
+            let result = super::super::CookService::run(
+                options,
+                super::super::CookRuntime::production(
+                    Arc::new(UnusedExecutor),
+                    &recipes,
+                    &lifecycle,
+                )
+                .as_workflow_step(Some("wf-mixed-gate-policy".into())),
+            )
+            .unwrap();
+            assert_eq!(
+                result.value.status == CookStatus::BaselineRed,
+                include_ordinary
+            );
+            assert_eq!(
+                dispatches.load(Ordering::SeqCst),
+                usize::from(!include_ordinary)
+            );
+            let record = lifecycle.read_record(&run_id).unwrap();
+            let gates = &record.metadata["cook_gate_baseline"];
+            assert_eq!(gates[0]["status"], "baseline_red");
+            assert_eq!(gates[0]["baseline_policy"], "require-pass");
+            if include_ordinary {
+                assert_eq!(gates[1]["status"], "baseline_red");
+                assert!(result.value.stop_reason.unwrap().contains(ordinary));
+            }
+        }
+    });
+}
+
+#[test]
 fn cook_baseline_admission_reuses_completed_observation_across_cooks() {
     use crate::agent_task_gate::{
         AgentTaskGateInputSource, AgentTaskGateRevealPolicy, AgentTaskGateVisibility,
@@ -4985,6 +5053,7 @@ fn cook_baseline_admission_reuses_completed_observation_across_cooks() {
         )];
         let program = &fixture.options.gates.verify[0];
         fixture.options.gates.input_sources = vec![AgentTaskGateInputSource {
+            require_pass: false,
             label: None,
             visibility: AgentTaskGateVisibility::Visible,
             source_kind: "file".into(),

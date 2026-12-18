@@ -487,13 +487,13 @@ pub(crate) fn run_with_cook_progress_and_provenance(
                 )
             });
             let offset = usize::from(gates.test_execution_plan.is_some());
-            let command = index
+            let declared = index
                 .checked_sub(offset + 1)
-                .and_then(|index| gates.verify.get(index))
-                .map(|command| match &cook_base {
-                    Some(base) => command.replace("__HOMEBOY_COOK_BASE_SHA__", base),
-                    None => command.clone(),
-                });
+                .and_then(|index| gates.verify.get(index));
+            let command = declared.map(|command| match &cook_base {
+                Some(base) => command.replace("__HOMEBOY_COOK_BASE_SHA__", base),
+                None => command.clone(),
+            });
             if command.is_none() && !(index == 1 && offset == 1) {
                 return Err(homeboy::core::Error::invalid_argument(
                     "gate.id",
@@ -511,7 +511,7 @@ pub(crate) fn run_with_cook_progress_and_provenance(
             };
             let runtime = tempfile::tempdir()
                 .map_err(|error| homeboy::core::Error::internal_io(error.to_string(), None))?;
-            let report = if let Some(command) = command {
+            let mut report = if let Some(command) = command {
                 agent_task_gate::run_gate_command_with_supervision(
                     &cwd,
                     index,
@@ -536,6 +536,7 @@ pub(crate) fn run_with_cook_progress_and_provenance(
                     &gates.gate_package_artifacts,
                 )?
             };
+            report.baseline_policy = Some(gates.gate_baseline_policy(declared.map(String::as_str)));
             let exit = if report.status == agent_task_gate::AgentTaskGateStatus::Succeeded {
                 0
             } else {

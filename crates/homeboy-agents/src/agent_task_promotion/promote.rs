@@ -2737,7 +2737,20 @@ fn run_promotion_gates_inner(
         }
     }
     if cached.len() == offset + options.gates.verify.len() + options.gates.private_verify.len() {
-        let deterministic_gates: Vec<_> = cached.into_values().collect();
+        let deterministic_gates: Vec<_> = cached
+            .into_iter()
+            .map(|(index, mut report)| {
+                let program = index
+                    .checked_sub(offset + 1)
+                    .and_then(|i| declared_verify.get(i));
+                report.baseline_policy = Some(
+                    options
+                        .gates
+                        .gate_baseline_policy(program.map(String::as_str)),
+                );
+                report
+            })
+            .collect();
         return Ok(PromotionGateRun {
             gate_results: deterministic_gates
                 .iter()
@@ -3013,6 +3026,7 @@ fn run_promotion_gates_inner(
         if setup_error.is_some() {
             gate.setup = destination_gate_setup.clone();
         }
+        gate.baseline_policy = Some(options.gates.baseline_policy);
         if blocks_successors(&mut gate, 1)? {
             blocking_gate_id = Some(gate.id.clone());
         }
@@ -3026,6 +3040,9 @@ fn run_promotion_gates_inner(
         let repro_candidate = declared_verify
             .get(offset)
             .is_some_and(|declared| options.gates.repro.contains(declared));
+        let baseline_policy = options
+            .gates
+            .gate_baseline_policy(declared_verify.get(offset).map(String::as_str));
         let index = offset + legacy_gate_offset + 1;
         let mut gate = if let Some(report) = cached.remove(&index) {
             report
@@ -3072,9 +3089,11 @@ fn run_promotion_gates_inner(
                     observation_store,
                 )
             };
-            let result = if repro_candidate {
-                // A recorded base failure must not short-circuit confirmation
-                // of a repro failure on the candidate either.
+            let result = if repro_candidate
+                || baseline_policy == crate::agent_task_gate::BaselinePolicy::RequirePass
+            {
+                // A recorded base failure cannot excuse these candidate failures.
+                // Use the declaration's policy even after binding the command.
                 crate::agent_task_gate::with_recorded_base_failure(Box::new(|_| false), run)
             } else {
                 run()
@@ -3088,6 +3107,7 @@ fn run_promotion_gates_inner(
             )?
         };
         gate.repro_candidate = repro_candidate;
+        gate.baseline_policy = Some(baseline_policy);
         if setup_error.is_some() {
             gate.setup = destination_gate_setup.clone();
         }

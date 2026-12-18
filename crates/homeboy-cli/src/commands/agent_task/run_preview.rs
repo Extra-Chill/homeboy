@@ -969,6 +969,7 @@ fn cook_preview_gate_entries(args: &AgentTaskCookArgs) -> Vec<Value> {
                 entries.push(json!({"visibility": "private", "source": source}));
                 continue;
             }
+            let policy = gates.gate_baseline_policy(Some(program));
             let (source, path) = if index >= args.gates.verify.len() {
                 let repro_index = args.repro.repro.iter().position(|repro| repro == program);
                 let path =
@@ -983,6 +984,12 @@ fn cook_preview_gate_entries(args: &AgentTaskCookArgs) -> Vec<Value> {
                 )
             } else {
                 let source = match kind {
+                    Some("file") if provenance.is_some_and(|source| source.require_pass) => {
+                        "verify-require-pass-file"
+                    }
+                    _ if provenance.is_some_and(|source| source.require_pass) => {
+                        "verify-require-pass"
+                    }
                     Some("file") => "verify-file",
                     Some("verify-bench") => "verify-bench",
                     Some("component-default") => "component-default",
@@ -994,15 +1001,27 @@ fn cook_preview_gate_entries(args: &AgentTaskCookArgs) -> Vec<Value> {
             };
             let label = homeboy::agents::agent_task_gate::gate_label(program, provenance)
                 .unwrap_or_else(|| format!("gate-{}", entries.len() + 1));
-            let entry = match path {
-                Some(path) if matches!(source, "verify-file" | "repro-file") => json!({
-                    "visibility": "public", "source": source, "label": label, "path": path,
-                    "first_line": program.lines().next().unwrap_or_default(),
-                }),
+            let mut entry = match path {
+                Some(path)
+                    if matches!(
+                        source,
+                        "verify-file" | "verify-require-pass-file" | "repro-file"
+                    ) =>
+                {
+                    json!({
+                        "visibility": "public", "source": source, "label": label, "path": path,
+                        "first_line": program.lines().next().unwrap_or_default(),
+                    })
+                }
                 _ => {
                     json!({"visibility": "public", "source": source, "label": label, "command": program})
                 }
             };
+            if policy != gates.baseline_policy
+                || provenance.is_some_and(|source| source.require_pass)
+            {
+                entry["baseline_policy"] = json!(policy);
+            }
             entries.push(entry);
         }
     }
@@ -1043,6 +1062,7 @@ pub(super) fn cook_preview_resolved_request(
             "public": gate_entries.len() - private_gates,
             "private": private_gates,
             "entries": gate_entries,
+            "baseline_policy": args.gates.baseline_policy,
             "missing_gate_warning": missing_gate_warning,
             "extension_inputs": args.gates.gate_extension_inputs,
             "toolchain_check": "Gate executables are resolved at preview; declared toolchain probes run when the Cook is submitted",
@@ -1275,8 +1295,31 @@ pub(crate) fn cook_replay_argv(args: &AgentTaskCookArgs) -> Vec<String> {
     if let Some(worktree) = &args.to_worktree {
         argv.extend(["--to-worktree".to_string(), worktree.clone()]);
     }
+    let gates = cook_requested_gates(args);
     for gate in &args.gates.verify {
-        argv.extend(["--verify".to_string(), gate.clone()]);
+        let flag = if gates.gate_baseline_override(Some(gate)).is_some() {
+            "--verify-require-pass"
+        } else {
+            "--verify"
+        };
+        argv.extend([flag.to_string(), gate.clone()]);
+    }
+    for (flag, values) in [
+        ("--verify-require-pass", &args.gates.verify_require_pass),
+        (
+            "--verify-require-pass-file",
+            &args.gates.verify_require_pass_file,
+        ),
+    ] {
+        for value in values {
+            argv.extend([flag.to_string(), value.clone()]);
+        }
+    }
+    if args.gates.baseline_policy != "new-failures-only" {
+        argv.extend([
+            "--baseline-policy".to_string(),
+            args.gates.baseline_policy.clone(),
+        ]);
     }
     if let Some(base) = &args.base {
         argv.extend(["--base".to_string(), base.clone()]);

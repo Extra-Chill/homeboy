@@ -5691,7 +5691,7 @@ pub(crate) fn baseline_stop_blocker(record: &AgentTaskRunRecord) -> Option<Contr
     let gate = record.metadata["cook_gate_baseline"]
         .as_array()?
         .iter()
-        .find(|gate| gate["status"] == "baseline_red")?;
+        .find(|gate| crate::agent_task_service::red_base_prerequisite(gate))?;
     let gate_id = gate["gate"].as_str().unwrap_or("gate");
     let base_sha = gate["base_sha"].as_str().unwrap_or("unknown");
     let when = if record.provider_executions_consumed() == 0 {
@@ -5710,7 +5710,7 @@ pub(crate) fn baseline_stop_blocker(record: &AgentTaskRunRecord) -> Option<Contr
     Some(ControlPlaneBlocker {
         code: Some(BASELINE_STOP_CODE.into()),
         message: format!("stopped {when}: {gate_id} is red on base {base_sha} (baseline_red)"),
-        reason: Some("Fix the gate on base, or declare it with --repro if the change is meant to turn it green.".into()),
+        reason: Some("Fix the gate on base, or explicitly declare an acceptance gate with --verify-require-pass (or --repro when it must fail on base).".into()),
         details: Some(serde_json::json!({
             "gate": gate_id,
             "base_sha": base_sha,

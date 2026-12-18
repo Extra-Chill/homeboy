@@ -144,7 +144,7 @@ pub(super) fn metadata(report: &AgentTaskCookReport, component: Option<&str>) ->
         record.metadata["cook_gate_baseline"]
             .as_array()?
             .iter()
-            .find(|gate| gate["status"] == "baseline_red")
+            .find(|gate| crate::agent_task_service::red_base_prerequisite(gate))
             .cloned()
     });
     let summary = record

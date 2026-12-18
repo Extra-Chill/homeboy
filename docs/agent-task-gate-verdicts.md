@@ -51,12 +51,21 @@ Before dispatching a provider, Cook checks the ordinary deterministic gates
 on its pinned base, using the same check as batch preflight. Under the default
 `new-failures-only` policy, a red test gate with a complete set of structured
 failure IDs is recorded as `baseline_red` and deferred to candidate comparison.
-Other red gates still stop Cook before dispatch, as do red gates under `strict`
-or `require-pass`. The refusal explains when the test runner could not identify
-all failing tests. The baseline verdict and Cook summary show the available IDs
-subject to the gate's reveal policy. Declare a check the change is expected to
-turn from red to green as `--repro`; comparison benchmarks keep their separate
-base/candidate contract.
+Other ordinary red gates still stop Cook before dispatch, as do ordinary red
+gates under `strict` or `require-pass`. The refusal explains when the test runner
+could not identify all failing tests. The baseline verdict and Cook summary show
+the available IDs subject to the gate's reveal policy.
+
+Mix ordinary gates with `--verify-require-pass <COMMAND>` or
+`--verify-require-pass-file <PATH>` for acceptance checks that must pass on the
+candidate. Cook still observes these gates on its pinned base, but a red base
+is evidence, not a reason to stop dispatch. Unlike `--repro`, these gates need
+not fail on base. File inputs are snapshotted like `--verify-file`, and the
+policy is retained for repair and recovery. Preview entries and gate verdicts
+identify the override as `baseline_policy: "require-pass"`; ordinary gates use
+the Cook's `--baseline-policy`. If the same public program is declared both
+ways, the must-pass policy wins. Comparison benchmarks and repro gates retain
+their separate base/candidate contracts.
 
 Within a workflow instance, baseline preflight verdicts are shared by
 repository, base commit, gate and execution inputs, under a per-gate lock.
@@ -94,9 +103,9 @@ base/head lists as evidence. If only one side names failures, the runs are not c
 and the candidate failure blocks as `candidate_broke_gate`.
 The pre-dispatch check records `cook_gate_baseline` on the run regardless of
 baseline policy. For candidate verification,
-`--baseline-policy=require-pass` compares the base and keeps
-the comparison and its `failure_attribution` on the gate as evidence, but never
-accepts a candidate failure as inherited: a gate the base also fails stays
+`--baseline-policy=require-pass` and per-gate must-pass declarations keep the
+base comparison and its `failure_attribution` on the gate as evidence, but never
+accept a candidate failure as inherited: a gate the base also fails stays
 `failed` with `baseline_comparison.result` `candidate_regression`, so the Cook
 repairs it within its attempt budget and publishes a draft if it stays red.
 Repro gates retain their separate requirement to demonstrate the issue on base.
