@@ -15,7 +15,8 @@ set -euo pipefail
 # detect known runner formats (vitest, jest, node:test TAP/spec, mocha-tap), and
 # emit homeboy's TestResults envelope. Unknown formats fall back to
 # {total: ?, passed: ?, failed: 0|1 based on exit code, partial: "unknown-runner"}.
-# Exit code remains the primary signal — the JSON is decoration.
+# Exit code remains the primary signal. Per-test failure records for ordinary
+# Vitest and node:test commands come from separate structured reports.
 #
 # Standard env vars:
 #   HOMEBOY_EXTENSION_PATH       — path to this extension
@@ -27,12 +28,12 @@ set -euo pipefail
 #   HOMEBOY_CHANGED_TEST_FILES   — newline-separated test files selected by core
 #   HOMEBOY_DEBUG                — verbose
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TEST_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SHARED_LIB_DIR="${HOMEBOY_SHARED_LIB_DIR:-}"
 if [ -z "$SHARED_LIB_DIR" ] && [ -n "${HOMEBOY_EXTENSION_PATH:-}" ] && [ -d "${HOMEBOY_EXTENSION_PATH}/../scripts/lib" ]; then
     SHARED_LIB_DIR="$(cd "${HOMEBOY_EXTENSION_PATH}/../scripts/lib" && pwd)"
 fi
-SHARED_LIB_DIR="${SHARED_LIB_DIR:-$(cd "${SCRIPT_DIR}/../../../scripts/lib" && pwd)}"
+SHARED_LIB_DIR="${SHARED_LIB_DIR:-$(cd "${TEST_SCRIPT_DIR}/../../../scripts/lib" && pwd)}"
 # shellcheck source=../../../scripts/lib/runtime-helper-resolver.sh
 source "${SHARED_LIB_DIR}/runtime-helper-resolver.sh"
 SETTINGS_HELPER="$(homeboy_runtime_helper "${SHARED_LIB_DIR%/scripts/lib}" HOMEBOY_RUNTIME_SETTINGS_HELPER settings.sh)" || exit 1
@@ -44,9 +45,11 @@ homeboy_runner_harness_init --bash 4 --sidecar-writer --failure-trap
 source "$SETTINGS_HELPER"
 homeboy_runner_harness_source_command_capture
 # shellcheck source=../lib/node-helpers.sh
-source "${SCRIPT_DIR}/../lib/node-helpers.sh"
+source "${TEST_SCRIPT_DIR}/../lib/node-helpers.sh"
 # shellcheck source=../lib/node-test-summary.sh
-source "${SCRIPT_DIR}/../lib/node-test-summary.sh"
+source "${TEST_SCRIPT_DIR}/../lib/node-test-summary.sh"
+# shellcheck source=../lib/node-test-failures.sh
+source "${TEST_SCRIPT_DIR}/../lib/node-test-failures.sh"
 homeboy_require_package_json
 homeboy_detect_package_manager
 homeboy_ensure_node_dependencies
@@ -125,12 +128,15 @@ if [ -n "$WRITE_TEST_RESULTS_HELPER" ] && [ -f "$WRITE_TEST_RESULTS_HELPER" ]; t
 fi
 
 # Resolve the test command.
+PACKAGE_TEST_SCRIPT=""
 if [ -n "${HOMEBOY_NODE_TEST_COMMAND:-}" ]; then
     TEST_CMD="$HOMEBOY_NODE_TEST_COMMAND"
 elif [ ${#RUNNER_ARGS[@]} -gt 0 ] && TARGETED_TEST_SCRIPT="$(homeboy_node_targeted_test_script)"; then
-    TEST_CMD="$(homeboy_node_script_command "$TARGETED_TEST_SCRIPT")"
+    PACKAGE_TEST_SCRIPT="$TARGETED_TEST_SCRIPT"
+    TEST_CMD="$(homeboy_node_script_command "$PACKAGE_TEST_SCRIPT")"
 elif homeboy_has_npm_script "test"; then
-    TEST_CMD="$(homeboy_project_run_script_command test)"
+    PACKAGE_TEST_SCRIPT="test"
+    TEST_CMD="$(homeboy_project_run_script_command "$PACKAGE_TEST_SCRIPT")"
 elif TEST_CMD="$(homeboy_node_builtin_test_command)"; then
     # Node 18+ ships a built-in test runner (with a tsx loader for TypeScript).
     # This is the right default for projects without an explicit script.
@@ -146,6 +152,12 @@ else
     exit 1
 fi
 
+STRUCTURED_RUNNER=""
+STRUCTURED_REPORT=""
+REPORT_ARGS=()
+TEST_ENV=()
+homeboy_node_configure_failure_report "$TEST_CMD" "$PACKAGE_TEST_SCRIPT"
+
 if [ "${HOMEBOY_DEBUG:-}" = "1" ]; then
     echo "DEBUG: test command: $TEST_CMD" >&2
 fi
@@ -160,7 +172,8 @@ echo ""
 
 cd "$PROJECT_PATH"
 
-homeboy_run_step_capture OUTPUT_FILE TEST_EXIT "Tests failed" -- bash -c "$TEST_CMD \"\$@\"" _ "${RUNNER_ARGS[@]}" || true
+homeboy_run_step_capture OUTPUT_FILE TEST_EXIT "Tests failed" -- \
+    env "${TEST_ENV[@]}" bash -c "$TEST_CMD \"\$@\"" _ "${REPORT_ARGS[@]}" "${RUNNER_ARGS[@]}" || true
 
 # Runners colour their summaries when stdout is a TTY or FORCE_COLOR is set
 # (vitest prints `\e[2m      Tests \e[22m \e[1m\e[32m2636 passed`). Strip ANSI
@@ -296,7 +309,11 @@ if type homeboy_write_test_results >/dev/null 2>&1; then
     homeboy_write_test_results "$TOTAL" "$PASSED" "$FAILED" "$SKIPPED" "$PARTIAL_LABEL"
 fi
 
-write_node_failure_json
+# Keep the existing Nx timeout evidence for wrapper commands that do not
+# provide a structured report. Never emit both reports for the same run.
+if ! homeboy_node_write_structured_failures; then
+    write_node_failure_json
+fi
 
 if [ $TEST_EXIT -ne 0 ]; then
     FAILED_STEP="Tests failed (exit $TEST_EXIT)"
