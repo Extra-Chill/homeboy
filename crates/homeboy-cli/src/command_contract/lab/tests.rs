@@ -98,11 +98,17 @@ fn recover_help_lists_placement_but_not_lab_offload_flags() {
             .lines()
             .filter(|line| line.starts_with("      --"))
             .count(),
-        63, // The five consolidations remove nine net long options from 68; --verify-weight, --verify-label, --detach and --publish add one each.
+        65, // Includes the inline and file must-pass gate options.
         "{public_help}"
     );
     assert!(public_help.contains("      --detach"), "{public_help}");
     assert!(public_help.contains("      --publish\n"), "{public_help}");
+    for flag in [
+        "--verify-require-pass <COMMAND>",
+        "--verify-require-pass-file <PATH>",
+    ] {
+        assert!(public_help.contains(flag), "missing {flag}:\n{public_help}");
+    }
     assert!(help.contains("--wait[=<DURATION>]"), "{help}");
     assert!(help.contains("--placement <PLACEMENT>"), "{help}");
     assert!(help.contains("--placement local"), "{help}");
