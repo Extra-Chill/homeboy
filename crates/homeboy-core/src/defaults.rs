@@ -465,8 +465,11 @@ pub struct LabConfig {
     pub runner_workspace_ttl: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct AgentTaskConfig {
+    /// Machine-local byte ceiling per immutable gate input or provider evidence projection.
+    pub max_caller_data_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_backend: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -545,6 +548,30 @@ pub struct AgentTaskConfig {
     /// `--publish` flag overrides it; `None` means `draft` (#20636).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish_mode: Option<AgentTaskPublishMode>,
+}
+
+impl Default for AgentTaskConfig {
+    fn default() -> Self {
+        Self {
+            max_caller_data_bytes: 1024 * 1024 * 1024,
+            default_backend: None,
+            secrets: HashMap::new(),
+            rotation: None,
+            command_policy: None,
+            supervision_policy: None,
+            acceptance_verifier: None,
+            max_batch_concurrency: None,
+            prompt_templates: HashMap::new(),
+            publish_mode: None,
+        }
+    }
+}
+
+pub const CALLER_DATA_LIMIT_SETTING: &str = "agent_task.max_caller_data_bytes";
+
+/// Effective machine-local ceiling for immutable caller data, in bytes.
+pub fn caller_data_limit_bytes() -> u64 {
+    load_config().agent_task.max_caller_data_bytes
 }
 
 /// How finalization leaves the pull request it publishes (#20636).

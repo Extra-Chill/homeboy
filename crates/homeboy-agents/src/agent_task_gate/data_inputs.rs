@@ -1,13 +1,12 @@
 //! Immutable caller data shared by local and remote gates.
 use super::*;
+use homeboy_core::defaults::{caller_data_limit_bytes, CALLER_DATA_LIMIT_SETTING};
 use homeboy_engine_primitives::content_hash::{
     directory_evidence_entry_record, directory_evidence_tree_digest, sha256_file,
 };
 
 #[cfg(test)]
 mod tests;
-
-use homeboy_engine_primitives::content_hash::MAX_CALLER_DATA_BYTES as MAX_BYTES;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +30,12 @@ fn invalid(message: &str) -> Error {
     Error::invalid_argument("gate_input", message)
 }
 
+fn input_size_error(limit: u64) -> Error {
+    invalid(&format!(
+        "input exceeds {limit} bytes ({CALLER_DATA_LIMIT_SETTING})"
+    ))
+}
+
 pub fn store_root() -> Result<PathBuf> {
     if let Some(root) = std::env::var_os("HOMEBOY_GATE_INPUT_STORE") {
         return Ok(PathBuf::from(root));
@@ -49,6 +54,7 @@ pub fn inspect(path: &Path) -> Result<(String, u64, bool)> {
         count: &mut usize,
         size: &mut u64,
         records: &mut Vec<(String, String, u64)>,
+        limit: u64,
     ) -> Result<()> {
         *count += 1;
         if *count > 65_536 || depth > 24 {
@@ -62,15 +68,13 @@ pub fn inspect(path: &Path) -> Result<(String, u64, bool)> {
                 .map_err(io)?;
             children.sort_by_key(|entry| entry.file_name());
             for entry in children {
-                walk(root, &entry.path(), depth + 1, count, size, records)?;
+                walk(root, &entry.path(), depth + 1, count, size, records, limit)?;
             }
         } else if meta.is_file() {
             *size = size
                 .checked_add(meta.len())
-                .ok_or_else(|| invalid("input size overflow"))?;
-            if *size > MAX_BYTES {
-                return Err(invalid("input exceeds 1 GiB"));
-            }
+                .filter(|size| *size <= limit)
+                .ok_or_else(|| input_size_error(limit))?;
             let relative = path
                 .strip_prefix(root)
                 .unwrap()
@@ -89,10 +93,11 @@ pub fn inspect(path: &Path) -> Result<(String, u64, bool)> {
         }
         Ok(())
     }
+    let limit = caller_data_limit_bytes();
     let meta = fs::symlink_metadata(path).map_err(io)?;
     if meta.is_file() {
-        if meta.len() > MAX_BYTES {
-            return Err(invalid("input exceeds 1 GiB"));
+        if meta.len() > limit {
+            return Err(input_size_error(limit));
         }
         return Ok((format!("sha256:{}", sha256_file(path)?), meta.len(), false));
     }
@@ -105,14 +110,17 @@ pub fn inspect(path: &Path) -> Result<(String, u64, bool)> {
         return Err(invalid("input must be a regular file or directory"));
     }
     let mut records = Vec::new();
-    walk(path, path, 0, &mut 0, &mut 0, &mut records)?;
-    tree_identity(records)
+    walk(path, path, 0, &mut 0, &mut 0, &mut records, limit)?;
+    tree_identity(records, limit)
 }
 
 /// The identity of a directory snapshot from its regular-file records
 /// (relative path, `sha256:<hex>`, size). The one owner of the tree digest
 /// rule, whether the files were walked here or listed on a remote runner.
-fn tree_identity(mut records: Vec<(String, String, u64)>) -> Result<(String, u64, bool)> {
+fn tree_identity(
+    mut records: Vec<(String, String, u64)>,
+    limit: u64,
+) -> Result<(String, u64, bool)> {
     if records.len() > 65_536 {
         return Err(invalid("input exceeds entry or depth limit"));
     }
@@ -123,8 +131,8 @@ fn tree_identity(mut records: Vec<(String, String, u64)>) -> Result<(String, u64
         }
         size = size
             .checked_add(*bytes)
-            .filter(|size| *size <= MAX_BYTES)
-            .ok_or_else(|| invalid("input exceeds 1 GiB"))?;
+            .filter(|size| *size <= limit)
+            .ok_or_else(|| input_size_error(limit))?;
     }
     records.sort_by(|a, b| a.0.cmp(&b.0));
     Ok((
@@ -142,6 +150,7 @@ fn copy(
     depth: usize,
     entries: &mut usize,
     bytes: &mut u64,
+    limit: u64,
 ) -> Result<()> {
     use std::io::Read;
     *entries += 1;
@@ -159,6 +168,7 @@ fn copy(
                 depth + 1,
                 entries,
                 bytes,
+                limit,
             )?;
         }
     } else if meta.is_file() {
@@ -174,12 +184,13 @@ fn copy(
             return Err(invalid("input changed to a special file"));
         }
         let mut output = fs::File::create(destination).map_err(io)?;
+        let remaining = limit - *bytes;
         let copied =
-            std::io::copy(&mut input.take(MAX_BYTES - *bytes + 1), &mut output).map_err(io)?;
-        *bytes += copied;
-        if *bytes > MAX_BYTES {
-            return Err(invalid("input exceeds 1 GiB"));
+            std::io::copy(&mut input.take(remaining.saturating_add(1)), &mut output).map_err(io)?;
+        if copied > remaining {
+            return Err(input_size_error(limit));
         }
+        *bytes += copied;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -228,9 +239,15 @@ impl GateInput {
     /// regular-file records: relative path, `sha256:<hex>`, and size. A file
     /// input is one record with an empty relative path.
     pub fn verify_records(&self, records: Vec<(String, String, u64)>) -> Result<()> {
+        let limit = caller_data_limit_bytes();
         let identity = match records.as_slice() {
-            [(relative, digest, size)] if relative.is_empty() => (digest.clone(), *size, false),
-            _ => tree_identity(records)?,
+            [(relative, digest, size)] if relative.is_empty() => {
+                if *size > limit {
+                    return Err(input_size_error(limit));
+                }
+                (digest.clone(), *size, false)
+            }
+            _ => tree_identity(records, limit)?,
         };
         self.verify_identity(identity)
     }
@@ -252,7 +269,14 @@ impl GateInput {
         fs::create_dir_all(parent).map_err(io)?;
         let temp = tempfile::tempdir_in(parent).map_err(io)?;
         let staged = temp.path().join("input");
-        copy(source, &staged, 0, &mut 0, &mut 0)?;
+        copy(
+            source,
+            &staged,
+            0,
+            &mut 0,
+            &mut 0,
+            caller_data_limit_bytes(),
+        )?;
         self.verify(&staged)?;
         if let Err(error) = fs::rename(&staged, &destination) {
             // Concurrent Cooks admitting the same input race to publish one
