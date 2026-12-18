@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.557.1] - 2026-12-18
+
+### Fixed
+- create issue Cook destinations at the pinned base
+
 ## [0.557.0] - 2026-12-18
 
 ### Added
