@@ -1387,8 +1387,9 @@ fn observe_base_gates(
 /// before any provider work (#16888). The checkout carries
 /// `origin/<base_branch>` at the base, as every gate checkout does. Repro and
 /// bench gates are excluded, as in base admission: they are expected to
-/// differ on base. A blocking red gate returns its refusal reason; otherwise
-/// each observation retains its own verdict and duration.
+/// differ on base. A blocking red gate returns an error naming the gate and
+/// its last output line; otherwise each observation retains its own verdict
+/// and duration.
 pub fn check_gates_on_base(
     repository_root: &std::path::Path,
     gates: &VerifyGateOptions,
@@ -1412,10 +1413,22 @@ pub fn check_gates_on_base(
     let mut results = Vec::new();
     for gate in observations.as_array().into_iter().flatten() {
         let id = gate["gate"].as_str().unwrap_or("gate");
-        let refusal = baseline_red_reason(gate, base_sha, gates.baseline_policy).or_else(|| {
-            (gate["status"] == "inconclusive")
-                .then(|| format!("gate {id} did not produce a verdict on base {base_sha}"))
-        });
+        let refusal = if baseline_red_reason(gate, base_sha, gates.baseline_policy).is_some() {
+            let last_line = gate["facts"]["output_tail"]
+                .as_str()
+                .unwrap_or_default()
+                .lines()
+                .map(str::trim)
+                .rfind(|line| !line.is_empty())
+                .unwrap_or("no output");
+            Some(format!("gate {id} is red on base {base_sha}: {last_line}"))
+        } else if gate["status"] == "inconclusive" {
+            Some(format!(
+                "gate {id} did not produce a verdict on base {base_sha}"
+            ))
+        } else {
+            None
+        };
         if let Some(message) = refusal {
             let mut error = Error::validation_invalid_argument("verify", message, None, None)
                 .with_hint("Fix the gate so it passes on base, or declare a gate the change must turn green as --repro.");
