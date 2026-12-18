@@ -1,6 +1,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use homeboy::core::defaults::{caller_data_limit_bytes, CALLER_DATA_LIMIT_SETTING};
 use homeboy_engine_primitives::content_hash::{
     directory_evidence_entry_record, directory_evidence_tree_digest,
     is_safe_evidence_relative_path, PROVIDER_EVIDENCE_DIRECTORY_TRANSPORT,
@@ -26,9 +27,9 @@ pub(crate) struct DirectoryEvidenceLimits {
 }
 
 impl DirectoryEvidenceLimits {
-    pub(crate) fn production(max_bytes: u64) -> Self {
+    pub(crate) fn production() -> Self {
         Self {
-            max_bytes,
+            max_bytes: caller_data_limit_bytes(),
             max_entries: MAX_DIRECTORY_EVIDENCE_SCAN_ENTRIES,
             max_depth: MAX_DIRECTORY_EVIDENCE_DEPTH,
             media_file_cap_bytes: DEFAULT_EVIDENCE_MEDIA_FILE_CAP_BYTES,
@@ -867,7 +868,7 @@ fn directory_budget_error(
     let mut error = homeboy::core::Error::validation_invalid_argument(
         "provider-evidence",
         format!(
-            "provider evidence directory projection is {actual_bytes} bytes; the content-addressed artifact limit is {} bytes",
+            "provider evidence directory projection exceeds the {}-byte content-addressed artifact limit ({CALLER_DATA_LIMIT_SETTING}): {actual_bytes} bytes",
             limits.max_bytes
         ),
         Some(root.display().to_string()),

@@ -83,6 +83,55 @@ fn admission_refusal_names_the_symlinked_input() {
     );
 }
 
+#[test]
+fn caller_data_limit_refuses_oversize_input_until_machine_config_is_raised() {
+    use homeboy_core::defaults::{config_path, reset_config_cache_for_test};
+
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let source = home.path().join("capture");
+        let size = 1_073_741_825;
+        fs::File::create(&source).unwrap().set_len(size).unwrap();
+        let root = home.path().join("store");
+        let mut policy = AgentTaskGateEnvironmentPolicy {
+            data_inputs: vec![GateInput {
+                id: "capture".into(),
+                source: source.display().to_string(),
+                env: "CAPTURE".into(),
+                digest: String::new(),
+                size_bytes: 0,
+                directory: false,
+            }],
+            ..Default::default()
+        };
+
+        let error = admit(&mut policy, &root).unwrap_err();
+        let problem = error.details["problem"].as_str().unwrap();
+        assert!(problem.contains("exceeds 1073741824 bytes"), "{problem}");
+        assert!(
+            problem.contains("agent_task.max_caller_data_bytes"),
+            "{problem}"
+        );
+        assert!(!root.exists());
+
+        let path = PathBuf::from(config_path().unwrap());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            path,
+            r#"{"agent_task":{"max_caller_data_bytes":1073741825}}"#,
+        )
+        .unwrap();
+        reset_config_cache_for_test();
+        admit(&mut policy, &root).unwrap();
+        let input = &policy.data_inputs[0];
+        assert!(input.source.is_empty());
+        assert_eq!(input.size_bytes, size);
+        assert_eq!(
+            fs::metadata(input.path_in(&root).unwrap()).unwrap().len(),
+            size
+        );
+    });
+}
+
 /// Concurrent Cooks admitting the same input race to publish its one
 /// content-addressed snapshot. Every racer gets the verified snapshot; the
 /// losers' rename onto the published directory is not an admission failure.

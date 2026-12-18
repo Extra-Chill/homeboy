@@ -1,6 +1,7 @@
 //! Provider-evidence admission, storage, and prompt adapters.
 
 use super::run::*;
+use homeboy::core::defaults::{caller_data_limit_bytes, CALLER_DATA_LIMIT_SETTING};
 
 pub(crate) fn validate_provider_evidence_inputs(
     inputs: &[AgentTaskProviderEvidenceInput],
@@ -550,7 +551,7 @@ pub(super) fn directory_evidence_plan(
         source.copy_path(),
         &input.include,
         &input.exclude,
-        &super::provider_evidence::DirectoryEvidenceLimits::production(MAX_CALLER_DATA_BYTES),
+        &super::provider_evidence::DirectoryEvidenceLimits::production(),
     )?;
     verify_admitted_provider_evidence_source(source)?;
     Ok(plan)
@@ -791,12 +792,11 @@ pub(super) fn publish_provider_evidence_blob(
     publish.and(cleanup)
 }
 
-#[cfg(unix)]
 pub(super) fn secure_provider_evidence_copy(
     source: &AdmittedProviderEvidenceSource,
     destination: &Path,
 ) -> homeboy::core::Result<(u64, String)> {
-    secure_provider_evidence_copy_with_limit(source, destination, MAX_CALLER_DATA_BYTES)
+    secure_provider_evidence_copy_with_limit(source, destination, caller_data_limit_bytes())
 }
 
 #[cfg(unix)]
@@ -1003,14 +1003,6 @@ pub(super) fn secure_provider_evidence_copy_with_limit(
 }
 
 #[cfg(not(unix))]
-pub(super) fn secure_provider_evidence_copy(
-    source: &AdmittedProviderEvidenceSource,
-    destination: &Path,
-) -> homeboy::core::Result<(u64, String)> {
-    secure_provider_evidence_copy_with_limit(source, destination, MAX_CALLER_DATA_BYTES)
-}
-
-#[cfg(not(unix))]
 pub(super) fn secure_provider_evidence_copy_with_limit(
     source: &AdmittedProviderEvidenceSource,
     destination: &Path,
@@ -1086,7 +1078,7 @@ pub(super) fn provider_evidence_size_error(
     let mut error = homeboy::core::Error::validation_invalid_argument(
         "provider-evidence",
         format!(
-            "provider evidence is {actual_bytes} bytes; the content-addressed artifact limit is {max_bytes} bytes"
+            "provider evidence exceeds the {max_bytes}-byte content-addressed artifact limit ({CALLER_DATA_LIMIT_SETTING}): {actual_bytes} bytes"
         ),
         Some(source.display().to_string()),
         Some(vec![format!(

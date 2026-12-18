@@ -8,6 +8,7 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
+use homeboy_core::defaults::caller_data_limit_bytes;
 use homeboy_core::engine::shell;
 use homeboy_core::error::{Error, Result};
 use homeboy_core::extension::lifecycle::is_generated_extension_metadata_path;
@@ -97,7 +98,20 @@ pub(crate) fn materialize_lab_job_extension_overlays(
     if overlays.is_empty() {
         return Ok(overlays);
     }
-    let command = lab_job_extension_overlay_command(runtime_root, &overlays);
+    let mut command = lab_job_extension_overlay_command(runtime_root, &overlays);
+    // The job's private config root hides the machine config that admitted
+    // the staged caller data. Carry only the byte limit, not the rest of that config.
+    let config = serde_json::json!({
+        "agent_task": { "max_caller_data_bytes": caller_data_limit_bytes() }
+    });
+    command.push_str(&format!(
+        "config=\"$runtime/home/.config/homeboy/homeboy.json\"\n\
+         tmp=$(mktemp \"$config.XXXXXX\")\n\
+         trap 'rm -f \"$tmp\"' EXIT\n\
+         printf '%s\\n' {} > \"$tmp\"\n\
+         mv -f \"$tmp\" \"$config\"\n",
+        posix_quote_arg(&config.to_string()),
+    ));
     let (_, exit_code) = exec(
         &runner.id,
         runner_raw_shell("extension-runtime-overlay", command),

@@ -382,7 +382,7 @@ fn parse_gate_file(value: &str) -> Result<AgentTaskGateFile, String> {
     Ok(input)
 }
 
-pub(crate) const PROVIDER_EVIDENCE_DECLARATION: &str = "JSON object with required `id` (unique, non-empty path-free name) and `source` (unique absolute regular file or directory): `--provider-evidence '{\"id\":\"evidence\",\"source\":\"/absolute/path\"}'`. Optional `include` and `exclude` are relative globs for directories. Each file is limited to 1 GiB, the same limit as `--gate-input`. A directory is one immutable projection that preserves relative paths and a tree digest; media files over 1 MiB are omitted unless included, and the selected tree must stay within 1 GiB.";
+pub(crate) const PROVIDER_EVIDENCE_DECLARATION: &str = "JSON object with required `id` (unique, non-empty path-free name) and `source` (unique absolute regular file or directory): `--provider-evidence '{\"id\":\"evidence\",\"source\":\"/absolute/path\"}'`. Optional `include` and `exclude` are relative globs for directories. Each file or directory projection is capped by `agent_task.max_caller_data_bytes` (default 1 GiB), as with `--gate-input`. A directory is one immutable projection that preserves relative paths and a tree digest; media files over 1 MiB are omitted unless included.";
 
 #[derive(Args, Debug, Clone, PartialEq)]
 pub struct VerifyGateArgs {
@@ -574,7 +574,7 @@ pub struct VerifyGateArgs {
     #[arg(long = "gate-extension-input", value_name = "JSON", value_parser = parse_gate_extension_input)]
     pub gate_extension_inputs: Vec<AgentTaskGateExtensionInput>,
 
-    /// Snapshot caller-local data for every gate, on local or Lab placement. Repeat for multiple files or directories (up to 1 GiB each); gates read the immutable snapshot through the declared env variable. Example: --gate-input '{"id":"capture","source":"/abs/site","env":"IMPORT_CAPTURE"}'. Preview validates and reports digest, size and env; recovery replays the recorded digest.
+    /// Snapshot caller-local data for every gate, on local or Lab placement. Repeat for multiple files or directories (each capped by `agent_task.max_caller_data_bytes`, default 1 GiB); gates read the immutable snapshot through the declared env variable. Example: --gate-input '{"id":"capture","source":"/abs/site","env":"IMPORT_CAPTURE"}'. Preview validates and reports digest, size and env; recovery replays the recorded digest.
     #[arg(long = "gate-input", value_name = "JSON", value_parser = parse_gate_data_input)]
     pub gate_inputs: Vec<homeboy::agents::agent_task_gate::data_inputs::GateInput>,
     /// Run gates with an isolated `$HOME` so gate side effects do not touch the

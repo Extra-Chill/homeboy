@@ -810,8 +810,34 @@ both reject absolute, unresolved, and escaping links. For Lab gates, Cook and
 `extension_inputs.relative_symlinks` before provider work. If it does not, the
 error names the runner and the runner-only upgrade command.
 
-`--gate-input-source` records provenance for already-snapshotted verification
-programs. Neither flag supplies a shared gate/provider file.
+#### Immutable caller data
+
+Use `--gate-input` to snapshot an absolute local file or directory for gates:
+
+```sh
+homeboy agent-task cook --prompt @task.md \
+  --gate-input '{"id":"capture","source":"/absolute/site","env":"IMPORT_CAPTURE"}' \
+  --verify 'test -d "$IMPORT_CAPTURE"'
+```
+
+Each gate input and each `--provider-evidence` file or selected directory
+projection is capped at 1 GiB (1073741824 bytes) by default. Set
+`agent_task.max_caller_data_bytes` to change the cap for the machine:
+
+```sh
+homeboy config set agent_task.max_caller_data_bytes 8589934592
+homeboy config get agent_task.max_caller_data_bytes
+```
+
+The example raises the limit to 8 GiB. For Lab placement, set the limit on the
+controller that stages the inputs and on any runner that admits inputs using
+its own config. Lab jobs with a private extension config carry the controller's
+limit into that config. Use `homeboy config remove agent_task.max_caller_data_bytes`
+to restore the default. Entry, depth, and provider evidence media-selection
+rules are unchanged.
+
+`--gate-input-source` only records provenance for already-snapshotted
+verification programs; it does not supply a snapshot.
 
 Lab gates always use private HOME and XDG directories. Preview and admission
 reject `--isolate-gate-home false` or `--isolate-gate-xdg false` for Lab gates

@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::json;
 use sha2::Digest;
 
+use homeboy_core::defaults::{caller_data_limit_bytes, CALLER_DATA_LIMIT_SETTING};
 use homeboy_core::error::{Error, ErrorCode, Result};
 use homeboy_core::server::{self, CommandObservation, CommandOutput, SshClient};
 use homeboy_lab_contract::lab::transport_failure::provider_evidence_io_error;
@@ -15,7 +16,6 @@ use homeboy_lab_contract::lab::transport_failure::provider_evidence_io_error;
 use super::session::{RunnerSession, RunnerStatusReport};
 use super::{Runner, RunnerKind};
 
-use homeboy_engine_primitives::content_hash::MAX_CALLER_DATA_BYTES;
 const FILE_TRANSFER_TRANSPORT: &str = "direct_ssh";
 const PRIVATE_UPLOAD_BACKOFF: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
 
@@ -232,8 +232,12 @@ impl RunnerFileTransfer {
         digest: &str,
         size: u64,
     ) -> Result<()> {
-        if size > 1024 * 1024 * 1024 {
-            return Err(Error::invalid_argument("gate_input", "input exceeds 1 GiB"));
+        let limit = caller_data_limit_bytes();
+        if size > limit {
+            return Err(Error::invalid_argument(
+                "gate_input",
+                format!("input exceeds {limit} bytes ({CALLER_DATA_LIMIT_SETTING})"),
+            ));
         }
         let snapshot = private_bounded_snapshot(local, digest, size)?;
         self.publish_private_snapshot(
@@ -536,10 +540,11 @@ fn private_evidence_snapshot(
     expected_sha256: &str,
     expected_size: u64,
 ) -> Result<tempfile::NamedTempFile> {
-    if expected_size > MAX_CALLER_DATA_BYTES {
+    let limit = caller_data_limit_bytes();
+    if expected_size > limit {
         return Err(Error::validation_invalid_argument(
             "provider_evidence",
-            format!("declared evidence exceeds the {MAX_CALLER_DATA_BYTES}-byte transport limit"),
+            format!("declared evidence exceeds the {limit}-byte transport limit ({CALLER_DATA_LIMIT_SETTING})"),
             Some(local_path.to_string()),
             None,
         ));
