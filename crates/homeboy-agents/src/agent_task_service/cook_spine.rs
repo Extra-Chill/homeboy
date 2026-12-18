@@ -571,7 +571,11 @@ fn admit_cook_spine(
         if let Ok(record) = lifecycle_store.read_record(run_id) {
             let evidence = &record.metadata["cook_gate_baseline"];
             if let Some(reason) = evidence.as_array().into_iter().flatten().find_map(|gate| {
-                super::cook_baseline::baseline_red_reason(gate, gate["base_sha"].as_str()?)
+                super::cook_baseline::baseline_red_reason(
+                    gate,
+                    gate["base_sha"].as_str()?,
+                    options.gates.baseline_policy,
+                )
             }) {
                 return Ok(ControlFlow::Break(stop_on_red_base(
                     &stores,
@@ -1226,12 +1230,9 @@ fn check_cook_baseline(
         }
         Ok(admission) => admission,
     };
-    if let Some(reason) = admission
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find_map(|gate| super::cook_baseline::baseline_red_reason(gate, base))
-    {
+    if let Some(reason) = admission.as_array().into_iter().flatten().find_map(|gate| {
+        super::cook_baseline::baseline_red_reason(gate, base, options.gates.baseline_policy)
+    }) {
         return Ok(Some(stop_on_red_base(
             stores,
             options,

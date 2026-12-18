@@ -235,6 +235,97 @@ fn lazy_baseline_sibling_cooks_on_one_base_reuse_one_base_run() {
 }
 
 #[test]
+fn inherited_failure_vitest_baseline_names_test_and_admits_candidate() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let (_repository, mut options, dispatches) = repro_cook_fixture("vitest-inherited", "true");
+        let workspace = options.workspace.source_worktree_path.clone().unwrap();
+        let base = git(&workspace, &["rev-parse", "HEAD"]);
+        // Replay the normalized sidecars for a one-test Vitest fixture
+        // (`expect(1).toBe(2)`) at the extension boundary. The Cook test is
+        // offline and uses the same parser and digest transport as review test.
+        use homeboy_core::extension::test::{
+            failure_digest::test_failure_evidence_lines, parse_failures_file,
+            parse_test_results_file,
+        };
+        let id = "suite.test.mjs::keeps the fixture red";
+        let fixture = tempfile::tempdir().unwrap();
+        let failures = fixture.path().join("failures.json");
+        let results = fixture.path().join("results.json");
+        std::fs::write(
+            &failures,
+            serde_json::json!([{
+                "test_name": id, "test_file": "suite.test.mjs", "error_type": "AssertionError",
+                "message": "expected 1 to be 2"
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(&results, r#"{"total":1,"passed":0,"failed":1,"skipped":0}"#).unwrap();
+        let counts = parse_test_results_file(&results).unwrap().unwrap();
+        let failures = parse_failures_file(&failures).unwrap().unwrap();
+        let digest = test_failure_evidence_lines(Some(&counts), Some(&failures)).join("\n");
+        let command = format!(
+            r#"printf '%01200000d\n' 0
+printf '%s\n' '{digest}' | sed "s/expected 1 to be 2/expected 1 to be $(cat tracked.txt)/" >&2
+exit 1"#,
+        );
+        options.gates.repro.clear();
+        options.gates.verify = vec![command.clone()];
+        options.gates.hydrate_dependencies = false;
+        options.gates.gate_environment.hydrate_dependencies = false;
+
+        run_cook(CookContext::new(options.clone(), Arc::new(UnusedExecutor)))
+            .expect("the identified red base admits the Cook");
+        assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+        let lifecycle = test_lifecycle_store();
+        let record = lifecycle
+            .read_record(&options.identity.initial_run_id)
+            .unwrap();
+        let verdict = &record.metadata["cook_gate_baseline"][0];
+        assert_eq!(verdict["status"], "baseline_red");
+        assert_eq!(verdict["failing_tests"], serde_json::json!([id]));
+        let summary =
+            crate::agent_task_service::cook_summary::cook_summary_with_attempts(&record, &[]);
+        assert_eq!(summary.gates[0].failing_tests, vec![id]);
+
+        // Change an unrelated file; even different assertion text must not
+        // change the test identity between the base and candidate checkouts.
+        std::fs::write(workspace.join("tracked.txt"), "candidate\n").unwrap();
+        let gate = crate::agent_task_gate::run_gate_command_with_supervision(
+            &workspace,
+            1,
+            &command,
+            AgentTaskGateVisibility::Visible,
+            AgentTaskGateRevealPolicy::FullEvidence,
+            None,
+            None,
+            &options.gates.gate_environment,
+            &[],
+        )
+        .unwrap();
+        assert!(gate.capture.stdout.truncated);
+        let store = lifecycle.open_observation_initialized().unwrap();
+        let inherited = classify(&store, &workspace, &base, gate);
+        assert_eq!(
+            inherited.status,
+            AgentTaskGateStatus::AcceptedInheritedFailure
+        );
+        let attribution = inherited
+            .baseline_comparison
+            .as_ref()
+            .unwrap()
+            .failure_attribution
+            .as_ref()
+            .unwrap();
+        assert_eq!(attribution.inherited_failures, vec![format!("test:{id}")]);
+        assert!(attribution.new_failures.is_empty());
+        let mut promotion = promotion_with_existing_path("vitest-inherited", &workspace);
+        promotion.deterministic_gates = vec![inherited];
+        assert!(promotion.finalization_eligible());
+    });
+}
+
+#[test]
 fn strict_baseline_policy_still_observes_base_and_stops_red_base_before_dispatch() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let (repository, mut options, dispatches) =
