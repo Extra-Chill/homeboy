@@ -404,6 +404,15 @@ impl NativeWorktreeProvider {
         intent: &WorktreeProvisionIntent,
         lifecycle: &WorktreeProvisionLifecycle,
     ) -> Result<WorktreeProvision> {
+        self.ensure_with_start(intent, lifecycle, None)
+    }
+
+    fn ensure_with_start(
+        &self,
+        intent: &WorktreeProvisionIntent,
+        lifecycle: &WorktreeProvisionLifecycle,
+        pinned_start: Option<&str>,
+    ) -> Result<WorktreeProvision> {
         let intent = native_provision_intent(intent)?;
         if let Some(ownership) = self.resolve(&intent.handle)? {
             return Ok(WorktreeProvision {
@@ -413,21 +422,26 @@ impl NativeWorktreeProvider {
                 orphan: None,
             });
         }
-        let created = worktree::create(worktree::WorktreeCreateOptions {
-            component_id: intent.repo.clone(),
-            branch: intent.head.clone(),
-            from: Some(intent.base.clone()),
-            task_url: intent.task_url.clone(),
-            run_id: Some(lifecycle.owner_run_ref.clone()),
-            cleanup_policy: Some(match lifecycle.cleanup_policy {
-                WorktreeCleanupPolicy::RemoveOnSuccess => worktree::CleanupPolicy::RemoveWhenSafe,
-                WorktreeCleanupPolicy::PreserveOnFailure => {
-                    worktree::CleanupPolicy::PreserveOnFailure
-                }
-            }),
-            require_handoff_freshness: false,
-            source_path: None,
-        })?;
+        let created = worktree::create_with_start(
+            worktree::WorktreeCreateOptions {
+                component_id: intent.repo.clone(),
+                branch: intent.head.clone(),
+                from: Some(intent.base.clone()),
+                task_url: intent.task_url.clone(),
+                run_id: Some(lifecycle.owner_run_ref.clone()),
+                cleanup_policy: Some(match lifecycle.cleanup_policy {
+                    WorktreeCleanupPolicy::RemoveOnSuccess => {
+                        worktree::CleanupPolicy::RemoveWhenSafe
+                    }
+                    WorktreeCleanupPolicy::PreserveOnFailure => {
+                        worktree::CleanupPolicy::PreserveOnFailure
+                    }
+                }),
+                require_handoff_freshness: false,
+                source_path: None,
+            },
+            pinned_start,
+        )?;
         Ok(WorktreeProvision {
             destination: WorktreeProvisionDestination {
                 ownership: WorktreeOwnership {
@@ -622,6 +636,16 @@ pub fn ensure_worktree_provision(
     lifecycle: &WorktreeProvisionLifecycle,
 ) -> Result<WorktreeProvision> {
     NativeWorktreeProvider.ensure(intent, lifecycle)
+}
+
+/// Start a fresh native branch at a pinned commit, without changing the
+/// declared base used for lifecycle and cleanup operations.
+pub fn ensure_worktree_provision_with_start(
+    intent: &WorktreeProvisionIntent,
+    lifecycle: &WorktreeProvisionLifecycle,
+    pinned_start: Option<&str>,
+) -> Result<WorktreeProvision> {
+    NativeWorktreeProvider.ensure_with_start(intent, lifecycle, pinned_start)
 }
 
 pub fn plan_worktree_provision(

@@ -710,16 +710,17 @@ pub(super) fn create_with_store(
     options: WorktreeCreateOptions,
     store_dir: &Path,
 ) -> Result<WorktreeCreateOutput> {
-    create_at_with_store(options, store_dir, None)
+    create_at_with_store(options, store_dir, None, None)
 }
 
 pub(super) fn create_at_with_store(
     options: WorktreeCreateOptions,
     store_dir: &Path,
     destination: Option<&Path>,
+    pinned_start: Option<&str>,
 ) -> Result<WorktreeCreateOutput> {
     with_task_worktree_registry_write_lock(|| {
-        create_with_store_unlocked(options, store_dir, destination)
+        create_with_store_unlocked(options, store_dir, destination, pinned_start)
     })
 }
 
@@ -727,6 +728,7 @@ fn create_with_store_unlocked(
     options: WorktreeCreateOptions,
     store_dir: &Path,
     destination: Option<&Path>,
+    pinned_start: Option<&str>,
 ) -> Result<WorktreeCreateOutput> {
     let target = resolve_create_target(&options.component_id, options.source_path.as_deref())?;
     let source_checkout = source_checkout_for_worktree(&target)?;
@@ -976,7 +978,7 @@ fn create_with_store_unlocked(
         args.push(if remote_exists {
             &remote_branch
         } else {
-            &base_ref
+            pinned_start.unwrap_or(&base_ref)
         });
         git::run_git_with_env(
             &source_checkout,

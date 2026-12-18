@@ -262,6 +262,7 @@ pub fn diverged_route(branch: &str, task_url: Option<&str>) -> Error {
 pub fn converge_destination(
     path: &Path,
     base: &str,
+    upstream_tip: Option<&str>,
     adopted: bool,
     issue_owned: bool,
     task_url: Option<&str>,
@@ -297,24 +298,38 @@ pub fn converge_destination(
         error.details["dirty_paths"] = serde_json::json!(files);
         return Err(error);
     }
-    let ahead = git::run_git(
-        path,
-        &["rev-list", "--count", &format!("{base}..HEAD")],
-        "inspect unique destination commits",
-    )?;
-    if issue_owned && ahead.trim() != "0" {
-        return Err(pr_route(branch.trim(), None));
-    }
-    let behind = git::run_git(
-        path,
-        &["rev-list", "--count", &format!("HEAD..{base}")],
-        "inspect destination base",
-    )?;
-    if ahead.trim() != "0" && behind.trim() != "0" && !is_pr_rework(path, branch.trim(), task_url)?
-    {
-        require_issue_destination_without_pr(path, branch.trim())?;
-        return Err(diverged_route(branch.trim(), task_url));
-    }
+    let reset = if issue_owned {
+        // Upstream, not the pin, is the boundary for identifying candidate work.
+        let boundary = upstream_tip.unwrap_or(base);
+        let unique = git::run_git(
+            path,
+            &["rev-list", "--count", &format!("{boundary}..HEAD")],
+            "inspect unique destination commits",
+        )?;
+        if unique.trim() != "0" {
+            return Err(pr_route(branch.trim(), None));
+        }
+        git::run_git_trimmed(path, &["rev-parse", "HEAD"])? != base
+    } else {
+        let ahead = git::run_git(
+            path,
+            &["rev-list", "--count", &format!("{base}..HEAD")],
+            "inspect destination commits",
+        )?;
+        let behind = git::run_git(
+            path,
+            &["rev-list", "--count", &format!("HEAD..{base}")],
+            "inspect destination base",
+        )?;
+        if ahead.trim() != "0"
+            && behind.trim() != "0"
+            && !is_pr_rework(path, branch.trim(), task_url)?
+        {
+            require_issue_destination_without_pr(path, branch.trim())?;
+            return Err(diverged_route(branch.trim(), task_url));
+        }
+        ahead.trim() == "0" && behind.trim() != "0"
+    };
 
     // An authenticated earlier attempt stays recoverable even when HEAD
     // already equals the pin. Providers always start from a clean checkout.
@@ -331,7 +346,7 @@ pub fn converge_destination(
             "preserve Cook candidate before convergence",
         )?;
     }
-    if ahead.trim() == "0" && behind.trim() != "0" {
+    if reset {
         git::run_git(
             path,
             &["reset", "--hard", base],
@@ -499,7 +514,7 @@ mod tests {
     #[test]
     fn worktree_behind_without_unique_commits_converges() {
         let f = fixture();
-        converge_destination(&f.destination, &f.base, false, true, None).unwrap();
+        converge_destination(&f.destination, &f.base, None, false, true, None).unwrap();
         assert_eq!(git(&f.destination, &["rev-parse", "HEAD"]), f.base);
         assert!(git(&f.destination, &["status", "--porcelain"]).is_empty());
     }
@@ -511,12 +526,56 @@ mod tests {
         git(&f.destination, &["add", "."]);
         git(&f.destination, &["commit", "-m", "unique candidate"]);
         let head = git(&f.destination, &["rev-parse", "HEAD"]);
-        let error = converge_destination(&f.destination, &f.base, false, true, None).unwrap_err();
+        let error =
+            converge_destination(&f.destination, &f.base, None, false, true, None).unwrap_err();
         assert_eq!(
             error.details["destination_convergence"]["command"],
             "gh pr create --head fix/issue-1"
         );
         assert_eq!(git(&f.destination, &["rev-parse", "HEAD"]), head);
+    }
+
+    #[test]
+    fn issue_destination_ahead_of_pin_admits_only_upstream_ancestry() {
+        let f = fixture();
+        let pin = git(&f.destination, &["rev-parse", "HEAD"]);
+        git(
+            &f.source,
+            &["update-ref", "refs/remotes/origin/main", &f.base],
+        );
+        git(&f.destination, &["merge", "--ff-only", "origin/main"]);
+        converge_destination(
+            &f.destination,
+            &pin,
+            Some("refs/remotes/origin/main"),
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(git(&f.destination, &["rev-parse", "HEAD"]), pin);
+        assert!(git(&f.destination, &["status", "--porcelain"]).is_empty());
+
+        git(&f.destination, &["merge", "--ff-only", "origin/main"]);
+        git(
+            &f.destination,
+            &["commit", "--allow-empty", "-m", "candidate work"],
+        );
+        let candidate = git(&f.destination, &["rev-parse", "HEAD"]);
+        let error = converge_destination(
+            &f.destination,
+            &pin,
+            Some("refs/remotes/origin/main"),
+            false,
+            true,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.details["destination_convergence"]["next_action"],
+            "cook_pr_url"
+        );
+        assert_eq!(git(&f.destination, &["rev-parse", "HEAD"]), candidate);
     }
 
     #[cfg(unix)]
@@ -549,7 +608,7 @@ mod tests {
             );
             let head = git(&f.destination, &["rev-parse", "HEAD"]);
             let error =
-                converge_destination(&f.destination, &f.base, false, true, None).unwrap_err();
+                converge_destination(&f.destination, &f.base, None, false, true, None).unwrap_err();
             assert_eq!(
                 error.details["destination_convergence"]["command"],
                 "homeboy agent-task cook --task-url https://github.com/Extra-Chill/homeboy/pull/42"
@@ -564,6 +623,7 @@ mod tests {
             converge_destination(
                 &f.destination,
                 &f.base,
+                None,
                 false,
                 false,
                 Some("https://github.com/Extra-Chill/homeboy/pull/42"),
@@ -577,7 +637,8 @@ mod tests {
     fn worktree_foreign_dirt_is_refused_with_files() {
         let f = fixture();
         std::fs::write(f.destination.join("operator.txt"), "keep").unwrap();
-        let error = converge_destination(&f.destination, &f.base, false, true, None).unwrap_err();
+        let error =
+            converge_destination(&f.destination, &f.base, None, false, true, None).unwrap_err();
         assert!(error.to_string().contains("operator.txt"));
         assert_eq!(
             std::fs::read_to_string(f.destination.join("operator.txt")).unwrap(),
@@ -589,7 +650,7 @@ mod tests {
     fn worktree_authenticated_prior_attempt_is_stashed_before_reset() {
         let f = fixture();
         std::fs::write(f.destination.join("candidate.txt"), "keep candidate").unwrap();
-        converge_destination(&f.destination, &f.base, true, true, None).unwrap();
+        converge_destination(&f.destination, &f.base, None, true, true, None).unwrap();
         assert_eq!(git(&f.destination, &["rev-parse", "HEAD"]), f.base);
         assert!(git(&f.destination, &["status", "--porcelain"]).is_empty());
         git(&f.destination, &["stash", "apply"]);

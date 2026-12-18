@@ -705,7 +705,7 @@ fn admit_cook_spine(
                         )),
                     );
                 },
-                || materialize_pending_cook_workspace(lifecycle_store, &mut options),
+                || materialize_pending_cook_workspace(store, lifecycle_store, &mut options),
             );
             let _ = lookup_stop.send(());
             result
