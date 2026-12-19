@@ -51,10 +51,28 @@ pub(super) fn release_skip_plan(
     }
 
     if options.bump_policy.require_explicit_major {
+        // Name the commits that made the bump major so the hold is attributable.
+        let breaking: Vec<String> = semver_recommendation
+            .iter()
+            .flat_map(|recommendation| &recommendation.commits)
+            .filter(|commit| commit.breaking)
+            .map(|commit| {
+                let sha: String = commit.sha.chars().take(7).collect();
+                format!("{sha} {}", commit.subject)
+            })
+            .collect();
+        let label = if breaking.is_empty() {
+            "Breaking changes require an explicit major bump".to_string()
+        } else {
+            format!(
+                "Breaking changes require an explicit major bump: {}",
+                breaking.join("; ")
+            )
+        };
         return Some(skipped_release_plan(
             component_id,
             "major-requires-flag",
-            "Breaking changes require an explicit major bump",
+            &label,
             &format!(
                 "Re-run with: {}",
                 force_release_command_hint(component_id, options, "major")
@@ -146,7 +164,7 @@ fn skipped_release_plan(
 mod tests {
     use super::release_skip_plan;
     use crate::release::types::{
-        ReleaseBumpPolicyOptions, ReleaseOptions, ReleaseSemverRecommendation,
+        ReleaseBumpPolicyOptions, ReleaseOptions, ReleaseSemverCommit, ReleaseSemverRecommendation,
     };
     use homeboy_core::plan::PlanStepStatus;
 
@@ -242,7 +260,21 @@ mod tests {
             },
             ..Default::default()
         };
-        let recommendation = semver_recommendation("major", "major");
+        let mut recommendation = semver_recommendation("major", "major");
+        recommendation.commits = vec![
+            ReleaseSemverCommit {
+                sha: "dd674853d1234".to_string(),
+                subject: "feat(blog)!: remove Artist Dispatch (#1960)".to_string(),
+                commit_type: "breaking".to_string(),
+                breaking: true,
+            },
+            ReleaseSemverCommit {
+                sha: "abc1234".to_string(),
+                subject: "fix: unrelated".to_string(),
+                commit_type: "fix".to_string(),
+                breaking: false,
+            },
+        ];
 
         let plan = release_skip_plan("demo", &options, Some(recommendation), None)
             .expect("implicit major should skip");
@@ -255,6 +287,13 @@ mod tests {
                 .get("reason")
                 .and_then(|v| v.as_str()),
             Some("major-requires-flag")
+        );
+        assert_eq!(
+            plan.plan.steps[0].label.as_deref(),
+            Some(
+                "Breaking changes require an explicit major bump: \
+                 dd67485 feat(blog)!: remove Artist Dispatch (#1960)"
+            )
         );
         assert_eq!(
             plan.plan.hints,
