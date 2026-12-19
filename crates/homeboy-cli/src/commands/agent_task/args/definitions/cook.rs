@@ -419,8 +419,14 @@ pub struct VerifyGateArgs {
     /// `__HOMEBOY_COOK_BASE_SHA__` in a gate names the same commit.
     #[arg(long = "verify-file", value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     pub verify_file: Vec<String>,
+    /// Like --verify, but the candidate must pass even if the base fails.
+    #[arg(long, value_name = "COMMAND")]
+    pub verify_require_pass: Vec<String>,
+    /// Snapshot a must-pass gate from a file, like --verify-file.
+    #[arg(long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
+    pub verify_require_pass_file: Vec<String>,
     /// Name a public gate for reviewers (e.g. `--verify-label "lint=npm run
-    /// lint"`). GATE matches a `--verify` command exactly or a `--verify-file`
+    /// lint"`). GATE matches a public verify command exactly or its file
     /// path. Unlabelled gates use their file name, else their command when it
     /// is one line, else `gate-N`. Repeatable.
     #[arg(long = "verify-label", value_name = "LABEL=GATE", value_parser = parse_verify_label)]
@@ -477,9 +483,10 @@ pub struct VerifyGateArgs {
     )]
     #[arg(value_parser = ["ordered-fail-fast", "continue-all"])]
     pub gate_execution_policy: String,
-    /// Candidate comparison policy. `new-failures-only` and `strict` allow
-    /// inherited failures in comparisons; `require-pass` does not. A red
-    /// pre-dispatch base check stops Cook under every policy.
+    /// Default baseline policy for ordinary gates. `strict` stops on a red
+    /// base, `new-failures-only` admits complete named test failures for
+    /// comparison, and `require-pass` requires every candidate gate to pass.
+    /// Use --verify-require-pass to exempt an individual gate from base admission.
     #[arg(long, default_value = "new-failures-only", value_parser = ["strict", "new-failures-only", "require-pass"])]
     pub baseline_policy: String,
     /// Wall-clock timeout, in seconds, for each verification gate command
@@ -635,6 +642,8 @@ impl VerifyGateArgs {
     pub(crate) fn has_deterministic_gate(&self) -> bool {
         !self.verify.is_empty()
             || !self.verify_file.is_empty()
+            || !self.verify_require_pass.is_empty()
+            || !self.verify_require_pass_file.is_empty()
             || !self.private_verify.is_empty()
             || !self.private_verify_file.is_empty()
             || !self.verify_bench.is_empty()
@@ -644,7 +653,7 @@ impl VerifyGateArgs {
     /// inputs without recording them, so a pre-handoff check judges the same
     /// programs the Cook later runs (#20235).
     pub(crate) fn visible_programs(&self) -> homeboy::core::Result<Vec<(&'static str, String)>> {
-        gate_programs(
+        let mut programs = gate_programs(
             "--verify",
             "--verify-file",
             &self.verify,
@@ -656,7 +665,15 @@ impl VerifyGateArgs {
                     .nth(index)
                     .is_some_and(|source| source.source_kind == "file")
             },
-        )
+        )?;
+        programs.extend(gate_programs(
+            "--verify-require-pass",
+            "--verify-require-pass-file",
+            &self.verify_require_pass,
+            &self.verify_require_pass_file,
+            |_| false,
+        )?);
+        Ok(programs)
     }
 
     /// Whether this gate contract carries retained provenance from a
@@ -718,6 +735,8 @@ impl VerifyGateArgs {
             if !self.verify_file.is_empty()
                 || !self.private_verify_file.is_empty()
                 || !self.verify_bench.is_empty()
+                || !self.verify_require_pass.is_empty()
+                || !self.verify_require_pass_file.is_empty()
                 || !self.verify_label.is_empty()
             {
                 return Err(homeboy::core::Error::validation_invalid_argument(
@@ -738,16 +757,21 @@ impl VerifyGateArgs {
         };
         if let Some((_, gate)) = labels.iter().find(|(_, gate)| {
             !self.verify.contains(gate)
+                && !self.verify_require_pass.contains(gate)
                 && !self
                     .verify_file
                     .iter()
+                    .chain(&self.verify_require_pass_file)
                     .any(|path| verify_file_matches(path, gate))
         }) {
             return Err(homeboy::core::Error::validation_invalid_argument(
                 "verify-label",
-                format!("`{gate}` matches no --verify command or --verify-file path"),
+                format!("`{gate}` matches no public verify command or file path"),
                 Some(gate.clone()),
-                Some(vec!["Use LABEL=GATE where GATE is a declared --verify command or --verify-file path.".to_string()]),
+                Some(vec![
+                    "Use LABEL=GATE where GATE is a declared public verify command or file path."
+                        .to_string(),
+                ]),
             ));
         }
         self.input_sources.extend(self.verify.iter().map(|program| {
@@ -789,6 +813,29 @@ impl VerifyGateArgs {
                 AgentTaskGateRevealPolicy::FullEvidence,
             )?;
             source.label = label_for(&|gate| verify_file_matches(&path, gate));
+            self.verify.push(program);
+            self.input_sources.push(source);
+        }
+        for program in std::mem::take(&mut self.verify_require_pass) {
+            let mut source = inline_gate_source(
+                &program,
+                AgentTaskGateVisibility::Visible,
+                AgentTaskGateRevealPolicy::FullEvidence,
+            );
+            source.label = label_for(&|gate| gate == program);
+            source.require_pass = true;
+            self.verify.push(program);
+            self.input_sources.push(source);
+        }
+        for path in std::mem::take(&mut self.verify_require_pass_file) {
+            let (program, mut source) = snapshot_gate_file(
+                "--verify-require-pass-file",
+                &path,
+                AgentTaskGateVisibility::Visible,
+                AgentTaskGateRevealPolicy::FullEvidence,
+            )?;
+            source.label = label_for(&|gate| verify_file_matches(&path, gate));
+            source.require_pass = true;
             self.verify.push(program);
             self.input_sources.push(source);
         }
@@ -843,6 +890,7 @@ fn inline_gate_source(
         size_bytes: program.len() as u64,
         redaction_policy,
         label: None,
+        require_pass: false,
     }
 }
 
@@ -1006,6 +1054,7 @@ fn snapshot_gate_file(
             size_bytes,
             redaction_policy,
             label: None,
+            require_pass: false,
         },
     ))
 }
@@ -1398,6 +1447,7 @@ mod tests {
             ("provider-evidence", r#"{"id":"evidence","source":"/evidence"}"#),
             ("max-attempts", "7"),
             ("verify", "printf '%s' \"$VALUE\""), ("verify-file", "/public.sh"),
+            ("verify-require-pass", "test -f accepted"), ("verify-require-pass-file", "/acceptance.sh"),
             ("private-verify", "private check"), ("private-verify-file", "/private.sh"),
             ("verify-bench", "/bench-spec.json"),
             ("repro", "test -f FIXED"), ("repro-file", "/repro.sh"),
@@ -2298,6 +2348,8 @@ impl AgentTaskCookArgs {
         let gates = &self.gates;
         let gate_commands = (gates.verify.len()
             + gates.verify_file.len()
+            + gates.verify_require_pass.len()
+            + gates.verify_require_pass_file.len()
             + gates.private_verify.len()
             + gates.private_verify_file.len()
             + gates.verify_bench.len())

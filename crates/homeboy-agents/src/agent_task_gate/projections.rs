@@ -7,6 +7,9 @@ impl From<AgentTaskGateReport> for HomeboyGateResult {
         let summary = gate_result_summary(&report, &command);
         let agent_feedback = gate_result_agent_feedback(&report);
         let mut evidence = gate_result_evidence(&report);
+        if let Some(policy) = report.baseline_policy {
+            evidence["baseline_policy"] = json!(policy);
+        }
         if let Some(verdict) = &report.verdict {
             evidence["verdict"] = json!(verdict);
         }

@@ -4052,6 +4052,7 @@ mod tests {
 
         let file_program = "tests=$(git diff --name-only main -- tests)\nfor test in $tests; do sh \"$test\"; done\n";
         let source = |program: &str, kind: &str, path: Option<&str>| AgentTaskGateInputSource {
+            require_pass: false,
             visibility: AgentTaskGateVisibility::Visible,
             source_kind: kind.into(),
             path: path.map(str::to_string),
@@ -4119,6 +4120,7 @@ mod tests {
         for (path, program, expected_line) in cases {
             let sources: Vec<AgentTaskGateInputSource> = path
                 .map(|path| AgentTaskGateInputSource {
+                    require_pass: false,
                     label: None,
                     visibility: AgentTaskGateVisibility::Visible,
                     source_kind: "file".into(),

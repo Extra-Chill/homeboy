@@ -542,6 +542,8 @@ fn cook_preview_lists_file_and_injected_gate_sources() {
         .expect("write verification program");
     std::fs::write(repo.join("private-gate.sh"), "echo private-gate-body\n")
         .expect("write private verification program");
+    std::fs::write(repo.join("acceptance.sh"), "test -f accepted\n")
+        .expect("write acceptance program");
     let output_dir = tempfile::tempdir().expect("output directory");
     let output_path = output_dir.path().join("preview.json");
     let preview = |extra: &[&str]| -> (String, Value) {
@@ -639,6 +641,21 @@ fn cook_preview_lists_file_and_injected_gate_sources() {
         })
     );
     assert!(!json.to_string().contains("private-gate"), "{json}");
+
+    let (_, json) = preview(&[
+        "--verify-require-pass",
+        "test -f ready",
+        "--verify-require-pass-file",
+        "acceptance.sh",
+    ]);
+    let gates = &json["data"]["resolved"]["gates"];
+    assert_eq!(gates["public"], 4);
+    assert_eq!(gates["baseline_policy"], "new-failures-only");
+    assert_eq!(gates["entries"][2]["source"], "verify-require-pass");
+    assert_eq!(gates["entries"][2]["baseline_policy"], "require-pass");
+    assert_eq!(gates["entries"][3]["source"], "verify-require-pass-file");
+    assert_eq!(gates["entries"][3]["baseline_policy"], "require-pass");
+    assert_eq!(gates["entries"][3]["path"], "acceptance.sh");
 }
 
 #[test]

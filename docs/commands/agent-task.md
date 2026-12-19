@@ -1747,9 +1747,10 @@ gate run. After an interrupted gate execution, a fresh rerun requires
 `--preflight` reports the step and its read-only admission without
 mutation; `--timeout-ms`, `--backend`, `--selector`, and `--model`
 re-dispatch a continuation with an explicit provider override.
-`--regate` with `--verify`/`--verify-file`/`--private-verify`
-re-verifies an applied candidate whose gates failed, deferred or timed
-out, with those commands recorded as the operator authorization;
+`--regate` with replacement verification flags (including
+`--verify-require-pass` and `--verify-require-pass-file`) re-verifies an applied
+candidate whose gates failed, deferred or timed out, with those commands
+recorded as the operator authorization;
 `--regate --promotion @REPORT.json --reason <TEXT>` records passing external
 proof for the exact retained candidate instead, then publishes without another
 provider attempt (an incomplete review form still requires a publication decision).
