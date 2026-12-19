@@ -19,12 +19,13 @@ pub const CONTROL_PLANE_EVENT_RETENTION_LIMIT: i64 = 100;
 /// `run.transitioned` is the audit record a compare-and-swap terminal
 /// transition appends in its commit (#15718). A run has a handful at most, so
 /// keeping them does not unbound storage the way progress events would.
-pub const DURABLE_CONTROL_PLANE_EVENT_KINDS: [&str; 5] = [
+pub const DURABLE_CONTROL_PLANE_EVENT_KINDS: [&str; 6] = [
     "run.cancelled",
     "run.transitioned",
     "run.phase_spans",
     "operator.intervention",
     homeboy_control_plane_contract::cook_summary::MATERIALIZATION_RETRY_EVENT_KIND,
+    homeboy_control_plane_contract::cook_summary::GATE_WORKSPACE_REUSE_EVENT_KIND,
 ];
 /// At most 1024 timing reports survive progress pruning for a run. Each timed
 /// phase is one report; a Lab Cook spends dozens on repeated leaf spans before

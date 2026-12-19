@@ -39,7 +39,9 @@ pub use sync::{
     materialization_commit, materialization_plan, prune_workspace_blobs, sync_workspace,
     update_workspace,
 };
-pub(crate) use sync::{sync_gate_tree, sync_workspace_batch_controlled};
+pub(crate) use sync::{
+    sync_gate_tree, sync_workspace_batch_controlled, workspace_snapshot_at_path,
+};
 pub use types::{
     ByteFileCounts, RunnerWorkspaceCurrentSummary, RunnerWorkspaceListEntry,
     RunnerWorkspaceListOutput, RunnerWorkspaceMaterializationContract,

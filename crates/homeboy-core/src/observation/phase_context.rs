@@ -68,13 +68,8 @@ pub fn record_materialization_retry(
     error: &crate::Error,
     duration: std::time::Duration,
 ) {
-    use homeboy_control_plane_contract::{
-        cook_summary::{MaterializationRetry, MATERIALIZATION_RETRY_EVENT_KIND},
-        ControlPlaneEventAppendRequest, ControlPlaneEventSource, RunId,
-        CONTROL_PLANE_EVENT_APPEND_REQUEST_SCHEMA,
-    };
-    let Some((path, run_id)) = current() else {
-        return;
+    use homeboy_control_plane_contract::cook_summary::{
+        MaterializationRetry, MATERIALIZATION_RETRY_EVENT_KIND,
     };
     let retry = MaterializationRetry {
         step: step.to_string(),
@@ -86,6 +81,35 @@ pub fn record_materialization_retry(
             .collect(),
         duration_ms: duration.as_millis() as u64,
     };
+    append_materialization_event(
+        MATERIALIZATION_RETRY_EVENT_KIND,
+        "materialization-retry",
+        serde_json::to_value(retry).expect("materialization retry serializes"),
+    );
+}
+
+/// Record whether a Lab gate reused the agent stage's workspace or why it fell
+/// back to a fresh materialization, so `status` and `diagnose` show it.
+pub fn record_gate_workspace_reuse(
+    reuse: &homeboy_control_plane_contract::cook_summary::GateWorkspaceReuse,
+) {
+    append_materialization_event(
+        homeboy_control_plane_contract::cook_summary::GATE_WORKSPACE_REUSE_EVENT_KIND,
+        "gate-workspace-reuse",
+        serde_json::to_value(reuse).expect("gate workspace reuse serializes"),
+    );
+}
+
+/// Append one durable materialization event to the current run, if any.
+/// Persistence is best effort: a failure is logged, never raised.
+fn append_materialization_event(kind: &str, key_prefix: &str, data: serde_json::Value) {
+    use homeboy_control_plane_contract::{
+        ControlPlaneEventAppendRequest, ControlPlaneEventSource, RunId,
+        CONTROL_PLANE_EVENT_APPEND_REQUEST_SCHEMA,
+    };
+    let Some((path, run_id)) = current() else {
+        return;
+    };
     let result = (|| -> crate::Result<()> {
         let run = RunId::new(run_id)
             .map_err(|error| crate::Error::internal_unexpected(error.to_string()))?;
@@ -93,9 +117,9 @@ pub fn record_materialization_retry(
             homeboy_engine_primitives::content_hash::sha256_hex(uuid::Uuid::new_v4().as_bytes());
         let request = ControlPlaneEventAppendRequest {
             schema: CONTROL_PLANE_EVENT_APPEND_REQUEST_SCHEMA.to_string(),
-            idempotency_key: format!("materialization-retry:{digest}"),
+            idempotency_key: format!("{key_prefix}:{digest}"),
             actor: "homeboy:materialization".into(),
-            kind: MATERIALIZATION_RETRY_EVENT_KIND.into(),
+            kind: kind.into(),
             source: ControlPlaneEventSource {
                 component: "materialization".into(),
                 instance: None,
@@ -104,7 +128,7 @@ pub fn record_materialization_retry(
             task: None,
             attempt: None,
             execution: None,
-            data: serde_json::to_value(retry).expect("materialization retry serializes"),
+            data,
             artifacts: vec![],
             evidence: vec![],
         };
@@ -113,11 +137,7 @@ pub fn record_materialization_retry(
         Ok(())
     })();
     if let Err(error) = result {
-        crate::log_status!(
-            "observe",
-            "materialization retry persistence failed: {}",
-            error
-        );
+        crate::log_status!("observe", "{kind} persistence failed: {}", error);
     }
 }
 
