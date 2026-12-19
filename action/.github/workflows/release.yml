@@ -239,16 +239,37 @@ jobs:
         run: |
           set -euo pipefail
           git checkout -B "${RELEASE_BRANCH#refs/heads/}" "$SOURCE_SHA"
-          printf '%s\n' '.homeboy-action/' '.homeboy-monorepo/' >> .git/info/exclude
+          printf '%s\n' '.homeboy-action/' '.homeboy-monorepo/' '.homeboy-monorepo-catch-up/' >> .git/info/exclude
           python3 .homeboy-action/scripts/release/run-monorepo-releases.py generate
       - name: Release components serially
-        id: releases
         if: steps.source.outputs.stale != 'true'
         uses: ./.homeboy-monorepo
         env:
           MONOREPO_APP_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           MONOREPO_SSH_KEY: ${{ secrets.PUBLISH_SSH_KEY }}
           MONOREPO_NPM_TOKEN: ${{ inputs.dry-run != true && secrets.NPM_TOKEN || '' }}
+      # Each release fast-forwards to the branch tip, so a commit that landed
+      # mid-run may already ship in some components. Release the components it
+      # touched that were planned out before it, at that same tip.
+      - name: Plan catch-up releases
+        if: ${{ !cancelled() && steps.source.outputs.stale != 'true' }}
+        shell: bash
+        env:
+          RELEASE_INPUTS: ${{ toJSON(inputs) }}
+        run: python3 .homeboy-action/scripts/release/run-monorepo-releases.py catch-up
+      - name: Release components changed mid-run
+        if: ${{ !cancelled() && steps.source.outputs.stale != 'true' }}
+        uses: ./.homeboy-monorepo-catch-up
+        env:
+          MONOREPO_APP_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          MONOREPO_SSH_KEY: ${{ secrets.PUBLISH_SSH_KEY }}
+          MONOREPO_NPM_TOKEN: ${{ inputs.dry-run != true && secrets.NPM_TOKEN || '' }}
+      # Fails when any component still has changes the run never released.
+      - name: Aggregate component results
+        id: releases
+        if: ${{ !cancelled() && steps.source.outputs.stale != 'true' }}
+        shell: bash
+        run: python3 .homeboy-action/scripts/release/run-monorepo-releases.py finish
       - name: Preserve aggregate release results
         if: always() && steps.source.outputs.stale != 'true'
         uses: actions/upload-artifact@v7

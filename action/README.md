@@ -167,6 +167,13 @@ A component whose newest GitHub Release has no assets while the release before
 it did (for example after a transient GitHub error mid-upload) is finished at
 its tag with `release-head` after the other components, and reported with
 `repaired: true`.
+Each release fast-forwards to the branch tip, so a commit that lands mid-run can
+ship in some components before others see it. After the planned components, a
+catch-up pass releases, at that same tip, every component the mid-run commits
+touched. If any component still has changes from mid-run commits that were never
+released, it is reported with `skipped_reason: changed-mid-run` and
+`unreleased_commits`, and the job fails. A deploy gated on success never pairs a
+half-released change.
 
 `release-results` is a JSON list of
 `{component, released, version, tag, bump, skipped_reason}`. The same JSON is
