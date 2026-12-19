@@ -24,6 +24,78 @@ pub enum AgentTaskPromotionCandidate {
     },
 }
 
+/// One field of candidate identity that differs between two observations.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct CandidateIdentityDifference {
+    pub field: &'static str,
+    pub expected: String,
+    pub actual: String,
+}
+
+impl std::fmt::Display for CandidateIdentityDifference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} expected {}, actual {}",
+            self.field, self.expected, self.actual
+        )
+    }
+}
+
+/// The identity fields that differ between two observations of a candidate.
+///
+/// A Git candidate is its HEAD and its content tree. How a workspace holds
+/// that content (the staged/unstaged split in `changed_files`) and where it
+/// lives (`target_path`) are not the candidate: a gate runs on the pinned HEAD
+/// and tree, so only those fields can make its verdict stale (#18812).
+pub fn candidate_identity_differences(
+    expected: &AgentTaskPromotionCandidate,
+    actual: &AgentTaskPromotionCandidate,
+) -> Vec<CandidateIdentityDifference> {
+    let difference = |field, expected: &str, actual: &str| {
+        (expected != actual).then(|| CandidateIdentityDifference {
+            field,
+            expected: expected.to_string(),
+            actual: actual.to_string(),
+        })
+    };
+    match (expected, actual) {
+        (
+            AgentTaskPromotionCandidate::Git {
+                fingerprint: expected,
+            },
+            AgentTaskPromotionCandidate::Git {
+                fingerprint: actual,
+            },
+        ) => [
+            difference("head", &expected.head, &actual.head),
+            difference("tree", &expected.tree, &actual.tree),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        (
+            AgentTaskPromotionCandidate::NonGit {
+                disposition: expected,
+            },
+            AgentTaskPromotionCandidate::NonGit {
+                disposition: actual,
+            },
+        ) => difference("disposition", expected, actual)
+            .into_iter()
+            .collect(),
+        (expected, actual) => {
+            let kind = |candidate: &AgentTaskPromotionCandidate| match candidate {
+                AgentTaskPromotionCandidate::Git { .. } => "git",
+                AgentTaskPromotionCandidate::NonGit { .. } => "non_git",
+            };
+            difference("kind", kind(expected), kind(actual))
+                .into_iter()
+                .collect()
+        }
+    }
+}
+
 /// Identify the Git workspace by HEAD and its final content tree.
 pub fn candidate_fingerprint(path: &str) -> Result<AgentTaskPromotionCandidate> {
     let root = Path::new(path);

@@ -588,6 +588,11 @@ pub struct AgentTaskCandidateAdoptionAttempt {
     pub remediation_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation_status_command: Option<String>,
+    /// The recovery-step intent current when this adoption started. The
+    /// adoption is newer evidence than that step, so the step's failure is
+    /// superseded history, not the run's blocker (#18812).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_recovery_intent: Option<String>,
 }
 
 impl AgentTaskCandidateAdoptionAttempt {

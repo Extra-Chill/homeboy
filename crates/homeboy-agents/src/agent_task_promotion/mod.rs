@@ -31,7 +31,8 @@ mod types;
 pub use apply::{apply_materialized_workspace_patch, preflight_managed_workspace};
 pub use destination::cook_can_be_succeeded;
 pub use fingerprint::{
-    candidate_fingerprint, AgentTaskCandidateFingerprint, AgentTaskPromotionCandidate,
+    candidate_fingerprint, candidate_identity_differences, AgentTaskCandidateFingerprint,
+    AgentTaskPromotionCandidate, CandidateIdentityDifference,
 };
 pub(crate) use promote::{
     active_gate_supervision, verify_publication_candidate, with_gate_supervision,

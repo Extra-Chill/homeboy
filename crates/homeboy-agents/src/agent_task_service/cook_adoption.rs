@@ -1586,6 +1586,59 @@ mod reuse_tests {
         })
     }
 
+    /// #18812: a regate step that failed (here with the candidate-changed
+    /// refusal) stops being the run's blocker once a new candidate adoption
+    /// starts; the adoption's own verdict is the newer evidence.
+    #[test]
+    fn new_adoption_supersedes_a_failed_recovery_step() {
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let lifecycle_store =
+            crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
+        let run_id = "cook-adoption-supersedes-regate";
+        lifecycle_store
+            .submit_plan_with_runtime_admission(&fixture_plan(), run_id, |_| Ok(json!({})))
+            .expect("submit");
+        lifecycle_store
+            .mutate_record(run_id, |record| {
+                record.metadata["execution_scheduling"] = json!({"current_intent_id": "regate-1"});
+                record.metadata["recovery_step_terminal"] = json!({
+                    "intent_id": "regate-1", "exit_code": 1,
+                    "error": {"message": "Invalid argument 'gate.candidate': controller candidate changed during Lab gate execution"},
+                });
+                record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::job(
+                    agent_task_lifecycle::RunOwnerRole::RecoveryStep,
+                    agent_task_lifecycle::DaemonJobOwner {
+                        scope: Some("regate-1".into()),
+                        ..agent_task_lifecycle::DaemonJobOwner::new("regate-job")
+                    },
+                ));
+                true
+            })
+            .expect("record failed regate step");
+        let projection = |record: &agent_task_lifecycle::AgentTaskRunRecord| {
+            homeboy_core::test_support::with_isolated_home(|_| {
+                crate::agent_task_service::recovery_step_projection(&lifecycle_store, record)
+                    .expect("recovery step")
+            })
+        };
+        let failed = projection(&lifecycle_store.read_record(run_id).unwrap());
+        assert_eq!(failed["state"], "failed");
+
+        let adopted = lifecycle_store
+            .start_candidate_adoption_with_policy(
+                run_id,
+                "a3c3ad9c2b75f8b03d503f4a09f0e2c4d47b57e1",
+                "openai/gpt-5.6-terra",
+                "verification",
+                false,
+                true,
+            )
+            .expect("start adoption");
+        let superseded = projection(&adopted);
+        assert_eq!(superseded["state"], "superseded");
+        assert!(superseded["failure"].is_null());
+    }
+
     #[test]
     fn reusable_applied_adoption_promotion_rejects_a_replaced_candidate_sha() {
         let context = homeboy_core::test_support::HermeticTestContext::new();
