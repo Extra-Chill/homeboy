@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.558.2] - 2026-12-19
+
+### Fixed
+- bind Lab gate candidate check to HEAD and tree, and let adoption supersede a stale regate failure
+
 ## [0.558.1] - 2026-12-19
 
 ### Changed
