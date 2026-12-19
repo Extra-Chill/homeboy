@@ -37,6 +37,7 @@ pub use cook_admission_key::{
     acquire_cook_admission_key, precheck_cook_admission_key, CookAdmissionKeyClaim,
     COOK_ADMISSION_KEY_METADATA,
 };
+pub use task_cook_reservation::unrecorded_cook_admission_status;
 /// Per-attempt Cook timeline `agent-task status` reports (#17893).
 mod cook_attempt_timeline;
 /// Fresh provider attempts start from a clean Cook base tree; gate-guided

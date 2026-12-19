@@ -310,6 +310,9 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
     if let Some(recipe_only) = recipe_only_status(&args.run_id, args.exact)? {
         return Ok((recipe_only, 0));
     }
+    if let Some(admission) = unrecorded_admission_status(&args.run_id)? {
+        return Ok((admission, 0));
+    }
     // Status follows continuation authority, not promotion's candidate selection.
     // Exact attempts and non-Cook runs retain their existing read behavior.
     let target = if args.exact {
@@ -804,6 +807,18 @@ fn compact_cook_candidate_projection(run_id: &str) -> Value {
             "reason": bounded_value(&Value::String(error.message)),
         }),
     }
+}
+
+/// A Cook admitted for its task that has no lifecycle record yet: the Cook a
+/// duplicate launch follows while its launcher records it, or one whose
+/// launcher died first (#20791). Read from its task reservation, lock-free.
+pub(super) fn unrecorded_admission_status(
+    run_or_cook_id: &str,
+) -> homeboy::core::Result<Option<Value>> {
+    if agent_task_lifecycle::run_record_exists_readonly(run_or_cook_id)? {
+        return Ok(None);
+    }
+    agent_task_service::unrecorded_cook_admission_status(run_or_cook_id)
 }
 
 /// Status is a read-only diagnostic. A recipe-only Cook is recoverable through

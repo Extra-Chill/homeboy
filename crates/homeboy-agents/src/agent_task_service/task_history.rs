@@ -101,6 +101,17 @@ pub fn task_history(options: AgentTaskHistoryOptions) -> Result<AgentTaskHistory
     let limit = options.limit.clamp(1, MAX_AGENT_TASK_DISCOVERY_PAGE_LIMIT);
     let recipes = CookRecipeStore::from_current_data_root()?;
     let mut entries = Vec::new();
+    // A Cook admitted for this task that has not written its lifecycle record
+    // yet is the newest attempt; a duplicate launch follows it (#20791).
+    if after.is_none() {
+        let lifecycle = AgentTaskLifecycleStore::from_environment()?;
+        let key = pr_url_path(&task_url).to_ascii_lowercase();
+        for (reservation, state) in task_cook_reservation::unrecorded_task_cooks(&lifecycle, &key)?
+        {
+            entries.push(unrecorded_history_entry(reservation, state));
+        }
+        entries.truncate(limit);
+    }
     let mut boundary = None;
     let has_more = walk_history(after, |record, cursor| {
         let source = history_task_url(&record, &recipes);
@@ -138,6 +149,51 @@ pub fn task_history(options: AgentTaskHistoryOptions) -> Result<AgentTaskHistory
             .map(|key| encode_page_cursor(key, scope)),
         entries,
     })
+}
+
+fn unrecorded_history_entry(
+    reservation: TaskCookReservation,
+    state: task_cook_reservation::ReservationState,
+) -> AgentTaskHistoryEntry {
+    use homeboy_lifecycle_contract::RunExecutionState;
+    let admitted_at = chrono::DateTime::<chrono::Utc>::from_timestamp(
+        i64::try_from(reservation.reserved_at).unwrap_or_default(),
+        0,
+    )
+    .unwrap_or_default()
+    .to_rfc3339();
+    let (state, outcome, failure_class, summary) = match state {
+        task_cook_reservation::ReservationState::Abandoned(reason) => (
+            RunExecutionState::Failed,
+            "admission_abandoned".to_string(),
+            Some(reason.code().to_string()),
+            format!(
+                "admission abandoned before a lifecycle record: {}",
+                reason.code()
+            ),
+        ),
+        _ => (
+            RunExecutionState::Queued,
+            "admission_launching".to_string(),
+            None,
+            "admitted; its launcher has not recorded it yet".to_string(),
+        ),
+    };
+    AgentTaskHistoryEntry {
+        run_id: reservation.cook_id.clone(),
+        cook_id: reservation.cook_id,
+        kind: "cook",
+        task_url: reservation.task_url,
+        admitted_at,
+        finished_at: None,
+        state,
+        outcome,
+        failure_class,
+        candidate_head_sha: None,
+        pr_url: None,
+        summary,
+        steers: Vec::new(),
+    }
 }
 
 /// Resolve the newest admitted run with a durable publication for the PR.
@@ -247,6 +303,8 @@ pub fn admit_task_cook(request: TaskCookAdmission<'_>) -> Result<TaskCookAdmissi
                 base: request.base.map(str::to_string),
                 gates: request.gates.to_vec(),
                 reserved_at: task_cook_reservation::now_secs(),
+                task_url: Some(query.to_string()),
+                launcher: Some(crate::agent_task_lifecycle::ProcessOwner::current()),
             },
         )?;
     }
@@ -961,5 +1019,160 @@ mod tests {
             }
             assert_eq!(is_detached_root(&record), expected);
         }
+    }
+
+    const TASK_18812: &str = "https://github.com/Extra-Chill/homeboy/issues/18812";
+
+    fn launch(cook: &str) -> Result<TaskCookAdmissionDecision> {
+        let prompt = task_prompt_ref("fix the dedupe");
+        admit_task_cook(TaskCookAdmission {
+            task_url: TASK_18812,
+            prompt_ref: Some(&prompt),
+            own_cook_id: Some(cook),
+            ..Default::default()
+        })
+    }
+
+    fn history_18812() -> AgentTaskHistoryPage {
+        task_history(AgentTaskHistoryOptions {
+            task_url: TASK_18812.to_string(),
+            limit: 10,
+            cursor: None,
+        })
+        .expect("history")
+    }
+
+    /// A launcher killed by a client timeout before it recorded its Cook.
+    fn killed_launcher() -> crate::agent_task_lifecycle::ProcessOwner {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn launcher stand-in");
+        let pid = child.id();
+        let start_identity = homeboy_core::process::process_start_identity(pid)
+            .ok()
+            .flatten();
+        assert!(start_identity.is_some(), "launcher identity observable");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        crate::agent_task_lifecycle::ProcessOwner {
+            pid,
+            start_identity,
+            boot_id: homeboy_core::process::boot_id(),
+        }
+    }
+
+    /// The Cook a duplicate launch follows is visible to `status` and
+    /// `history` before its launcher writes any lifecycle record (#20791).
+    #[test]
+    fn followed_cook_without_a_record_is_visible_to_status_and_history() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            assert_eq!(
+                launch("cook-first").unwrap(),
+                TaskCookAdmissionDecision::Admit(None)
+            );
+            let TaskCookAdmissionDecision::AlreadyRunning(existing) =
+                launch("cook-second").unwrap()
+            else {
+                panic!("the same launch follows the admitted Cook");
+            };
+            assert_eq!(existing["cook_id"], "cook-first");
+
+            let status = super::super::super::unrecorded_cook_admission_status("cook-first")
+                .unwrap()
+                .expect("status names the followed Cook");
+            assert_eq!(status["admission"]["state"], "launching");
+            assert_eq!(status["task_url"], TASK_18812);
+
+            let history = history_18812();
+            assert_eq!(history.count, 1);
+            assert_eq!(history.entries[0].cook_id, "cook-first");
+            assert_eq!(history.entries[0].outcome, "admission_launching");
+        });
+    }
+
+    /// A client timeout kills the launcher before it records its Cook. The
+    /// task URL is not held by a Cook that will never run: status says why it
+    /// was dropped, the next launch leaves its terminal record and is
+    /// admitted, and history keeps the dropped attempt (#20791).
+    #[test]
+    fn killed_launcher_leaves_a_terminal_record_instead_of_an_orphan() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            launch("cook-orphan").unwrap();
+            let key = pr_url_path(TASK_18812).to_ascii_lowercase();
+            task_cook_reservation::set_reservation_launcher_for_test(
+                &key,
+                "cook-orphan",
+                killed_launcher(),
+            );
+
+            let status = super::super::super::unrecorded_cook_admission_status("cook-orphan")
+                .unwrap()
+                .expect("status explains the dropped admission");
+            assert_eq!(status["admission"]["state"], "abandoned");
+            assert_eq!(status["failure_class"], "admission_launcher_exited");
+
+            assert_eq!(
+                launch("cook-fresh").unwrap(),
+                TaskCookAdmissionDecision::Admit(None),
+                "a dead launcher's admission is not followed"
+            );
+            let lifecycle = AgentTaskLifecycleStore::from_environment().unwrap();
+            let record = lifecycle
+                .read_record("cook-orphan")
+                .expect("terminal record");
+            assert!(record.state().is_terminal());
+            let Some(DetachedAdmission::Failed { reason, .. }) = record.detached_admission() else {
+                panic!("the dropped admission is a failed handoff");
+            };
+            assert!(reason.starts_with("admission_launcher_exited"), "{reason}");
+            assert!(
+                super::super::super::unrecorded_cook_admission_status("cook-orphan")
+                    .unwrap()
+                    .is_none()
+            );
+
+            let history = history_18812();
+            let orphan = history
+                .entries
+                .iter()
+                .find(|entry| entry.cook_id == "cook-orphan")
+                .expect("history keeps the dropped admission");
+            assert!(orphan.state.is_terminal());
+            assert!(history
+                .entries
+                .iter()
+                .any(|entry| entry.cook_id == "cook-fresh"));
+        });
+    }
+
+    /// The reconcile sweep records an abandoned admission without waiting for
+    /// another launch for its task URL.
+    #[test]
+    fn reconcile_sweep_records_abandoned_admissions() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            launch("cook-swept").unwrap();
+            let key = pr_url_path(TASK_18812).to_ascii_lowercase();
+            task_cook_reservation::set_reservation_launcher_for_test(
+                &key,
+                "cook-swept",
+                killed_launcher(),
+            );
+            let lifecycle = AgentTaskLifecycleStore::from_environment().unwrap();
+            assert_eq!(
+                task_cook_reservation::settle_abandoned_task_cook_reservations(&lifecycle).unwrap(),
+                vec!["cook-swept".to_string()]
+            );
+            assert!(lifecycle
+                .read_record("cook-swept")
+                .unwrap()
+                .state()
+                .is_terminal());
+            assert!(
+                task_cook_reservation::settle_abandoned_task_cook_reservations(&lifecycle)
+                    .unwrap()
+                    .is_empty()
+            );
+        });
     }
 }
