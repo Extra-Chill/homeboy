@@ -676,13 +676,25 @@ fn project_terminal_runner_job_snapshot(
         }
     };
     settle_run(record, run_state, task_state);
-    record_runner_job_terminal_metadata(
-        record,
-        snapshot.job.status,
-        &RunnerJobTerminal::compact_from_events(&snapshot.events),
-        &snapshot.events,
-    );
+    // A succeeded runner job reaches here only when its result projected no
+    // aggregate. Keep the full result so diagnosis and persisted replay can
+    // still read it, and record why projection failed (#20771).
+    let succeeded = snapshot.job.status == homeboy_core::api_jobs::JobStatus::Succeeded;
+    let terminal = if succeeded {
+        RunnerJobTerminal::from_events(&snapshot.events)
+    } else {
+        RunnerJobTerminal::compact_from_events(&snapshot.events)
+    };
+    record_runner_job_terminal_metadata(record, snapshot.job.status, &terminal, &snapshot.events);
     let metadata = record.ensure_metadata_object();
+    if succeeded {
+        metadata.insert(
+            "runner_result_projection".to_string(),
+            crate::agent_task_lifecycle::agent_task_lifecycle_event::runner_result_projection_failure(
+                &snapshot.events,
+            ),
+        );
+    }
     if snapshot.job.status == homeboy_core::api_jobs::JobStatus::Cancelled {
         metadata
             .entry("cancellation_provenance".to_string())

@@ -320,3 +320,52 @@ fn runner_exec_failure_error_promotes_homeboy_job_event_message_error() {
     );
     assert!(err.details["execution"]["job_events"].is_array());
 }
+
+/// Extra-Chill/homeboy#20771: the terminal result's stdout is a run-plan
+/// envelope whose text mentions URLs, a `?`, and `&...key...=` fragments.
+/// Redaction must keep it a parseable envelope so the aggregate projects.
+#[test]
+fn runner_exec_redaction_keeps_run_plan_envelope_stdout_parseable() {
+    let env = HashMap::from([(
+        "OPENAI_API_KEY".to_string(),
+        "sk-test-secret-value".to_string(),
+    )]);
+    let envelope = serde_json::to_string_pretty(&json!({
+        "success": true,
+        "data": {
+            "schema": "homeboy/agent-task-aggregate/v1",
+            "status": "succeeded",
+            "transcript": "fetched https://example.test/x?a=1 then T942BEYAQ==&monkey_key_notes=keep and used sk-test-secret-value",
+            "link": "https://example.test/pr?token=abc&ok=1",
+            "author": "homeboy",
+            "usage": { "input_tokens": 12 }
+        }
+    }))
+    .unwrap();
+    let events = vec![homeboy_core::api_jobs::JobEvent {
+        sequence: 1,
+        job_id: uuid::Uuid::new_v4(),
+        kind: homeboy_core::api_jobs::JobEventKind::Result,
+        timestamp_ms: 1,
+        message: None,
+        data: Some(json!({ "stdout": envelope, "stderr": "" })),
+    }];
+
+    let redacted = redact_runner_job_events(&events, &env, &[]);
+    let stdout = redacted[0].data.as_ref().unwrap()["stdout"]
+        .as_str()
+        .expect("stdout stays a string");
+    let parsed: Value = serde_json::from_str(stdout).expect("envelope still parses");
+
+    assert_eq!(parsed["data"]["schema"], "homeboy/agent-task-aggregate/v1");
+    assert_eq!(parsed["data"]["author"], "homeboy");
+    assert_eq!(parsed["data"]["usage"]["input_tokens"], 12);
+    assert_eq!(
+        parsed["data"]["transcript"],
+        "fetched https://example.test/x?a=1 then T942BEYAQ==&monkey_key_notes=keep and used [REDACTED]"
+    );
+    assert_eq!(
+        parsed["data"]["link"],
+        "https://example.test/pr?token=[REDACTED]&ok=1"
+    );
+}

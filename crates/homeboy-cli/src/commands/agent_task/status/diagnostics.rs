@@ -606,6 +606,52 @@ pub(super) fn provenance_build_skew_next_commands(
         .collect()
 }
 
+/// A runner job that succeeded without a projected aggregate stops its Cook
+/// with `runner_result_not_projected`. Name it, with the recorded projection
+/// failure reason, so diagnose has a root cause (#20771).
+pub(super) fn runner_result_not_projected_diagnostic(
+    record: &AgentTaskRunRecord,
+    aggregate_projected: bool,
+) -> Option<CollectedDiagnostic> {
+    if aggregate_projected || !agent_task_service::runner_reported_success(record) {
+        return None;
+    }
+    let projection = record.metadata.get("runner_result_projection");
+    let reason = projection
+        .and_then(|projection| projection["reason"].as_str())
+        .unwrap_or("unrecorded");
+    let next_action = runner_job_logs_command(record);
+    Some(CollectedDiagnostic {
+        task_id: record.run_id.clone(),
+        class: "agent_task.runner_result_not_projected".to_string(),
+        message: format!(
+            "runner job succeeded, but no agent-task aggregate was projected from its result (projection failure: {reason}); the runner result is retained{}",
+            next_action
+                .as_deref()
+                .map(|command| format!(", inspect it with `{command}`"))
+                .unwrap_or_default()
+        ),
+        source: "runner_result_projection".to_string(),
+        data: json!({
+            "runner_id": record.runner_id(),
+            "runner_job_id": record.runner_job_id(),
+            "runner_result_projection": projection,
+            "result_retained": true,
+            "next_action": next_action,
+        }),
+    })
+}
+
+/// The command that prints a run's retained runner job log.
+pub(super) fn runner_job_logs_command(record: &AgentTaskRunRecord) -> Option<String> {
+    let (runner, job) = record.runner_id().zip(record.runner_job_id())?;
+    Some(format!(
+        "homeboy runner job logs {} {}",
+        posix_quote_arg(runner),
+        posix_quote_arg(job)
+    ))
+}
+
 pub(super) fn persisted_cook_failure_diagnostic(
     record: &AgentTaskRunRecord,
 ) -> Option<CollectedDiagnostic> {
