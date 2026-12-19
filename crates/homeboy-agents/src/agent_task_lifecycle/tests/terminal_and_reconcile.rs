@@ -3222,6 +3222,90 @@ fn timed_out_recoverable_lab_candidate_hydrates_a_pathless_patch_idempotently() 
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn timed_out_gate_retains_start_of_log() {
+    use crate::agent_task_gate::{
+        run_gate_command_with_supervision, AgentTaskGateEnvironmentPolicy,
+        AgentTaskGateRevealPolicy, AgentTaskGateTermination, AgentTaskGateVisibility,
+        GateSupervision,
+    };
+    use std::{sync::Arc, time::Duration};
+
+    with_isolated_home(|_| {
+        let lifecycle = AgentTaskLifecycleStore::from_environment().expect("lifecycle store");
+        let worktree = tempfile::tempdir().expect("worktree");
+        let supervision = GateSupervision {
+            timeout: Duration::from_secs(1),
+            no_progress_timeout: Duration::ZERO,
+            heartbeat_interval: Duration::from_millis(50),
+            on_spawn: Arc::new(|_, _| Ok(())),
+            on_heartbeat: Arc::new(|_| Ok(())),
+            placement_override: Arc::new(|| None),
+            is_cancelled: Arc::new(|| false),
+        };
+        for (run_id, filler, truncated) in [
+            ("gate-log-fits", "", false),
+            (
+                "gate-log-overflows",
+                "yes stdout-filler | head -c 600000; yes stderr-filler | head -c 600000 >&2;",
+                true,
+            ),
+        ] {
+            lifecycle
+                .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
+                .expect("submitted");
+            let command = format!(
+                "echo first-stdout; echo first-stderr >&2; \
+             i=0; while [ \"$i\" -lt 50 ]; do echo \"line $i\"; i=$((i+1)); done; \
+             {filler} printf '\\nlast-stdout\\n'; printf '\\nlast-stderr\\n' >&2; sleep 30"
+            );
+            let report = run_gate_command_with_supervision(
+                worktree.path(),
+                1,
+                &command,
+                AgentTaskGateVisibility::Visible,
+                AgentTaskGateRevealPolicy::FullEvidence,
+                None,
+                Some(&supervision),
+                &AgentTaskGateEnvironmentPolicy::default(),
+                &[],
+            )
+            .expect("gate report");
+            assert_eq!(report.termination, AgentTaskGateTermination::TimedOut);
+            let run = lifecycle
+                .record_promotion(run_id, json!({"deterministic_gates": [report]}))
+                .expect("promotion recorded");
+            let log_ref = run.metadata["cook_delivery"]["artifacts"]["promotion"]
+                ["deterministic_gates"][0]["log_artifact_ref"]
+                .as_str()
+                .expect("retained log reference");
+            let (_, id) =
+                homeboy_core::artifact_ref::parse_artifact_uri(log_ref).expect("artifact URI");
+            let artifact = lifecycle
+                .open_observation_initialized()
+                .expect("observation store")
+                .get_artifact(&id)
+                .expect("artifact lookup")
+                .expect("log artifact");
+            let log = std::fs::read_to_string(artifact.path).expect("retained gate log");
+            assert!(log.starts_with("first-stdout\n"), "missing stdout head");
+            assert!(log.contains("first-stderr\n"), "missing stderr head");
+            assert!(log.contains("last-stdout\n"), "missing stdout tail");
+            assert!(log.ends_with("last-stderr\n"), "missing stderr tail");
+            if !truncated {
+                assert_eq!(
+                    log.lines().filter(|line| line.starts_with("line ")).count(),
+                    50
+                );
+            }
+            assert!(log.len() <= 1024 * 1024);
+            assert_eq!(artifact.metadata_json["truncated"], truncated);
+            assert_eq!(log.contains("[Earlier gate output truncated]"), truncated);
+        }
+    });
+}
+
 #[test]
 fn record_promotion_persists_latest_event_on_run_metadata() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
