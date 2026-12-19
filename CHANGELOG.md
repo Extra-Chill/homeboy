@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.558.1] - 2026-12-19
+
+### Changed
+- run same-runner Lab gates in the verified agent-stage workspace
+
+### Fixed
+- keep run-plan envelopes parseable through runner result redaction
+
 ## [0.558.0] - 2026-12-19
 
 ### Added
