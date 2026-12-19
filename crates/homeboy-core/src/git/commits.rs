@@ -204,11 +204,22 @@ impl CommitCategory {
 /// Subject-only variant — delegates to `classify_commit` with no body.
 #[cfg(test)]
 pub(crate) fn parse_conventional_commit(subject: &str) -> CommitCategory {
-    classify_commit(subject, None)
+    classify_commit(subject, None, None)
 }
 
 /// Full commit classification with optional body text.
-pub(crate) fn classify_commit(subject: &str, body: Option<&str>) -> CommitCategory {
+///
+/// `component_names` is set only when classifying for a monorepo component
+/// (see [`component_scope_names`]). A `type(scope)!:` subject whose scopes
+/// name none of those components is classified by its type: the `!` belongs
+/// to a sibling component. Unscoped `!`, a matching scope, and a
+/// `BREAKING CHANGE:` footer stay breaking. `None` keeps single-component
+/// classification unchanged.
+pub(crate) fn classify_commit(
+    subject: &str,
+    body: Option<&str>,
+    component_names: Option<&[String]>,
+) -> CommitCategory {
     let lower = subject.to_lowercase();
 
     // Detect merge commits first - they should be filtered out
@@ -227,7 +238,9 @@ pub(crate) fn classify_commit(subject: &str, body: Option<&str>) -> CommitCatego
     }
 
     // Check subject for breaking change markers
-    if lower.contains("breaking change") || subject.contains("!:") {
+    let foreign_breaking_scope =
+        component_names.is_some_and(|names| breaking_scope_is_foreign(&lower, names));
+    if lower.contains("breaking change") || (subject.contains("!:") && !foreign_breaking_scope) {
         return CommitCategory::Breaking;
     }
 
@@ -253,6 +266,56 @@ pub(crate) fn classify_commit(subject: &str, body: Option<&str>) -> CommitCatego
         "style" => CommitCategory::Style,
         _ => CommitCategory::Other,
     })
+}
+
+/// True when `subject` (lowercased) has a `type(scope)!:` header whose
+/// comma-separated scopes match none of `names` (already normalised).
+fn breaking_scope_is_foreign(subject: &str, names: &[String]) -> bool {
+    let Some((prefix, _)) = subject.split_once(':') else {
+        return false;
+    };
+    if !is_conventional_prefix(prefix) {
+        return false;
+    }
+    let Some(scoped) = prefix
+        .strip_suffix(")!")
+        .and_then(|head| head.split_once('('))
+        .map(|(_, scope)| scope)
+    else {
+        return false;
+    };
+    !scoped
+        .split(',')
+        .map(normalize_scope_name)
+        .any(|scope| names.contains(&scope))
+}
+
+fn normalize_scope_name(name: &str) -> String {
+    name.trim().to_lowercase().replace('_', "-")
+}
+
+/// Names a conventional scope may use for a monorepo component: its id, the
+/// id with the repository-name prefix stripped (`extrachill-blog` in repo
+/// `extrachill` → `blog`), and its directory basename. Normalised for case
+/// and `-`/`_`.
+fn component_scope_names(component: &Component, git_root: &str) -> Vec<String> {
+    let id = normalize_scope_name(&component.id);
+    let basename = |path: &str| {
+        Path::new(path)
+            .file_name()
+            .map(|name| normalize_scope_name(&name.to_string_lossy()))
+    };
+    let mut names = vec![id.clone()];
+    if let Some(stripped) =
+        basename(git_root).and_then(|repo| id.strip_prefix(&format!("{repo}-")).map(str::to_string))
+    {
+        names.push(stripped);
+    }
+    names.extend(basename(component.local_path.trim_end_matches('/')));
+    names.retain(|name| !name.is_empty());
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// The type of a `type(scope)!:` conventional header, or `None` when the
@@ -317,7 +380,7 @@ static RELEASE_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Parse raw git log output that uses FIELD_SEP / RECORD_SEP delimiters
 /// into a list of CommitInfo structs with body-aware category classification.
-fn parse_commit_records(raw: &str) -> Vec<CommitInfo> {
+fn parse_commit_records(raw: &str, component_names: Option<&[String]>) -> Vec<CommitInfo> {
     raw.split(RECORD_SEP)
         .filter_map(|record| {
             let record = record.trim();
@@ -331,7 +394,7 @@ fn parse_commit_records(raw: &str) -> Vec<CommitInfo> {
             if hash.is_empty() || subject.is_empty() {
                 return None;
             }
-            let category = classify_commit(&subject, body);
+            let category = classify_commit(&subject, body, component_names);
             Some(CommitInfo {
                 hash,
                 subject,
@@ -761,7 +824,7 @@ pub fn get_last_n_commits(path: &str, n: usize) -> Result<Vec<CommitInfo>> {
         "git log",
     )?;
 
-    Ok(parse_commit_records(&stdout))
+    Ok(parse_commit_records(&stdout, None))
 }
 
 /// Get commits since a given tag (or all commits if tag is None).
@@ -792,16 +855,18 @@ pub fn get_commits_since_tag_for_paths(
     tag: Option<&str>,
     path_prefixes: &[&str],
 ) -> Result<Vec<CommitInfo>> {
-    get_commits_since_tag_for_scope(path, tag, path_prefixes, &[])
+    get_commits_since_tag_for_scope(path, tag, path_prefixes, &[], None)
 }
 
 /// Get commits in a release scope while honoring both included and excluded
-/// repository-relative paths.
+/// repository-relative paths. `component_names` classifies scoped breaking
+/// subjects for a monorepo component (see [`classify_commit`]).
 pub fn get_commits_since_tag_for_scope(
     path: &str,
     tag: Option<&str>,
     path_prefixes: &[&str],
     excluded_prefixes: &[&str],
+    component_names: Option<&[String]>,
 ) -> Result<Vec<CommitInfo>> {
     let range = tag
         .map(|t| format!("{}..HEAD", t))
@@ -829,7 +894,7 @@ pub fn get_commits_since_tag_for_scope(
     let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let stdout = command::run_in(path, "git", &args_refs, "git log")?;
 
-    Ok(parse_commit_records(&stdout))
+    Ok(parse_commit_records(&stdout, component_names))
 }
 
 /// Collect the authoritative component change set for a release range.
@@ -864,6 +929,7 @@ pub fn get_component_changes_since_tag(
         }
     }
 
+    let is_monorepo = component_prefix.is_some();
     if let Some(component_prefix) = component_prefix {
         let component_prefix = component_prefix.trim_end_matches('/');
         prefix_component_paths(&mut prefixes, component_prefix);
@@ -876,7 +942,15 @@ pub fn get_component_changes_since_tag(
     excluded_prefixes.dedup();
     let prefixes: Vec<&str> = prefixes.iter().map(String::as_str).collect();
     let excluded_prefixes: Vec<&str> = excluded_prefixes.iter().map(String::as_str).collect();
-    get_commits_since_tag_for_scope(&git_root, tag, &prefixes, &excluded_prefixes)
+    // Only a component inside a monorepo filters scoped `!` by its names.
+    let component_names = is_monorepo.then(|| component_scope_names(component, &git_root));
+    get_commits_since_tag_for_scope(
+        &git_root,
+        tag,
+        &prefixes,
+        &excluded_prefixes,
+        component_names.as_deref(),
+    )
 }
 
 fn prefix_component_paths(paths: &mut [String], component_prefix: &str) {
@@ -941,7 +1015,7 @@ pub fn get_commits_in_range(path: &str, base: &str, tip: &str) -> Result<Vec<Com
         "git log",
     )?;
 
-    Ok(parse_commit_records(&stdout))
+    Ok(parse_commit_records(&stdout, None))
 }
 
 /// Counts of commits categorized by type.
@@ -1382,7 +1456,8 @@ mod tests {
         assert_eq!(
             classify_commit(
                 "feat: refactor handler API",
-                Some("BREAKING CHANGE: Handler subclasses removed")
+                Some("BREAKING CHANGE: Handler subclasses removed"),
+                None
             ),
             CommitCategory::Breaking
         );
@@ -1391,7 +1466,8 @@ mod tests {
         assert_eq!(
             classify_commit(
                 "feat: update config format",
-                Some("BREAKING-CHANGE: old config format no longer supported")
+                Some("BREAKING-CHANGE: old config format no longer supported"),
+                None
             ),
             CommitCategory::Breaking
         );
@@ -1400,7 +1476,8 @@ mod tests {
         assert_eq!(
             classify_commit(
                 "feat: migrate API",
-                Some("breaking change: removed deprecated endpoints")
+                Some("breaking change: removed deprecated endpoints"),
+                None
             ),
             CommitCategory::Breaking
         );
@@ -1409,14 +1486,15 @@ mod tests {
         assert_eq!(
             classify_commit(
                 "feat: add new feature",
-                Some("This is a regular body with no breaking changes")
+                Some("This is a regular body with no breaking changes"),
+                None
             ),
             CommitCategory::Feature
         );
 
         // No body — should work like parse_conventional_commit
         assert_eq!(
-            classify_commit("feat: add feature", None),
+            classify_commit("feat: add feature", None, None),
             CommitCategory::Feature
         );
     }
@@ -1471,6 +1549,94 @@ mod tests {
     }
 
     #[test]
+    fn scoped_breaking_commit_only_breaks_the_component_it_names() {
+        // homeboy#20796: `feat(blog)!:` touched a sibling plugin and held its
+        // release with major-requires-flag.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let root = dir.path().join("extrachill");
+        let blog = root.join("plugins/extrachill-blog");
+        let artist = root.join("plugins/extrachill-artist-platform");
+        fs::create_dir_all(&blog).expect("blog dir");
+        fs::create_dir_all(&artist).expect("artist dir");
+        let path = root.to_string_lossy().to_string();
+        git(&path, &["init", "-q", "-b", "main"]);
+        git(&path, &["config", "user.email", "test@test.com"]);
+        git(&path, &["config", "user.name", "Test"]);
+        fs::write(blog.join("blog.php"), "<?php\n").unwrap();
+        fs::write(artist.join("homepage.php"), "<?php\n").unwrap();
+        git(&path, &["add", "."]);
+        git(&path, &["commit", "-q", "-m", "chore: initial"]);
+        git(&path, &["tag", "v1.0.0"]);
+        fs::write(blog.join("blog.php"), "<?php // removed\n").unwrap();
+        fs::write(artist.join("homepage.php"), "<?php // trimmed\n").unwrap();
+        git(&path, &["add", "."]);
+        git(
+            &path,
+            &[
+                "commit",
+                "-q",
+                "-m",
+                "feat(blog)!: remove Artist Dispatch (#1960)",
+            ],
+        );
+
+        let category_for = |id: &str, dir: &Path| {
+            let component = Component {
+                id: id.to_string(),
+                local_path: dir.to_string_lossy().to_string(),
+                ..Component::default()
+            };
+            let commits =
+                get_component_changes_since_tag(&component, Some("v1.0.0")).expect("changes");
+            assert_eq!(commits.len(), 1);
+            commits[0].category.clone()
+        };
+        assert_eq!(
+            category_for("extrachill-artist-platform", &artist),
+            CommitCategory::Feature
+        );
+        assert_eq!(
+            category_for("extrachill-blog", &blog),
+            CommitCategory::Breaking
+        );
+    }
+
+    #[test]
+    fn scoped_breaking_classification_for_monorepo_component() {
+        let names = vec!["blog".to_string(), "extrachill-blog".to_string()];
+        let names = Some(names.as_slice());
+        // Comma-separated scope with a match (case and `_` normalised).
+        assert_eq!(
+            classify_commit("feat(events, Extrachill_Blog)!: drop API", None, names),
+            CommitCategory::Breaking
+        );
+        // Comma-separated scope with no match: classified by type.
+        assert_eq!(
+            classify_commit("fix(events,network)!: drop API", None, names),
+            CommitCategory::Fix
+        );
+        // Unscoped `!` stays breaking.
+        assert_eq!(
+            classify_commit("feat!: drop API", None, names),
+            CommitCategory::Breaking
+        );
+        // A footer stays breaking even when the scope names a sibling.
+        assert_eq!(
+            classify_commit(
+                "feat(events)!: drop API",
+                Some("BREAKING CHANGE: events API removed"),
+                names
+            ),
+            CommitCategory::Breaking
+        );
+        // Single-component classification ignores the scope.
+        assert_eq!(
+            classify_commit("feat(events)!: drop API", None, None),
+            CommitCategory::Breaking
+        );
+    }
+
+    #[test]
     fn parse_commit_records_with_body() {
         // Simulate git log output with field/record separators
         let raw = format!(
@@ -1480,7 +1646,7 @@ mod tests {
             FIELD_SEP, FIELD_SEP, RECORD_SEP,
         );
 
-        let commits = parse_commit_records(&raw);
+        let commits = parse_commit_records(&raw, None);
         assert_eq!(commits.len(), 3);
 
         assert_eq!(commits[0].hash, "abc123");
