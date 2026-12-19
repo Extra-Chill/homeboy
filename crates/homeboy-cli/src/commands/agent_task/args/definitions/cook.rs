@@ -686,8 +686,14 @@ impl VerifyGateArgs {
     }
 
     /// Append a controller-derived public gate with inline provenance, unless
-    /// the identical program is already declared.
-    pub(crate) fn push_controller_verify(&mut self, program: String, source_kind: &str) {
+    /// the identical program is already declared. `label` is the reviewer
+    /// name for a generated program too long to show (#20799).
+    pub(crate) fn push_controller_verify(
+        &mut self,
+        program: String,
+        source_kind: &str,
+        label: Option<String>,
+    ) {
         if self.verify.contains(&program) || self.private_verify.contains(&program) {
             return;
         }
@@ -697,13 +703,14 @@ impl VerifyGateArgs {
             AgentTaskGateRevealPolicy::FullEvidence,
         );
         source.source_kind = source_kind.to_string();
+        source.label = label;
         self.input_sources.push(source);
         self.verify.push(program);
     }
 
     /// Declare a controller-derived public gate ahead of every other gate, so
     /// a cheap check produces evidence before long suites run (#19718).
-    pub(crate) fn prepend_controller_verify(&mut self, program: String) {
+    pub(crate) fn prepend_controller_verify(&mut self, program: String, label: Option<String>) {
         if self.verify.contains(&program) || self.private_verify.contains(&program) {
             return;
         }
@@ -713,6 +720,7 @@ impl VerifyGateArgs {
             AgentTaskGateRevealPolicy::FullEvidence,
         );
         source.source_kind = "homeboy-injected".to_string();
+        source.label = label;
         self.input_sources.insert(0, source);
         self.verify.insert(0, program);
     }

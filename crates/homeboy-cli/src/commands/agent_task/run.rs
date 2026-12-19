@@ -59,7 +59,8 @@ pub(super) fn apply_component_default_verify_gates(
     }
     let component_cwd = component_gate_cwd(component)?;
     for gate in component_default_gates(&component.default_verify_gates, &component_cwd) {
-        args.gates.push_controller_verify(gate, "component-default");
+        args.gates
+            .push_controller_verify(gate, "component-default", None);
     }
     homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
         args.gates
@@ -175,9 +176,18 @@ pub(super) fn apply_component_lint_gate(
     }
     // Promotion binds this token to the harvested candidate's recorded base SHA.
     let gate = changed_component_lint_gate(&siblings, "__HOMEBOY_COOK_BASE_SHA__")?;
+    let linted: Vec<_> = if let [component] = &siblings[..] {
+        vec![component]
+    } else {
+        siblings
+            .iter()
+            .filter(|c| component_declares_lint(c))
+            .collect()
+    };
+    let label = changed_component_gate_label("lint", linted.iter().map(|c| c.id.as_str()));
     // Lint takes seconds and is what CI most often rejects, so it runs first
     // rather than waiting behind long test gates (#19718).
-    args.gates.prepend_controller_verify(gate);
+    args.gates.prepend_controller_verify(gate, Some(label));
     Ok(())
 }
 
@@ -236,6 +246,23 @@ pub(super) fn changed_component_lint_gate(
         ));
     }
     Ok(format!("( {} )", gates.join("; ")))
+}
+
+/// Reviewer label for a generated changed-component gate, whose program loops
+/// over every component and is far too long to show (#20799). Names the
+/// components while the label stays under the rendered gate-name bound, else
+/// counts them.
+pub(super) fn changed_component_gate_label<'a>(
+    check: &str,
+    component_ids: impl Iterator<Item = &'a str>,
+) -> String {
+    const MAX_LABEL_CHARS: usize = 120;
+    let ids: Vec<&str> = component_ids.collect();
+    let label = format!("changed-component {check} ({})", ids.join(", "));
+    if label.chars().count() <= MAX_LABEL_CHARS {
+        return label;
+    }
+    format!("changed-component {check} ({} components)", ids.len())
 }
 
 /// Run `gate` only when `path` changed since `base`. A failed diff (for
@@ -312,7 +339,8 @@ pub(super) fn apply_component_test_gate_for_siblings(
     } else {
         "homeboy-injected"
     };
-    args.gates.push_controller_verify(gate, source);
+    let label = changed_component_gate_label("tests", uncovered.iter().map(|c| c.id.as_str()));
+    args.gates.push_controller_verify(gate, source, Some(label));
     Ok(())
 }
 
@@ -332,7 +360,7 @@ fn apply_single_component_test_gate(
     }
     for gate in gates {
         args.gates
-            .push_controller_verify(gate, "extension-inferred");
+            .push_controller_verify(gate, "extension-inferred", None);
     }
     Ok(())
 }

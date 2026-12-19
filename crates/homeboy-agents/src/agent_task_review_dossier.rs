@@ -1606,15 +1606,20 @@ fn gate_command_summary(program: &str) -> Option<String> {
     if commands.is_empty() {
         return None;
     }
-    let summary = commands.join("; ");
-    if summary.chars().count() <= GATE_COMMAND_SUMMARY_MAX_CHARS {
-        return Some(summary);
+    Some(bounded_gate_name(&commands.join("; ")))
+}
+
+/// A reviewer-facing gate name bounded to [`GATE_COMMAND_SUMMARY_MAX_CHARS`],
+/// ending in an ellipsis when cut, so no gate renders a whole script.
+pub(crate) fn bounded_gate_name(name: &str) -> String {
+    if name.chars().count() <= GATE_COMMAND_SUMMARY_MAX_CHARS {
+        return name.to_string();
     }
-    let truncated: String = summary
+    let truncated: String = name
         .chars()
         .take(GATE_COMMAND_SUMMARY_MAX_CHARS - 1)
         .collect();
-    Some(format!("{}…", truncated.trim_end()))
+    format!("{}…", truncated.trim_end())
 }
 
 /// One plain verdict for the candidate, then one line per gate (command,
@@ -1794,7 +1799,7 @@ fn candidate_verdict(dossier: &AgentTaskReviewDossier) -> String {
 /// meaningful commands, never a materialized input-file name.
 fn gate_name(label: Option<&str>, program: &str) -> String {
     let summary = label
-        .map(str::to_string)
+        .map(bounded_gate_name)
         .or_else(|| gate_command_summary(program))
         .map(|summary| code(&summary))
         .filter(|summary| !summary.is_empty())
@@ -4087,6 +4092,92 @@ mod tests {
             );
         }
         assert!(!body.contains("- `tests=$("), "{body}");
+    }
+
+    /// #20799: a controller-injected changed-component gate renders under its
+    /// short label even after its base placeholder is bound, and an unlabeled
+    /// 10 KB program renders a bounded name, never the whole script.
+    #[test]
+    fn verification_names_long_gate_programs_within_bound() {
+        use crate::agent_task_gate::{
+            apply_gate_input_source_labels, legacy_gate_argv, AgentTaskGateInputSource,
+            AgentTaskGateRevealPolicy, AgentTaskGateVisibility, VerifyGateOptions,
+        };
+        use sha2::{Digest, Sha256};
+
+        let component_loop = |base: &str| {
+            let gates: Vec<String> = (0..40)
+                .map(|i| {
+                    format!(
+                        "if git diff --quiet --no-renames {base} -- ':(literal)plugins/extrachill-{i}'; then :; else changed=$?; if [ \"$changed\" -gt 1 ]; then exit \"$changed\"; fi; HOMEBOY_LINT_BASE={base} homeboy --placement local review lint extrachill-{i} --path plugins/extrachill-{i} --changed-since {base} || exit $?; fi"
+                    )
+                })
+                .collect();
+            format!("( {} )", gates.join("; "))
+        };
+        let declared = component_loop("__HOMEBOY_COOK_BASE_SHA__");
+        let label = "changed-component lint (40 components)";
+        let mut options = VerifyGateOptions {
+            verify: vec![declared.clone()],
+            input_sources: vec![AgentTaskGateInputSource {
+                require_pass: false,
+                visibility: AgentTaskGateVisibility::Visible,
+                source_kind: "homeboy-injected".into(),
+                path: None,
+                sha256: format!("sha256:{:x}", Sha256::digest(declared.as_bytes())),
+                size_bytes: declared.len() as u64,
+                redaction_policy: AgentTaskGateRevealPolicy::FullEvidence,
+                label: Some(label.into()),
+            }],
+            ..Default::default()
+        };
+        let base = "135d0922366cf811a540325b6e8dbc9178e849c8";
+        options.bind_programs(|program| program.replace("__HOMEBOY_COOK_BASE_SHA__", base));
+        let injected = options.verify[0].clone();
+        assert!(injected.len() > 10_000 && injected.contains(base));
+
+        let unlabeled = component_loop("main");
+        assert!(unlabeled.len() > 10_000);
+        let mut proof = promotion(&injected, "candidate-tree");
+        proof.deterministic_gates[0].command = legacy_gate_argv(&injected);
+        let mut other = proof.deterministic_gates[0].clone();
+        other.id = "gate-2".into();
+        other.command = legacy_gate_argv(&unlabeled);
+        proof.deterministic_gates.push(other);
+        apply_gate_input_source_labels(&mut proof.deterministic_gates, &options.input_sources);
+        // Retained evidence keeps the full program; only the name shrinks.
+        assert!(proof.deterministic_gates[1]
+            .command
+            .iter()
+            .any(|part| part == &unlabeled));
+
+        let mut value = dossier();
+        value.verified_base = None;
+        value.verified_commands = verified_commands_from_promotion(&proof);
+        let body = render_review_dossier(&value, &default_profile());
+
+        let expected = format!(
+            "- `{label}`: passed (175/177), duration not recorded; [retained gate evidence](#cook-gate-output-1)."
+        );
+        assert!(
+            body.lines().any(|line| line == expected),
+            "expected `{expected}` in:\n{body}"
+        );
+        let unlabeled_line = body
+            .lines()
+            .find(|line| line.ends_with("(#cook-gate-output-2)."))
+            .unwrap_or_else(|| panic!("unlabeled gate line in:\n{body}"));
+        let name = unlabeled_line
+            .strip_prefix("- `")
+            .and_then(|line| line.split_once("`: "))
+            .map(|(name, _)| name)
+            .unwrap_or_else(|| panic!("gate name in `{unlabeled_line}`"));
+        assert!(name.chars().count() <= 120, "{name}");
+        assert!(
+            name.starts_with("( if git diff") && name.ends_with('…'),
+            "{name}"
+        );
+        assert!(body.len() < 4_000, "{body}");
     }
 
     #[test]

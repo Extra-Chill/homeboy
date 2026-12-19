@@ -2384,11 +2384,7 @@ fn run_promotion_gate_round(
                 run_inner,
             ),
             None => run_inner(),
-        }
-        .map(|mut gates| {
-            gates.apply_input_source_labels(&options.gates.input_sources);
-            gates
-        });
+        };
         if let Some(snapshot) = snapshot {
             snapshot.restore(worktree_path)?;
         }
@@ -2623,26 +2619,16 @@ fn run_promotion_gates_inner(
         let base = gate_base
             .clone()
             .unwrap_or_else(|| "unresolved-cook-base".to_string());
-        for command in bound_options
+        bound_options
             .gates
-            .verify
-            .iter_mut()
-            .chain(&mut bound_options.gates.private_verify)
-        {
-            *command = command.replace("__HOMEBOY_COOK_BASE_SHA__", &base);
-        }
+            .bind_programs(|command| command.replace("__HOMEBOY_COOK_BASE_SHA__", &base));
     }
     // A multi-component Cook's gates name each candidate by component; the
     // primary candidate is this gate root (#20274).
     if let Some(linked) = options.gates.linked_components.as_ref() {
-        for command in bound_options
+        bound_options
             .gates
-            .verify
-            .iter_mut()
-            .chain(&mut bound_options.gates.private_verify)
-        {
-            *command = linked.bind_placeholders(command, worktree_path);
-        }
+            .bind_programs(|command| linked.bind_placeholders(command, worktree_path));
     }
     let declared_verify = &options.gates.verify;
     let options = &bound_options;
@@ -2751,15 +2737,12 @@ fn run_promotion_gates_inner(
                 report
             })
             .collect();
-        return Ok(PromotionGateRun {
-            gate_results: deterministic_gates
-                .iter()
-                .cloned()
-                .map(HomeboyGateResult::from)
-                .collect(),
+        let mut run = PromotionGateRun {
             deterministic_gates,
             ..PromotionGateRun::without_gates(false)
-        });
+        };
+        run.apply_input_source_labels(&options.gates.input_sources);
+        return Ok(run);
     }
     let setup_commands: Vec<_> = promotion_gate_commands(&options.gates)
         .into_iter()
@@ -3148,7 +3131,7 @@ fn run_promotion_gates_inner(
             bind_lab_gate_candidate_checkout(gate, candidate_checkout)?;
         }
     }
-    Ok(PromotionGateRun {
+    let mut run = PromotionGateRun {
         status: status_for_report(options.dry_run, &deterministic_gates),
         deterministic_gates,
         gate_results,
@@ -3158,7 +3141,10 @@ fn run_promotion_gates_inner(
         candidate_setup,
         destination_gate_setup,
         candidate_checkout,
-    })
+    };
+    // Label against the bound programs the gates actually ran.
+    run.apply_input_source_labels(&options.gates.input_sources);
+    Ok(run)
 }
 
 /// Whether a gate execution error is a dispatch, transport or setup failure
