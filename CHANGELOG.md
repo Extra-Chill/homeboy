@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.558.0] - 2026-12-19
+
+### Added
+- add per-gate must-pass verification
+
 ## [0.557.2] - 2026-12-18
 
 ### Fixed
