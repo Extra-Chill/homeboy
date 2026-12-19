@@ -476,6 +476,40 @@ fn unmaterialized_admission(
     }
 }
 
+/// Leave the terminal record of a Cook that was admitted for its task but
+/// whose launcher released the admission before writing any lifecycle record
+/// (#20791). The record is an unmaterialized admission root carrying
+/// `binding` (its task refs make it visible to `history`), failed with
+/// `reason` so `status` and `diagnose` explain it and the terminal
+/// notification fires. A Cook that has a record by now keeps it untouched.
+pub fn record_abandoned_cook_admission_in_store(
+    store: &AgentTaskLifecycleStore,
+    cook_id: &str,
+    binding: Value,
+    reason: &str,
+) -> Result<AgentTaskRunRecord> {
+    let cook_id = sanitize_run_id(cook_id);
+    let created = store.with_store_lock(|| {
+        if let Ok(existing) = store.read_record(&cook_id) {
+            return Ok(Err(existing));
+        }
+        // Inputs are never published, so no scheduler can act on the root
+        // before it is failed.
+        let admission = unmaterialized_admission(
+            binding,
+            UnmaterializedAdmissionState::PreparingInputs,
+            UnmaterializedAdmissionState::Queued,
+            reason,
+        );
+        submit_unmaterialized_cook_root(store, &cook_id, admission, serde_json::Map::new(), None)
+            .map(Ok)
+    })?;
+    match created {
+        Ok(_) => fail_detached_cook_handoff_parent_in_store(store, &cook_id, reason),
+        Err(existing) => Ok(existing),
+    }
+}
+
 /// An unmaterialized admission has no executable task plan. It can progress
 /// only through its fenced admission reconciler.
 pub fn is_unmaterialized_cook_admission(record: &AgentTaskRunRecord) -> bool {

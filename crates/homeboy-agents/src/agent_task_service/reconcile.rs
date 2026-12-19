@@ -558,6 +558,18 @@ pub fn reconcile_stale_active_runs(dry_run: bool) -> Result<AgentTaskReconcileRe
     // installation and committed into another cancels a run it never saw
     // (#7505).
     let lifecycle_store = LifecycleStore::from_environment()?;
+    if !dry_run {
+        // A Cook admitted for a task whose launcher died before recording it
+        // gets its terminal record here, not only on the next launch (#20791).
+        if let Err(error) =
+            super::task_cook_reservation::settle_abandoned_task_cook_reservations(&lifecycle_store)
+        {
+            eprintln!(
+                "homeboy: could not settle abandoned Cook admissions: {}",
+                error.message
+            );
+        }
+    }
     // Read the durable snapshot first so an expired controller handoff remains
     // visible to this managed recovery command. `status` also converges expiry,
     // but would otherwise terminalize it before this report can record the

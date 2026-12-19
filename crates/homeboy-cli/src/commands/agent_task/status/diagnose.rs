@@ -69,6 +69,9 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             "diagnose",
         );
     }
+    if let Some(admission) = super::unrecorded_admission_status(&args.run_id)? {
+        return Ok((admission, 0));
+    }
     let target = resolve_cook_reader_target(&args.run_id, false)?;
     let run_id = &target.run_id;
     // Classify from recorded evidence. The bounded placement probe below only
