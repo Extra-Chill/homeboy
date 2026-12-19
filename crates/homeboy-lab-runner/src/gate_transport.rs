@@ -1254,9 +1254,14 @@ fn execute_owned(
             .to_string();
     }
     resource_timing.complete(false);
-    let mut candidate_workspace = materialize_gate_candidate(request, cwd, run_id, &control)
-        .map_err(gate_materialization_error)?;
-    let candidate = candidate_workspace.sync.clone();
+    let (mut candidate_workspace, _reuse) = workspace_reuse::select_candidate_workspace(
+        request,
+        cwd,
+        run_id,
+        &control,
+        workspace_reuse::AgentStageWorkspace::of_current_attempt(),
+    )
+    .map_err(gate_materialization_error)?;
     let binary = runner.settings.homeboy_path.as_deref().ok_or_else(|| {
         Error::invalid_argument(
             "gate.runtime",
@@ -1313,6 +1318,12 @@ fn execute_owned(
         &request.argv,
     );
     let mut options = lab_gate_exec_options(command, run_id, secret_env_names);
+    if candidate_workspace.is_reused() {
+        options.env.insert(
+            homeboy_agents::agent_task_gate::placement::LAB_GATE_REUSED_WORKSPACE_ENV.to_string(),
+            "1".to_string(),
+        );
+    }
     if let Some((root, _)) = &input_store {
         options
             .env
@@ -1359,13 +1370,14 @@ fn execute_owned(
     }
     // Materialization evidence for the receipt, known before the job exists,
     // so a later controller adopting the finished job records the same (#18727).
+    let (candidate_snapshot, candidate_cleanliness) = candidate_workspace.evidence();
     let materialization = serde_json::json!({
         "gate_inputs": input_store
             .as_ref()
             .map(|(_, evidence)| evidence.clone())
             .unwrap_or_default(),
-        "candidate_snapshot": candidate.snapshot_identity,
-        "candidate_workspace": candidate.workspace_cleanliness,
+        "candidate_snapshot": candidate_snapshot,
+        "candidate_workspace": candidate_cleanliness,
         "resource_snapshot": snapshot.snapshot_identity,
         "private_input_sha256": at_files.iter().map(|spec| &spec.content_sha256).collect::<Vec<_>>(),
     });
@@ -1380,7 +1392,7 @@ fn execute_owned(
         )
     };
     let mut execution = crate::RunnerExecRequest::new(&request.runner_id, options);
-    execution.workspace_ref = Some(candidate.workspace_ref);
+    execution.workspace_ref = Some(candidate_workspace.workspace_ref().to_string());
     let daemon_generation = status
         .session
         .as_ref()
@@ -1419,9 +1431,8 @@ fn execute_owned(
                         );
                     }
                 }
-                for workspace in [&mut snapshot_workspace, &mut candidate_workspace] {
-                    workspace.admitted(&job.id, job.daemon_generation.as_deref());
-                }
+                snapshot_workspace.admitted(&job.id, job.daemon_generation.as_deref());
+                candidate_workspace.admitted(&job.id, job.daemon_generation.as_deref());
                 return Err(gate_observation_error(error, &job.id));
             }
             return Err(error);
@@ -1433,9 +1444,8 @@ fn execute_owned(
             "Lab gate output is missing its accepted job identity",
         )
     })?;
-    for workspace in [&mut snapshot_workspace, &mut candidate_workspace] {
-        workspace.admitted(job_id, daemon_generation.as_deref());
-    }
+    snapshot_workspace.admitted(job_id, daemon_generation.as_deref());
+    candidate_workspace.admitted(job_id, daemon_generation.as_deref());
     // Record the accepted job before waiting for the daemon to admit it, so a
     // controller that dies before its next poll leaves recovery the job whose
     // daemon start record stands in for the fence (#18709). A job that cannot
@@ -1485,9 +1495,8 @@ fn execute_owned(
         let changed = followed_job_id != observed_id;
         if changed {
             followed_job_id.clone_from(&observed_id);
-            for workspace in [&mut snapshot_workspace, &mut candidate_workspace] {
-                workspace.admitted(&observed_id, job.daemon_lease_id.as_deref());
-            }
+            snapshot_workspace.admitted(&observed_id, job.daemon_lease_id.as_deref());
+            candidate_workspace.admitted(&observed_id, job.daemon_lease_id.as_deref());
             let record_replacement = || -> Result<()> {
                 homeboy_agents::agent_task_gate::execution_start::owned_job_submitted(
                     &request.runner_id,
@@ -1679,9 +1688,8 @@ fn execute_owned(
                 GateObservationSettlement::Finished(terminal) => break 'settled terminal,
                 GateObservationSettlement::Cancelled(terminal) => terminal,
             };
-            for workspace in [&mut snapshot_workspace, &mut candidate_workspace] {
-                workspace.terminal(crate::WorkspaceTerminalOutcome::Cancelled);
-            }
+            snapshot_workspace.terminal(crate::WorkspaceTerminalOutcome::Cancelled);
+            candidate_workspace.terminal(crate::WorkspaceTerminalOutcome::Cancelled);
             let store =
                 homeboy_agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
             homeboy_agents::agent_task_lifecycle::project_terminal_runner_result_in_store(
@@ -1717,9 +1725,8 @@ fn execute_owned(
     };
     // The receipt is downloaded from the resource workspace below; the handles
     // reap both workspaces when this function returns.
-    for workspace in [&mut snapshot_workspace, &mut candidate_workspace] {
-        workspace.terminal(outcome);
-    }
+    snapshot_workspace.terminal(outcome);
+    candidate_workspace.terminal(outcome);
     let receipt = settle_terminal_gate_job(
         TerminalGateJob {
             request,
@@ -2258,6 +2265,11 @@ mod native_tests;
 
 #[cfg(test)]
 mod input_store_tests;
+
+mod workspace_reuse;
+
+#[cfg(test)]
+mod workspace_reuse_tests;
 
 #[cfg(test)]
 mod workspace_tests;

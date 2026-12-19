@@ -1168,6 +1168,15 @@ pub fn resolve_workspace_ref(
     })
 }
 
+/// The registered runner workspace materialized at exactly `remote_path`, if
+/// its metadata still exists there and names this runner and path.
+pub(crate) fn workspace_snapshot_at_path(
+    runner_id: &str,
+    remote_path: &str,
+) -> Result<Option<crate::RunnerWorkspaceSnapshotEntry>> {
+    snapshots::workspace_snapshot_for_path(&load(runner_id)?, remote_path)
+}
+
 /// Prove the controller source used to detect and package dependencies still
 /// has the content identity persisted with the resolved runner snapshot.
 pub fn verify_workspace_ref_hydration_source(

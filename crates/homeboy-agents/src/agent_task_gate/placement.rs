@@ -1960,6 +1960,16 @@ pub const LAB_GATE_SETUP_LIMIT: Duration = Duration::from_secs(60 * 60);
 pub const LAB_GATE_SETUP_NO_PROGRESS_LIMIT: Duration = Duration::from_secs(15 * 60);
 pub const DEPENDENCY_SETUP_TIMEOUT: &str = "dependency_setup_timeout";
 
+/// Set (to `1`) on a Lab gate job the controller placed in the agent stage's
+/// workspace after verifying it holds exactly the candidate, its declared
+/// dependency outputs, and unchanged dependency inputs (#20749). That
+/// workspace is already hydrated, so the runner does not hydrate it again.
+pub const LAB_GATE_REUSED_WORKSPACE_ENV: &str = "HOMEBOY_LAB_GATE_REUSED_HYDRATED_WORKSPACE";
+
+fn reuses_hydrated_workspace() -> bool {
+    std::env::var(LAB_GATE_REUSED_WORKSPACE_ENV).is_ok_and(|value| value == "1")
+}
+
 fn is_dependency_setup_timeout(outcome: &AgentTaskGateSetupEvidence) -> bool {
     use homeboy_core::deps::DependencyHydrationTermination;
     matches!(
@@ -2100,7 +2110,10 @@ fn execute_with_context_and_resources(
     // finds them (#16262). The controller never hydrates its own checkout for
     // Lab placement; this receipt carries the setup evidence instead.
     let mut materialize_timing = homeboy_engine_primitives::phase_timing::PhaseTimer::new();
-    let setup = if request.preflight_only || !environment.hydrate_dependencies {
+    let setup = if request.preflight_only
+        || !environment.hydrate_dependencies
+        || reuses_hydrated_workspace()
+    {
         Vec::new()
     } else {
         emit_lab_gate_phase("gate.lab.materialize.dependency_hydration");

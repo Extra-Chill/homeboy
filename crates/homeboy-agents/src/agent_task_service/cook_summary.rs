@@ -36,16 +36,27 @@ pub(crate) fn cook_summary_in_store(
     let mut summary = cook_summary_with_attempts(record, &cook_attempt_records(store, record));
     summary.notification = notification_line(store, record);
     if let Ok(run) = homeboy_control_plane_contract::RunId::new(&record.run_id) {
-        use homeboy_control_plane_contract::cook_summary::MATERIALIZATION_RETRY_EVENT_KIND;
-        summary.materialization_retries = store
-            .open_observation_readonly()
-            .and_then(|observations| {
-                observations.durable_control_plane_events(&run, MATERIALIZATION_RETRY_EVENT_KIND)
-            })
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|event| serde_json::from_value(event.data).ok())
-            .collect();
+        use homeboy_control_plane_contract::cook_summary::{
+            GATE_WORKSPACE_REUSE_EVENT_KIND, MATERIALIZATION_RETRY_EVENT_KIND,
+        };
+        if let Ok(observations) = store.open_observation_readonly() {
+            fn events<T: serde::de::DeserializeOwned>(
+                observations: &homeboy_core::observation::ObservationStore,
+                run: &homeboy_control_plane_contract::RunId,
+                kind: &str,
+            ) -> Vec<T> {
+                observations
+                    .durable_control_plane_events(run, kind)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|event| serde_json::from_value(event.data).ok())
+                    .collect()
+            }
+            summary.materialization_retries =
+                events(&observations, &run, MATERIALIZATION_RETRY_EVENT_KIND);
+            summary.gate_workspace_reuse =
+                events(&observations, &run, GATE_WORKSPACE_REUSE_EVENT_KIND);
+        }
     }
     summary.bounded()
 }
@@ -298,6 +309,7 @@ fn project_summary(record: &AgentTaskRunRecord) -> CookSummary {
             .unwrap_or_default(),
         notification: None,
         materialization_retries: Vec::new(),
+        gate_workspace_reuse: Vec::new(),
     }
 }
 

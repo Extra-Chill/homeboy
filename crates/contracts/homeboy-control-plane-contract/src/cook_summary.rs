@@ -115,6 +115,28 @@ pub struct MaterializationRetry {
     pub duration_ms: u64,
 }
 
+pub const GATE_WORKSPACE_REUSE_EVENT_KIND: &str = "gate.workspace_reuse";
+
+/// Whether a Lab gate ran in the agent stage's already-materialized,
+/// already-hydrated workspace (`reused`) or fell back to a fresh
+/// materialization (`rejected`, with the reason the workspace did not verify).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GateWorkspaceReuse {
+    pub gate: String,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl std::fmt::Display for GateWorkspaceReuse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.reason {
+            Some(reason) => write!(f, "{}: {} ({reason})", self.gate, self.outcome),
+            None => write!(f, "{}: {}", self.gate, self.outcome),
+        }
+    }
+}
+
 /// The stable summary of one Cook run. Every field is always serialized; an
 /// unknown value is `null`, never absent.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -161,6 +183,9 @@ pub struct CookSummary {
     pub notification: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub materialization_retries: Vec<MaterializationRetry>,
+    /// The latest Lab gates' `gate.workspace_reuse` decisions, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gate_workspace_reuse: Vec<GateWorkspaceReuse>,
 }
 
 impl CookSummary {
@@ -189,6 +214,7 @@ impl CookSummary {
             delivery: Vec::new(),
             notification: None,
             materialization_retries: Vec::new(),
+            gate_workspace_reuse: Vec::new(),
         }
         .bounded()
     }
@@ -250,6 +276,15 @@ impl CookSummary {
         for retry in &mut self.materialization_retries {
             retry.message = truncate_chars_including_suffix(&retry.message, 320, "...");
         }
+        let excess = self.gate_workspace_reuse.len().saturating_sub(4);
+        self.gate_workspace_reuse.drain(..excess);
+        for reuse in &mut self.gate_workspace_reuse {
+            reuse.gate = truncate_chars_including_suffix(&reuse.gate, 120, "...");
+            reuse.reason = reuse
+                .reason
+                .as_deref()
+                .map(|reason| truncate_chars_including_suffix(reason, 160, "..."));
+        }
         while self.serialized_len() > COOK_SUMMARY_MAX_BYTES {
             if let Some(gate) = self
                 .gates
@@ -275,10 +310,13 @@ impl CookSummary {
             {
                 gate.reason = None;
             } else if self.gates.pop().is_none() && self.delivery.pop().is_none() {
-                if self.materialization_retries.is_empty() {
+                if !self.materialization_retries.is_empty() {
+                    self.materialization_retries.remove(0);
+                } else if !self.gate_workspace_reuse.is_empty() {
+                    self.gate_workspace_reuse.remove(0);
+                } else {
                     break;
                 }
-                self.materialization_retries.remove(0);
             }
         }
         self
@@ -376,6 +414,7 @@ mod tests {
             }],
             notification: Some("rejected: invalid_route".to_string()),
             materialization_retries: Vec::new(),
+            gate_workspace_reuse: Vec::new(),
         };
         summary.validate().expect("valid");
         let mut long = summary.clone();

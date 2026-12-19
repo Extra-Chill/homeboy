@@ -740,7 +740,7 @@ fn declared_outputs_are_ready(
     remote_checks_succeed(runner_id, remote_path, checks)
 }
 
-fn declared_output_checks_for_complete_plan(
+pub(crate) fn declared_output_checks_for_complete_plan(
     remote_path: &str,
     plan: &[deps::DependencyInstallPlanStep],
 ) -> Result<Option<Vec<String>>> {
