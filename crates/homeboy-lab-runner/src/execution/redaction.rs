@@ -95,25 +95,83 @@ pub(super) fn redact_runner_exec_json(
 ) -> Value {
     match policy.redact_json(value) {
         Value::String(text) => Value::String(redact_runner_exec_text(&text, policy, secret_values)),
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .filter(|(key, _)| !super::is_internal_control_env(key))
+                .map(|(key, redacted)| {
+                    let structured = matches!(key.as_str(), "stdout" | "stderr")
+                        .then(|| value.get(key).and_then(Value::as_str))
+                        .flatten()
+                        .and_then(|raw| redact_structured_stream(raw, policy, secret_values));
+                    let redacted = structured.map(Value::String).unwrap_or_else(|| {
+                        redact_runner_exec_json(redacted, policy, secret_values)
+                    });
+                    (key.clone(), redacted)
+                })
+                .collect(),
+        ),
         Value::Array(items) => Value::Array(
             items
                 .iter()
                 .map(|item| redact_runner_exec_json(item, policy, secret_values))
                 .collect(),
         ),
+        redacted => redacted,
+    }
+}
+
+/// Redact a `stdout`/`stderr` stream that is a JSON document without ever
+/// making it unparseable: redact the parsed document's string values and
+/// re-serialize it. Text redaction over the raw document can cut through
+/// JSON structure, which destroyed run-plan envelopes before projection
+/// (Extra-Chill/homeboy#20771).
+///
+/// Only string *values* are redacted, the same rules the stream got as text.
+/// Key-context redaction is deliberately not applied: typed payloads such as
+/// the agent-task aggregate carry fields like `input_tokens` and `author`
+/// that the broad key rule would replace, breaking hydration.
+fn redact_structured_stream(
+    raw: &str,
+    policy: &RedactionPolicy,
+    secret_values: &[String],
+) -> Option<String> {
+    let parsed = serde_json::from_str::<Value>(raw).ok()?;
+    if !(parsed.is_object() || parsed.is_array()) {
+        return None;
+    }
+    serde_json::to_string(&redact_json_string_values(&parsed, policy, secret_values)).ok()
+}
+
+fn redact_json_string_values(
+    value: &Value,
+    policy: &RedactionPolicy,
+    secret_values: &[String],
+) -> Value {
+    match value {
+        Value::String(text) => Value::String(redact_runner_exec_text(
+            &policy.redact_env_value(text),
+            policy,
+            secret_values,
+        )),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_json_string_values(item, policy, secret_values))
+                .collect(),
+        ),
         Value::Object(object) => Value::Object(
             object
                 .iter()
-                .filter(|(key, _)| !super::is_internal_control_env(key))
-                .map(|(key, value)| {
+                .map(|(key, item)| {
                     (
                         key.clone(),
-                        redact_runner_exec_json(value, policy, secret_values),
+                        redact_json_string_values(item, policy, secret_values),
                     )
                 })
                 .collect(),
         ),
-        redacted => redacted,
+        other => other.clone(),
     }
 }
 

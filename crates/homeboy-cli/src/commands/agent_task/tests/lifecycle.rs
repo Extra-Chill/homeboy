@@ -10032,3 +10032,76 @@ fn recover_stale_undeclared_attempt_performs_its_missions_next_step() {
         );
     });
 }
+
+/// #20771: a runner job that succeeded without a projectable aggregate is
+/// diagnosed as `runner_result_not_projected`, naming the recorded projection
+/// failure and leading with the retained runner job log.
+#[test]
+fn diagnose_names_an_unprojected_runner_result_and_its_job_log() {
+    with_temp_home(|| {
+        let run_id = "run-cli-diagnose-unprojected-runner-result";
+        let job_id = "00000000-0000-0000-0000-000000020771";
+        agent_task_lifecycle::record_detached_lab_run(agent_task_lifecycle::DetachedLabRunRecord {
+            run_id,
+            runner_id: "homeboy-lab",
+            runner_job_id: job_id,
+            remote_workspace: "/runner/workspace",
+            remote_command: &["homeboy".to_string(), "agent-task".to_string()],
+        })
+        .expect("accepted Lab handoff");
+        let snapshot = homeboy::core::api_jobs::RunnerJobLogSnapshot {
+            job: serde_json::from_value(json!({
+                "id": job_id,
+                "operation": "agent-task",
+                "status": "succeeded",
+                "created_at_ms": 1,
+                "updated_at_ms": 2,
+                "event_count": 1,
+            }))
+            .expect("runner job"),
+            events: vec![serde_json::from_value(json!({
+                "sequence": 1,
+                "job_id": job_id,
+                "kind": "result",
+                "timestamp_ms": 2,
+                "data": {
+                    "exit_code": 0,
+                    "stdout": "{\"success\":true,\"data\":{\"transcript\":\"cut=[REDACTED]",
+                    "stderr": "",
+                },
+            }))
+            .expect("result event")],
+        };
+        assert!(
+            agent_task_lifecycle::project_terminal_runner_result(run_id, &snapshot)
+                .expect("foreground projection")
+        );
+
+        let (diagnosis, _) = diagnose(DiagnoseArgs {
+            run_id: run_id.to_string(),
+            full: true,
+        })
+        .expect("diagnose");
+
+        let logs = format!("homeboy runner job logs homeboy-lab {job_id}");
+        assert_eq!(
+            diagnosis["root_cause"]["class"],
+            "agent_task.runner_result_not_projected"
+        );
+        let message = diagnosis["root_cause"]["message"].as_str().unwrap();
+        assert!(message.contains("stdout_not_json"), "{message}");
+        assert!(message.contains("retained"), "{message}");
+        assert_eq!(
+            diagnosis["causal_chain"][0]["failure_classification"],
+            "runner_result_not_projected"
+        );
+        assert_eq!(diagnosis["next_commands"][0], logs);
+        assert_eq!(
+            diagnosis["_homeboy_actionable"]["next_actions"][0]["command"],
+            logs
+        );
+        assert!(!diagnosis["next_commands"]
+            .to_string()
+            .contains("runner doctor"));
+    });
+}

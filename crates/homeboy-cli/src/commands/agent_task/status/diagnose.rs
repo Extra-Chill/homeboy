@@ -222,6 +222,13 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             },
         );
     }
+    // Why a succeeded runner job left no aggregate explains the unsettled
+    // result above, so it leads it (#20771).
+    let runner_result_not_projected =
+        runner_result_not_projected_diagnostic(&record, aggregate.is_some());
+    if let Some(diagnostic) = runner_result_not_projected.clone() {
+        ranked_reasons.insert(0, diagnostic);
+    }
     let recovery_attempt = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
         .ok()
         .and_then(|store| agent_task_service::recovery_step_projection(&store, &record));
@@ -405,7 +412,16 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         .map(causal_chain_from_aggregate)
         .unwrap_or_default();
     if causal_chain.is_empty() {
-        if let Some(diagnostic) = queued_runner_ownership
+        if let Some(diagnostic) = runner_result_not_projected.as_ref() {
+            causal_chain.push(json!({
+                "task_id": diagnostic.task_id,
+                "surface": "runner",
+                "phase": "runner_result_projection",
+                "status": record.state(),
+                "failure_classification": "runner_result_not_projected",
+                "projection_failure": diagnostic.data["runner_result_projection"]["reason"],
+            }));
+        } else if let Some(diagnostic) = queued_runner_ownership
             .as_ref()
             .or(runner_cancellation.as_ref())
         {
@@ -649,6 +665,12 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             current_lifecycle_diagnostic.is_some(),
         );
     }
+    if let Some(command) = runner_result_not_projected
+        .as_ref()
+        .and_then(|diagnostic| diagnostic.data["next_action"].as_str())
+    {
+        lead_with_runner_job_logs(&mut value, command);
+    }
     if let Some(legal) = declared_legal.as_ref() {
         enforce_declared_legal_set(&mut value, legal, &recovery_prefix, run_id);
     }
@@ -887,6 +909,28 @@ pub(super) fn enforce_declared_legal_set(
             )
         }));
     }
+    value["next_commands"] = json!(actions
+        .iter()
+        .map(|action| action.command.as_str())
+        .collect::<Vec<_>>());
+    value[ACTIONABLE_METADATA_KEY]["next_actions"] = json!(actions);
+}
+
+/// The retained runner job log holds the unprojected result; reading it comes
+/// before any runner repair, which cannot recover the result.
+fn lead_with_runner_job_logs(value: &mut Value, command: &str) {
+    let pointer = format!("/{ACTIONABLE_METADATA_KEY}/next_actions");
+    let mut actions: Vec<CommandNextAction> = value
+        .pointer(&pointer)
+        .cloned()
+        .and_then(|actions| serde_json::from_value(actions).ok())
+        .unwrap_or_default();
+    actions.retain(|action| action.command != command && !action.command.contains("runner doctor"));
+    actions.insert(
+        0,
+        CommandNextAction::new("inspect the retained runner result", command)
+            .with_kind(CommandNextActionKind::Show),
+    );
     value["next_commands"] = json!(actions
         .iter()
         .map(|action| action.command.as_str())

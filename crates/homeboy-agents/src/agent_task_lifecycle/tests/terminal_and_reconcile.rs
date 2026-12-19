@@ -5554,3 +5554,51 @@ fn cancellation_imports_a_result_the_runner_settles_mid_cancel_on_every_entry_po
         );
     }
 }
+
+/// #20771: a succeeded runner result whose stdout yields no aggregate keeps
+/// its full result (no compaction) and records why projection failed.
+#[test]
+fn foreground_succeeded_result_without_aggregate_is_retained_with_projection_reason() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let lifecycle_store =
+        crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
+    let run_id = "foreground-unprojected-result";
+    let command = vec!["homeboy".to_string(), "agent-task".to_string()];
+    record_detached_lab_run_in_store(
+        &lifecycle_store,
+        DetachedLabRunRecord {
+            run_id,
+            runner_id: "homeboy-lab",
+            runner_job_id: "00000000-0000-0000-0000-000000000123",
+            remote_workspace: "/runner/workspace/repo",
+            remote_command: &command,
+        },
+    )
+    .expect("running proxy");
+
+    // A run-plan envelope cut short, as redaction once left it.
+    let stdout = format!(
+        "{{\"success\":true,\"data\":{{\"schema\":\"homeboy/agent-task-aggregate/v1\",\"transcript\":\"{}=[REDACTED]",
+        "x".repeat(4096)
+    );
+    let mut snapshot = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
+    snapshot.events[0].kind = JobEventKind::Result;
+    snapshot.events[0].data = Some(json!({ "exit_code": 0, "stdout": stdout, "stderr": "" }));
+
+    assert!(
+        project_terminal_runner_result_in_store(&lifecycle_store, run_id, &snapshot)
+            .expect("foreground result projects")
+    );
+    let record = lifecycle_store.read_record(run_id).expect("record");
+    assert_eq!(record.state(), RunExecutionState::Succeeded);
+    assert_eq!(
+        record.metadata["runner_result_projection"],
+        json!({ "reason": "stdout_not_json", "stdout_bytes": stdout.len() })
+    );
+    let terminal = record.runner_job_terminal().expect("runner job terminal");
+    assert!(terminal.has_uncompacted_result());
+    assert_eq!(
+        terminal.result.as_ref().unwrap().data.as_ref().unwrap()["stdout"],
+        stdout
+    );
+}

@@ -183,7 +183,7 @@ impl RedactionPolicy {
     /// Redact URLs wherever they occur in diagnostic prose. URL punctuation is
     /// kept outside the match so Markdown and sentence delimiters survive.
     pub fn redact_embedded_urls(&self, value: &str) -> String {
-        let urls = Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s<>'"]+"#)
+        let urls = Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s<>'"\\]+"#)
             .expect("embedded URL redaction regex is valid");
         let value = urls
             .replace_all(value, |captures: &Captures<'_>| {
@@ -233,16 +233,21 @@ impl RedactionPolicy {
         redact_argv_with_policy(argv, self)
     }
 
-    /// Redact a single environment-variable (or inline argument) value.
+    /// Redact a single string value (environment variable, inline argument,
+    /// or JSON string leaf).
     ///
-    /// URL-shaped values get query-aware redaction so non-sensitive path and
-    /// query parts survive; everything else goes through inline-assignment
-    /// redaction. This is the canonical env-value heuristic shared by the
-    /// secret-env plan and argv redaction so the URL-vs-string dispatch lives in
-    /// exactly one place.
+    /// A value that *is* a URL gets query-aware redaction so non-sensitive
+    /// path and query parts survive. Text that merely *contains* URLs (prose,
+    /// logs, serialized documents) keeps string redaction, with each embedded
+    /// URL redacted in place; treating such text as one URL would split it at
+    /// its first `?` and swallow everything after a sensitive-looking `&key=`
+    /// (Extra-Chill/homeboy#20771). This is the canonical URL-vs-string
+    /// dispatch, so it lives in exactly one place.
     pub fn redact_env_value(&self, value: &str) -> String {
         if looks_like_url(value) {
             self.redact_url(value)
+        } else if value.contains("://") {
+            self.redact_embedded_urls(value)
         } else {
             self.redact_string(value)
         }
@@ -263,13 +268,7 @@ impl RedactionPolicy {
             Value::Array(items) => {
                 Value::Array(items.iter().map(|value| self.redact_json(value)).collect())
             }
-            Value::String(value) => {
-                if looks_like_url(value) {
-                    Value::String(self.redact_url(value))
-                } else {
-                    Value::String(self.redact_string(value))
-                }
-            }
+            Value::String(value) => Value::String(self.redact_env_value(value)),
             _ => value.clone(),
         }
     }
@@ -568,8 +567,23 @@ fn split_once(value: &str, delimiter: char) -> (&str, Option<&str>) {
     }
 }
 
+/// Whether the whole value is a single URL: one token with no whitespace that
+/// starts with `scheme://` or is an absolute path with a query.
 fn looks_like_url(value: &str) -> bool {
-    value.contains("://") || value.starts_with('/') && value.contains('?')
+    if value.is_empty() || value.trim() != value || value.contains(char::is_whitespace) {
+        return false;
+    }
+    if value.starts_with('/') {
+        return value.contains('?');
+    }
+    let Some((scheme, _)) = value.split_once("://") else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
 }
 
 #[cfg(test)]
@@ -784,6 +798,53 @@ mod tests {
                 "fatal: proxy socks5://proxy-user:proxy-secret@proxy.example.test:1080 failed"
             ),
             "fatal: proxy socks5://[REDACTED]@proxy.example.test:1080 failed"
+        );
+    }
+
+    /// Extra-Chill/homeboy#20771: a serialized document that merely mentions
+    /// a URL was redacted as one URL, so everything after a later
+    /// `&<word containing key>=` was replaced and the document stopped parsing.
+    #[test]
+    fn json_document_strings_mentioning_urls_survive_redaction() {
+        let policy = RedactionPolicy::default();
+        let document = serde_json::to_string_pretty(&json!({
+            "success": true,
+            "data": {
+                "transcript": "fetched https://example.test/x?a=1 then ran",
+                "notes": "diff context & keyboard_layout=us & monkey_session_notes=keep T942BEYAQ==",
+                "aggregate": {
+                    "schema": "homeboy/agent-task-aggregate/v1",
+                    "status": "succeeded"
+                }
+            }
+        }))
+        .unwrap();
+        assert!(document.contains('\n'));
+
+        let redacted = policy.redact_json(&json!({ "stdout": document }));
+        let stdout = redacted["stdout"].as_str().expect("stdout stays a string");
+
+        assert_eq!(stdout, document);
+        let parsed: Value = serde_json::from_str(stdout).expect("document still parses");
+        assert_eq!(
+            parsed["data"]["aggregate"]["schema"],
+            "homeboy/agent-task-aggregate/v1"
+        );
+    }
+
+    #[test]
+    fn single_url_strings_keep_query_aware_redaction() {
+        let policy = RedactionPolicy::default();
+
+        assert_eq!(
+            policy.redact_json(&json!("https://example.test/x?token=abc&ok=1")),
+            json!("https://example.test/x?token=[REDACTED]&ok=1")
+        );
+        assert_eq!(
+            policy.redact_json(&json!(
+                "see https://example.test/x?token=abc&ok=1 for details"
+            )),
+            json!("see https://example.test/x?token=[REDACTED]&ok=1 for details")
         );
     }
 
