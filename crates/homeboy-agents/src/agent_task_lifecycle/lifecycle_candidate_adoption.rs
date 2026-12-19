@@ -124,6 +124,10 @@ pub fn start_candidate_adoption_with_policy_in_store(
         let now = now_timestamp();
         let mut replacement = None;
         let owner_live = live_run_owner_pid(record, CandidateAdoption).is_some();
+        let superseded_recovery_intent = record.metadata["execution_scheduling"]
+            ["current_intent_id"]
+            .as_str()
+            .map(str::to_string);
         if let Some(existing) = record.candidate_adoption.as_mut() {
             if existing.gate_process_group.is_some_and(|pgid| {
                 homeboy_engine_primitives::command::process_group_is_running(pgid).unwrap_or(false)
@@ -152,6 +156,7 @@ pub fn start_candidate_adoption_with_policy_in_store(
                 existing.updated_at = now.clone();
                 existing.resume_count += 1;
                 existing.terminal_error = None;
+                existing.superseded_recovery_intent = superseded_recovery_intent;
                 record.hand_run_owner_to_current_process(write, CandidateAdoption);
                 record.updated_at = Some(now);
                 return true;
@@ -198,6 +203,7 @@ pub fn start_candidate_adoption_with_policy_in_store(
             result: None,
             remediation_run_id: None,
             remediation_status_command: None,
+            superseded_recovery_intent,
         });
         record.hand_run_owner_to_current_process(write, CandidateAdoption);
         record.updated_at = Some(now);

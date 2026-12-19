@@ -727,10 +727,14 @@ pub fn recovery_step_projection(
     };
     // A later publication of the candidate resolves what the failed step
     // stopped on, so its failure is history rather than a blocker (#19702).
+    // A candidate adoption started after the step is newer evidence too: its
+    // own verdict, not the step's stale refusal, describes the run (#18812).
     let state = if state == "failed"
-        && super::CookDelivery::from_run_metadata(&record.metadata)
+        && (super::CookDelivery::from_run_metadata(&record.metadata)
             .is_some_and(|delivery| delivery.published())
-    {
+            || record.candidate_adoption.as_ref().is_some_and(|adoption| {
+                adoption.superseded_recovery_intent.as_deref() == Some(intent_id)
+            })) {
         "superseded"
     } else {
         state

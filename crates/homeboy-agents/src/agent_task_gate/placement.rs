@@ -539,9 +539,14 @@ impl LabGateRequest {
                     fingerprint: actual,
                 },
             ) => {
-                if expected.head == actual.head
-                    && !expected.tree.is_empty()
-                    && expected.tree == actual.tree
+                if !expected.tree.is_empty()
+                    && crate::agent_task_promotion::candidate_identity_differences(
+                        &self.candidate,
+                        &AgentTaskPromotionCandidate::Git {
+                            fingerprint: actual.clone(),
+                        },
+                    )
+                    .is_empty()
                 {
                     return Ok(None);
                 }
@@ -1378,6 +1383,35 @@ fn execute_through_substrate_waits_within(
     }
 }
 
+/// Refuse a Lab receipt when the controller candidate it gated no longer holds
+/// the admitted identity. Only HEAD and the content tree are identity (one
+/// owner: `candidate_identity_differences`); a re-staged index or a different
+/// path to the same content is not a changed candidate (#18812). The refusal
+/// names each differing field with its expected and actual value.
+fn verify_controller_candidate_unchanged(
+    cwd: &Path,
+    admitted: &AgentTaskPromotionCandidate,
+) -> Result<()> {
+    let actual = candidate_fingerprint(&cwd.display().to_string())?;
+    let differences =
+        crate::agent_task_promotion::candidate_identity_differences(admitted, &actual);
+    if differences.is_empty() {
+        return Ok(());
+    }
+    let summary = differences
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut error = Error::invalid_argument(
+        "gate.candidate",
+        format!("controller candidate changed during Lab gate execution: {summary}"),
+    );
+    error.details["candidate_differences"] = serde_json::json!(differences);
+    error.details["workspace"] = serde_json::json!(cwd.display().to_string());
+    Err(error)
+}
+
 /// Wait before retrying a Lab gate whose dependency setup failed to reach
 /// the network.
 const LAB_GATE_SETUP_NETWORK_BACKOFF: Duration = if cfg!(test) {
@@ -1465,12 +1499,7 @@ pub(super) fn dispatch(
     }
     let receipt = receipt.expect("setup always has an initial attempt");
     // A runner receipt cannot authorize a destination edited during transport.
-    if candidate_fingerprint(&cwd.display().to_string())? != request.candidate {
-        return Err(Error::invalid_argument(
-            "gate.candidate",
-            "controller candidate changed during Lab gate execution",
-        ));
-    }
+    verify_controller_candidate_unchanged(cwd, &request.candidate)?;
     // The runner owns dependency setup for its gates: a failed setup never ran
     // the gate, so it is unavailable verification, not candidate code (#16262).
     if let Some(failed) = receipt
@@ -3437,6 +3466,91 @@ mod tests {
                 receipt["diagnostic"]["details"]["convergence_commands"][0],
                 "homeboy runner refresh-homeboy converging-runner"
             );
+        });
+    }
+
+    /// A runner whose gate runs while `during` acts on the controller
+    /// candidate workspace.
+    struct CandidateTouchingRunner {
+        previous: Arc<dyn LabGateTransport>,
+        during: fn(&Path),
+    }
+    impl LabGateTransport for CandidateTouchingRunner {
+        fn declared_runner(&self, command: &str) -> Result<Option<String>> {
+            self.previous.declared_runner(command)
+        }
+        fn execute(
+            &self,
+            cwd: &Path,
+            request: &LabGateRequest,
+            supervision: Option<&GateSupervision>,
+        ) -> Result<LabGateReceipt> {
+            if request.runner_id != "touching-runner" {
+                return self.previous.execute(cwd, request, supervision);
+            }
+            let receipt =
+                execute_with_context(request.clone(), cwd, &runner_context("touching-runner"))?;
+            (self.during)(cwd);
+            Ok(receipt)
+        }
+    }
+
+    fn dispatch_while(during: fn(&Path), prepare: fn(&Path)) -> Result<AgentTaskGateReport> {
+        register_lab_gate_transport(Arc::new(CandidateTouchingRunner {
+            previous: active_transport(),
+            during,
+        }));
+        let root = tempfile::tempdir().unwrap();
+        repository(root.path());
+        prepare(root.path());
+        let mut request = request(root.path());
+        request.runner_id = "touching-runner".to_string();
+        request.argv = vec!["true".to_string()];
+        dispatch(root.path(), &request, None)
+    }
+
+    /// #18812: the gate verdict binds HEAD and the content tree. An index
+    /// re-projection of the same content during the gate (a staged change
+    /// whose working file already matches HEAD, reset back to HEAD) is not a
+    /// changed candidate, so the receipt is accepted.
+    #[test]
+    fn same_head_and_tree_with_a_reprojected_index_keeps_the_gate_verdict() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let report = dispatch_while(
+                |root| homeboy_test_support::git::run(root, &["reset", "-q"]),
+                |root| {
+                    fs::write(root.join("candidate.txt"), "staged\n").unwrap();
+                    homeboy_test_support::git::run(root, &["add", "candidate.txt"]);
+                    fs::write(root.join("candidate.txt"), "candidate\n").unwrap();
+                },
+            )
+            .expect("an unchanged HEAD and tree is the admitted candidate");
+            assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
+        });
+    }
+
+    /// #18812: a candidate whose content really changed during the gate is
+    /// refused, naming the differing field with its expected and actual value.
+    #[test]
+    fn candidate_edited_during_the_gate_names_the_differing_field() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let error = dispatch_while(
+                |root| fs::write(root.join("candidate.txt"), "edited\n").unwrap(),
+                |_| {},
+            )
+            .expect_err("an edited candidate cannot keep the gate verdict");
+            assert_eq!(error.details["field"], "gate.candidate");
+            assert!(
+                error.message.contains(
+                    "controller candidate changed during Lab gate execution: tree expected "
+                ),
+                "{}",
+                error.message
+            );
+            let differences = error.details["candidate_differences"].as_array().unwrap();
+            assert_eq!(differences.len(), 1, "{differences:?}");
+            assert_eq!(differences[0]["field"], "tree");
+            assert_ne!(differences[0]["expected"], differences[0]["actual"]);
         });
     }
 
