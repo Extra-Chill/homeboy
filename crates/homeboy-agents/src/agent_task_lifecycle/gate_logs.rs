@@ -10,7 +10,7 @@ use super::AgentTaskLifecycleStore;
 
 // Keep the retained log within the UTF-8 text reader's 1 MiB input budget.
 const MAX_LOG_BYTES: usize = 1024 * 1024;
-const TRUNCATED: &str = "[Earlier gate output truncated]\n";
+pub(crate) const TRUNCATED: &str = "[Earlier gate output truncated]\n";
 
 pub(super) fn retain(
     lifecycle: &AgentTaskLifecycleStore,
@@ -28,12 +28,11 @@ pub(super) fn retain(
         if !gate.is_object() || gate["visibility"] == "private" || gate["status"] == "skipped" {
             continue;
         }
-        let content = ["stdout", "stderr"]
-            .into_iter()
-            .filter_map(|stream| gate[stream].as_str().filter(|value| !value.is_empty()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        if content.is_empty() && (!gate["exit_code"].is_number() || gate["status"] == "unavailable")
+        let stdout = gate["stdout"].as_str().unwrap_or_default();
+        let stderr = gate["stderr"].as_str().unwrap_or_default();
+        if stdout.is_empty()
+            && stderr.is_empty()
+            && (!gate["exit_code"].is_number() || gate["status"] == "unavailable")
         {
             continue;
         }
@@ -47,7 +46,7 @@ pub(super) fn retain(
             "verify",
             index,
             gate_id,
-            &content,
+            [stdout, stderr],
             ["stdout", "stderr"]
                 .iter()
                 .any(|stream| { gate["capture"][*stream]["truncated"].as_bool() == Some(true) }),
@@ -62,20 +61,40 @@ pub(crate) fn retain_log(
     step: &str,
     index: usize,
     gate_id: &str,
-    content: &str,
+    streams: [&str; 2],
     capture_truncated: bool,
 ) -> Result<String> {
-    let content = homeboy_core::redaction::redact_string(
-        &crate::agent_task_review_dossier::plain_text(content),
-    );
-    let truncated = capture_truncated || content.len() > MAX_LOG_BYTES;
-    let content = if truncated {
-        let budget = MAX_LOG_BYTES - TRUNCATED.len();
-        let offset = content.ceil_char_boundary(content.len().saturating_sub(budget));
-        format!("{TRUNCATED}{}", &content[offset..])
+    let [mut stdout, mut stderr] = streams.map(|stream| {
+        homeboy_core::redaction::redact_string(&crate::agent_task_review_dossier::plain_text(
+            stream,
+        ))
+    });
+    let separator = if stdout.is_empty() || stderr.is_empty() {
+        ""
     } else {
-        content
+        "\n"
     };
+    let oversize = stdout.len() + stderr.len() + separator.len() > MAX_LOG_BYTES;
+    let truncated = capture_truncated || oversize;
+    let prefix = if capture_truncated
+        && !oversize
+        && !stdout.contains(TRUNCATED)
+        && !stderr.contains(TRUNCATED)
+    {
+        TRUNCATED
+    } else {
+        ""
+    };
+    let budget = MAX_LOG_BYTES - prefix.len() - separator.len();
+    if stdout.len() + stderr.len() > budget {
+        // Bound each stream separately so clipping the joined log cannot
+        // take the end of stdout and the beginning of stderr with it.
+        let stdout_budget = (budget / 2).max(budget.saturating_sub(stderr.len()));
+        let stderr_budget = budget - stdout.len().min(stdout_budget);
+        clip_middle(&mut stdout, stdout_budget);
+        clip_middle(&mut stderr, stderr_budget);
+    }
+    let content = format!("{prefix}{stdout}{separator}{stderr}");
     let mut digest = Sha256::new();
     // Scope the immutable log to its owning run, gate and recorded bytes.
     if step != "verify" {
@@ -109,4 +128,13 @@ pub(crate) fn retain_log(
         )?;
     }
     Ok(artifact_uri(run_id, &id))
+}
+
+fn clip_middle(stream: &mut String, limit: usize) {
+    if stream.len() > limit {
+        let budget = limit - TRUNCATED.len() - 1;
+        let head = stream.floor_char_boundary(budget / 2);
+        let tail = stream.ceil_char_boundary(stream.len() - (budget - head));
+        stream.replace_range(head..tail, &format!("\n{TRUNCATED}"));
+    }
 }

@@ -1,4 +1,6 @@
 use super::*;
+use crate::agent_task_lifecycle::gate_logs::TRUNCATED;
+use homeboy_engine_primitives::command::{CaptureMetadata, SupervisedCommandTermination};
 use homeboy_engine_primitives::test_execution::{
     TestExecutionPlan, REVIEW_TEST_DEADLINE_ENV, SUITE_TIMEOUT_ENV,
 };
@@ -916,9 +918,17 @@ pub(super) fn run_gate_argv_local(
     let phase_collector = Arc::new(std::sync::Mutex::new(
         super::phases::GatePhaseCollector::default(),
     ));
-    let phase_observer: homeboy_engine_primitives::command::StreamChunkObserver = {
+    // The supervisor returns a byte-bounded tail. Keep a small prefix while
+    // draining each pipe so a budget stop can report where the gate started,
+    // without changing live heartbeats or the output of completed gates.
+    let output_heads = Arc::new(std::sync::Mutex::new(GateOutputHeads::default()));
+    let stream_observer: homeboy_engine_primitives::command::StreamChunkObserver = {
         let phase_collector = Arc::clone(&phase_collector);
+        let output_heads = Arc::clone(&output_heads);
         Arc::new(move |chunk: &[u8], is_stderr: bool| {
+            if let Ok(mut heads) = output_heads.lock() {
+                heads.observe(chunk, is_stderr);
+            }
             if !is_stderr {
                 if let Ok(mut collector) = phase_collector.lock() {
                     collector.push(chunk);
@@ -952,7 +962,7 @@ pub(super) fn run_gate_argv_local(
                 supervision
                     .map(|supervision| supervision.heartbeat_interval)
                     .unwrap_or(Duration::from_secs(5)),
-                Some(phase_observer),
+                Some(stream_observer),
                 || supervision.is_some_and(|supervision| (supervision.is_cancelled)()),
                 |heartbeat| {
                     let Some(supervision) = supervision else {
@@ -1010,7 +1020,7 @@ pub(super) fn run_gate_argv_local(
     let executed = spawned.elapsed();
     let host_pressure_end = telemetry::host_pressure();
     if execution.baseline_timeout_diagnostic
-        && termination == homeboy_core::engine::command::SupervisedCommandTermination::TimedOut
+        && termination == SupervisedCommandTermination::TimedOut
     {
         output.stderr.extend_from_slice(
             format!(
@@ -1021,26 +1031,34 @@ pub(super) fn run_gate_argv_local(
         );
     }
     let termination = match termination {
-        homeboy_core::engine::command::SupervisedCommandTermination::Completed => {
-            AgentTaskGateTermination::Completed
-        }
-        homeboy_core::engine::command::SupervisedCommandTermination::Cancelled => {
-            AgentTaskGateTermination::Cancelled
-        }
-        homeboy_core::engine::command::SupervisedCommandTermination::TimedOut => {
-            AgentTaskGateTermination::TimedOut
-        }
-        homeboy_core::engine::command::SupervisedCommandTermination::NoProgress => {
-            AgentTaskGateTermination::NoProgress
-        }
+        SupervisedCommandTermination::Completed => AgentTaskGateTermination::Completed,
+        SupervisedCommandTermination::Cancelled => AgentTaskGateTermination::Cancelled,
+        SupervisedCommandTermination::TimedOut => AgentTaskGateTermination::TimedOut,
+        SupervisedCommandTermination::NoProgress => AgentTaskGateTermination::NoProgress,
     };
     let runner_exit_code = match termination {
         AgentTaskGateTermination::TimedOut => 124,
         AgentTaskGateTermination::NoProgress => 125,
         _ => output.status.code().unwrap_or(1),
     };
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let output_heads = if matches!(
+        termination,
+        AgentTaskGateTermination::TimedOut | AgentTaskGateTermination::NoProgress
+    ) {
+        output_heads.lock().ok()
+    } else {
+        None
+    };
+    let (stdout, stderr) = match output_heads {
+        Some(heads) => (
+            stopped_gate_output(&heads.stdout, &output.stdout, &mut output.capture.stdout),
+            stopped_gate_output(&heads.stderr, &output.stderr, &mut output.capture.stderr),
+        ),
+        None => (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ),
+    };
     // Declared adapters own their typed result. Legacy shell gates retain the
     // historical Cargo-output projection for compatibility.
     let test_result = declared_plan
@@ -1222,6 +1240,42 @@ pub(super) fn run_gate_argv_local(
         verdict.record(cwd, &mut report, verdict_started.elapsed());
     }
     Ok(report)
+}
+
+#[derive(Default)]
+struct GateOutputHeads {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl GateOutputHeads {
+    fn observe(&mut self, chunk: &[u8], is_stderr: bool) {
+        const HEAD_LIMIT: usize = GATE_CAPTURE_LIMIT_BYTES / 4;
+        let head = if is_stderr {
+            &mut self.stderr
+        } else {
+            &mut self.stdout
+        };
+        let keep = chunk.len().min(HEAD_LIMIT - head.len());
+        head.extend_from_slice(&chunk[..keep]);
+    }
+}
+
+fn stopped_gate_output(head: &[u8], tail: &[u8], capture: &mut CaptureMetadata) -> String {
+    if !capture.truncated || head.is_empty() {
+        return String::from_utf8_lossy(tail).into_owned();
+    }
+    // Leave room for a marker at the seam. Metadata counts raw stream bytes,
+    // not the inserted marker or any diagnostic appended after capture.
+    let marker_bytes = 1 + TRUNCATED.len();
+    let tail_start = head.len() + marker_bytes;
+    capture.bytes_retained -= marker_bytes;
+    capture.bytes_truncated += marker_bytes as u64;
+    format!(
+        "{}\n{TRUNCATED}{}",
+        String::from_utf8_lossy(head),
+        String::from_utf8_lossy(&tail[tail_start..]),
+    )
 }
 
 /// Run a comparison gate with a hard wall-clock limit. The bounded path keeps

@@ -225,8 +225,10 @@ lists each artifact's owning run, ID, handle, kind, recorded step or gate, size,
 and a copyable `show_command`. Pass `--human` for a table. Failed workflow
 `exec` steps retain separate redacted stdout and stderr artifacts (up to 1 MiB
 per stream). Visible Cook gates retain both streams in the existing redacted
-gate log (up to 1 MiB combined). Failure diagnostics reference these artifacts,
-and the logs and their metadata indicate when output was truncated.
+gate log (up to 1 MiB combined). Logs from gates stopped at a wall-clock or
+no-progress limit preserve the start of each stream as well as its tail, with a
+marker where output was omitted. Failure diagnostics reference these artifacts,
+and the artifact metadata records whether output was truncated.
 
 `homeboy runs artifact show <run-id> <artifact-id-or-name>` prints a UTF-8 text
 excerpt directly to stdout without saving a download. It prints the last 40

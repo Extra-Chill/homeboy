@@ -1338,19 +1338,13 @@ fn observe_base_gates(
                 // Cache the reference with the verdict so sibling Cooks can
                 // inspect the original execution without rerunning the gate.
                 if reveal_output && store.get_run(holder.run_id)?.is_some() {
-                    let output = [&gate.stdout, &gate.stderr]
-                        .into_iter()
-                        .filter(|stream| !stream.is_empty())
-                        .map(String::as_str)
-                        .collect::<Vec<_>>()
-                        .join("\n");
                     match crate::agent_task_lifecycle::gate_logs::retain_log(
                         store,
                         holder.run_id,
                         "baseline_gate_admission",
                         index,
                         &gate_id,
-                        &output,
+                        [&gate.stdout, &gate.stderr],
                         gate.capture.stdout.truncated || gate.capture.stderr.truncated,
                     ) {
                         Ok(reference) => {
