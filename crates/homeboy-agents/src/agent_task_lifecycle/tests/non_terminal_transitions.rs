@@ -469,7 +469,13 @@ fn a_late_lab_acceptance_after_expiry_keeps_the_receipt_and_every_view_agreeing(
     );
     let expired = store.read_record(RUN_ID).expect("expired");
     assert_eq!(expired.state(), RunExecutionState::Cancelled);
-    let provenance = expired.metadata["cancellation_provenance"].clone();
+    let provenance = expired
+        .cancellation()
+        .unwrap()
+        .provenance
+        .as_ref()
+        .unwrap()
+        .clone();
     assert!(provenance.is_object(), "{:?}", expired.metadata);
     let run = homeboy_control_plane_contract::RunId::new(RUN_ID).unwrap();
     let receipt = || {
@@ -515,7 +521,10 @@ fn a_late_lab_acceptance_after_expiry_keeps_the_receipt_and_every_view_agreeing(
         "the lifecycle read and `runs.status` agree"
     );
     assert_eq!(
-        bound.metadata.get("cancellation_provenance").is_some(),
+        bound
+            .cancellation()
+            .and_then(|c| c.provenance.as_ref())
+            .is_some(),
         bound.state() == RunExecutionState::Cancelled,
         "only a cancelled record carries cancellation provenance"
     );
@@ -534,7 +543,13 @@ fn a_late_lab_acceptance_after_expiry_keeps_the_receipt_and_every_view_agreeing(
     .expect("operator cancellation converges");
     assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
     assert_eq!(
-        cancelled.metadata["cancellation_provenance"], provenance,
+        cancelled
+            .cancellation()
+            .unwrap()
+            .provenance
+            .as_ref()
+            .unwrap(),
+        &provenance,
         "the operator cancellation reuses the receipt's first cause"
     );
     assert_eq!(receipt(), Some(original), "no second receipt is minted");

@@ -306,6 +306,9 @@ pub struct AgentTaskRunRecord {
     /// holding the [`SealedWrite`] their setters require.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lab_handoff: Option<AgentTaskLabHandoff>,
+    /// Requests and evidence written only by cancellation transitions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cancellation: Option<Box<RunCancellation>>,
     /// Custody is local to this execution; older rows have no recorded custody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     execution_custody: Option<ExecutionCustody>,
@@ -837,6 +840,7 @@ impl AgentTaskRunRecord {
             run_owners: Vec::new(),
             cook_continuation: None,
             delivery_repair_base: None,
+            cancellation: None,
             cook_continuation_deadline_seconds: None,
             cook_declaration: None,
             execution_placement_decision: None,
@@ -1356,6 +1360,27 @@ impl AgentTaskRunRecord {
         self.gate_replacement = Some(replacement);
     }
 
+    pub fn cancellation(&self) -> Option<&RunCancellation> {
+        self.cancellation.as_deref()
+    }
+
+    pub fn cancellation_reason(&self) -> Option<&str> {
+        self.cancellation()?.reason.as_deref()
+    }
+
+    pub(crate) fn set_cancellation(&mut self, _: &SealedWrite, value: Option<RunCancellation>) {
+        self.cancellation = value.map(Box::new);
+    }
+
+    pub(crate) fn cancellation_mut(&mut self, _: &SealedWrite) -> &mut RunCancellation {
+        self.cancellation.get_or_insert_with(Box::default)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_cancellation_for_test(&mut self, cancellation: RunCancellation) {
+        self.cancellation = Some(Box::new(cancellation));
+    }
+
     pub(crate) fn delivery_repair_base(
         &self,
     ) -> Option<&crate::agent_task_schedule::DeliveryRepairBase> {
@@ -1384,6 +1409,7 @@ impl AgentTaskRunRecord {
         self.detached_handoff = stored.and_then(|stored| stored.detached_handoff.clone());
         self.cook_continuation = stored.and_then(|stored| stored.cook_continuation.clone());
         self.delivery_repair_base = stored.and_then(|stored| stored.delivery_repair_base.clone());
+        self.cancellation = stored.and_then(|stored| stored.cancellation.clone());
     }
 
     /// Carry Cook-owned identity across a resubmission of `existing`, which
@@ -1406,6 +1432,7 @@ impl AgentTaskRunRecord {
         }
         self.execution_placement_decision = existing.execution_placement_decision.clone();
         self.delivery_repair_base = existing.delivery_repair_base.clone();
+        self.cancellation = existing.cancellation.clone();
         if keep_lab_handoff {
             self.lab_handoff = existing.lab_handoff.clone();
         }

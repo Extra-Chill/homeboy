@@ -548,7 +548,7 @@ fn reconcile_queued_never_launched_provider_after_inline_controller_cancellation
         let records = staging_controller_cancellation_fixture(&["cancelled"], false, true);
         let terminal = &records[0];
         assert!(terminal.state().is_terminal());
-        assert_eq!(terminal.metadata["cancel_reason"], "provider_launch_lost");
+        assert_eq!(terminal.cancellation_reason(), Some("provider_launch_lost"));
         assert_eq!(
             terminal.metadata["reconciliation"]["reason"],
             "provider_launch_lost"
@@ -564,12 +564,26 @@ fn rooted_controller_staging_cancel_retains_blocker_until_job_is_terminal() {
     assert_eq!(pending.state(), RunExecutionState::Running);
     assert_eq!(cancellation.state(), RunExecutionState::Cancelled);
     assert_eq!(
-        pending.metadata["controller_job_cancellation"]["phase"],
-        "requested"
+        pending
+            .cancellation()
+            .unwrap()
+            .controller_job
+            .as_ref()
+            .unwrap()
+            .phase,
+        ControllerCancellationPhase::Requested
     );
     assert_eq!(
-        pending.metadata["controller_job_cancellation"]["recovery_action"],
-        format!("homeboy agent-task cancel {}", pending.run_id)
+        pending
+            .cancellation()
+            .unwrap()
+            .controller_job
+            .as_ref()
+            .unwrap()
+            .request
+            .recovery_action
+            .as_deref(),
+        Some(format!("homeboy agent-task cancel {}", pending.run_id).as_str())
     );
 }
 
@@ -586,8 +600,14 @@ fn rooted_cancel_settles_run_whose_staging_job_settled_before_handoff() {
             "{statuses:?}"
         );
         assert_eq!(
-            records[0].metadata["controller_job_cancellation"]["phase"],
-            "settled"
+            records[0]
+                .cancellation()
+                .unwrap()
+                .controller_job
+                .as_ref()
+                .unwrap()
+                .phase,
+            ControllerCancellationPhase::Settled
         );
     }
 }
@@ -1749,7 +1769,7 @@ fn verified_pre_provider_runner_cancellation_terminalizes_and_replays_idempotent
     );
     assert!(record.metadata.get("runner_job_events").is_none());
     assert_eq!(
-        record.metadata["cancellation_provenance"]["cause"],
+        record.cancellation().unwrap().provenance.as_ref().unwrap()["cause"],
         "pre_provider_cancellation"
     );
     let events = logs_in_store(&lifecycle_store, run_id)
@@ -1832,9 +1852,12 @@ fn stale_snapshot_pre_provider_cancellation_cannot_overwrite_a_concurrent_termin
         "lost update: the concurrent terminal evidence was erased"
     );
     assert!(
-        stored.metadata.get("cancellation_provenance").is_none(),
+        stored
+            .cancellation()
+            .and_then(|c| c.provenance.as_ref())
+            .is_none(),
         "the stale cancellation must write nothing: {:?}",
-        stored.metadata.get("cancellation_provenance")
+        stored.cancellation().and_then(|c| c.provenance.as_ref())
     );
     assert_eq!(
         stale, stored,
@@ -2226,7 +2249,10 @@ fn cancellation_race_projects_runner_success_instead_of_cancelling_controller_pr
         .expect("daemon terminal result wins cancellation race");
     assert_eq!(terminal.state(), RunExecutionState::Succeeded);
     assert_eq!(terminal.tasks[0].state(), ControlPlaneState::Succeeded);
-    assert!(terminal.metadata.get("cancel_reason").is_none());
+    assert!(terminal
+        .cancellation()
+        .and_then(|c| c.reason.as_ref())
+        .is_none());
     assert!(lifecycle_store.read_aggregate(run_id).is_ok());
 }
 
@@ -2293,7 +2319,7 @@ fn accepted_runner_cancellation_does_not_signal_a_controller_local_pid() {
     assert!(controller_was_not_signalled);
     assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
     assert_eq!(
-        cancelled.metadata["live_cancellation"]["cancellation"],
+        cancelled.cancellation().unwrap().live.as_ref().unwrap()["cancellation"],
         "runner_job_cancel"
     );
 }
@@ -3856,7 +3882,7 @@ fn cancel_settles_queued_and_running_runs_with_paired_execution_state() {
                 "{run_id}"
             );
             assert_eq!(cancelled.tasks[0].state(), ControlPlaneState::Cancelled);
-            assert!(cancelled.metadata["cancel_requested_at"].is_string());
+            assert!(cancelled.cancellation().unwrap().requested_at.is_some());
         }
     });
 }
@@ -3934,9 +3960,14 @@ fn commit_runner_cancellation(
             task.set_state_for_test(ControlPlaneState::Cancelled);
         }
     }
-    prepared.metadata["cancellation_provenance"] = provenance.clone();
     match store
-        .commit_terminal_record(&prepared)
+        .commit_cancelled_record(
+            &prepared,
+            RunCancellation {
+                provenance: Some(provenance.clone()),
+                ..RunCancellation::default()
+            },
+        )
         .expect("runner cancellation commits")
     {
         crate::agent_task_lifecycle::terminal_transition::TerminalRecordCommit::Committed(
@@ -4008,7 +4039,15 @@ fn runner_cancellation_is_stored_and_every_read_agrees_without_writing() {
         let cancelled = store.read_record(run_id).unwrap();
         assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
         assert_eq!(cancelled.tasks[0].state(), ControlPlaneState::Cancelled);
-        assert_eq!(cancelled.metadata["cancellation_provenance"], provenance);
+        assert_eq!(
+            cancelled
+                .cancellation()
+                .unwrap()
+                .provenance
+                .as_ref()
+                .unwrap(),
+            &provenance
+        );
         assert_eq!(
             cancelled.lifecycle.execution.state,
             RunExecutionState::from(RunExecutionState::Cancelled)
@@ -4085,7 +4124,15 @@ fn runner_cancellation_receipt_survives_payload_pruning_and_a_stale_write() {
     let before = run_cancelled_receipts(&store, run_id);
     let cancelled = cancel_run_in_store(&store, run_id, Some("operator requested stop"))
         .expect("operator cancellation converges before pruning");
-    assert_eq!(cancelled.metadata["cancellation_provenance"], provenance);
+    assert_eq!(
+        cancelled
+            .cancellation()
+            .unwrap()
+            .provenance
+            .as_ref()
+            .unwrap(),
+        &provenance
+    );
     assert_eq!(run_cancelled_receipts(&store, run_id), before);
 
     let receipt = before
@@ -4113,15 +4160,26 @@ fn runner_cancellation_receipt_survives_payload_pruning_and_a_stale_write() {
     let read = store.read_record(run_id).unwrap();
     assert_eq!(read.state(), RunExecutionState::Cancelled);
     assert_eq!(read.tasks[0].state(), ControlPlaneState::Cancelled);
-    assert_eq!(read.metadata["cancellation_provenance"], provenance);
     assert_eq!(
-        read.metadata["cancellation_provenance"],
-        durable.data["provenance"]
+        read.cancellation().unwrap().provenance.as_ref().unwrap(),
+        &provenance
+    );
+    assert_eq!(
+        read.cancellation().unwrap().provenance.as_ref().unwrap(),
+        &durable.data["provenance"]
     );
 
     let cancelled = cancel_run_in_store(&store, run_id, Some("operator requested stop"))
         .expect("operator cancellation converges after pruning");
-    assert_eq!(cancelled.metadata["cancellation_provenance"], provenance);
+    assert_eq!(
+        cancelled
+            .cancellation()
+            .unwrap()
+            .provenance
+            .as_ref()
+            .unwrap(),
+        &provenance
+    );
 }
 
 #[test]
@@ -4165,7 +4223,12 @@ fn cancel_run_reclaims_stale_running_record() {
     );
     assert!(cancelled.metadata["provider_executions"][0]["finished_at"].is_string());
     assert!(!cancelled.is_stale_running());
-    let recovery = &cancelled.metadata["live_cancellation_unsupported"];
+    let recovery = cancelled
+        .cancellation()
+        .unwrap()
+        .live_unsupported
+        .as_ref()
+        .unwrap();
     assert_eq!(
         recovery["reason"],
         json!("recorded owner pid is not running on this host")
@@ -4561,7 +4624,10 @@ fn dead_local_provider_owner_terminalizes_running_reservation_once() {
         assert_eq!(terminal.state(), RunExecutionState::Failed);
         assert_eq!(replay.state(), RunExecutionState::Failed);
         assert_eq!(replay.metadata["retryable"], json!(true));
-        assert!(replay.metadata.get("cancel_reason").is_none());
+        assert!(replay
+            .cancellation()
+            .and_then(|c| c.reason.as_ref())
+            .is_none());
         assert_eq!(
             replay.metadata["provider_executions"][0]["state"],
             json!("failed")
@@ -4630,7 +4696,10 @@ fn observer_interruption_is_retryable_but_operator_cancellation_stays_terminal()
         assert_eq!(failed.state(), RunExecutionState::Failed);
         assert_eq!(failed.tasks[0].state(), ControlPlaneState::Failed);
         assert_eq!(failed.metadata["retryable"], json!(true));
-        assert!(failed.metadata.get("cancel_reason").is_none());
+        assert!(failed
+            .cancellation()
+            .and_then(|c| c.reason.as_ref())
+            .is_none());
         let aggregate = store
             .read_aggregate("observer-interrupted")
             .expect("aggregate");
@@ -5416,7 +5485,7 @@ fn accepted_runner_cancel_only_settles_proven_ledger_absence() {
         .expect("proven absence settles locally");
     assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
     assert_eq!(
-        cancelled.metadata["live_cancellation"]["runner_job_absence"],
+        cancelled.cancellation().unwrap().live.as_ref().unwrap()["runner_job_absence"],
         "ledger_absent"
     );
 }
@@ -5488,12 +5557,15 @@ fn accepted_runner_cancel_stays_nonterminal_until_runner_confirms_cancellation()
     )
     .expect("asynchronous runner cancellation request");
     assert_eq!(pending.state(), RunExecutionState::Running);
+    assert!(pending.cancellation().unwrap().runner_pending.is_some());
     assert_eq!(
-        pending.metadata["runner_cancellation_pending"]["state"],
-        "requested"
-    );
-    assert_eq!(
-        pending.metadata["runner_cancellation_pending"]["recovery_action"],
+        pending
+            .cancellation()
+            .unwrap()
+            .runner_pending
+            .as_ref()
+            .unwrap()
+            .recovery_action,
         format!("homeboy runner job cancel homeboy-lab {job_id}")
     );
     assert!(logs_in_store(&lifecycle_store, run_id)
@@ -5511,8 +5583,8 @@ fn accepted_runner_cancel_stays_nonterminal_until_runner_confirms_cancellation()
     .expect("retry until runner confirms cancellation");
     assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
     assert!(cancelled
-        .metadata
-        .get("runner_cancellation_pending")
+        .cancellation()
+        .and_then(|c| c.runner_pending.as_ref())
         .is_none());
     assert_eq!(
         runner_jobs.get(job_id).unwrap().status,
@@ -5613,19 +5685,14 @@ fn cancellation_imports_a_result_the_runner_settles_mid_cancel_on_every_entry_po
         assert_eq!(record.state(), RunExecutionState::Succeeded, "{entry}");
         let stored = lifecycle_store.read_record(run_id).expect("stored record");
         assert_eq!(stored.state(), RunExecutionState::Succeeded, "{entry}");
-        let request = &stored.metadata["cancellation_request"];
-        assert_eq!(
-            request["outcome"], "superseded_by_terminal_result",
-            "{entry}"
-        );
-        assert_eq!(request["reason"], "operator cancellation", "{entry}");
-        assert_eq!(
-            request["provenance"],
-            expected_provenance.clone().unwrap_or(Value::Null),
-            "{entry}"
-        );
+        let request = stored.cancellation().unwrap().request.as_ref().unwrap();
+        assert_eq!(request.reason, "operator cancellation", "{entry}");
+        assert_eq!(request.provenance, expected_provenance, "{entry}");
         assert!(
-            stored.metadata.get("cancellation_provenance").is_none(),
+            stored
+                .cancellation()
+                .and_then(|c| c.provenance.as_ref())
+                .is_none(),
             "{entry}"
         );
         assert!(

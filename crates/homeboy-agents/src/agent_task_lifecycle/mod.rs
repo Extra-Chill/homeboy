@@ -66,6 +66,7 @@ mod logs_projection;
 mod private_attachment;
 mod record_rebase;
 mod records;
+mod run_cancellation;
 pub(crate) mod run_owner;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod run_processes;
@@ -135,6 +136,7 @@ pub use lifecycle_transport_proxy::*;
 pub use logs_projection::*;
 pub use private_attachment::*;
 pub use records::*;
+pub use run_cancellation::*;
 pub use run_owner::{DaemonJobOwner, ProcessOwner, RunOwnerRole, StoredRunOwner};
 #[cfg(any(test, feature = "test-support"))]
 pub use runner_continuation::{

@@ -2133,18 +2133,20 @@ fn cancel_run_signals_live_running_record() {
     assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
     assert_eq!(cancelled.tasks[0].state(), ControlPlaneState::Cancelled);
     assert_eq!(
-        cancelled.metadata["live_cancellation"]["owner_pid"],
+        cancelled.cancellation().unwrap().live.as_ref().unwrap()["owner_pid"],
         json!(owner_pid)
     );
     assert_eq!(
-        cancelled.metadata["live_cancellation"]["signal"],
+        cancelled.cancellation().unwrap().live.as_ref().unwrap()["signal"],
         json!("SIGKILL")
     );
-    assert!(cancelled.metadata["live_cancellation"]["killed_pids"]
-        .as_array()
-        .expect("SIGKILL targets")
-        .iter()
-        .any(|pid| pid == &json!(descendant_pid)));
+    assert!(
+        cancelled.cancellation().unwrap().live.as_ref().unwrap()["killed_pids"]
+            .as_array()
+            .expect("SIGKILL targets")
+            .iter()
+            .any(|pid| pid == &json!(descendant_pid))
+    );
     assert!(!homeboy_engine_primitives::command::process_is_running(
         owner_pid
     ));

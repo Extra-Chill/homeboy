@@ -43,8 +43,8 @@ impl Drop for LifecycleLockGuard {
 }
 
 /// Write access to a run record's sealed fields: its Lab handoff, execution
-/// custody, detached handoff, run owners, Cook continuation, placement
-/// decision and Lab preacceptance (#19768). Only this store mints one, and
+/// custody, detached handoff, cancellation, run owners, Cook continuation,
+/// placement decision and Lab preacceptance (#19768). Only this store mints one, and
 /// only for the closures of typed transitions
 /// ([`AgentTaskLifecycleStore::transition_when`],
 /// [`AgentTaskLifecycleStore::advance_record`],
@@ -1594,6 +1594,8 @@ impl AgentTaskLifecycleStore {
             let mut rebound = record.clone();
             seal(&mut rebound, &SealedWrite(()))?;
             rebound.keep_sealed_state_from(&SealedWrite(()), Some(&existing));
+            // Explicit recovery starts a new execution; the ledger keeps the old receipt.
+            rebound.set_cancellation(&SealedWrite(()), None);
             rebound.metadata["pre_execution_recovery"] = serde_json::json!({
                 "schema": "homeboy/pre-execution-recovery/v1",
                 "reason": "retryable_pre_execution_failure",
@@ -1669,7 +1671,20 @@ impl AgentTaskLifecycleStore {
         let record = self.with_store_lock(|| {
             let mut record = self.read_record(run_id)?;
             let guard = RecordWriteGuard::annotation(&record);
-            match mutate(&mut record).into() {
+            let cancellation = record.cancellation().cloned();
+            let mutation = mutate(&mut record).into();
+            if !matches!(mutation, RecordMutation::Skip)
+                && record.cancellation() != cancellation.as_ref()
+            {
+                return Err(super::terminal_transition::illegal_state_transition(
+                    run_id,
+                    guard.from,
+                    record.state(),
+                    "annotate",
+                    "only a typed transition can change cancellation",
+                ));
+            }
+            match mutation {
                 RecordMutation::Skip => return Ok(None),
                 RecordMutation::Write => {}
                 RecordMutation::RenewWorkspace => {
@@ -1778,12 +1793,35 @@ impl AgentTaskLifecycleStore {
         &self,
         prepared: &AgentTaskRunRecord,
     ) -> Result<TerminalRecordCommit> {
+        self.commit_terminal_record_inner(prepared, None)
+    }
+
+    pub(crate) fn commit_cancelled_record(
+        &self,
+        prepared: &AgentTaskRunRecord,
+        cancellation: super::RunCancellation,
+    ) -> Result<TerminalRecordCommit> {
+        self.commit_terminal_record_inner(prepared, Some(cancellation))
+    }
+
+    fn commit_terminal_record_inner(
+        &self,
+        prepared: &AgentTaskRunRecord,
+        cancellation: Option<super::RunCancellation>,
+    ) -> Result<TerminalRecordCommit> {
         let committed = self.with_store_lock(|| {
             let mut expected = prepared.revision;
             let mut attempts = 0;
             loop {
-                let transition = AgentTaskTransition::CommitRecord {
-                    prepared: Box::new(prepared.clone()),
+                let transition = match &cancellation {
+                    Some(cancellation) => AgentTaskTransition::SettleCancellation {
+                        prepared: Box::new(prepared.clone()),
+                        cancellation: Box::new(cancellation.clone()),
+                        aggregate: None,
+                    },
+                    None => AgentTaskTransition::CommitRecord {
+                        prepared: Box::new(prepared.clone()),
+                    },
                 };
                 match self.apply_transition_locked(
                     self.read_record(&prepared.run_id)?,
@@ -2254,18 +2292,6 @@ fn prepare_record_write(
     emit_events: bool,
     guard: Option<&RecordWriteGuard>,
 ) -> Result<ControlFlow<GuardedRecordWrite, PreparedRecordWrite>> {
-    // Keep the first writer's identity on the run itself: daemon job receipts
-    // may be pruned long before someone inspects the cancellation.
-    let mut record = record.clone();
-    if record.state() == RunExecutionState::Cancelled
-        && record.metadata.get("cancellation_actor").is_none()
-    {
-        record.ensure_metadata_object().insert(
-            "cancellation_actor".into(),
-            homeboy_core::process::current_actor(),
-        );
-    }
-    let record = &record;
     super::cancellation::validate_cancellation_invariant(record)?;
     #[cfg(any(test, feature = "test-support"))]
     if FAIL_NEXT_RECORD_WRITE.replace(false) {

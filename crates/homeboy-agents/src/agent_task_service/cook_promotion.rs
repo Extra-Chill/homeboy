@@ -6193,8 +6193,8 @@ mod gate_failure_diagnostic_tests {
 fn cancelled_without_operator_request(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
     record.state() == homeboy_lifecycle_contract::RunExecutionState::Cancelled
         && record
-            .metadata
-            .pointer("/cancellation_provenance/cause")
+            .cancellation()
+            .and_then(|c| c.provenance.as_ref()?.get("cause"))
             .and_then(Value::as_str)
             .is_some_and(|cause| cause != "operator_requested")
 }

@@ -61,6 +61,12 @@ pub enum AgentTaskTransition {
     /// [`Self::ProjectAggregate`], the revision check is what makes carrying
     /// the prepared record safe.
     CommitRecord { prepared: Box<AgentTaskRunRecord> },
+    /// Settle a cancellation and its evidence in the same terminal commit.
+    SettleCancellation {
+        prepared: Box<AgentTaskRunRecord>,
+        cancellation: Box<RunCancellation>,
+        aggregate: Option<Box<AgentTaskAggregate>>,
+    },
     /// A typed non-terminal state or ownership change, prepared from the
     /// record at the expected revision and validated against it.
     Advance {
@@ -76,6 +82,8 @@ pub enum AgentTaskAdvance {
     /// Create the run from a plan submission, or replace its plan-derived
     /// fields on re-submission.
     Submit,
+    /// Update cancellation requests or observations without changing run state.
+    RequestCancellation,
     /// Advance a detached admission or reclaim a failed launch.
     DetachedHandoff,
     /// A consumer claimed the run: `Queued` -> `Running`, or a new owner
@@ -121,6 +129,7 @@ impl AgentTaskAdvance {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Submit => "submit",
+            Self::RequestCancellation => "request_cancellation",
             Self::DetachedHandoff => "detached_handoff",
             Self::Start => "start",
             Self::Requeue => "requeue",
@@ -193,8 +202,14 @@ impl AgentTaskAdvance {
         if prepared.delivery_repair_base() != stored.delivery_repair_base() {
             return Some("the delivery repair base is fixed at submission");
         }
+        if prepared.cancellation() != stored.cancellation() && self != Self::RequestCancellation {
+            return Some("this transition cannot change cancellation");
+        }
         match self {
             Self::Submit => None,
+            Self::RequestCancellation => (ownership_change(stored, prepared).is_some()
+                || cancellation_settlement_changed(stored, prepared))
+                .then_some("a cancellation request cannot change ownership, run state or settled evidence"),
             Self::DetachedHandoff => (stored.detached_handoff().is_none()
                 || prepared.detached_handoff().is_none()
                 || (prepared.state() != stored.state()
@@ -304,12 +319,34 @@ pub(super) fn ownership_change(
     }
 }
 
+fn cancellation_settlement_changed(
+    stored: &AgentTaskRunRecord,
+    prepared: &AgentTaskRunRecord,
+) -> bool {
+    fn evidence(record: &AgentTaskRunRecord) -> impl PartialEq + '_ {
+        let cancellation = record.cancellation();
+        (
+            cancellation.and_then(|c| c.provenance.as_ref()),
+            cancellation.and_then(|c| c.actor.as_ref()),
+            cancellation.and_then(|c| c.cancelled_at.as_deref()),
+            cancellation.and_then(|c| c.reason.as_deref()),
+            cancellation.and_then(|c| c.requested_at.as_deref()),
+            cancellation.and_then(|c| c.note.as_deref()),
+        )
+    }
+    evidence(stored) != evidence(prepared)
+}
+
 impl AgentTaskTransition {
     pub(crate) fn name(&self) -> &'static str {
         match self {
             Self::Terminate { .. } | Self::EndDetachedHandoff { .. } => "terminate",
             Self::ProjectAggregate { .. } => "project_aggregate",
             Self::CommitRecord { .. } => "commit_record",
+            Self::SettleCancellation {
+                aggregate: Some(_), ..
+            } => "project_aggregate",
+            Self::SettleCancellation { .. } => "commit_record",
             Self::Advance { kind, .. } => kind.name(),
         }
     }
@@ -329,6 +366,7 @@ impl AgentTaskTransition {
             Self::EndDetachedHandoff { .. } => RunExecutionState::Failed,
             Self::ProjectAggregate { prepared, .. }
             | Self::CommitRecord { prepared }
+            | Self::SettleCancellation { prepared, .. }
             | Self::Advance { prepared, .. } => prepared.state(),
         }
     }
@@ -340,6 +378,23 @@ impl AgentTaskTransition {
         stored: AgentTaskRunRecord,
         stored_aggregate: Option<AgentTaskAggregate>,
         write: &super::SealedWrite,
+    ) -> Result<(AgentTaskRunRecord, Option<AgentTaskAggregate>)> {
+        let was_cancelled = stored.state() == RunExecutionState::Cancelled;
+        let (mut record, aggregate) = self.apply_record(stored, stored_aggregate, write)?;
+        if record.state() == RunExecutionState::Cancelled && !was_cancelled {
+            let cancellation = record.cancellation_mut(write);
+            // Keep the first writer even if daemon job receipts are pruned.
+            cancellation.actor = Some(homeboy_core::process::current_actor());
+            cancellation.runner_pending = None;
+        }
+        Ok((record, aggregate))
+    }
+
+    fn apply_record(
+        self,
+        stored: AgentTaskRunRecord,
+        stored_aggregate: Option<AgentTaskAggregate>,
+        write: &SealedWrite,
     ) -> Result<(AgentTaskRunRecord, Option<AgentTaskAggregate>)> {
         match self {
             Self::EndDetachedHandoff { handoff, metadata } => {
@@ -365,8 +420,11 @@ impl AgentTaskTransition {
                         "expected a live detached admission",
                     ));
                 }
-                let (mut record, aggregate) =
-                    Self::Terminate { outcome, metadata }.apply(stored, stored_aggregate, write)?;
+                let (mut record, aggregate) = Self::Terminate { outcome, metadata }.apply_record(
+                    stored,
+                    stored_aggregate,
+                    write,
+                )?;
                 record.set_detached_handoff(write, Some(handoff));
                 Ok((record, aggregate))
             }
@@ -404,10 +462,7 @@ impl AgentTaskTransition {
                 )?;
                 let mut record = *prepared;
                 record.keep_sealed_state_from(write, Some(&stored));
-                Ok((
-                    keep_committed_cancellation(&stored, record),
-                    Some(*aggregate),
-                ))
+                Ok((record, Some(*aggregate)))
             }
             Self::CommitRecord { prepared } => {
                 validate_prepared_terminal_record(
@@ -418,9 +473,45 @@ impl AgentTaskTransition {
                 )?;
                 let mut record = *prepared;
                 record.keep_sealed_state_from(write, Some(&stored));
+                Ok((record, stored_aggregate))
+            }
+            Self::SettleCancellation {
+                prepared,
+                mut cancellation,
+                aggregate,
+            } => {
+                validate_prepared_terminal_record(
+                    &prepared,
+                    &stored,
+                    "commit_record",
+                    "a cancellation settlement",
+                )?;
+                if prepared.state() != RunExecutionState::Cancelled {
+                    return Err(illegal_transition(
+                        &stored,
+                        prepared.state(),
+                        "commit_record",
+                        "cancellation must settle as cancelled",
+                    ));
+                }
+                if let Some(committed) = stored.cancellation() {
+                    // Neither a rebased projection nor a second decision can
+                    // replace the immutable receipt or the first writer.
+                    cancellation.provenance =
+                        committed.provenance.clone().or(cancellation.provenance);
+                    cancellation.actor = committed.actor.clone();
+                    cancellation.request = committed.request.clone();
+                    cancellation.runner_submission = committed.runner_submission.clone();
+                    cancellation.deferred_for_terminal_provider =
+                        committed.deferred_for_terminal_provider.clone();
+                }
+                cancellation.runner_pending = None;
+                let mut record = *prepared;
+                record.keep_sealed_state_from(write, Some(&stored));
+                record.set_cancellation(write, Some(*cancellation));
                 Ok((
-                    keep_committed_cancellation(&stored, record),
-                    stored_aggregate,
+                    record,
+                    aggregate.map(|aggregate| *aggregate).or(stored_aggregate),
                 ))
             }
             Self::Advance { kind, prepared } => {
@@ -433,31 +524,18 @@ impl AgentTaskTransition {
                         &format!("{problem} (stored state {:?})", stored.state()),
                     ));
                 }
-                Ok((*prepared, stored_aggregate))
+                let mut prepared = *prepared;
+                if kind == AgentTaskAdvance::BindLabHandoff
+                    && stored.state() == RunExecutionState::Cancelled
+                {
+                    // Late acceptance supersedes synthetic expiry. The durable
+                    // receipt remains canonical for any subsequent cancellation.
+                    prepared.set_cancellation(write, None);
+                }
+                Ok((prepared, stored_aggregate))
             }
         }
     }
-}
-
-/// A cancelled run's provenance is its immutable `run.cancelled` receipt. A
-/// prepared record decided before that commit (a runner projection minting its
-/// own timestamp, a rebased aggregate) re-commits the cancellation it already
-/// has, so it keeps the stored cause instead of colliding with the receipt.
-fn keep_committed_cancellation(
-    stored: &AgentTaskRunRecord,
-    mut prepared: AgentTaskRunRecord,
-) -> AgentTaskRunRecord {
-    if stored.state() != RunExecutionState::Cancelled
-        || prepared.state() != RunExecutionState::Cancelled
-    {
-        return prepared;
-    }
-    if let Some(provenance) = stored.metadata.get("cancellation_provenance") {
-        prepared
-            .ensure_metadata_object()
-            .insert("cancellation_provenance".to_string(), provenance.clone());
-    }
-    prepared
 }
 
 fn validate_identity(

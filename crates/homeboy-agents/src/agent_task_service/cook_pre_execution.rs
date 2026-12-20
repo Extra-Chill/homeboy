@@ -1687,8 +1687,8 @@ mod tests {
             homeboy_lifecycle_contract::RunExecutionState::Cancelled
         );
         assert_eq!(
-            left.metadata["cancel_reason"],
-            "detached Cook handoff cancelled"
+            left.cancellation_reason(),
+            Some("detached Cook handoff cancelled")
         );
     }
 

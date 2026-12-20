@@ -9,7 +9,7 @@
 use super::test_plan;
 use crate::agent_task_lifecycle::{
     set_run_state, AgentTaskLifecycleStore, AgentTaskRunRecord, AgentTaskTransition,
-    RunExecutionState, AGENT_TASK_ILLEGAL_TRANSITION,
+    RunCancellation, RunExecutionState, AGENT_TASK_ILLEGAL_TRANSITION,
 };
 use homeboy_core::run_lifecycle_record::RunLifecycleRecord;
 use serde_json::json;
@@ -113,9 +113,6 @@ fn a_mutation_cannot_take_an_illegal_edge_from_a_finished_run() {
         let before = store.read_record(RUN_ID).unwrap();
 
         let committed = store.mutate_record(RUN_ID, |record| {
-            if let Some(metadata) = record.metadata.as_object_mut() {
-                metadata.remove("cancellation_provenance");
-            }
             set_run_state(record, target);
             true
         });
@@ -133,9 +130,6 @@ fn a_terminal_record_commit_cannot_leave_a_cancellation() {
     let before = store.read_record(RUN_ID).unwrap();
 
     let mut prepared = before.clone();
-    if let Some(metadata) = prepared.metadata.as_object_mut() {
-        metadata.remove("cancellation_provenance");
-    }
     set_run_state(&mut prepared, RunExecutionState::Failed);
     let committed = store
         .transition(
@@ -178,35 +172,28 @@ fn a_second_cancellation_commit_keeps_the_first_cause() {
     let cancelled_by = |actor: &str| {
         let mut prepared = running.clone();
         set_run_state(&mut prepared, RunExecutionState::Cancelled);
-        prepared.ensure_metadata_object().insert(
-            "cancellation_provenance".to_string(),
-            json!({ "actor": actor, "reason": format!("cancelled by {actor}") }),
-        );
-        prepared
+        AgentTaskTransition::SettleCancellation {
+            prepared: Box::new(prepared),
+            cancellation: Box::new(RunCancellation {
+                provenance: Some(
+                    json!({ "actor": actor, "reason": format!("cancelled by {actor}") }),
+                ),
+                ..RunCancellation::default()
+            }),
+            aggregate: None,
+        }
     };
 
     let first = store
-        .transition(
-            RUN_ID,
-            running.revision,
-            AgentTaskTransition::CommitRecord {
-                prepared: Box::new(cancelled_by("controller")),
-            },
-        )
+        .transition(RUN_ID, running.revision, cancelled_by("controller"))
         .expect("first cancellation");
     let second = store
-        .transition(
-            RUN_ID,
-            first.revision,
-            AgentTaskTransition::CommitRecord {
-                prepared: Box::new(cancelled_by("runner")),
-            },
-        )
+        .transition(RUN_ID, first.revision, cancelled_by("runner"))
         .expect("a second cancellation commit is not an idempotency conflict");
 
     assert_eq!(second.state(), RunExecutionState::Cancelled);
     assert_eq!(
-        second.metadata["cancellation_provenance"]["actor"],
+        second.cancellation().unwrap().provenance.as_ref().unwrap()["actor"],
         json!("controller")
     );
 }

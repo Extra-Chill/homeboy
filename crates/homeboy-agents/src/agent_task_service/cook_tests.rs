@@ -7806,7 +7806,7 @@ fn recover_redispatches_a_cook_whose_controller_daemon_stopped() {
             let record = agent_task_lifecycle::exact_record(run)?;
             assert_eq!(record.state(), RunExecutionState::Cancelled);
             assert_ne!(
-                record.metadata["cancellation_provenance"]["cause"],
+                record.cancellation().unwrap().provenance.as_ref().unwrap()["cause"],
                 "operator_requested"
             );
             Ok((
