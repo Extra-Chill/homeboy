@@ -58,6 +58,12 @@ where
         Some(_) => Some(lifetime::owned_idle_lifetime(service_manager)?),
         None => None,
     };
+    // With the owner lock held and no lease writer running, any lease write
+    // temporaries in this directory were left by a previous daemon.
+    let state_path = paths::daemon_state_file()?;
+    if let Some(state_dir) = state_path.parent() {
+        remove_superseded_daemon_state(state_dir);
+    }
     let state = write_state(local_addr, service_manager)?;
     // The ledger is shared by every daemon of this Unix user; the scope keeps
     // this daemon's startup sweeps and counts to its own jobs (#16104).
