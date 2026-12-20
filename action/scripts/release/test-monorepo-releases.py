@@ -174,7 +174,7 @@ class MonorepoTests(unittest.TestCase):
                 self.assertEqual(release_steps[0]['with']['release-head'], 'true')
                 names = [s.get('name', s.get('id')) for s in steps]
                 self.assertEqual(names, ['Check out broken-v1.0.1 to finish it', 'component_1',
-                                         'Record broken', 'Return to main', 'aggregate'])
+                                         'Record broken', 'Return to main'])
                 self.assertIn('refs/tags/broken-v1.0.1', steps[0]['run'])
                 self.assertEqual(steps[3]['if'], '${{ always() }}')
                 self.assertEqual(steps[2]['env']['REPAIRED_TAG'], 'broken-v1.0.1')
@@ -191,6 +191,90 @@ class MonorepoTests(unittest.TestCase):
                 self.assertEqual(rows['broken']['tag'], 'broken-v1.0.1')
                 for name in ('assetless', 'healthy'):
                     self.assertEqual(rows[name]['skipped_reason'], 'no-releasable-commits')
+            finally:
+                os.chdir(old)
+
+    def test_commit_landing_mid_run_never_ends_success_half_released(self):
+        """homeboy#20795: users was planned, events was not; a commit touching
+        both landed mid-run and users released it at the moved tip."""
+        old = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            try:
+                git = lambda *a: subprocess.run(['git', *a], check=True, capture_output=True)
+                git('init', '-q', '-b', 'main')
+                git('config', 'user.email', 't@example.test')
+                git('config', 'user.name', 'T')
+                for directory in ('events', 'users'):
+                    Path(directory).mkdir()
+                    Path(directory, 'homeboy.json').write_text(json.dumps({'id': directory}))
+                git('add', '.')
+                git('commit', '-qm', 'init')
+                git('tag', 'events-v1.0.0')
+                git('tag', 'users-v1.0.0')
+                Path('users/a.php').write_text('<?php')
+                git('add', '.')
+                git('commit', '-qm', 'fix: users only')
+                env = dict(os.environ, RELEASE_INPUTS=json.dumps({'components': 'all'}),
+                           GITHUB_OUTPUT=str(Path(tmp, 'output')), RUNNER_TEMP=tmp)
+                env.pop('GITHUB_REPOSITORY', None)
+                run = lambda command, **extra: subprocess.run(
+                    ['python3', str(SCRIPT), command], env=dict(env, **extra),
+                    capture_output=True, text=True)
+                self.assertEqual(run('generate').returncode, 0)
+                steps = json.loads(Path('.homeboy-monorepo/action.yml').read_text())['runs']['steps']
+                self.assertEqual([s['with']['component'] for s in steps if 'uses' in s], ['users'])
+                # A commit touching both lands; the users step fast-forwards to
+                # it and releases users on top of it.
+                Path('events/new.php').write_text('<?php function added() {}')
+                Path('users/a.php').write_text('<?php added();')
+                git('add', '.')
+                git('commit', '-qm', 'feat: users calls new events function')
+                Path('users/CHANGELOG.md').write_text('1.1.0')
+                git('add', '.')
+                git('commit', '-qm', 'release: users v1.1.0')
+                git('tag', 'users-v1.1.0')
+
+                def record(index, component, version):
+                    self.assertEqual(run('record', COMPONENT_INDEX=str(index),
+                                         COMPONENT_ID=component, OUTCOME='success',
+                                         RELEASED='true', RELEASE_VERSION=version,
+                                         RELEASE_TAG=f'{component}-v{version}',
+                                         RELEASE_BUMP_TYPE='minor',
+                                         SKIPPED_REASON='').returncode, 0)
+
+                record(1, 'users', '1.1.0')
+                # Catch-up schedules events at the moved tip.
+                self.assertEqual(run('catch-up').returncode, 0)
+                catch_up = json.loads(
+                    Path('.homeboy-monorepo-catch-up/action.yml').read_text())['runs']['steps']
+                self.assertEqual([s['with']['component'] for s in catch_up if 'uses' in s],
+                                 ['events'])
+                # Without the events release, the run must not report success.
+                finished = run('finish')
+                self.assertEqual(finished.returncode, 1, finished.stderr)
+                rows = {r['component']: r for r in
+                        json.loads(Path(tmp, 'homeboy-monorepo-releases.json').read_text())}
+                self.assertTrue(rows['users']['released'])
+                self.assertFalse(rows['events']['released'])
+                self.assertEqual(rows['events']['skipped_reason'], 'changed-mid-run')
+                self.assertEqual(len(rows['events']['unreleased_commits']), 1)
+                # Once the catch-up step releases events, the run is consistent.
+                Path('events/CHANGELOG.md').write_text('1.1.0')
+                git('add', '.')
+                git('commit', '-qm', 'release: events v1.1.0')
+                git('tag', 'events-v1.1.0')
+                record(0, 'events', '1.1.0')
+                finished = run('finish')
+                self.assertEqual(finished.returncode, 0, finished.stderr)
+                rows = json.loads(Path(tmp, 'homeboy-monorepo-releases.json').read_text())
+                self.assertEqual([(r['component'], r['released']) for r in rows],
+                                 [('events', True), ('users', True)])
+                # Nothing is left for a further catch-up pass.
+                self.assertEqual(run('catch-up').returncode, 0)
+                catch_up = json.loads(
+                    Path('.homeboy-monorepo-catch-up/action.yml').read_text())['runs']['steps']
+                self.assertEqual([s for s in catch_up if 'uses' in s], [])
             finally:
                 os.chdir(old)
 
