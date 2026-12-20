@@ -1,5 +1,20 @@
 # Gate dependency download caches and credentials
 
+## npm in isolated gates
+
+On Unix runners, an executing gate with an isolated HOME gets
+`npm_config_cache=~/.npm`. npm expands this against the gate's HOME, where only
+`.npm/_cacache` points to Homeboy's shared download store. The `_npx` installs,
+logs, and `.npmrc` stay private by default; the runner's own `~/.npm` is not used.
+This works for npm invoked directly by a gate, even without a dependency adapter.
+An explicit gate cache setting overrides this default.
+
+The shared store lives under the runner's runtime-temp root. The existing
+`runtime-tmp` cleanup category reclaims an idle store according to its retention
+policy, and does not remove it while a gate or its dependency setup is using it.
+
+## Adapter-declared download caches
+
 Dependency-adapter manifests (`homeboy-extension/dependency-adapter-manifest/v1`)
 may opt a package manager into a shared download cache:
 
@@ -29,8 +44,10 @@ isolated; this mapping does not expose credentials or the operator's home cache.
 An explicit `--gate-env` or `--gate-env-from` value for the declared variable wins.
 Gate-setup outcomes record the effective mapping in `download_cache`, including
 on install failure. Without isolation or without a declaration, behavior is
-unchanged. Only hydration subprocesses receive the automatic mapping; it does
-not modify the controller's process environment.
+unchanged. Lab gates also receive the setup's cache mappings unless the gate
+already declares one. The automatic npm mapping above is recreated for the gate's
+own HOME rather than carried over from setup. Neither mapping modifies the
+controller's process environment.
 
 Extension dependency scripts can return `download_cache` in their
 `install-command` response using the same `{ "env": "…" }` declaration. An isolated
@@ -71,7 +88,7 @@ It does not opt in when local workspace overrides may add inputs outside the key
 The separately maintained `homeboy-extensions` repository needs a follow-up:
 add `"download_cache": { "env": "COMPOSER_CACHE_DIR" }` to the composer
 `package_managers` entry, and `"download_cache": { "env": "npm_config_cache" }`
-to the npm entry. No package-manager-specific mapping is built into Homeboy.
+to the npm entry for hydration outside the automatic Unix gate mapping.
 
 ## Declared download credentials
 
