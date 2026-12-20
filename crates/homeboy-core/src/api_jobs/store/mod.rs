@@ -368,6 +368,9 @@ pub(crate) struct ControllerJobState {
     pub(crate) cancellation_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cancellation_reason: Option<String>,
+    /// The workflow timeout won cancellation of this child, not an operator.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) workflow_timeout: bool,
     /// A durable owner marker is written before a daemon dispatches this job.
     /// Startup replaces an abandoned marker with one recovery claim before it
     /// invokes the driver's recovery entry point.
@@ -384,6 +387,14 @@ pub(crate) struct ControllerJobState {
     /// replacement daemon's startup admission clears it and starts the job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pending_admission_reason: Option<String>,
+}
+
+impl ControllerJobState {
+    pub(crate) fn workflow_timeout_error(&self, status: JobStatus) -> Option<&str> {
+        self.cancellation_reason
+            .as_deref()
+            .filter(|_| self.workflow_timeout && status == JobStatus::Cancelled)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2257,7 +2268,7 @@ impl JobStore {
         reason: String,
     ) -> Result<Job> {
         self.durable_job_transaction(job_id, |inner| {
-            self.request_controller_cancellation_locked(inner, job_id, reason)
+            self.request_controller_cancellation_locked(inner, job_id, reason, false)
         })
     }
 
@@ -2266,6 +2277,7 @@ impl JobStore {
         inner: &mut JobStoreInner,
         job_id: Uuid,
         reason: String,
+        workflow_timeout: bool,
     ) -> Result<Job> {
         {
             let ownership = inner
@@ -2316,8 +2328,11 @@ impl JobStore {
             }
             // Persist the intent before releasing this lock. Dispatchers only observe
             // cancellation through this durable state, never through a transient flag.
+            if !controller.cancellation_requested {
+                controller.workflow_timeout = workflow_timeout;
+                controller.cancellation_reason = Some(reason.clone());
+            }
             controller.cancellation_requested = true;
-            controller.cancellation_reason = Some(reason.clone());
             let claimless = stored.job.status == JobStatus::Queued
                 && controller.execution_claim_id.is_none()
                 && controller.checkpoint.is_none()
@@ -2348,7 +2363,12 @@ impl JobStore {
                     })
                     .collect();
                 for child in children {
-                    self.request_controller_cancellation_locked(inner, child, reason.clone())?;
+                    self.request_controller_cancellation_locked(
+                        inner,
+                        child,
+                        reason.clone(),
+                        false,
+                    )?;
                 }
                 Self::append_event_already_locked(
                     self,
@@ -2388,7 +2408,7 @@ impl JobStore {
         job_id: Uuid,
         checkpoint: Value,
         admissions: Vec<(String, String, ControllerJobState)>,
-        cancellations: Vec<(String, String)>,
+        cancellations: Vec<(String, String, bool)>,
     ) -> Result<Vec<Uuid>> {
         self.durable_transaction(|inner| {
             let stored = inner
@@ -2417,7 +2437,7 @@ impl JobStore {
                     },
                 );
             }
-            for (key, reason) in cancellations {
+            for (key, reason, timed_out) in cancellations {
                 let Some(child) = inner
                     .controller_submissions
                     .get(&key)
@@ -2430,7 +2450,7 @@ impl JobStore {
                     .get(&child)
                     .is_some_and(|stored| !stored.job.status.is_terminal());
                 if active {
-                    self.request_controller_cancellation_locked(inner, child, reason)?;
+                    self.request_controller_cancellation_locked(inner, child, reason, timed_out)?;
                 }
             }
             Ok(admitted)
@@ -2492,24 +2512,31 @@ impl JobStore {
                     )
                     .unwrap_or_default()
                     {
-                        records.insert(stored.job.id, (stored.job, stored.events));
+                        records.insert(stored.job.id, stored);
                     }
                 }
             }
         }
         for id in &ids {
             if let Some(stored) = inner.jobs.get(id) {
-                records.insert(*id, (stored.job.clone(), stored.events.clone()));
+                records.insert(*id, stored.clone());
             }
         }
         submissions
             .into_iter()
             .filter_map(|(key, submission)| {
-                let (job, events) = records
-                    .get(&submission.job_id)
-                    .cloned()
-                    .or_else(|| submission.terminal_job.clone().map(|job| (job, Vec::new())))?;
+                let stored = records.get(&submission.job_id);
+                let job = stored
+                    .map(|stored| &stored.job)
+                    .or(submission.terminal_job.as_ref())?;
                 let mut value = serde_json::json!({"job_id": job.id, "status": job.status});
+                if let Some(error) = stored
+                    .and_then(|stored| stored.controller_job.as_ref())
+                    .and_then(|controller| controller.workflow_timeout_error(job.status))
+                {
+                    value["timeout_error"] = serde_json::json!(error);
+                }
+                let events = stored.map_or(&[][..], |stored| stored.events.as_slice());
                 // Controller admission is not child execution: only the step's
                 // running progress event proves that the command actually started.
                 if let Some(started) = events

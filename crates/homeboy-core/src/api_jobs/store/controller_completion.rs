@@ -48,6 +48,7 @@ mod tests {
             checkpoint: Some(serde_json::json!({"side_effect": "prepared"})),
             cancellation_requested: false,
             cancellation_reason: None,
+            workflow_timeout: false,
             execution_claim_id: None,
             recovery_attempted: false,
             parent_job_id: None,

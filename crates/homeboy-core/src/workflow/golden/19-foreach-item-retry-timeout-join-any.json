@@ -139,16 +139,20 @@
     },
     {
       "event": {
+        "error": "wall-clock limit of 5000 ms exceeded; timed out after 6000 ms",
         "event": "step_finished",
         "key": "wf-golden/cook/1/item-1/2",
+        "outcome": "timed_out",
         "status": "cancelled"
       },
       "now_ms": 9500
     },
     {
       "event": {
+        "error": "wall-clock limit of 5000 ms exceeded; timed out after 8000 ms",
         "event": "step_finished",
         "key": "wf-golden/cook/1/item-2/1",
+        "outcome": "timed_out",
         "status": "cancelled"
       },
       "now_ms": 9600
@@ -678,12 +682,14 @@
         {
           "command": "cancel_step",
           "key": "wf-golden/cook/1/item-1/2",
-          "reason": "step `cook` timed out"
+          "reason": "wall-clock limit of 5000 ms exceeded; timed out after 6000 ms",
+          "timed_out": true
         },
         {
           "command": "cancel_step",
           "key": "wf-golden/cook/1/item-2/1",
-          "reason": "step `cook` timed out"
+          "reason": "wall-clock limit of 5000 ms exceeded; timed out after 8000 ms",
+          "timed_out": true
         }
       ],
       "event": {
@@ -741,8 +747,10 @@
     {
       "commands": [],
       "event": {
+        "error": "wall-clock limit of 5000 ms exceeded; timed out after 6000 ms",
         "event": "step_finished",
         "key": "wf-golden/cook/1/item-1/2",
+        "outcome": "timed_out",
         "status": "cancelled"
       },
       "now_ms": 9500,
@@ -808,8 +816,10 @@
         }
       ],
       "event": {
+        "error": "wall-clock limit of 5000 ms exceeded; timed out after 8000 ms",
         "event": "step_finished",
         "key": "wf-golden/cook/1/item-2/1",
+        "outcome": "timed_out",
         "status": "cancelled"
       },
       "now_ms": 9600,

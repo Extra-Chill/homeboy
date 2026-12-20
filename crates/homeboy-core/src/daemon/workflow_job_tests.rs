@@ -1413,6 +1413,79 @@ fn cancelling_the_instance_cancels_its_running_step() {
     });
 }
 
+#[test]
+fn workflow_step_timeout_retries_only_when_listed_and_never_on_operator_cancel() {
+    with_isolated_home(|home| {
+        let store = JobStore::open_without_reconciliation(
+            home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
+        )
+        .unwrap()
+        .with_daemon_lease("workflow-test".to_string());
+        for (id, retry_on, operator_cancel, expected_status, expected_attempts) in [
+            ("timeout-no-retry", json!(["failed"]), false, "timed_out", 1),
+            ("timeout-retry", json!(["timed_out"]), false, "timed_out", 2),
+            (
+                "operator-cancel",
+                json!(["failed", "timed_out"]),
+                true,
+                "cancelled",
+                1,
+            ),
+        ] {
+            let request = request(
+                json!({
+                    "schema": "homeboy/workflow/v1", "id": id,
+                    "steps": [{"id": "sleep", "exec": sh("exec sleep 60"), "capacity": "none",
+                        "timeout": if operator_cancel { "1m" } else { "1s" },
+                        "retry": {"max": 1, "on": retry_on}}]
+                }),
+                home.path(),
+            );
+            let job_id = admit(&store, &request);
+            crate::daemon::start_controller_job(job_id, &store).unwrap();
+            if operator_cancel {
+                let key = format!("{}/sleep/1/1", request.instance);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let child = loop {
+                    if store.step_spawned_at_ms(&key).is_some() {
+                        break store.controller_job_for_key(&key).unwrap();
+                    }
+                    assert!(Instant::now() < deadline, "step never spawned");
+                    std::thread::sleep(Duration::from_millis(50));
+                };
+                // Cancel the child, not its parent, so the workflow actually
+                // observes the cancelled result and makes the retry decision.
+                crate::daemon::cancel_controller_job(child.id, "operator cancel", &store).unwrap();
+            }
+            assert_eq!(wait_terminal(&store, job_id, 20).status, JobStatus::Failed);
+            let view = workflow_status(&store, &request.instance).unwrap();
+            let step = &view["steps"]["sleep"];
+            assert_eq!(step["status"], expected_status, "{view}");
+            assert_eq!(step["outcome"], expected_status);
+            let attempts = step["attempts"].as_array().unwrap();
+            assert_eq!(attempts.len(), expected_attempts);
+            for attempt in attempts {
+                assert_eq!(attempt["status"], expected_status);
+                if !operator_cancel {
+                    let error = attempt["error"].as_str().unwrap();
+                    let elapsed = error
+                        .strip_prefix("wall-clock limit of 1000 ms exceeded; timed out after ")
+                        .and_then(|text| text.strip_suffix(" ms"))
+                        .and_then(|text| text.parse::<u64>().ok());
+                    assert!(elapsed.is_some_and(|ms| ms >= 1000), "{error}");
+                }
+            }
+            let error = step["error"].as_str().unwrap();
+            if operator_cancel {
+                assert_eq!(error, "operator cancel");
+            } else {
+                assert_eq!(step["error"], attempts.last().unwrap()["error"]);
+            }
+            assert!(view["reason"].as_str().unwrap().contains(error));
+        }
+    });
+}
+
 fn fan_out(join: Value, item_script: &str) -> Value {
     json!({
         "schema": "homeboy/workflow/v1",

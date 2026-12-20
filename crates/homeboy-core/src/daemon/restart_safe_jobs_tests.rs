@@ -89,6 +89,7 @@ fn running_job(store: &JobStore, request: serde_json::Value) -> Uuid {
                 checkpoint: Some(json!({ "phase": "prepared" })),
                 cancellation_requested: false,
                 cancellation_reason: None,
+                workflow_timeout: false,
                 execution_claim_id: None,
                 recovery_attempted: false,
                 parent_job_id: None,

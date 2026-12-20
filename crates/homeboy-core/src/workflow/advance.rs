@@ -391,6 +391,14 @@ pub struct StepResult {
     pub usage: Option<homeboy_engine_primitives::resource_usage::ResourceUsage>,
 }
 
+impl StepResult {
+    fn recorded_outcome(&self) -> String {
+        self.outcome
+            .clone()
+            .unwrap_or_else(|| self.status.as_str().to_string())
+    }
+}
+
 enum RetryDecision {
     Finish,
     Stop(RetryStop),
@@ -410,9 +418,9 @@ fn retry_decision(
         .filter(|_| outcome == "failed");
     let repeated = current.is_some() && current == previous.as_ref();
     *previous = current.cloned();
-    let Some(retry) =
-        retry.filter(|retry| attempt <= retry.max && retry.on.iter().any(|on| on == outcome))
-    else {
+    let Some(retry) = retry.filter(|retry| {
+        outcome != "cancelled" && attempt <= retry.max && retry.on.iter().any(|on| on == outcome)
+    }) else {
         return RetryDecision::Finish;
     };
     if repeated && retry.repeat == RetryRepeat::Stop {
@@ -499,6 +507,8 @@ pub enum Command {
     CancelStep {
         key: String,
         reason: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        timed_out: bool,
     },
     Complete {
         status: InstanceStatus,
@@ -694,14 +704,7 @@ impl Machine<'_> {
         };
         let retry = self.step_definition(&id).retry.clone();
         let step = self.step(&id);
-        let outcome = if step.timed_out && result.status == FinishedStatus::Cancelled {
-            "timed_out".to_string()
-        } else {
-            result
-                .outcome
-                .clone()
-                .unwrap_or_else(|| result.status.as_str().to_string())
-        };
+        let outcome = result.recorded_outcome();
         step.error = (outcome != "succeeded")
             .then(|| result.error.clone())
             .flatten();
@@ -770,14 +773,7 @@ impl Machine<'_> {
     fn finish_item(&mut self, id: &str, index: usize, result: &StepResult) {
         let retry = self.step_definition(id).retry.clone();
         let item = &mut self.step(id).items[index];
-        let outcome = if item.timed_out && result.status == FinishedStatus::Cancelled {
-            "timed_out".to_string()
-        } else {
-            result
-                .outcome
-                .clone()
-                .unwrap_or_else(|| result.status.as_str().to_string())
-        };
+        let outcome = result.recorded_outcome();
         item.error = (outcome != "succeeded")
             .then(|| result.error.clone())
             .flatten();
@@ -813,6 +809,7 @@ impl Machine<'_> {
             self.commands.push(Command::CancelStep {
                 key,
                 reason: reason.to_string(),
+                timed_out: false,
             });
         }
         self.complete(InstanceStatus::Cancelled, Some(reason.to_string()));
@@ -1054,25 +1051,33 @@ impl Machine<'_> {
             };
             let step = &self.state.steps[&step_definition.id];
             // An attempt still queued for its child has not started executing.
-            let expired = |spawned: Option<u64>| {
-                spawned.is_some_and(|spawned| self.now_ms >= spawned + timeout.as_millis() as u64)
+            let limit_ms = timeout.as_millis();
+            let timeout_reason = |spawned: Option<u64>| {
+                let elapsed_ms = u128::from(self.now_ms.saturating_sub(spawned?));
+                (elapsed_ms >= limit_ms).then(|| {
+                    format!("wall-clock limit of {limit_ms} ms exceeded; timed out after {elapsed_ms} ms")
+                })
             };
             for (index, item) in step.items.iter().enumerate() {
-                if item.phase == StepPhase::Running
-                    && !item.timed_out
-                    && expired(item.spawned_at_ms)
-                {
-                    cancels.push((step_definition.id.clone(), Some(index), item.key.clone()));
+                if item.phase == StepPhase::Running && !item.timed_out {
+                    if let Some(reason) = timeout_reason(item.spawned_at_ms) {
+                        cancels.push((
+                            step_definition.id.clone(),
+                            Some(index),
+                            item.key.clone(),
+                            reason,
+                        ));
+                    }
                 }
             }
             if step.phase != StepPhase::Running || step.timed_out || !step.items.is_empty() {
                 continue;
             }
-            if expired(step.spawned_at_ms) {
-                cancels.push((step_definition.id.clone(), None, step.key.clone()));
+            if let Some(reason) = timeout_reason(step.spawned_at_ms) {
+                cancels.push((step_definition.id.clone(), None, step.key.clone(), reason));
             }
         }
-        for (id, index, key) in cancels {
+        for (id, index, key, reason) in cancels {
             match index {
                 Some(index) => self.step(&id).items[index].timed_out = true,
                 None => self.step(&id).timed_out = true,
@@ -1080,7 +1085,8 @@ impl Machine<'_> {
             if let Some(key) = key {
                 self.commands.push(Command::CancelStep {
                     key,
-                    reason: format!("step `{id}` timed out"),
+                    reason,
+                    timed_out: true,
                 });
             }
         }
@@ -1091,6 +1097,7 @@ impl Machine<'_> {
             self.commands.push(Command::CancelStep {
                 key,
                 reason: format!("workflow budget exhausted: {reason}"),
+                timed_out: false,
             });
         }
         self.complete(InstanceStatus::BudgetExhausted, Some(reason.to_string()));
