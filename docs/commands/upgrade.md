@@ -45,11 +45,7 @@ Each SSH convergence outcome maps onto the runner's upgrade entry like this:
 | `failed`, `skipped_unverifiable` | `success: false`; `detail` keeps the attributed cause; recover with `homeboy runner refresh-homeboy <runner> --ref v<target>` |
 | `skipped_remote_newer`, `skipped_dev_build` | `success: false`, with no recovery command (the runner is never downgraded, and a dev build has no published release) |
 
-Only a `converged` or `already_current` binary continues to:
-
-- sync every parent extension that has portable source metadata (`source_url` plus `source_revision`) to the runner, isolating failures per extension;
-- report a stale connected runner daemon (`stale_daemon`) whose session version does not match the target;
-- reconcile the runner-service unit binaries (`service_binaries`), restarting a stale runner service through the in-place `refresh-homeboy` handoff.
+Both outcomes report connected-daemon drift (`stale_daemon`) and the observed runner-service binaries (`service_binaries`). Only `converged` syncs extensions with portable source metadata (`source_url` plus `source_revision`) and attempts the in-place handoff for a stale runner service. `already_current` skips release acquisition, extension sync, and service refresh. If a service still runs an older binary, the entry reports the drift and the `homeboy runner refresh-homeboy … --select …` recovery command.
 
 If runner binary convergence fails, there is no follow-up service restart. A zero exit from `refresh-homeboy` is not sufficient: the refresh must verify the daemon, and after service handoff the same unit must be observed active and running the target version. A selected runner that does not converge makes the command exit nonzero even if `upgraded: true` records a successful controller replacement.
 

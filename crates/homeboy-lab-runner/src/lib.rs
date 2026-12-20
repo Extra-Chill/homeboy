@@ -1356,6 +1356,12 @@ fn lab_runner_admission_candidate(
             },
         )
     });
+    let skew = status.version_skew();
+    let controller_behind = skew.as_ref().filter(|skew| {
+        matches!(skew.state, RunnerVersionSkewState::ControllerBehind)
+            && (controller_warning.is_some()
+                || skew.compatibility == session::RunnerVersionSkewCompatibility::LabContract)
+    });
     let admission_warning = controller_warning
         .as_ref()
         .or_else(|| status.admission_blocking_stale_daemon());
@@ -1374,7 +1380,14 @@ fn lab_runner_admission_candidate(
             exact_version,
         )
         .is_none(),
-        admission_failure_reason: if status.under_pressure() {
+        admission_failure_reason: if let Some(reason) =
+            controller_behind.and_then(|skew| skew.explanation(runner_id))
+        {
+            Some(format!(
+                "{}: {reason}",
+                homeboy_core::substrate_wait::CONTROLLER_BEHIND
+            ))
+        } else if status.under_pressure() {
             Some("pressure".to_string())
         } else {
             admission_warning
@@ -1383,9 +1396,8 @@ fn lab_runner_admission_candidate(
         // Exact-build drift the runner refresh cannot converge (the
         // controller is behind, or on another build of the runner's release)
         // takes the shared skew verdict's controller-side action.
-        admission_remediation: controller_warning
-            .as_ref()
-            .and_then(|_| status.version_skew())
+        admission_remediation: controller_behind
+            .or_else(|| controller_warning.as_ref().and(skew.as_ref()))
             .filter(|skew| skew.is_skewed() && skew.runner_refresh_ref().is_none())
             .and_then(|skew| skew.next_action(runner_id))
             .or_else(|| {
@@ -1641,7 +1653,13 @@ impl DefaultLabRunnerCandidate {
             availability.accepts_jobs = false;
         }
         if let Some(reason) = &self.admission_failure_reason {
-            availability.reasons.push(reason.clone());
+            // A verified version blocker is more actionable than the generic
+            // stale-daemon label and must bind the scheduler's wait.
+            if homeboy_core::substrate_wait::controller_behind_wait(reason).is_some() {
+                availability.reasons.insert(0, reason.clone());
+            } else {
+                availability.reasons.push(reason.clone());
+            }
             availability.accepts_jobs = false;
         }
         if !self.active_jobs_available

@@ -749,7 +749,7 @@ impl RunnerVersionSkew {
         Some(match self.state {
             RunnerVersionSkewState::None => return None,
             RunnerVersionSkewState::ControllerBehind => format!(
-                "controller Homeboy {} is behind runner `{runner_id}` daemon Homeboy {}; upgrade the controller with `{next}`",
+                "controller {} is behind runner {runner_id} {}; run `{next}`",
                 self.controller_version, self.daemon_version
             ),
             RunnerVersionSkewState::DaemonBehind => format!(

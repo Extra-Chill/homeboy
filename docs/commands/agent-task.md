@@ -1582,7 +1582,9 @@ A Cook execution step waiting for runner eligibility reports the controller
 daemon's live runner wait in `status`, `diagnose`, and `recover` whatever the
 Cook's lifecycle state: a detached Cook is already `running` while its step
 waits. Status sets `waiting_for: runner_eligible` and carries the runner,
-refusal reason, elapsed wait, and next action. `runs show` and `runs watch` include the reason and elapsed wait for
+refusal reason, elapsed wait, and next action. When a newer runner blocks
+admission, `waiting_for` instead names both versions and the runner, and directs
+the operator to `homeboy upgrade`. `runs show` and `runs watch` include the reason and elapsed wait for
 Cook batch children. When pressure is the blocker, the wait identifies the
 readings above their applied limits. `recover` probes eligibility again; it does not bypass the step's
 spawn gate. Build/freshness refusals recommend

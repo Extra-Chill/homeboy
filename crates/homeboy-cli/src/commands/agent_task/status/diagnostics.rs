@@ -910,6 +910,16 @@ pub(super) fn attach_lab_admission_wait(
     if let Some(wait) = &step_wait {
         value["execution_step_wait"] = wait.clone();
     }
+    if let Some(reason) = agent_task_service::cook_controller_behind_wait(
+        record,
+        step_wait.as_ref().unwrap_or(&Value::Null),
+    ) {
+        value["waiting_for"] = json!(reason);
+        value["reason"] = json!(reason);
+        value["blocker_summary"] = json!(reason);
+        value["next_commands"] = json!(["homeboy upgrade"]);
+        return;
+    }
     if let Some(wait) = step_wait
         .as_ref()
         .filter(|wait| wait["runner_eligible"].is_string())

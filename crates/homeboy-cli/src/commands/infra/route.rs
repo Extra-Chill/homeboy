@@ -1312,6 +1312,12 @@ fn report_unmaterialized_cook_admission(
         output["waiting_for"] = blocker["waiting_for"].clone();
         output["blocker"] = blocker;
     }
+    if let Some(reason) = homeboy::agents::agent_task_service::cook_controller_behind_wait(
+        record,
+        &output["admission_wait"],
+    ) {
+        output["waiting_for"] = serde_json::json!(reason);
+    }
     let stdout = serde_json::to_string_pretty(&output).map_err(|error| {
         Error::internal_json(
             error.to_string(),

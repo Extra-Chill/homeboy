@@ -2311,7 +2311,7 @@ fn installed_daemon_matches(installed_identity: &str) -> bool {
 }
 
 /// Report a stale runner service hosted on this machine without restarting it.
-/// Only an explicitly targeted upgrade on its controller converges it (#18550).
+/// Report the explicit controller-side refresh that can converge it (#18550).
 fn report_host_runner_service(result: &mut UpgradeResult) {
     if result.runner_convergence != Some(RunnerConvergenceDisposition::Skipped) {
         return;
@@ -2331,9 +2331,10 @@ fn report_host_runner_service(result: &mut UpgradeResult) {
         .map(|entry| entry.service_id.as_str())
         .collect();
     result.message = format!(
-        "{}. HOST RUNNER SERVICE PENDING: {} not on {version}; run `homeboy upgrade --upgrade-runner <runner-id>` on its controller",
+        "{}. HOST RUNNER SERVICE PENDING: {} not on {version}; run `{}` on its controller",
         result.message.trim_end_matches('.'),
         units.join(", "),
+        pending[0].restart_command,
     );
     result.services_pending_restart.extend(pending);
 }

@@ -119,10 +119,8 @@ fn attach_recovery(runner_id: &str, homeboy_path: &str, entry: &mut RunnerServic
 }
 
 /// Host units on this runner host that do not run `target_version`, as
-/// pending service restarts. The unit belongs to the controller's runner
-/// convergence (see the module docs), so the command that converges it is
-/// an explicit `homeboy upgrade --upgrade-runner` on a controller, which
-/// repoints it and re-adopts running jobs (#18550).
+/// pending service restarts. An explicit refresh from the controller can
+/// repoint the service without reinstalling an already-current runner binary.
 pub(crate) fn host_service_pending_restart(
     observations: &[ServiceUnitObservation],
     target_version: &str,
@@ -132,7 +130,10 @@ pub(crate) fn host_service_pending_restart(
         .filter(RunnerServiceBinaryEntry::blocks_convergence)
         .map(|entry| homeboy_upgrade::upgrade::ServiceRestartEntry {
             service_id: entry.unit,
-            restart_command: "homeboy upgrade --upgrade-runner <runner-id>".to_string(),
+            restart_command: format!(
+                "homeboy runner refresh-homeboy <runner-id> --ref v{}",
+                target_version.trim_start_matches('v')
+            ),
             restarted: false,
             detail: Some(format!(
                 "{}; this runner service is owned by its controller: run the command on the controller",
@@ -176,8 +177,8 @@ fn verify_refreshed_unit(
     }
 }
 
-/// Observe the runner's service units after convergence and refresh a stale
-/// service-managed host unit through the handoff.
+/// Observe the runner's service units after convergence. Only a changed
+/// runner binary triggers the handoff for a stale service-managed host unit.
 pub(crate) fn converge_runner_service_binaries(
     runner: &Runner,
     mut entry: RunnerUpgradeEntry,
@@ -235,10 +236,9 @@ pub(crate) fn converge_runner_service_binaries(
         });
     }
 
-    if let Some(unit) = services
-        .first_mut()
-        .filter(|unit| service_managed && unit.status == "stale" && !unit.binary.is_empty())
-    {
+    if let Some(unit) = services.first_mut().filter(|unit| {
+        entry.upgraded && service_managed && unit.status == "stale" && !unit.binary.is_empty()
+    }) {
         match refresh(runner, &entry.homeboy_path) {
             ServiceRefreshOutcome::Refreshed {
                 admission_note,
@@ -494,7 +494,7 @@ mod tests {
         assert_eq!(pending[0].service_id, HOST_UNIT);
         assert_eq!(
             pending[0].restart_command,
-            "homeboy upgrade --upgrade-runner <runner-id>"
+            "homeboy runner refresh-homeboy <runner-id> --ref v0.482.7"
         );
         let detail = pending[0].detail.as_deref().unwrap();
         assert!(
