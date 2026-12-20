@@ -1499,6 +1499,7 @@ impl AgentTaskLifecycleStore {
                     expected_revision: record.revision,
                     from: stored.map_or(record.state(), |stored| stored.state()),
                     transition: Some("import"),
+                    typed_transition: false,
                 },
             )?;
             Ok(committed)
@@ -1619,6 +1620,7 @@ impl AgentTaskLifecycleStore {
                     expected_revision: rebound.revision,
                     from: existing.state(),
                     transition: Some("rearm"),
+                    typed_transition: false,
                 },
             )
         })
@@ -1888,6 +1890,7 @@ impl AgentTaskLifecycleStore {
             expected_revision,
             from,
             transition: event,
+            typed_transition: true,
         };
         match write_record_guarded(
             self,
@@ -2133,6 +2136,7 @@ pub(super) struct RecordWriteGuard {
     /// Stable name of a typed transition, recorded as a `run.transitioned`
     /// event. `None` for an annotation, which records no transition.
     pub transition: Option<&'static str>,
+    typed_transition: bool,
 }
 
 impl RecordWriteGuard {
@@ -2143,6 +2147,7 @@ impl RecordWriteGuard {
             expected_revision: record.revision,
             from: record.state(),
             transition: None,
+            typed_transition: false,
         }
     }
 }
@@ -2348,6 +2353,10 @@ fn prepare_record_write(
         .map(serde_json::from_value::<AgentTaskRunRecord>)
         .transpose()
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
+    // Whole-record annotation and import writes cannot replace sealed promotion state.
+    if guard.is_some_and(|guard| !guard.typed_transition) {
+        record.keep_promotion_state_from(&SealedWrite(()), stored_record.as_ref());
+    }
     // Steer receipts are append-only, including across plan materialization
     // and runner projections that replace attempt metadata.
     if let Some(stored) = &stored_record {

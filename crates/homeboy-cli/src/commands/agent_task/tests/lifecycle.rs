@@ -2964,11 +2964,14 @@ fn status_diagnose_and_the_deadline_enforcer_share_one_verdict() {
                 - chrono::Duration::seconds(
                     agent_task_lifecycle::DEFAULT_COOK_CONTINUATION_DEADLINE_SECONDS as i64 + 600,
                 );
-            record.metadata["promotion_progress"] = json!({
-                "phase": "gate", "active": true,
-                "started_at": started.to_rfc3339(), "updated_at": now.to_rfc3339(),
-                "runner_job_id": "lab-gate-job"
-            });
+            record.set_promotion_progress_for_test(Some(
+                serde_json::from_value(json!({
+                    "phase": "gate", "active": true,
+                    "started_at": started.to_rfc3339(), "updated_at": now.to_rfc3339(),
+                    "runner_job_id": "lab-gate-job"
+                }))
+                .unwrap(),
+            ));
         })
         .unwrap();
         let read_status = || {
@@ -8940,10 +8943,13 @@ fn cook_status_follows_recovery_attempt_instead_of_historical_candidate() {
                     agent_task_lifecycle::CookContinuation::claimed_by_this_process_for_test(cook),
                 ));
                 let now = chrono::Utc::now().to_rfc3339();
-                record.metadata["promotion_progress"] = json!({
-                    "phase": "gate", "active": true, "started_at": now, "updated_at": now,
-                    "runner_job_id": "lab-gate-attempt-2"
-                });
+                record.set_promotion_progress_for_test(Some(
+                    serde_json::from_value(json!({
+                        "phase": "gate", "active": true, "started_at": now, "updated_at": now,
+                        "runner_job_id": "lab-gate-attempt-2"
+                    }))
+                    .unwrap(),
+                ));
             })
             .unwrap();
             let status = read();
@@ -8975,11 +8981,7 @@ fn cook_status_follows_recovery_attempt_instead_of_historical_candidate() {
         assert_eq!(receipt["job_id"], "lab-gate-attempt-2");
         agent_task_lifecycle::rewrite_record_for_test(second, |record| {
             record.set_cook_continuation_for_test(None);
-            record
-                .metadata
-                .as_object_mut()
-                .unwrap()
-                .remove("promotion_progress");
+            record.set_promotion_progress_for_test(None);
             record.set_state_for_test(RunExecutionState::Succeeded);
         })
         .unwrap();

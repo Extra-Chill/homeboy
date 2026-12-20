@@ -7450,38 +7450,36 @@ pub fn record_promotion_progress_frames(
 
     let lifecycle_store = AgentTaskLifecycleStore::from_environment()?;
     let run_id = sanitize_run_id(run_id);
-    let _ = lifecycle_store.mutate_record(&run_id, |record| {
-        let metadata = record.ensure_metadata_object();
-        let events = metadata
-            .entry("promotion_progress_frames".to_string())
-            .or_insert_with(|| json!([]));
-        let events = events
-            .as_array_mut()
-            .expect("promotion progress frames are an array");
-        let mut changed = false;
-        for (sequence, frame) in frames {
-            if events.iter().any(|event| {
-                event.get("runner_job_id").and_then(Value::as_str) == Some(runner_job_id)
-                    && event.get("sequence").and_then(Value::as_u64) == Some(sequence)
-            }) {
-                continue;
+    let frames: Vec<_> = frames.into_iter().collect();
+    let runner_job_id = homeboy_core::redaction::redact_string(runner_job_id);
+    lifecycle_store.advance_when(
+        &run_id,
+        AgentTaskAdvance::PromotionProgress,
+        |record, write| {
+            let events = record.promotion_progress_frames_mut(write);
+            let mut changed = false;
+            for (sequence, frame) in &frames {
+                if events.iter().any(|event| {
+                    event.runner_job_id == runner_job_id && event.sequence == *sequence
+                }) {
+                    continue;
+                }
+                events.push(PromotionProgressFrame {
+                    runner_job_id: runner_job_id.clone(),
+                    sequence: *sequence,
+                    frame: homeboy_core::redaction::redact_json(frame),
+                    recorded_at: now_timestamp(),
+                });
+                changed = true;
             }
-            let frame = json!({
-                "runner_job_id": runner_job_id,
-                "sequence": sequence,
-                "frame": frame,
-                "recorded_at": now_timestamp(),
-            });
-            events.push(homeboy_core::redaction::redact_json(&frame));
-            changed = true;
-        }
-        if events.len() > MAX_FRAMES {
-            let excess = events.len() - MAX_FRAMES;
-            events.drain(..excess);
-            changed = true;
-        }
-        changed
-    })?;
+            if events.len() > MAX_FRAMES {
+                let excess = events.len() - MAX_FRAMES;
+                events.drain(..excess);
+                changed = true;
+            }
+            changed
+        },
+    )?;
     Ok(())
 }
 

@@ -102,7 +102,7 @@ const AGENT_TASK_ORCHESTRATION_CANDIDATES_QUERY: &str = r#"
           AND (json_extract(metadata_json, '$.agent_task_run.cook_continuation.work.state')
                    IN (SELECT value FROM json_each(?1))
                OR (?2 AND json_type(metadata_json,
-                       '$.agent_task_run.metadata.promotion_progress.active') = 'true')
+                       '$.agent_task_run.promotion_progress.active') = 'true')
                -- A row over the metadata cap may hold any subtree on these
                -- paths as an external payload; select it and let the caller's
                -- verdict decide from the resolved record.
@@ -111,7 +111,7 @@ const AGENT_TASK_ORCHESTRATION_CANDIDATES_QUERY: &str = r#"
                OR json_type(metadata_json, '$.agent_task_run.cook_continuation.metadata_payload') IS NOT NULL
                OR json_type(metadata_json, '$.agent_task_run.cook_continuation.work.metadata_payload') IS NOT NULL
                OR json_type(metadata_json, '$.agent_task_run.metadata.metadata_payload') IS NOT NULL
-               OR json_type(metadata_json, '$.agent_task_run.metadata.promotion_progress.metadata_payload') IS NOT NULL)
+               OR json_type(metadata_json, '$.agent_task_run.promotion_progress.metadata_payload') IS NOT NULL)
     )
     ORDER BY started_at DESC, id DESC
     LIMIT ?4

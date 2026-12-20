@@ -64,6 +64,7 @@ mod lifecycle_runner_projection;
 mod lifecycle_transport_proxy;
 mod logs_projection;
 mod private_attachment;
+mod promotion_state;
 mod record_rebase;
 mod records;
 pub(crate) mod run_owner;
@@ -134,6 +135,11 @@ pub(crate) use lifecycle_store::{snapshot_from_run, AgentTaskRecordPageRecord, S
 pub use lifecycle_transport_proxy::*;
 pub use logs_projection::*;
 pub use private_attachment::*;
+pub use promotion_state::{PromotionProgress, PromotionProgressFrame};
+pub(crate) use promotion_state::{
+    ReplacementGateExecution, ReplacementGateFence, ReplacementGateFenceSupersession,
+    ReplacementGateJob, ReplacementGateJobAdoption,
+};
 pub use records::*;
 pub use run_owner::{DaemonJobOwner, ProcessOwner, RunOwnerRole, StoredRunOwner};
 #[cfg(any(test, feature = "test-support"))]

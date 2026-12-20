@@ -862,15 +862,6 @@ mod tests {
                 let now = chrono::Utc::now().to_rfc3339();
                 let mut metadata = serde_json::json!({
                     "cook_id": "cook-gate-replace",
-                    "promotion_progress": {
-                        "active": true,
-                        "phase": "gate",
-                        "gate": "true",
-                        "started_at": now,
-                        "updated_at": now,
-                        "runner_job_id": "job-queued",
-                        "admission_wait": admission_wait,
-                    },
                 });
                 homeboy::agents::agent_task_service::set_cook_delivery_artifact_for_test(
                     &mut metadata,
@@ -884,6 +875,18 @@ mod tests {
                         "submitted_at": now, "plan_path": "/plan",
                     }))
                     .unwrap();
+                record.set_promotion_progress_for_test(Some(
+                    serde_json::from_value(serde_json::json!({
+                        "active": true,
+                        "phase": "gate",
+                        "gate": "true",
+                        "started_at": now,
+                        "updated_at": now,
+                        "runner_job_id": "job-queued",
+                        "admission_wait": admission_wait,
+                    }))
+                    .unwrap(),
+                ));
                 record.metadata = metadata;
                 // This test process is the live driver running the gate.
                 record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(

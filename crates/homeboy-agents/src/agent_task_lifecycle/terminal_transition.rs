@@ -148,6 +148,17 @@ impl AgentTaskAdvance {
         stored: &AgentTaskRunRecord,
         prepared: &AgentTaskRunRecord,
     ) -> Option<&'static str> {
+        if self != Self::PromotionProgress
+            && (stored.promotion_progress() != prepared.promotion_progress()
+                || stored.promotion_progress_frames() != prepared.promotion_progress_frames())
+        {
+            return Some("only a promotion progress advance can change promotion progress");
+        }
+        if self != Self::ReplacementGate
+            && stored.replacement_gate_execution() != prepared.replacement_gate_execution()
+        {
+            return Some("only a replacement gate advance can change replacement gate execution");
+        }
         let handoff_state = |record: &AgentTaskRunRecord| record.lab_handoff().map(|h| h.state);
         if stored.execution_step_process() != prepared.execution_step_process()
             && !matches!(self, Self::Submit | Self::Start | Self::Requeue)
@@ -341,7 +352,8 @@ impl AgentTaskTransition {
         stored_aggregate: Option<AgentTaskAggregate>,
         write: &super::SealedWrite,
     ) -> Result<(AgentTaskRunRecord, Option<AgentTaskAggregate>)> {
-        match self {
+        let settles = !matches!(self, Self::Advance { .. });
+        let (mut record, aggregate) = match self {
             Self::EndDetachedHandoff { handoff, metadata } => {
                 let outcome = RunExecutionState::Failed;
                 if !matches!(handoff.admission, super::DetachedAdmission::Failed { .. }) {
@@ -368,7 +380,7 @@ impl AgentTaskTransition {
                 let (mut record, aggregate) =
                     Self::Terminate { outcome, metadata }.apply(stored, stored_aggregate, write)?;
                 record.set_detached_handoff(write, Some(handoff));
-                Ok((record, aggregate))
+                (record, aggregate)
             }
             Self::Terminate { outcome, metadata } => {
                 if !outcome.is_terminal() || outcome == RunExecutionState::Unknown {
@@ -390,7 +402,7 @@ impl AgentTaskTransition {
                 }
                 record.updated_at = Some(now_timestamp());
                 set_run_state(&mut record, outcome);
-                Ok((record, stored_aggregate))
+                (record, stored_aggregate)
             }
             Self::ProjectAggregate {
                 prepared,
@@ -404,10 +416,10 @@ impl AgentTaskTransition {
                 )?;
                 let mut record = *prepared;
                 record.keep_sealed_state_from(write, Some(&stored));
-                Ok((
+                (
                     keep_committed_cancellation(&stored, record),
                     Some(*aggregate),
-                ))
+                )
             }
             Self::CommitRecord { prepared } => {
                 validate_prepared_terminal_record(
@@ -418,10 +430,10 @@ impl AgentTaskTransition {
                 )?;
                 let mut record = *prepared;
                 record.keep_sealed_state_from(write, Some(&stored));
-                Ok((
+                (
                     keep_committed_cancellation(&stored, record),
                     stored_aggregate,
-                ))
+                )
             }
             Self::Advance { kind, prepared } => {
                 validate_identity(&prepared, &stored, kind.name())?;
@@ -433,9 +445,17 @@ impl AgentTaskTransition {
                         &format!("{problem} (stored state {:?})", stored.state()),
                     ));
                 }
-                Ok((*prepared, stored_aggregate))
+                (*prepared, stored_aggregate)
             }
+        };
+        if settles && super::orphaned_promotion_progress(&record) {
+            super::durable_progress::close_promotion_progress(
+                &mut record,
+                write,
+                "run settled; promotion owner is gone",
+            );
         }
+        Ok((record, aggregate))
     }
 }
 
@@ -669,13 +689,6 @@ pub(crate) fn set_run_state(record: &mut AgentTaskRunRecord, state: RunExecution
     // migration path in `health.rs`.
     if state.is_terminal() {
         record.lifecycle.execution.finished_at = Some(timestamp.clone());
-        // Settling the run ends a promotion whose owner is gone (#20411).
-        if super::orphaned_promotion_progress(record) {
-            super::durable_progress::close_promotion_progress(
-                record,
-                "run settled; promotion owner is gone",
-            );
-        }
     }
     record.lifecycle.updated_at = Some(timestamp);
 }

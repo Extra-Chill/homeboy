@@ -50,12 +50,18 @@ fn list_active_folds_attempts_into_one_row_per_cook_across_repos() {
             20,
             json!({
                 "cook_id": "cook-alpha",
-                "promotion_progress": {
-                    "active": true, "phase": "gate", "gate": "cargo test",
-                    "phase_started_at": now, "updated_at": now,
-                },
             }),
         );
+        agent_task_lifecycle::rewrite_record_for_test("cook-alpha-attempt-1", |record| {
+            record.set_promotion_progress_for_test(Some(
+                serde_json::from_value(json!({
+                    "active": true, "phase": "gate", "gate": "cargo test",
+                    "phase_started_at": now, "updated_at": now,
+                }))
+                .unwrap(),
+            ));
+        })
+        .unwrap();
         persist_run(
             "cook-beta",
             "beta",

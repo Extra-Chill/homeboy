@@ -237,8 +237,6 @@ decisional plan_id
 decisional pre_execution_failure
 decisional pre_execution_recovery
 decisional previous_failure_set
-decisional promotion_progress
-decisional promotion_progress_frames
 decisional prompt_input_v1
 decisional provider
 decisional provider_budget_consumed
@@ -261,10 +259,6 @@ decisional recovery_step_terminal
 decisional remote_plan_path
 decisional remote_run_id
 decisional remote_workspace
-decisional replacement_gate_execution_fence_supersessions
-decisional replacement_gate_execution_fences
-decisional replacement_gate_execution_jobs
-decisional replacement_gate_job_adoptions
 decisional repo
 decisional retried_from
 decisional retries
