@@ -499,6 +499,7 @@ fn controller_lint_gate_records_provenance_and_dedupes() {
         args.gates.push_controller_verify(
             component_lint_gate("data-machine", ".", &[], "main"),
             "homeboy-injected",
+            None,
         );
     }
     assert_eq!(
@@ -1406,6 +1407,16 @@ fn component_test_gate_skips_explicitly_tested_component_only() {
         "review test extrachill-artist-platform --path plugins/extrachill-artist-platform"
     ));
     assert!(inferred.contains("review test extrachill-shop --path plugins/extrachill-shop"));
+    // #20799: the generated loop is named for reviewers, not shown.
+    assert_eq!(
+        args.gates.input_sources.last().and_then(|s| s.label()),
+        Some("changed-component tests (extrachill-artist-platform, extrachill-shop)".to_string())
+    );
+    let many: Vec<String> = (0..20).map(|i| format!("extrachill-plugin-{i}")).collect();
+    assert_eq!(
+        super::changed_component_gate_label("lint", many.iter().map(String::as_str)),
+        "changed-component lint (20 components)"
+    );
 
     // Every component explicitly tested: nothing to infer.
     let mut covered = parse_cook(&[

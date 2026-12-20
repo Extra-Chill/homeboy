@@ -311,7 +311,7 @@ pub(crate) fn is_materialized_label(label: &str) -> bool {
 
 /// The one reviewer-facing label of a visible gate program: its source's
 /// declared label or `--verify-file` name, else the program itself when it is
-/// a single command. `None` means the gate is named by its positional id
+/// a single command, bounded like every rendered gate name. `None` means the gate is named by its positional id
 /// (`gate-N`).
 pub fn gate_label<'a>(
     program: &str,
@@ -323,7 +323,7 @@ pub fn gate_label<'a>(
         .find_map(AgentTaskGateInputSource::label)
         .or_else(
             || match crate::agent_task_review_dossier::meaningful_gate_commands(program)[..] {
-                [command] => Some(command.to_string()),
+                [command] => Some(crate::agent_task_review_dossier::bounded_gate_name(command)),
                 _ => None,
             },
         )
@@ -724,6 +724,38 @@ pub(crate) fn foreground_cancellable(mut supervision: GateSupervision) -> GateSu
 }
 
 impl VerifyGateOptions {
+    /// Rewrite each gate program with `bind` (placeholder binding). Its
+    /// provenance stays findable under both the declared and the bound
+    /// program, so labels apply to the gate that ran and policy still reads
+    /// the declaration.
+    pub(crate) fn bind_programs(&mut self, bind: impl Fn(&str) -> String) {
+        for (visibility, programs) in [
+            (AgentTaskGateVisibility::Visible, &mut self.verify),
+            (AgentTaskGateVisibility::Private, &mut self.private_verify),
+        ] {
+            for program in programs.iter_mut() {
+                let bound = bind(program);
+                if bound == *program {
+                    continue;
+                }
+                let rebound: Vec<_> = self
+                    .input_sources
+                    .iter()
+                    .filter(|source| {
+                        source.visibility == visibility && source.describes_program(program)
+                    })
+                    .map(|source| AgentTaskGateInputSource {
+                        sha256: format!("sha256:{:x}", Sha256::digest(bound.as_bytes())),
+                        size_bytes: bound.len() as u64,
+                        ..source.clone()
+                    })
+                    .collect();
+                self.input_sources.extend(rebound);
+                *program = bound;
+            }
+        }
+    }
+
     /// Effective policy for a gate, using its declaration before command binding.
     pub fn gate_baseline_policy(&self, visible_program: Option<&str>) -> BaselinePolicy {
         self.gate_baseline_override(visible_program)
