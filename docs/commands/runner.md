@@ -37,7 +37,11 @@ separately. `admission_summary.pressure.top_consumers` includes the sample
 window and a `partial` flag for scans limited by permissions or scan budget.
 The daemon samples about every two seconds while tracking runner jobs and
 about every ten seconds otherwise. These are recent storage I/O deltas, not
-lifetime totals; short-lived or unreadable processes may not appear.
+lifetime totals; short-lived or unreadable processes may not appear. The
+reporting daemon's row excludes I/O from children it has reaped. Linux tools
+that use `/proc/<pid>/io`, such as `pidstat -d`, can attribute a job's writes
+to its parent daemon in a burst when the job exits. Use per-job cgroup counters
+when available to attribute those writes to the workload.
 
 `agent-task status --human` shows readings and limits as percentages or load
 per CPU and identifies readings over their limits when waiting on pressure.

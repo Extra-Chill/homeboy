@@ -7,6 +7,7 @@ pub struct ProcessIo {
 }
 
 impl ProcessIo {
+    /// Linux procfs totals include children that this process has waited for.
     pub fn read(pid: u32) -> Option<Self> {
         let raw = std::fs::read_to_string(format!("/proc/{pid}/io")).ok()?;
         let field = |name: &str| {
@@ -19,6 +20,22 @@ impl ProcessIo {
         Some(Self {
             read_bytes: field("read_bytes:")?,
             write_bytes: field("write_bytes:")?,
+        })
+    }
+
+    /// Current process only, including its threads but not reaped children.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn read_self() -> Option<Self> {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        // SAFETY: getrusage initializes usage on success.
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let usage = unsafe { usage.assume_init() };
+        // Linux reports these storage counters in 512-byte units.
+        Some(Self {
+            read_bytes: u64::try_from(usage.ru_inblock).ok()?.saturating_mul(512),
+            write_bytes: u64::try_from(usage.ru_oublock).ok()?.saturating_mul(512),
         })
     }
 
