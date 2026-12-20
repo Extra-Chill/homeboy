@@ -199,6 +199,40 @@ pub struct SnapshotTransferStats {
     pub final_size: ByteFileCounts,
 }
 
+/// Git checkout producers share these wire labels with the harvest verifier.
+/// Keep transport labels separate from the requested workspace sync mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum GitMaterializationMode {
+    Git,
+    ControllerBundle,
+    RunnerOriginFetch,
+    RunnerObjectCache,
+    PreparedSourceView,
+}
+
+impl GitMaterializationMode {
+    const LABELS: [(Self, &'static str); 5] = [
+        (Self::Git, "git"),
+        (Self::ControllerBundle, "controller_bundle"),
+        (Self::RunnerOriginFetch, "runner_origin_fetch"),
+        (Self::RunnerObjectCache, "runner_object_cache"),
+        (Self::PreparedSourceView, "prepared_source_view"),
+    ];
+
+    pub(super) fn as_str(self) -> &'static str {
+        Self::LABELS
+            .iter()
+            .find_map(|&(mode, label)| (mode == self).then_some(label))
+            .expect("registered Git materialization mode")
+    }
+
+    pub(super) fn from_label(label: &str) -> Option<Self> {
+        Self::LABELS
+            .iter()
+            .find_map(|&(mode, name)| (name == label).then_some(mode))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ControllerGitBundleProvenance {
     pub provenance: &'static str,

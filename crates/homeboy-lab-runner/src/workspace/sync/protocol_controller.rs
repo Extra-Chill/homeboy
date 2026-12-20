@@ -596,10 +596,11 @@ fn sync_workspace_batch_once(
                 retain: required,
             });
             let mode = if fetched {
-                "runner_origin_fetch"
+                GitMaterializationMode::RunnerOriginFetch
             } else {
-                "runner_object_cache"
-            };
+                GitMaterializationMode::RunnerObjectCache
+            }
+            .as_str();
             outputs[index]
                 .materialization_plan
                 .actual_materialization_mode = Some(mode.into());
@@ -668,10 +669,11 @@ fn sync_workspace_batch_once(
             .len();
         bundle_bytes = bundle_bytes.saturating_add(bytes);
         let mode = if fetched && fallback_reason.is_none() {
-            "runner_origin_fetch"
+            GitMaterializationMode::RunnerOriginFetch
         } else {
-            "controller_bundle"
-        };
+            GitMaterializationMode::ControllerBundle
+        }
+        .as_str();
         outputs[index]
             .materialization_plan
             .actual_materialization_mode = Some(mode.into());

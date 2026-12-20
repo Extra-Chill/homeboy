@@ -369,6 +369,7 @@ pub(crate) struct CookRecoveryInputs<'a> {
     /// fresh attempt from its plan. Continuation admission does not apply:
     /// the cancelled attempt has no terminal result to continue from.
     pub involuntary_cancellation_retry_admitted: bool,
+    pub rejected_lab_git_label: bool,
     /// The checkpoint's typed recovery action is `replace_checkpoint`.
     pub exact_checkpoint_candidate_mismatch: bool,
     /// The attempt's terminal continuation failed and must be rearmed.
@@ -711,6 +712,20 @@ format!(
                 candidate_ref: candidate_ref.to_string(),
             };
         }
+    }
+    // Older controllers recorded this pre-provider harvest refusal as a
+    // promotion failure. There is no candidate to continue or re-gate.
+    if inputs.rejected_lab_git_label && !status.as_ref().is_some_and(status_is_settled) {
+        return if inputs.retry_admitted {
+            CookRecoveryStep::Retry {
+                replaces_checkpoint: false,
+            }
+        } else {
+            CookRecoveryStep::none(format!(
+                "Lab Git materialization retry was refused: {}.",
+                inputs.retry_refusal.unwrap_or("retry is not admitted")
+            ))
+        };
     }
     if status == Some(CookStatus::PreExecutionFailure)
         && inputs.continuation_rearm_required

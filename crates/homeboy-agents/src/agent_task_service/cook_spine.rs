@@ -2922,6 +2922,55 @@ fn decide_cook_attempt(
         source_request,
         aggregate,
     } = observed;
+    // A failed harvest never produced a promotable outcome, even when the
+    // lifecycle record allows the driver to enter terminal continuation.
+    if let Some(diagnostic) = aggregate
+        .outcomes
+        .iter()
+        .find_map(crate::agent_task::AgentTaskOutcome::committed_harvest_git_failure)
+        .filter(|_| {
+            record.state() != homeboy_lifecycle_contract::RunExecutionState::Cancelled
+                && record.candidate_adoption.is_none()
+        })
+    {
+        let pre_provider = record.provider_executions_consumed() == 0;
+        attempts.push(AgentTaskCookAttemptReport {
+            attempt,
+            run_id: run_id.clone(),
+            run_state: format!("{:?}", record.state()),
+            promotion: None,
+            feedback: None,
+        });
+        let reason = format!(
+            "{}: {}",
+            diagnostic.class,
+            redact_diagnostic_text(&diagnostic.message)
+        );
+        let mut report = stores.report(CookReportInput {
+            cook_id,
+            status: if pre_provider {
+                CookStatus::PreExecutionFailure
+            } else {
+                CookStatus::DurableFailure
+            },
+            disposition: CookDisposition::Terminal,
+            attempts,
+            finalization: None,
+            stop_reason: Some(reason),
+            exit_code: 1,
+            invocation_latest_run_id: Some(&run_id),
+        });
+        report.value.terminal_phase = Some(
+            if pre_provider {
+                "committed_harvest_preflight"
+            } else {
+                "committed_harvest"
+            }
+            .into(),
+        );
+        report.value.terminal_failure_classification = Some(diagnostic.class.clone());
+        return Ok(ControlFlow::Break(report));
+    }
     let rooted_promotion_continuation = verification_pending_continuation;
     let replayed_runner_result = record.metadata["terminal_transport_recovery"]
         == agent_task_lifecycle::DAEMON_RUNNER_RESULT_REPLAY;

@@ -8,6 +8,7 @@ use super::snapshot::{
     workspace_content_hash_for_policy, workspace_content_manifest_for_policy,
     WorkspaceContentManifest, WorkspaceContentManifestEntry,
 };
+use super::types::GitMaterializationMode;
 use super::workspace_content_hash_algorithm;
 
 const LAB_SOURCE_SNAPSHOT_SYNC_MODE: &str = "lab_offload";
@@ -460,14 +461,7 @@ pub(crate) fn verify_lab_workspace(
         .get("sync_mode")
         .and_then(|value| value.as_str())
         .ok_or("is missing materialization mode")?;
-    // The runner cache supplies Git objects independently of the snapshot's exclusions.
-    // The resulting checkout still needs the same verification as a Git bundle.
-    let from_runner_object_cache = materialization_mode == "runner_object_cache";
-    let materialization_mode = if from_runner_object_cache {
-        "git"
-    } else {
-        materialization_mode
-    };
+    let git_mode = GitMaterializationMode::from_label(materialization_mode);
     let lab_snapshot = lab
         .get("source_snapshot")
         .ok_or("is missing source snapshot evidence")?;
@@ -478,16 +472,19 @@ pub(crate) fn verify_lab_workspace(
             snapshot.sync_mode
         ));
     }
-    if !matches!(
-        materialization_mode,
-        "git" | "snapshot" | "filesystem_snapshot" | "snapshot-git"
-    ) {
+    if git_mode.is_none()
+        && !matches!(
+            materialization_mode,
+            "snapshot" | "filesystem_snapshot" | "snapshot-git"
+        )
+    {
         return Err(format!(
             "has untrusted workspace materialization mode `{materialization_mode}`"
         ));
     }
-    if materialization_mode == "git"
-        && !from_runner_object_cache
+    // The legacy cache label supplies Git objects independently of snapshot exclusions.
+    if git_mode.is_some()
+        && git_mode != Some(GitMaterializationMode::RunnerObjectCache)
         && snapshot
             .sync_excludes
             .iter()
@@ -621,7 +618,12 @@ pub(crate) fn verify_lab_workspace(
     let provenance = VerifiedLabWorkspaceProvenance {
         source_revision: source_revision.to_string(),
         source_dirty: snapshot.dirty,
-        materialization_mode: materialization_mode.to_string(),
+        materialization_mode: if git_mode.is_some() {
+            GitMaterializationMode::Git.as_str()
+        } else {
+            materialization_mode
+        }
+        .to_string(),
         runner_id: snapshot.runner_id,
         workspace_identity: workspace_identity.to_string(),
         snapshot_hash: snapshot.snapshot_hash,
@@ -1188,7 +1190,7 @@ mod tests {
         mode: &str,
         sync_excludes: &[&str],
     ) -> Result<(tempfile::TempDir, VerifiedLabWorkspaceProvenance), String> {
-        let is_git = matches!(mode, "git" | "runner_object_cache");
+        let is_git = GitMaterializationMode::from_label(mode).is_some();
         let (workspace, mut snapshot) = if is_git {
             let workspace = git_workspace();
             let snapshot = git_snapshot(workspace.path());
@@ -1289,6 +1291,16 @@ mod tests {
             (
                 "git",
                 [".git"].as_slice(),
+                Some("claims git materialization while excluding .git metadata"),
+            ),
+            (
+                "controller_bundle",
+                [".git"].as_slice(),
+                Some("claims git materialization while excluding .git metadata"),
+            ),
+            (
+                "runner_origin_fetch",
+                [".git/"].as_slice(),
                 Some("claims git materialization while excluding .git metadata"),
             ),
         ] {

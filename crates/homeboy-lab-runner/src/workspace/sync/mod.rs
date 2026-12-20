@@ -32,14 +32,15 @@ use super::snapshot::{
 };
 use super::snapshot::{materialize_snapshot_with_scratch_controlled, snapshot_content_controlled};
 use super::types::{
-    canonical_workspace_path, ByteFileCounts, LocalGitState, RunnerWorkspaceCurrentSummary,
-    RunnerWorkspaceLivenessEvidence, RunnerWorkspaceMaterializationPlan, RunnerWorkspaceMetadata,
-    RunnerWorkspacePruneConvergence, RunnerWorkspacePruneEntry, RunnerWorkspacePruneOptions,
-    RunnerWorkspacePruneOutput, RunnerWorkspacePrunePageReceipt,
-    RunnerWorkspacePruneRetainedReason, RunnerWorkspacePruneSkippedEntry,
-    RunnerWorkspacePruneWithheldReason, RunnerWorkspaceRefResolution, RunnerWorkspaceSyncMode,
-    RunnerWorkspaceSyncOptions, RunnerWorkspaceSyncOutput, RunnerWorkspaceTerminalEvidence,
-    RunnerWorkspaceUpdateOptions, RunnerWorkspaceUpdateOutput,
+    canonical_workspace_path, ByteFileCounts, GitMaterializationMode, LocalGitState,
+    RunnerWorkspaceCurrentSummary, RunnerWorkspaceLivenessEvidence,
+    RunnerWorkspaceMaterializationPlan, RunnerWorkspaceMetadata, RunnerWorkspacePruneConvergence,
+    RunnerWorkspacePruneEntry, RunnerWorkspacePruneOptions, RunnerWorkspacePruneOutput,
+    RunnerWorkspacePrunePageReceipt, RunnerWorkspacePruneRetainedReason,
+    RunnerWorkspacePruneSkippedEntry, RunnerWorkspacePruneWithheldReason,
+    RunnerWorkspaceRefResolution, RunnerWorkspaceSyncMode, RunnerWorkspaceSyncOptions,
+    RunnerWorkspaceSyncOutput, RunnerWorkspaceTerminalEvidence, RunnerWorkspaceUpdateOptions,
+    RunnerWorkspaceUpdateOutput,
 };
 use super::util::{
     deterministic_remote_path, hex_prefix, parent_remote_path, run_shell_command_before,
@@ -258,7 +259,7 @@ pub fn sync_workspace(
             )?;
             let materialized = if reused_prepared_source {
                 materialization_plan.actual_materialization_mode =
-                    Some("prepared_source_view".to_string());
+                    Some(GitMaterializationMode::PreparedSourceView.as_str().into());
                 Ok(None)
             } else {
                 cook_cost::materialize_source(
