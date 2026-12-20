@@ -36,6 +36,9 @@ pub enum CookRecoveryStep {
     Continue { rearm: bool },
     /// Re-run the recorded gates on the existing candidate, then publish.
     Regate,
+    /// Retry publication verification on the current target, keeping the
+    /// original candidate's green gate receipt intact.
+    Reverify,
     /// Submit retained candidate-code gate evidence through Cook feedback.
     Repair,
     /// Recover a missing aggregate from the exact job-owning daemon.
@@ -43,6 +46,8 @@ pub enum CookRecoveryStep {
         runner_id: String,
         runner_job_id: String,
     },
+    /// Submit the replay conflict or red target verdict as Cook feedback.
+    RepairTarget,
     /// Reserve and run a fresh successor attempt (`retry --run`).
     /// `replaces_checkpoint`: the exact checkpoint no longer matches its
     /// destination, so the successor replaces it while preserving the
@@ -137,6 +142,24 @@ impl CookRecoveryStep {
     /// Every operator action for this step, primary first. Only a dependency
     /// hydration stop offers more than [`Self::next_action`].
     pub fn next_actions(&self, prefix: &str, run_id: &str) -> Vec<CookRecoveryNextAction> {
+        if *self == Self::Reverify {
+            let id = homeboy_core::error::posix_quote_arg(run_id);
+            return vec![
+                self.next_action(prefix, run_id),
+                CookRecoveryNextAction {
+                    label: "publish a clean replay with operator evidence".into(),
+                    command: format!(
+                        "{prefix} agent-task recover {id} --publish --evidence '<EVIDENCE>'"
+                    ),
+                    show: false,
+                },
+                CookRecoveryNextAction {
+                    label: "publish a clean replay and defer verification to required PR CI".into(),
+                    command: format!("{prefix} agent-task recover {id} --publish --verify-ci"),
+                    show: false,
+                },
+            ];
+        }
         let Self::DependencyHydrationFailed {
             reason,
             reproduce,
@@ -211,6 +234,14 @@ impl CookRecoveryStep {
                 "requeue the Cook from its recorded admission inputs (same task and notification route, fresh run id)".to_string(),
                 command(&["recover", run_id]),
             ),
+            Self::RepairTarget => (
+                "repair the retained candidate against the current target".to_string(),
+                command(&["recover", run_id]),
+            ),
+            Self::Reverify => (
+                "retry verification on the current target; the candidate's original gates passed".to_string(),
+                command(&["recover", run_id, "--regate"]),
+            ),
             Self::Repair | Self::Regate => {
                 let (regate, external) = Self::candidate_regate_actions(run_id);
                 match regate {
@@ -248,8 +279,8 @@ impl CookRecoveryStep {
     pub fn action_name(&self) -> Option<&'static str> {
         Some(match self {
             Self::Continue { .. } => "resume",
-            Self::Regate => "regate",
-            Self::Repair => "repair",
+            Self::Regate | Self::Reverify => "regate",
+            Self::Repair | Self::RepairTarget => "repair",
             Self::ReplayRunnerResult { .. } => "replay_runner_result",
             Self::Retry { .. } => "retry",
             Self::Reconcile => "reconcile",
@@ -413,6 +444,11 @@ pub(crate) fn cook_recovery_step(inputs: &CookRecoveryInputs<'_>) -> CookRecover
     {
         return step;
     }
+    // Target re-verification can retry after the environment changes, even
+    // when the candidate and target tips are unchanged.
+    if step == CookRecoveryStep::Reverify {
+        return step;
+    }
     // The operator can change this environment without changing candidate
     // identity. An unsuccessful probe must not fence the next recovery.
     if CookStatus::from_status(inputs.status) == Some(CookStatus::BlockedEnvironment)
@@ -523,7 +559,7 @@ format!(
     let delivery_step = inputs
         .delivery_blocker
         .and_then(super::CookDeliveryBlocker::recovery_step);
-    let needs_delivery_repair = delivery_step == Some(CookRecoveryStep::Repair);
+    let needs_delivery_repair = delivery_step == Some(CookRecoveryStep::RepairTarget);
     if status == Some(CookStatus::BlockedEnvironment) && delivery_step.is_none() {
         if inputs.applied_gate_failure || inputs.regate_ready {
             return CookRecoveryStep::Regate;
@@ -571,7 +607,7 @@ format!(
         };
     }
     if needs_delivery_repair && !status.as_ref().is_some_and(status_is_settled) {
-        return CookRecoveryStep::Repair;
+        return CookRecoveryStep::RepairTarget;
     }
     // Re-running gates that fail on base reproduces the same verdict, so the
     // only progress is new gates or an explicitly forced re-run (#20291).
@@ -617,6 +653,12 @@ format!(
         if let Some(step) = agent_incomplete_stop(inputs) {
             return step;
         }
+    }
+    if inputs.verified_unpublished
+        && delivery_step == Some(CookRecoveryStep::Reverify)
+        && !status.as_ref().is_some_and(status_is_settled)
+    {
+        return CookRecoveryStep::Reverify;
     }
     // A gate-green candidate publishes; without a usable review form it
     // publishes as a draft (#17671).
@@ -778,7 +820,9 @@ pub(super) fn runner_result_replay_failed(
 fn takes_over_stalled_continuation(step: &CookRecoveryStep) -> bool {
     matches!(
         step,
-        CookRecoveryStep::Continue { rearm: false } | CookRecoveryStep::Publish
+        CookRecoveryStep::Continue { rearm: false }
+            | CookRecoveryStep::Publish
+            | CookRecoveryStep::Reverify
     )
 }
 
@@ -1366,6 +1410,9 @@ pub struct CookPublishRequest {
     pub partial: bool,
     /// Operator attestation that the incomplete acceptance has been verified.
     pub evidence: Option<String>,
+    /// Explicitly defer moved-target verification to required PR checks.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub verify_ci: bool,
     /// Complete review form for a candidate whose provider outcome recorded
     /// none (or declared the task incomplete).
     pub review_form: Option<super::AgentTaskSuppliedReviewForm>,
@@ -1381,6 +1428,7 @@ impl CookPublishRequest {
         !self.publish
             && !self.partial
             && self.evidence.is_none()
+            && !self.verify_ci
             && self.review_form.is_none()
             && self.review_overrides.is_empty()
             && self.title.is_none()
@@ -1453,17 +1501,9 @@ pub trait CookRecoveryPerformer {
             .as_ref()
             .is_some_and(|promotion| promotion.applied_with_passing_verdict())
         {
-            // Replacement commands for an already-green candidate would only
-            // replay its recorded proof, never execute them (#18315).
-            if !inputs.is_empty() {
-                return Err(Error::validation_invalid_argument(
-                    "regate",
-                    "the candidate already passed its gates; replacement regate gates would not execute",
-                    Some(run_id.to_string()),
-                    Some(vec![format!("homeboy agent-task recover {run_id}")]),
-                ));
-            }
-            return self.publish(run_id, &CookPublishRequest::default(), false);
+            validate_green_regate(run_id, inputs)?;
+            let value = super::cook_promotion::reverify_cook_candidate(run_id, inputs)?;
+            return Ok(publication_outcome(value));
         }
         if inputs.external_proof.is_none() {
             if let Some(promotion) = &persisted {
@@ -1602,19 +1642,34 @@ pub trait CookRecoveryPerformer {
                 lifecycle: &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
             },
         )?;
-        let success = value
-            .get("status")
-            .and_then(Value::as_str)
-            .is_some_and(|status| {
-                matches!(
-                    status,
-                    "review_ready" | "draft_published" | "succeeded_partial" | "validated"
-                )
-            });
-        let mut value = value;
-        crate::agent_task_finalization::render_finalization_report(&mut value);
-        Ok((value, i32::from(!success)))
+        Ok(publication_outcome(value))
     }
+}
+
+fn publication_outcome(value: Value) -> (Value, i32) {
+    let success = value
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| {
+            matches!(
+                status,
+                "review_ready" | "draft_published" | "succeeded_partial" | "validated"
+            )
+        });
+    let mut value = value;
+    crate::agent_task_finalization::render_finalization_report(&mut value);
+    (value, i32::from(!success))
+}
+
+fn validate_green_regate(run_id: &str, inputs: &CookRegateInputs) -> Result<()> {
+    if inputs.gates.is_some() || inputs.external_proof.is_some() {
+        return Err(regate_refusal(
+            run_id,
+            "the candidate already passed its original gates; target re-verification uses the recorded commands".into(),
+            format!("homeboy agent-task recover {} --regate", homeboy_core::error::posix_quote_arg(run_id)),
+        ));
+    }
+    Ok(())
 }
 
 /// Refuse before admission (and recheck on the daemon before execution): a
@@ -3188,12 +3243,16 @@ fn recover_cook_once(
     note_recovery_attempt(&report.cook_id, run_id, &report.step);
     let result = (|| {
         Ok(match &report.step {
-            CookRecoveryStep::Regate => performer.regate(run_id, &regate_inputs)?,
-            CookRecoveryStep::Repair => {
+            CookRecoveryStep::Regate | CookRecoveryStep::Reverify => {
+                performer.regate(run_id, &regate_inputs)?
+            }
+            CookRecoveryStep::Repair | CookRecoveryStep::RepairTarget => {
                 let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
                 let record = agent_task_lifecycle::exact_record_in_store(&store, run_id)?;
                 let blocker = recorded_delivery_blocker(&record)
-                    .filter(|blocker| blocker.recovery_step() == Some(CookRecoveryStep::Repair))
+                    .filter(|blocker| {
+                        blocker.recovery_step() == Some(CookRecoveryStep::RepairTarget)
+                    })
                     .map(|blocker| {
                         retain_legacy_target_move(&report.cook_id, &store, &record, &blocker)
                     })
@@ -3571,7 +3630,20 @@ fn plan_recovery_step(
             ));
         }
         plan.status = candidate_state.status.to_string();
-        plan.step = CookRecoveryStep::Regate;
+        if recorded_delivery_blocker(&record)
+            .is_some_and(|blocker| blocker.recovery_step() == Some(CookRecoveryStep::RepairTarget))
+        {
+            let next = CookRecoveryStep::RepairTarget.next_action("homeboy", &plan.run_id);
+            return Err(regate_refusal(
+                id,
+                "the target rejected the replay; the candidate needs repair, not replacement gates"
+                    .into(),
+                next.command,
+            ));
+        }
+        if plan.step != CookRecoveryStep::Reverify {
+            plan.step = CookRecoveryStep::Regate;
+        }
     }
     // A live owner that stopped making progress, or outlived the
     // continuation deadline, no longer owns the Cook: fence it before
@@ -3713,7 +3785,17 @@ fn plan_recovery_step(
             })?;
         store.correct_pre_provider_gates(&plan.cook_id, gates, preflight)?;
     }
-    let gate_placement = if plan.step == CookRecoveryStep::Regate {
+    let is_regate = matches!(
+        plan.step,
+        CookRecoveryStep::Regate | CookRecoveryStep::Reverify
+    );
+    if is_regate
+        && super::cook_promotion::persisted_promotion_for_attempt(&plan.run_id)?
+            .is_some_and(|promotion| promotion.applied_with_passing_verdict())
+    {
+        validate_green_regate(&plan.run_id, &regate_inputs)?;
+    }
+    let gate_placement = if is_regate {
         regate_gate_placement(&plan.run_id, &regate_inputs)?
     } else {
         None
@@ -3784,7 +3866,13 @@ fn plan_recovery_step(
     }
     let continuation =
         !overrides.is_empty() || matches!(report.step, CookRecoveryStep::Continue { .. });
-    if !preflight && (continuation || report.step == CookRecoveryStep::Regate) {
+    if !preflight
+        && (continuation
+            || matches!(
+                report.step,
+                CookRecoveryStep::Regate | CookRecoveryStep::Reverify
+            ))
+    {
         if let Some(title) = continuation_title {
             super::CookRecipeStore::from_current_data_root()?
                 .record_recovery_publication_title(&report.cook_id, title)?;
@@ -4004,6 +4092,23 @@ fn validate_step_inputs<'a>(
             }
         }
     }
+    if plan.step == CookRecoveryStep::Reverify
+        && publish.publish
+        && publish.evidence.is_none()
+        && !publish.verify_ci
+        && !super::load_recipe_for_attempt(&plan.run_id, record.as_ref())?
+            .is_some_and(|recipe| recipe.gate_policy["verify_ci"] == true)
+    {
+        let next = plan.step.next_action("homeboy", &plan.run_id).command;
+        let mut error = Error::validation_invalid_argument(
+            "publish",
+            format!("skipping target re-verification requires --evidence or --verify-ci; otherwise run `{next}`"),
+            Some(plan.run_id.clone()),
+            Some(vec![next.clone()]),
+        );
+        error.details["next_command"] = Value::String(next);
+        return Err(error);
+    }
     if plan.step == CookRecoveryStep::Repair && publish.evidence.is_some() {
         if let Some(record) = &record {
             if super::cook_promotion::persisted_promotion_from_record(&plan.run_id, record)?
@@ -4028,15 +4133,27 @@ fn validate_step_inputs<'a>(
             };
             let mut error = Error::validation_invalid_argument(
                 field,
-                format!("the Cook's recovery step is `{}`; re-verify the existing candidate with {guidance}", plan.step.action_name().unwrap_or("none")),
+                format!("the Cook's recovery step is `{}`; proceed with {guidance}", plan.step.action_name().unwrap_or("none")),
                 Some(plan.run_id.clone()),
                 Some(suggestions),
             );
             error.details["next_command"] = Value::from(command);
             Err(error)
         }
+        CookRecoveryStep::RepairTarget => {
+            let next = plan.step.next_action("homeboy", &plan.run_id).command;
+            let mut error = Error::validation_invalid_argument(
+                field,
+                format!("the target rejected the replay; repair the retained candidate with `{next}` before publishing"),
+                Some(plan.run_id.clone()),
+                Some(vec![next.clone()]),
+            );
+            error.details["next_command"] = Value::String(next);
+            Err(error)
+        }
         CookRecoveryStep::Continue { .. }
         | CookRecoveryStep::Regate
+        | CookRecoveryStep::Reverify
         | CookRecoveryStep::Blocked { .. }
         | CookRecoveryStep::None { .. } => {
             plan.step = selected;
@@ -4070,8 +4187,8 @@ fn validate_overrides(plan: &CookRecoveryPlan, preflight: bool) -> Result<()> {
     }
     match &plan.step {
         CookRecoveryStep::ReplayRunnerResult { .. } => refuse("runner result replay reserves no provider attempt to override"),
-        CookRecoveryStep::Regate => refuse("regate reserves no provider attempt to override"),
-        CookRecoveryStep::Repair => refuse("gate repair uses the recorded provider route"),
+        CookRecoveryStep::Regate | CookRecoveryStep::Reverify => refuse("regate reserves no provider attempt to override"),
+        CookRecoveryStep::Repair | CookRecoveryStep::RepairTarget => refuse("gate repair uses the recorded provider route"),
         CookRecoveryStep::Reconcile => refuse(
             "a promotion claim is still held; run `agent-task recover` without overrides to reconcile it first",
         ),
@@ -4428,12 +4545,6 @@ fn record_recovery_progress(
         .failure
         .as_ref()
         .is_some_and(is_transient_recovery_failure)
-        && !(step == CookRecoveryStep::Publish
-            && agent_task_lifecycle::exact_record(&run_id)
-                .ok()
-                .as_ref()
-                .and_then(recorded_delivery_blocker)
-                .is_some_and(|blocker| blocker.recovery_step() == Some(CookRecoveryStep::Publish)))
     {
         return;
     }
@@ -4683,7 +4794,7 @@ mod tests {
             !message.contains("finalization requires green gates"),
             "{message}"
         );
-        assert!(!message.contains("--regate"), "{message}");
+        assert!(message.contains("--regate"), "{message}");
         assert_eq!(
             failure["details"]["target_move"]["cause"],
             "target_move.unverifiable"
@@ -4691,7 +4802,7 @@ mod tests {
         assert_eq!(failure["details"]["blocked_gates"][0]["reason"], cause);
         assert_eq!(
             failure["details"]["next_command"],
-            "homeboy agent-task recover run-1"
+            "homeboy agent-task recover run-1 --regate"
         );
     }
 
@@ -4760,25 +4871,25 @@ mod tests {
                 Code::BaseConflict,
                 "agent_task.candidate_replay_conflict",
                 false,
-                CookRecoveryStep::Repair,
+                CookRecoveryStep::RepairTarget,
             ),
             (
                 Code::BaseConflict,
                 "target_move.conflict",
                 true,
-                CookRecoveryStep::Repair,
+                CookRecoveryStep::RepairTarget,
             ),
             (
                 Code::Gate(GateVerdict::GateFailed),
                 "target_move.red",
                 true,
-                CookRecoveryStep::Repair,
+                CookRecoveryStep::RepairTarget,
             ),
             (
                 Code::Gate(GateVerdict::GateEnvironmentUnavailable),
                 "target_move.unverifiable",
                 true,
-                CookRecoveryStep::Publish,
+                CookRecoveryStep::Reverify,
             ),
         ] {
             let blocker = super::super::CookDeliveryBlocker {
@@ -4811,6 +4922,10 @@ mod tests {
             };
             assert_eq!(cook_recovery_step(&inputs), expected, "{cause}");
             inputs.no_progress = Some(&previous);
+            if expected == CookRecoveryStep::Reverify {
+                assert_eq!(cook_recovery_step(&inputs), expected, "{cause}");
+                continue;
+            }
             assert!(
                 matches!(
                     cook_recovery_step(&inputs),

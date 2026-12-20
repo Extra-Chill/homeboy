@@ -2995,6 +2995,8 @@ pub(super) fn options() -> AgentTaskPrFinalizationOptions {
         review_profile: crate::agent_task_review_dossier::default_profile(),
         manual_finalization: true,
         gate_failed_draft: false,
+        reverification: None,
+        reverification_skip: None,
         candidate: None,
         expected_candidate_tree: None,
         verified_candidate_tree: None,

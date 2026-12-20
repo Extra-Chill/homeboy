@@ -97,6 +97,7 @@ mod cook_lineage;
 pub(crate) mod cook_pre_execution;
 mod cook_prior_candidate;
 mod cook_promotion;
+pub(crate) use cook_promotion::operator_acceptance_evidence;
 mod cook_recipe;
 mod cook_retention;
 pub use cook_retention::register_cook_retention;

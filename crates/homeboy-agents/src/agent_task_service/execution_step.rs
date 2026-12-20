@@ -433,7 +433,10 @@ pub fn admit_recovery_execution_step(
                         &step.intent_id,
                         step.job_id.as_deref(),
                     );
-                    if report.step == super::CookRecoveryStep::Regate {
+                    if matches!(
+                        report.step,
+                        super::CookRecoveryStep::Regate | super::CookRecoveryStep::Reverify
+                    ) {
                         return Err(regate_step_in_flight(&receipt));
                     }
                     return Ok(receipt);

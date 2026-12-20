@@ -1745,7 +1745,9 @@ cannot be moved. The refusal names the running gate, and its
 `homeboy agent-task cancel <id>` to stop the Cook, and `recover <id>
 --cancel-step` to stop only a recovery step.
 
-Every regate outcome is persisted: a regate whose fresh gates fail or
+If the candidate passed its own gates but infrastructure prevented verification on a moved target, `recover <id> --regate` retries only the target verification, then publishes on success. You can change its placement or budgets without replacing the original passing gate receipt. To publish a clean replay without that retry, use `recover <id> --publish --evidence <TEXT|@FILE>` or `recover <id> --publish --verify-ci` (`--publish` alone is enough if the Cook already uses `--verify-ci`). The PR records the skipped verification and why. Neither option waives a replay conflict or a red target verdict.
+
+Every candidate regate outcome is persisted: a regate whose fresh gates fail or
 cannot execute becomes the attempt's latest promotion (the earlier one
 stays in promotion history), so `status` and `diagnose` show the new
 gate run. After an interrupted gate execution, a fresh rerun requires

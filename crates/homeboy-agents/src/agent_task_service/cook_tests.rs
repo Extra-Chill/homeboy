@@ -22140,7 +22140,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
             &crate::recovery_action::ControlPlaneRecoveryPerformer,
         )
         .unwrap();
-        assert_eq!(report.step, CookRecoveryStep::Repair);
+        assert_eq!(report.step, CookRecoveryStep::RepairTarget);
         assert_eq!(code, 0, "{:?}", report.failure);
         let findings = CookFeedbackStore::new(store.data_root())
             .list(cook_id)

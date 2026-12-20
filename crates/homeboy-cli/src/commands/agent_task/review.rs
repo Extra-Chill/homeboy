@@ -444,6 +444,8 @@ fn manual_finalization_options(
         protected_branches: args.protected_branches,
         draft_pr: false,
         gate_failed_draft: false,
+        reverification: None,
+        reverification_skip: None,
     };
     Ok(options)
 }

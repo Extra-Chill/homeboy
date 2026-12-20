@@ -27,6 +27,8 @@ use homeboy::agents::agent_task_provider::{
     AgentTaskProviderCatalog, ProviderRuntimeReadinessCache,
 };
 
+use homeboy::runner::lab_capacity::GateCpuReserve;
+
 use super::super::CmdResult;
 use super::{merge_route_provider_config, AgentTaskCapacityArgs};
 
@@ -184,6 +186,9 @@ pub(crate) fn capacity_with_catalog(
                         .accepts_jobs
                         .unwrap_or(snapshot.summary.accepting_jobs),
                     queued_jobs: snapshot.summary.queued_job_count,
+                    gate_cpu_reserve: report
+                        .get("observation")
+                        .and_then(GateCpuReserve::from_observation),
                     readiness_state: snapshot.summary.readiness_state,
                     reasons: snapshot.summary.reasons,
                     pressure: serde_json::to_value(snapshot.summary.pressure)
@@ -234,6 +239,7 @@ struct LabAdmissionFacts {
     active_slots: Option<usize>,
     /// Daemon jobs accepted but not yet admitted to a slot (#20561).
     queued_jobs: Option<usize>,
+    gate_cpu_reserve: Option<GateCpuReserve>,
     accepts_jobs: bool,
     readiness_state: Option<String>,
     reasons: Vec<String>,
@@ -281,7 +287,8 @@ fn lab_route_value(
         let hold = if refused {
             Some(lab_admission_hold(facts, &reasons, slots))
         } else {
-            unadmitted_queue_hold(facts.queued_jobs, slots)
+            gate_cpu_reserve_hold(facts.gate_cpu_reserve.as_ref())
+                .or_else(|| unadmitted_queue_hold(facts.queued_jobs, slots))
         };
         json!({
             "refused": refused,
@@ -394,9 +401,23 @@ fn lab_admission_hold(facts: &LabAdmissionFacts, reasons: &[String], slots: LabS
     })
 }
 
-/// Jobs the daemon still holds queued while slots look free: its own
-/// admission is the binding constraint, so free slots are not the answer
-/// (#20561).
+fn gate_cpu_reserve_hold(reserve: Option<&GateCpuReserve>) -> Option<Value> {
+    let reserve = reserve?;
+    let weights = reserve
+        .blocked_weights()?
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(json!({
+        "constraint": "gate_cpu_reserve",
+        "detail": format!("gate CPU reserve {}/{}; queued gates need {weights}", reserve.reserved, reserve.cpus),
+        "clear_condition": "running gates finish and release CPU weight",
+        "recheck_seconds": homeboy::core::runner_pressure::CAPACITY_RETRY_AFTER_SECONDS,
+    }))
+}
+
+/// Fall back to daemon admission when no observed budget explains the queue.
 fn unadmitted_queue_hold(queued: Option<usize>, slots: LabSlots) -> Option<Value> {
     let queued = queued.filter(|queued| *queued > 0)?;
     let free = slots.free.filter(|free| *free > 0)?;

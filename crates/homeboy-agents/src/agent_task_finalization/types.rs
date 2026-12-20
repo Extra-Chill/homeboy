@@ -148,11 +148,16 @@ pub enum PublicationBaseMove {
     Unmoved,
     /// The target advanced by `target_commits` commits disjoint from the
     /// candidate, so re-verification was skipped (#20562).
-    Disjoint { target_commits: u64 },
+    Disjoint {
+        target_commits: u64,
+    },
     /// The candidate's gates re-ran green on the moved target.
     Reverified,
     /// The replay had the exact gated tree, so its passing verdict was reused.
     ReusedGates,
+    /// A previous target verification was blocked by infrastructure.
+    SkippedWithOperatorEvidence,
+    SkippedForPrCi,
     /// A manual finalization published on a moved target it did not
     /// re-verify.
     NotReverified,
@@ -376,12 +381,22 @@ pub struct AgentTaskPrFinalizationOptions {
     pub draft_pr: bool,
     /// Explicit exhausted-Cook publication mode; waives only the green-gate requirement.
     pub gate_failed_draft: bool,
+    /// Inputs for a retry of moved-target gates, not a replacement candidate proof.
+    pub reverification: Option<crate::agent_task_service::CookRegateInputs>,
+    /// Explicit authorization to skip an infrastructure-blocked re-verification.
+    pub reverification_skip: Option<PublicationReverificationSkip>,
     /// `ready` marks a draft PR ready once its head is the pushed candidate;
     /// it never overrides a draft the publication policy requires (#20636).
     pub publish_mode: homeboy_core::defaults::AgentTaskPublishMode,
     /// Evidence from the durable promotion receipt. Finalization must not
     /// discover mutable operator policy at its target checkout.
     pub repository_integrity_evidence: Option<RepositoryIntegrityEvidence>,
+}
+
+#[derive(Debug, Clone)]
+pub enum PublicationReverificationSkip {
+    OperatorEvidence(String),
+    PrCi,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
