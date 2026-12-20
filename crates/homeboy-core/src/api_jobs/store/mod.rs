@@ -3081,12 +3081,7 @@ impl JobStore {
             let repeat_recovery_is_safe = recovery
                 && inner.jobs.get(&job_id).is_some_and(|stored| {
                     let ownership = stored_job_execution_liveness(stored, &local_child_liveness);
-                    (ownership.driver_owned
-                        && matches!(
-                            ownership.state,
-                            Some(LocalChildLiveness::Dead | LocalChildLiveness::IdentityMismatch)
-                        ))
-                        || ownership.driver_supervises_live(stored.local_child.is_some())
+                    ownership.allows_repeat_recovery(stored.local_child.is_some())
                 });
             let stored = inner
                 .jobs
@@ -4632,6 +4627,15 @@ struct JobExecutionLiveness {
 }
 
 impl JobExecutionLiveness {
+    fn allows_repeat_recovery(&self, has_local_child: bool) -> bool {
+        (self.driver_owned
+            && matches!(
+                self.state,
+                Some(LocalChildLiveness::Dead | LocalChildLiveness::IdentityMismatch)
+            ))
+            || self.driver_supervises_live(has_local_child)
+    }
+
     /// A detached process supervised from its driver's checkpoint outlives
     /// the daemon, unlike a daemon-managed spawn record.
     fn driver_supervises_live(&self, has_local_child: bool) -> bool {
@@ -5340,11 +5344,8 @@ mod local_child_tests {
         );
     }
 
-    /// Without a start-time discriminator, PID liveness is the only proof: a
-    /// live PID blocks recovery (once, without repeated diagnostics) and an
-    /// absent PID terminalizes the job.
     #[test]
-    fn unsupported_identity_follows_pid_liveness() {
+    fn unsupported_identity_is_terminalized_without_signaling_the_pid() {
         for (pid, pid_alive) in [(std::process::id(), true), (u32::MAX, false)] {
             let store = JobStore::default().with_daemon_lease("dead-lease".to_string());
             let job = store.create("runner.exec");
@@ -5366,19 +5367,15 @@ mod local_child_tests {
             let first = store
                 .reconcile_dead_generation_jobs("successor-lease")
                 .expect("first recovery");
-            if !pid_alive {
-                assert!(first.protected_job_ids.is_empty());
-                assert_eq!(store.get(job.id).expect("job").status, JobStatus::Failed);
-                continue;
+            assert_eq!(first.terminalized_count(), 1);
+            let failed = store.get(job.id).expect("job");
+            assert_eq!(failed.status, JobStatus::Failed);
+            if pid_alive {
+                assert!(failed
+                    .stale_reason
+                    .unwrap()
+                    .contains("identity could not be verified"));
             }
-            let event_count = store.events(job.id).expect("events").len();
-            let second = store
-                .reconcile_dead_generation_jobs("successor-lease")
-                .expect("repeated recovery stays blocked");
-            assert_eq!(first.protected_job_ids, vec![job.id]);
-            assert_eq!(second.protected_job_ids, vec![job.id]);
-            assert_eq!(store.events(job.id).expect("events").len(), event_count);
-            assert_eq!(store.get(job.id).expect("job").status, JobStatus::Running);
         }
     }
 

@@ -203,7 +203,6 @@ pub(crate) fn freshness_report_from_validation(
         && state
             .is_some_and(|state| state.startup_token.is_empty() && state.service_manager.is_none());
     let restartable = !validation.fresh
-        && active_jobs == 0
         && !externally_supervised
         && !matches!(
             validation.stale_reason_code,
@@ -236,6 +235,8 @@ pub(crate) fn freshness_report_from_validation(
         Some(format!(
             "daemon state records no lease while {active_jobs} durable job(s) remain; a started daemon's startup recovery reconciles them"
         ))
+    } else if restartable {
+        Some("the successor reconciles active jobs at startup".to_string())
     } else if recoverable_fresh_idle {
         Some("daemon lease is fresh with zero active jobs".to_string())
     } else {
@@ -250,8 +251,8 @@ pub(crate) fn freshness_report_from_validation(
         ));
     }
 
-    // A restartable lease has nothing durable to protect, and a dead or
-    // missing daemon is recovered by starting one: serve's startup recovery
+    // A stale, dead or missing daemon is recovered by starting the current
+    // build: serve's startup recovery
     // reconciles every dead generation in its scope (#17429). Ask the
     // lifecycle resolver to rotate the selected authority instead of stopping
     // first and accidentally starting in the caller's legacy state directory.

@@ -200,48 +200,25 @@ pub fn ensure_running(addr: &str) -> Result<DaemonStartResult> {
             });
         }
         Some(StaleDaemonAction::RestartInPlace(lease_id)) => restart_in_place(lease_id)?,
-        Some(StaleDaemonAction::DrainThenRestart(lease_id)) => {
-            super::drain_then_replace(lease_id)?;
-        }
         None => {}
     }
     ensure_running_locked(addr)
 }
 
-/// Whether `ensure-running` keeps routing to a draining daemon and lets the
-/// drain finish the replacement. A stale drain with no active jobs holding it
-/// has nothing left to wait for: the daemon should already have exited, so
-/// returning it would report success while the daemon is still stale. That
-/// case falls through to the restart below, which proves the replacement
-/// before it reports success (#17891).
+/// Keep routing to an explicitly draining daemon only while its build is current.
 fn defers_to_drain(status: &super::DaemonStatus) -> bool {
     status.running
         && status.reachable
         && status.draining()
-        && ((status.fresh && !controller_build_differs(status)) || work_holds_daemon(status))
-}
-
-/// Whether work holds this live daemon against replacement by a client of
-/// another build. Protected jobs always do. Restart-safe jobs in flight do too
-/// while the daemon is compatible: it can keep serving, so a build difference
-/// alone never interrupts work its successor may not resume. An incompatible
-/// daemon cannot serve the client, and its restart-safe jobs move to the
-/// successor (#17870).
-fn work_holds_daemon(status: &super::DaemonStatus) -> bool {
-    status.has_restart_blocking_work() || (status.fresh && !status.in_flight_job_ids().is_empty())
+        && status.fresh
+        && !controller_build_differs(status)
 }
 
 /// Return a daemon running this client's exact build, for callers that hand
-/// it typed payloads only that build reads. A compatible daemon of another
-/// build is replaced only while no work holds it; otherwise the client is
-/// refused with both builds and the in-flight job ids, and the next call after
-/// those jobs finish replaces the idle daemon.
+/// it typed payloads only that build reads. A different build is replaced
+/// without waiting for jobs; the successor recovers them from the ledger.
 pub fn ensure_running_current_build(addr: &str) -> Result<DaemonStartResult> {
-    ensure_running_current_build_with(
-        || ensure_running(addr),
-        read_status,
-        |lease_id| super::stop_for_lease(lease_id).map(|_| ()),
-    )
+    ensure_running_current_build_with(|| ensure_running(addr), read_status, restart_in_place)
 }
 
 pub(super) fn ensure_running_current_build_with(
@@ -258,15 +235,20 @@ pub(super) fn ensure_running_current_build_with(
                 "controller daemon did not publish a lease after startup",
             ));
         };
-        if state.build_identity.display == expected {
+        if state.build_identity.display == expected && state.lease_id == daemon.lease_id {
             return Ok(daemon);
         }
-        if work_holds_daemon(&status) {
-            return Err(daemon_build_busy_error(
-                &state.build_identity.display,
-                &expected,
-                &status.in_flight_job_ids(),
-            ));
+        if state.lease_id != daemon.lease_id {
+            continue;
+        }
+        if state.service_manager.is_some() {
+            return restart_service_managed(&state.lease_id, |replacement| {
+                replacement.admits_work()
+                    && replacement
+                        .state
+                        .as_ref()
+                        .is_some_and(|state| state.build_identity.display == expected)
+            });
         }
         stop(&state.lease_id)?;
     }
@@ -278,40 +260,10 @@ pub(super) fn ensure_running_current_build_with(
     ))
 }
 
-fn daemon_build_busy_error(
-    daemon_build: &str,
-    client_build: &str,
-    job_ids: &[uuid::Uuid],
-) -> Error {
-    let jobs = job_ids
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut error = Error::validation_invalid_argument(
-        "controller_daemon",
-        format!(
-            "the shared controller daemon runs {daemon_build}, not this client's {client_build}; it is not replaced while job(s) {jobs} are in flight"
-        ),
-        Some(daemon_build.to_string()),
-        Some(vec![
-            "Wait for those jobs to finish; the next submission then replaces the idle daemon."
-                .to_string(),
-            format!("Or submit with the daemon's build ({daemon_build}) to be served by it now."),
-        ]),
-    );
-    error.details["classification"] = serde_json::json!("daemon_build_busy");
-    error.details["daemon_build"] = serde_json::json!(daemon_build);
-    error.details["client_build"] = serde_json::json!(client_build);
-    error.details["in_flight_job_ids"] = serde_json::json!(job_ids);
-    error
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum StaleDaemonAction<'a> {
     RestartServiceManaged(&'a str),
     RestartInPlace(&'a str),
-    DrainThenRestart(&'a str),
 }
 
 /// What `ensure_running` does about a live controller daemon that is not
@@ -322,15 +274,11 @@ pub fn stale_daemon_action(status: &super::DaemonStatus) -> Option<StaleDaemonAc
         .state
         .as_ref()
         .filter(|_| status.running && (!status.fresh || controller_build_differs(status)))?;
-    Some(
-        if controller_build_differs(status) && work_holds_daemon(status) {
-            StaleDaemonAction::DrainThenRestart(&state.lease_id)
-        } else if state.service_manager.is_some() {
-            StaleDaemonAction::RestartServiceManaged(&state.lease_id)
-        } else {
-            StaleDaemonAction::RestartInPlace(&state.lease_id)
-        },
-    )
+    Some(if state.service_manager.is_some() {
+        StaleDaemonAction::RestartServiceManaged(&state.lease_id)
+    } else {
+        StaleDaemonAction::RestartInPlace(&state.lease_id)
+    })
 }
 
 /// Only a CLI started from the daemon's own executable path speaks for the
@@ -338,8 +286,9 @@ pub fn stale_daemon_action(status: &super::DaemonStatus) -> Option<StaleDaemonAc
 /// downgrade) the shared controller daemon.
 fn controller_build_differs(status: &super::DaemonStatus) -> bool {
     status.state.as_ref().is_some_and(|state| {
-        state.build_identity != crate::build_identity::current()
-            && submitted_from_daemon_executable(&state.executable.path)
+        submitted_from_daemon_executable(&state.executable.path)
+            && (state.executable.replaced()
+                || state.build_identity != crate::build_identity::current())
     })
 }
 
@@ -1763,20 +1712,20 @@ mod termination_tests {
     }
 
     #[test]
-    fn submitting_cli_build_selects_reuse_restart_or_drain() {
+    fn submitting_cli_build_selects_reuse_or_restart() {
         crate::test_support::with_isolated_home(|_| {
             let mut status = ready_status();
             for (different_build, same_executable, active_jobs, expected) in [
                 (false, true, 0, None),
                 (true, true, 0, Some("restart")),
-                (true, true, 2, Some("drain")),
+                (true, true, 2, Some("restart")),
                 // A development binary elsewhere never restarts the shared daemon.
                 (true, false, 0, None),
             ] {
-                status.state.as_mut().unwrap().executable.path = if same_executable {
-                    std::env::current_exe().unwrap()
+                status.state.as_mut().unwrap().executable = if same_executable {
+                    super::super::ExecutableIdentity::of(&std::env::current_exe().unwrap()).unwrap()
                 } else {
-                    std::path::PathBuf::from("/nonexistent/homeboy")
+                    Default::default()
                 };
                 status.state.as_mut().unwrap().build_identity = crate::build_identity::current();
                 if different_build {
@@ -1787,7 +1736,6 @@ mod termination_tests {
                 let observed = action.map(|action| match action {
                     StaleDaemonAction::RestartInPlace(_) => "restart",
                     StaleDaemonAction::RestartServiceManaged(_) => "service restart",
-                    StaleDaemonAction::DrainThenRestart(_) => "drain",
                 });
                 assert_eq!(
                     observed, expected,
