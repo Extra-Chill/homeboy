@@ -140,6 +140,23 @@ impl RunnerContinuationProvider for RunnerContinuation {
         super::evidence::runner_job_log_snapshot(runner_id, job_id)
     }
 
+    fn runner_job_log_snapshot_for_recovery(
+        &self,
+        runner_id: &str,
+        job_id: &str,
+    ) -> Result<RunnerJobLogSnapshot> {
+        if let Ok(snapshot) = self.runner_job_log_snapshot(runner_id, job_id) {
+            return Ok(snapshot);
+        }
+        let session = super::connection::ensure_transport(
+            runner_id,
+            super::connection::TransportLifetime::Temporary,
+        )?;
+        let result = super::evidence::runner_job_log_snapshot_for_session(&session, job_id);
+        super::connection::close_transport(&session);
+        result
+    }
+
     fn runner_run_record(
         &self,
         runner_id: &str,

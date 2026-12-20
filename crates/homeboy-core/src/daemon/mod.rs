@@ -2061,33 +2061,82 @@ fn record_daemon_pass_health(
 
 const STORAGE_MAINTENANCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Files the pre-SQLite job store (#15752) and the removed leaseless-orphan
-/// recovery (#17438) left in the daemon state directory. No current code
-/// writes or reads them, so nothing else would ever remove them (#18460).
-fn is_pre_sqlite_job_store_file(name: &str) -> bool {
+/// Leftovers from the JSON job store, orphan recovery, and the old generation
+/// registry. Lease write temporaries are still used, so sweep only at startup
+/// under the owner lock, before this daemon starts publishing its lease.
+fn is_superseded_daemon_state_file(name: &str) -> bool {
     matches!(
         name,
         "jobs.json"
             | "jobs.json.migrated"
             | ".jobs.json.transaction.lock"
             | "leaseless-recovery.json"
+            | "generations.json"
+            | ".generations.lock"
     ) || name.starts_with("jobs.json.")
         || (name.starts_with("leaseless-orphan-") && name.ends_with(".snapshot"))
         || name.ends_with(".json.replay-tombstones.sqlite")
+        || (name.starts_with("generations.") && name.ends_with(".tmp"))
+        || name.starts_with(".jobs.json.tmp-")
+        || (name.starts_with(".state.json.") && name.ends_with(".tmp"))
+        || name.starts_with("state.json.legacy-lease-")
+        || (name.starts_with("state.startup-") && name.ends_with(".stderr"))
+        || name.starts_with("generations.json.dead-lease-")
 }
 
-fn remove_pre_sqlite_job_store_files(state_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(state_dir) else {
+// The root owner lock doesn't fence an older daemon serving from a nested
+// generation. Keep its registry and state intact if any old lock is held or
+// unreadable. Hold the acquired locks until the sweep finishes.
+fn lock_superseded_generations(state_dir: &Path) -> Option<Vec<File>> {
+    let mut locks = Vec::new();
+    let mut lock_if_present = |path: PathBuf| -> Option<()> {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(()),
+            _ => return None,
+        }
+        let file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+        if !try_lock_file_exclusive(&file, "superseded daemon state").ok()? {
+            return None;
+        }
+        locks.push(file);
+        Some(())
+    };
+    lock_if_present(state_dir.join(".generations.lock"))?;
+    let generations = state_dir.join("generations");
+    match fs::symlink_metadata(&generations) {
+        Ok(metadata) if metadata.is_dir() => {
+            lock_if_present(generations.join(DAEMON_OWNER_LOCK_FILE))?;
+            for entry in fs::read_dir(generations).ok()? {
+                let entry = entry.ok()?;
+                if entry.file_type().ok()?.is_dir() {
+                    lock_if_present(entry.path().join(DAEMON_OWNER_LOCK_FILE))?;
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    Some(locks)
+}
+
+fn remove_superseded_daemon_state(state_dir: &Path) {
+    let Some(_generation_locks) = lock_superseded_generations(state_dir) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(state_dir) else {
         return;
     };
     for entry in entries.flatten() {
-        let removable = entry.file_type().is_ok_and(|kind| kind.is_file())
-            && entry
-                .file_name()
-                .to_str()
-                .is_some_and(is_pre_sqlite_job_store_file);
-        if removable {
-            let _ = std::fs::remove_file(entry.path());
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name();
+        if kind.is_file() && name.to_str().is_some_and(is_superseded_daemon_state_file) {
+            let _ = fs::remove_file(entry.path());
+        } else if kind.is_dir() && name == "generations" {
+            let _ = fs::remove_dir_all(entry.path());
         }
     }
 }
@@ -2098,12 +2147,6 @@ fn orchestration_tick_loop(
     shutdown: mpsc::Receiver<()>,
 ) {
     let mut indexed = false;
-    if let Some(state_dir) = paths::daemon_state_file()
-        .ok()
-        .and_then(|state| state.parent().map(Path::to_path_buf))
-    {
-        isolated_tick(|| remove_pre_sqlite_job_store_files(&state_dir));
-    }
     loop {
         if !indexed {
             observed_daemon_pass("orchestration_index", || {
@@ -5120,6 +5163,14 @@ mod tests {
             ".jobs.json.transaction.lock",
             "leaseless-orphan-0a1b.snapshot",
             "leaseless-recovery.json",
+            "generations.json",
+            "generations.0a1b.tmp",
+            ".generations.lock",
+            ".jobs.json.tmp-0a1b",
+            ".state.json.0a1b.tmp",
+            "state.json.legacy-lease-0a1b",
+            "state.startup-0a1b.stderr",
+            "generations.json.dead-lease-0a1b",
         ];
         let live = [
             "state.json",
@@ -5129,14 +5180,48 @@ mod tests {
             "termination.json",
             "daemon.log",
             "workflow-cadences.sqlite",
+            "workflow-cadences.sqlite-wal",
+            "workflow-cadences.sqlite-shm",
             "state.pre-8879-nuke.json",
+            "state.drain",
+            "service-manager-owner",
+            "owner.contender.json",
+            "generations.notes",
+            "state.startup-0a1b.log",
         ];
         for name in legacy.iter().chain(&live) {
-            std::fs::write(dir.path().join(name), b"x").unwrap();
+            fs::write(dir.path().join(name), b"x").unwrap();
         }
-        std::fs::create_dir(dir.path().join("jobs.json.d")).unwrap();
+        let uploads = dir.path().join("runner-file-uploads");
+        fs::create_dir(&uploads).unwrap();
+        fs::write(uploads.join("jobs.json"), b"upload").unwrap();
+        fs::create_dir(dir.path().join("jobs.json.d")).unwrap();
+        let old_generation = dir.path().join("generations/0a1b");
+        fs::create_dir_all(&old_generation).unwrap();
+        let old_state = old_generation.join("state.json");
+        fs::write(&old_state, b"lease").unwrap();
 
-        super::remove_pre_sqlite_job_store_files(dir.path());
+        let owner = try_acquire_daemon_owner_lock_at(&old_state)
+            .unwrap()
+            .unwrap();
+        super::remove_superseded_daemon_state(dir.path());
+        assert_eq!(fs::read(&old_state).unwrap(), b"lease");
+        assert!(dir.path().join("generations.json").is_file());
+        drop(owner);
+
+        let registry_lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.path().join(".generations.lock"))
+            .unwrap();
+        assert!(try_lock_file_exclusive(&registry_lock, "test generation registry").unwrap());
+        super::remove_superseded_daemon_state(dir.path());
+        assert_eq!(fs::read(&old_state).unwrap(), b"lease");
+        assert!(dir.path().join("generations.json").is_file());
+        drop(registry_lock);
+
+        super::remove_superseded_daemon_state(dir.path());
+        assert_eq!(fs::read(uploads.join("jobs.json")).unwrap(), b"upload");
 
         let mut left: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
@@ -5144,7 +5229,7 @@ mod tests {
             .collect();
         left.sort();
         let mut expected: Vec<String> = live.iter().map(|name| name.to_string()).collect();
-        expected.push("jobs.json.d".to_string());
+        expected.extend(["jobs.json.d".to_string(), "runner-file-uploads".to_string()]);
         expected.sort();
         assert_eq!(left, expected);
     }
@@ -6959,13 +7044,7 @@ mod tests {
                     Error::internal_io(error.to_string(), Some("spawn test child".to_string()))
                 })?;
                 child_started.expect("daemon supplies child acknowledgement")(
-                    runner_exec_driver::RunnerChildIdentity {
-                        pid: child.id(),
-                        process_group_id: Some(child.id()),
-                        starttime_ticks: crate::process::linux_process_starttime_ticks(child.id())
-                            .ok()
-                            .flatten(),
-                    },
+                    runner_exec_driver::RunnerChildIdentity::capture(child.id(), Some(child.id())),
                 )?;
                 child.wait().map_err(|error| {
                     Error::internal_io(error.to_string(), Some("reap test child".to_string()))
@@ -6976,7 +7055,7 @@ mod tests {
                 runner_exec_driver::RunnerChildIdentity {
                     pid: std::process::id(),
                     process_group_id: None,
-                    starttime_ticks: None,
+                    start_identity: None,
                 },
             )?;
             Ok(DaemonExecOutput::default())

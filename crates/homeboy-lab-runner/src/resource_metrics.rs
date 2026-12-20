@@ -486,7 +486,7 @@ fn acknowledge_child(
     child_started: Option<homeboy_core::daemon::runner_exec_driver::ExecChildStarted>,
 ) -> Result<()> {
     if let Some(child_started) = child_started {
-        child_started(identity)?;
+        child_started(identity.clone())?;
     }
     if let Some(progress) = progress_sink.filter(|_| require_child_identity_acknowledgement) {
         progress(runner_command_heartbeat_data(

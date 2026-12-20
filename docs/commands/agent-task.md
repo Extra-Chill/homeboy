@@ -1648,9 +1648,16 @@ for diagnosis, preflight, and feedback commands.
 ### Recover
 
 Resume a queued or stale-running non-Cook durable run, or plan and
-admit the one recovery step a Cook needs (continue, regate, retry,
-reconcile, publish, or relaunch; a continue may first rearm a failed
-continuation, and a retry may replace a stale checkpoint).
+admit the one recovery step a Cook needs (continue, regate, replay a runner
+result, retry, reconcile, publish, or relaunch; a continue may first rearm a
+failed continuation, and a retry may replace a stale checkpoint).
+
+For `runner_result_not_projected`, `recover --preflight` reports
+`replay_runner_result` without contacting the daemon. Recovery reads the exact
+job's log from its owning daemon and projects the aggregate before continuing
+the same attempt. If the daemon no longer retains the job or the log has no
+usable aggregate, recovery records why and falls back to retry when the Cook
+still admits another attempt.
 
 A Cook whose admission failed before materializing is relaunched from
 its recorded admission inputs under a fresh run id; the source records

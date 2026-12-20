@@ -929,8 +929,11 @@ fn lead_with_runner_job_logs(value: &mut Value, command: &str) {
         .and_then(|actions| serde_json::from_value(actions).ok())
         .unwrap_or_default();
     actions.retain(|action| action.command != command && !action.command.contains("runner doctor"));
+    // For a replayable Cook, recover is the action; the log command remains
+    // available to inspect the evidence without modifying the run.
+    let replay = value["recovery_step"]["kind"] == "replay_runner_result";
     actions.insert(
-        0,
+        if replay && !actions.is_empty() { 1 } else { 0 },
         CommandNextAction::new("inspect the retained runner result", command)
             .with_kind(CommandNextActionKind::Show),
     );

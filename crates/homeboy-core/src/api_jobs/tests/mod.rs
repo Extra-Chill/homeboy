@@ -48,11 +48,11 @@ pub(super) fn record_test_local_child(store: &JobStore, job_id: Uuid, pid: u32) 
             job_id,
             pid,
             None,
-            if cfg!(target_os = "linux") {
+            if cfg!(target_os = "linux") && pid <= i32::MAX as u32 {
                 super::store::LocalChildStartDiscriminator::LinuxProcStatStarttimeTicks { ticks: 1 }
             } else {
                 super::store::LocalChildStartDiscriminator::Unsupported {
-                    evidence: "test platform has no Linux start-time identity".to_string(),
+                    evidence: "fixture has no recorded start identity".to_string(),
                 }
             },
         )

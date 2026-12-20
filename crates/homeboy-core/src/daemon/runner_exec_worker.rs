@@ -265,26 +265,22 @@ impl RunnerExecWork {
         let child_identity = Arc::new(Mutex::new(None));
         let started_identity = Arc::clone(&child_identity);
         let child_started = Arc::new(move |identity: runner_exec_driver::RunnerChildIdentity| {
-            *started_identity.lock().expect("runner child identity lock") = Some(identity);
-            // The execution owner captured this identity before the
-            // root could be reaped. Re-probing `/proc` here raced the
-            // Linux supervisor reaping a short-lived command.
+            *started_identity.lock().expect("runner child identity lock") = Some(identity.clone());
             let pid = identity.pid;
             let process_group_id = identity.process_group_id;
-            let discriminator = match identity.starttime_ticks {
-                Some(ticks) => {
-                    crate::api_jobs::LocalChildStartDiscriminator::LinuxProcStatStarttimeTicks {
-                        ticks,
+            let discriminator = match &identity.start_identity {
+                Some(identity) => {
+                    crate::api_jobs::LocalChildStartDiscriminator::ProcessStartIdentity {
+                        identity: identity.clone(),
                     }
                 }
-                None if cfg!(target_os = "linux") => {
+                None if cfg!(any(target_os = "linux", target_os = "macos")) => {
                     return Err(Error::internal_unexpected(
-                        "runner child Linux start identity was not captured at spawn",
+                        "runner child process start identity was not captured at spawn",
                     ))
                 }
                 None => crate::api_jobs::LocalChildStartDiscriminator::Unsupported {
-                    evidence: "Linux /proc starttime identity is unsupported on this platform"
-                        .to_string(),
+                    evidence: "process start identity is unsupported on this platform".to_string(),
                 },
             };
             started_liveness
@@ -384,7 +380,10 @@ impl RunnerExecWork {
         let _ = watchdog.join();
         let telemetry = telemetry.map(|capture| {
             let elapsed = command_elapsed.as_millis();
-            let identity = *child_identity.lock().expect("runner child identity lock");
+            let identity = child_identity
+                .lock()
+                .expect("runner child identity lock")
+                .clone();
             capture.finish(
                 identity,
                 plan.command.first().map(String::as_str),

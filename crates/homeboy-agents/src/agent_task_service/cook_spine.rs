@@ -2923,6 +2923,8 @@ fn decide_cook_attempt(
         aggregate,
     } = observed;
     let rooted_promotion_continuation = verification_pending_continuation;
+    let replayed_runner_result = record.metadata["terminal_transport_recovery"]
+        == agent_task_lifecycle::DAEMON_RUNNER_RESULT_REPLAY;
     if aggregate.outcomes.iter().any(|outcome| {
         outcome.status == crate::agent_task::AgentTaskOutcomeStatus::Failed
             && outcome.diagnostics.iter().any(|diagnostic| {
@@ -3440,6 +3442,7 @@ fn decide_cook_attempt(
             // The session ended before its review: one review-only
             // continuation writes it before publication (#20482).
             let reviewed = review_form_unavailable
+                && !replayed_runner_result
                 && !options.finalization.no_finalize
                 && super::cook_review_continuation::continue_missing_review(
                     lifecycle_store,
@@ -3648,6 +3651,18 @@ fn decide_cook_attempt(
                 })));
         }
         AgentTaskCookLoopStatus::RetryRequested => {
+            if replayed_runner_result {
+                return Ok(ControlFlow::Break(stores.report(CookReportInput {
+                    cook_id,
+                    status: CookStatus::CandidateRecoverable,
+                    disposition: CookDisposition::Terminal,
+                    attempts,
+                    finalization: None,
+                    stop_reason: Some("Recovered the runner result and recorded gate feedback without starting another provider execution; inspect the attempt before requesting further work".to_string()),
+                    exit_code: 1,
+                    invocation_latest_run_id: Some(&run_id),
+                })));
+            }
             let Some(follow_up_request) = follow_up_request else {
                 return Ok(ControlFlow::Break(stores.report(CookReportInput {
                     cook_id,

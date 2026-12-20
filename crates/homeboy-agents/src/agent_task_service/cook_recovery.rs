@@ -38,6 +38,11 @@ pub enum CookRecoveryStep {
     Regate,
     /// Submit retained candidate-code gate evidence through Cook feedback.
     Repair,
+    /// Recover a missing aggregate from the exact job-owning daemon.
+    ReplayRunnerResult {
+        runner_id: String,
+        runner_job_id: String,
+    },
     /// Reserve and run a fresh successor attempt (`retry --run`).
     /// `replaces_checkpoint`: the exact checkpoint no longer matches its
     /// destination, so the successor replaces it while preserving the
@@ -213,6 +218,10 @@ impl CookRecoveryStep {
                     None => ("record candidate-bound proof for the existing candidate".to_string(), external),
                 }
             }
+            Self::ReplayRunnerResult { .. } => (
+                "replay_runner_result: recover the aggregate from the daemon job log".to_string(),
+                command(&["recover", run_id]),
+            ),
             Self::Retry {
                 replaces_checkpoint: true,
             } => (
@@ -241,6 +250,7 @@ impl CookRecoveryStep {
             Self::Continue { .. } => "resume",
             Self::Regate => "regate",
             Self::Repair => "repair",
+            Self::ReplayRunnerResult { .. } => "replay_runner_result",
             Self::Retry { .. } => "retry",
             Self::Reconcile => "reconcile",
             Self::Publish => "publish",
@@ -485,6 +495,31 @@ format!(
     if let Some(error) = &inputs.input_error {
         return CookRecoveryStep::not_recoverable(error);
     }
+    if inputs.provider_outcome_missing && !inputs.pending_operator_feedback {
+        if let Some(record) = inputs
+            .record
+            .filter(|record| record.run_id == inputs.run_id)
+        {
+            if let Some(step) = replay_runner_result_step(record) {
+                return step;
+            }
+            if runner_result_replay_failed(record) {
+                return if inputs.retry_admitted {
+                    CookRecoveryStep::Retry {
+                        replaces_checkpoint: false,
+                    }
+                } else {
+                    CookRecoveryStep::none(format!(
+                        "{}; retry admission refused: {}",
+                        record.metadata["runner_result_projection"]["message"]
+                            .as_str()
+                            .unwrap_or("Runner result replay failed"),
+                        inputs.retry_refusal.unwrap_or("retry is not admitted"),
+                    ))
+                };
+            }
+        }
+    }
     let delivery_step = inputs
         .delivery_blocker
         .and_then(super::CookDeliveryBlocker::recovery_step);
@@ -715,6 +750,25 @@ format!(
         return CookRecoveryStep::Regate;
     }
     continuation_step(inputs)
+}
+
+fn replay_runner_result_step(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> Option<CookRecoveryStep> {
+    (record.state().is_terminal()
+        && super::runner_reported_success(record)
+        && !runner_result_replay_failed(record))
+    .then_some(())?;
+    Some(CookRecoveryStep::ReplayRunnerResult {
+        runner_id: record.runner_id()?.to_owned(),
+        runner_job_id: record.runner_job_id()?.to_owned(),
+    })
+}
+
+pub(super) fn runner_result_replay_failed(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> bool {
+    record.metadata["runner_result_projection"]["source"] == "daemon_replay"
 }
 
 /// Whether `recover` fences a stalled continuation owner before performing
@@ -3044,7 +3098,7 @@ pub fn recover_cook(
                 .is_some_and(|failure| failure["code"] == STORE_BUSY_CODE),
             Err(error) => is_store_contention(error),
         },
-        || recover_cook_once(id, request.clone(), performer),
+        || recover_cook_once(id, request.clone(), performer, None),
     )
     .map(|(mut report, exit_code)| {
         // A nonzero exit always declares its cause and next command (#18845).
@@ -3062,6 +3116,7 @@ fn recover_cook_once(
     id: &str,
     request: CookRecoveryRequest,
     performer: &dyn CookRecoveryPerformer,
+    replayed: Option<(&str, bool)>,
 ) -> Result<(CookRecoveryReport, i32)> {
     // Planning runs in its own stack frame, so its temporaries are not held
     // under the performed step, which can dispatch a whole Cook attempt.
@@ -3070,12 +3125,61 @@ fn recover_cook_once(
         regate_inputs,
         publish,
         explicit_inputs,
-    } = match plan_recovery_step(id, request, performer)? {
+    } = match plan_recovery_step(id, request.clone(), performer, replayed)? {
         ControlFlow::Break(outcome) => return Ok(outcome),
         ControlFlow::Continue(planned) => *planned,
     };
     let run_id = report.run_id.clone();
     let run_id = run_id.as_str();
+    if let CookRecoveryStep::ReplayRunnerResult {
+        runner_id,
+        runner_job_id,
+    } = &report.step
+    {
+        let replay = (|| {
+            let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+            let recipes = super::CookRecipeStore::for_lifecycle_store(&store);
+            let _driver = recipes
+                .try_acquire_cook_driver(&report.cook_id)?
+                .ok_or_else(|| {
+                    Error::internal_unexpected(
+                        "another controller is driving this Cook; replay did not start",
+                    )
+                })?;
+            if super::resolve_cook_continuation_run_id(&report.cook_id)? != run_id {
+                return Err(Error::internal_unexpected(
+                    "the latest Cook attempt changed before replay",
+                ));
+            }
+            agent_task_lifecycle::replay_runner_result_in_store(
+                &store,
+                run_id,
+                runner_id,
+                runner_job_id,
+            )
+        })();
+        let failure = match replay {
+            Ok(failure) => failure,
+            Err(error) => return Ok(finish_performed_step(report, Err(error))),
+        };
+        let (mut next, code) =
+            recover_cook_once(id, request, performer, Some((run_id, failure.is_none())))?;
+        let next_step = next.step.clone();
+        if failure.is_none() {
+            next.step = report.step.clone();
+        }
+        attach_runner_result_replay(
+            &mut next,
+            serde_json::json!({
+                "step": "replay_runner_result",
+                "runner_id": runner_id,
+                "runner_job_id": runner_job_id,
+                "next_step": next_step,
+                "failure": failure,
+            }),
+        );
+        return Ok((next, code));
+    }
     let before = (
         report.run_id.clone(),
         report.status.clone(),
@@ -3128,7 +3232,7 @@ fn recover_cook_once(
             CookRecoveryStep::Publish => {
                 // A flagless recover writes a missing review through the
                 // review continuation before publishing (#20482).
-                if publish.is_empty() {
+                if publish.is_empty() && !replayed.is_some_and(|(_, projected)| projected) {
                     if let Some(executor) = performer.review_executor() {
                         super::cook_review_continuation::continue_missing_review_for_recovery(
                             &report.cook_id,
@@ -3147,8 +3251,8 @@ fn recover_cook_once(
             | CookRecoveryStep::FeedbackHandoff { .. } => {
                 unreachable!("no-step handled before performing")
             }
-            CookRecoveryStep::Continue { .. } => {
-                unreachable!("continuation steps are admitted before performing")
+            CookRecoveryStep::Continue { .. } | CookRecoveryStep::ReplayRunnerResult { .. } => {
+                unreachable!("continuation and replay are handled before performing")
             }
         })
     })();
@@ -3198,6 +3302,7 @@ fn plan_recovery_step(
     id: &str,
     request: CookRecoveryRequest,
     performer: &dyn CookRecoveryPerformer,
+    replayed: Option<(&str, bool)>,
 ) -> Result<ControlFlow<(CookRecoveryReport, i32), Box<PlannedRecoveryStep>>> {
     let CookRecoveryRequest {
         preflight,
@@ -3544,6 +3649,27 @@ fn plan_recovery_step(
             )));
         }
     }
+    if let Some((run_id, projected)) = replayed {
+        if plan.run_id != run_id || matches!(plan.step, CookRecoveryStep::ReplayRunnerResult { .. })
+        {
+            return Err(Error::internal_unexpected(
+                "the Cook recovery plan changed during runner result replay; recover again",
+            ));
+        }
+        // Replanning may observe new feedback or a provider failure. Never
+        // dispatch provider work in the invocation that recovered an aggregate.
+        if projected
+            && !matches!(
+                plan.step,
+                CookRecoveryStep::Continue { .. }
+                    | CookRecoveryStep::Regate
+                    | CookRecoveryStep::Publish
+            )
+            && !plan.step.is_none()
+        {
+            plan.step = CookRecoveryStep::none("The runner aggregate is committed. Inspect the attempt before starting another recovery step.");
+        }
+    }
     let continuation_title = validate_step_inputs(&mut plan, &overrides, &publish)?;
     if !overrides.is_empty() {
         validate_overrides(&plan, preflight)?;
@@ -3703,6 +3829,14 @@ fn plan_recovery_step(
         publish,
         explicit_inputs,
     })))
+}
+
+fn attach_runner_result_replay(report: &mut CookRecoveryReport, replay: Value) {
+    let result = report.result.get_or_insert_with(|| serde_json::json!({}));
+    if !result.is_object() {
+        *result = serde_json::json!({"step_result": result.take()});
+    }
+    result["runner_result_replay"] = replay;
 }
 
 fn finish_performed_step(
@@ -3935,6 +4069,7 @@ fn validate_overrides(plan: &CookRecoveryPlan, preflight: bool) -> Result<()> {
         return refuse("timeout and provider-route overrides cannot be combined with --preflight");
     }
     match &plan.step {
+        CookRecoveryStep::ReplayRunnerResult { .. } => refuse("runner result replay reserves no provider attempt to override"),
         CookRecoveryStep::Regate => refuse("regate reserves no provider attempt to override"),
         CookRecoveryStep::Repair => refuse("gate repair uses the recorded provider route"),
         CookRecoveryStep::Reconcile => refuse(

@@ -158,21 +158,45 @@ pub type ExecCancellationProbe = Box<dyn FnMut() -> bool + Send>;
 /// A progress sink the driver invokes with structured progress events.
 pub type ExecProgressSink = Arc<dyn Fn(Value) -> Result<()> + Send + Sync + 'static>;
 /// Identity of a spawned runner workload root, captured when it was spawned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunnerChildIdentity {
     pub pid: u32,
     pub process_group_id: Option<u32>,
-    /// Linux `/proc/<pid>/stat` start time; `None` off Linux.
-    pub starttime_ticks: Option<u64>,
+    pub start_identity: Option<crate::process::ProcessStartIdentity>,
+}
+
+impl RunnerChildIdentity {
+    pub(super) fn capture(pid: u32, process_group_id: Option<u32>) -> Self {
+        Self {
+            pid,
+            process_group_id,
+            start_identity: crate::process::process_start_identity(pid).ok().flatten(),
+        }
+    }
+
+    pub(super) fn starttime_ticks(&self) -> Option<u64> {
+        match self.start_identity {
+            Some(crate::process::ProcessStartIdentity::Linux { starttime_ticks }) => {
+                Some(starttime_ticks)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl From<crate::engine::command::ExecutionIdentity> for RunnerChildIdentity {
     fn from(identity: crate::engine::command::ExecutionIdentity) -> Self {
-        Self {
+        #[cfg(target_os = "linux")]
+        return Self {
             pid: identity.root_pid,
             process_group_id: identity.root_pgid,
-            starttime_ticks: identity.starttime_ticks(),
-        }
+            // The supervisor captured the ticks before it could reap the root.
+            start_identity: identity.starttime_ticks().map(|starttime_ticks| {
+                crate::process::ProcessStartIdentity::Linux { starttime_ticks }
+            }),
+        };
+        #[cfg(not(target_os = "linux"))]
+        Self::capture(identity.root_pid, identity.root_pgid)
     }
 }
 

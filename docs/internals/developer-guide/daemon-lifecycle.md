@@ -19,6 +19,11 @@ One daemon serves one state directory (`HOMEBOY_DAEMON_STATE_DIR`, normally
 | `admission.lock` | admissions and lifecycle commands | Fences admission while a lifecycle change runs. |
 | `termination.json` | `serve` and `daemon stop` | The last termination evidence. |
 
+At startup, `serve` holds `owner.lock` and sweeps superseded job-store and
+legacy generation files before publishing its lease. This also clears abandoned
+lease-write temporaries without racing a heartbeat. The sweep skips the old
+layout if its registry lock or a nested generation's owner lock is held.
+
 ## Decisions and their owners
 
 Each question below has one owner. Change the behavior there, and have callers
