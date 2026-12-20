@@ -46,6 +46,9 @@ mod readiness_lane;
 #[cfg(test)]
 mod readiness_lane_tests;
 mod reconciliation;
+mod restart_disposition;
+
+pub(crate) use restart_disposition::ControllerRestart;
 pub(super) mod terminal_delivery;
 
 /// A reservation bounds the silence between durable admission and persisting a
@@ -451,27 +454,6 @@ impl StoredJob {
     fn recorded_child_start(&self) -> Option<(u32, ProcessStartIdentity)> {
         let child = self.local_child.as_ref()?.process.as_ref()?;
         Some((child.pid, child.discriminator.start_identity()?))
-    }
-
-    fn can_re_adopt_child(&self) -> bool {
-        self.recorded_child_start().is_some_and(|(pid, identity)| {
-            // An exited child can still be recovered from its durable exit record.
-            matches!(
-                process::process_identity_state_with_start_identity(pid, None, Some(&identity)),
-                ProcessIdentityState::Live | ProcessIdentityState::Dead
-            )
-        })
-    }
-
-    /// A daemon restarted in place on the same state directory continues this
-    /// job: a running runner exec job is re-adopted by its recorded child
-    /// identity, and a controller job (a workflow instance or its step jobs)
-    /// is resumed by startup recovery from its checkpoint.
-    pub(super) fn re_adoptable_across_daemon_restart(&self) -> bool {
-        self.controller_job
-            .as_ref()
-            .is_some_and(crate::daemon::controller_job_resumes_after_restart)
-            || (self.job.status == JobStatus::Running && self.can_re_adopt_child())
     }
 }
 
@@ -3104,7 +3086,7 @@ impl JobStore {
                             ownership.state,
                             Some(LocalChildLiveness::Dead | LocalChildLiveness::IdentityMismatch)
                         ))
-                        || ownership.driver_supervises_live(stored)
+                        || ownership.driver_supervises_live(stored.local_child.is_some())
                 });
             let stored = inner
                 .jobs
@@ -3238,7 +3220,7 @@ impl JobStore {
                     && stored.job.daemon_lease_id != self.daemon_lease_id
             })
             .filter_map(|stored| {
-                let (pid, identity) = stored.recorded_child_start()?;
+                let (pid, identity) = self.restart_disposition(stored).child_adoption?;
                 Some((stored.job.id, pid, identity))
             })
             .collect()
@@ -3256,7 +3238,7 @@ impl JobStore {
                 .get_mut(&job_id)
                 .filter(|stored| stored.job.status == JobStatus::Running && self.owns(stored))
                 .ok_or_else(|| job_not_found(job_id))?;
-            if !stored.can_re_adopt_child() {
+            if self.restart_disposition(stored).child_adoption.is_none() {
                 return Err(Error::internal_unexpected(
                     "cannot re-adopt runner exec job without a verifiable child identity",
                 ));
@@ -4636,15 +4618,6 @@ fn controller_idempotency_conflict(idempotency_key: &str) -> Error {
     )
 }
 
-enum DeadLeaseJobDisposition {
-    RecoveredOuterResult(JobStatus, i64),
-    RecoveredLinkedRun(RecoveredTerminalJob),
-    ProtectedLive,
-    PreservedRemote,
-    ProtectedUnsupported(String),
-    TerminalizeDead,
-}
-
 pub(crate) enum LocalChildLiveness {
     Live,
     Dead,
@@ -4659,47 +4632,27 @@ struct JobExecutionLiveness {
 }
 
 impl JobExecutionLiveness {
-    /// A live process the job's driver supervises from its checkpoint. The
-    /// process is detached from the daemon, so it outlives a replacement, and
-    /// the successor's driver re-adopts it instead of spawning another.
-    fn driver_supervises_live(&self, stored: &StoredJob) -> bool {
+    /// A detached process supervised from its driver's checkpoint outlives
+    /// the daemon, unlike a daemon-managed spawn record.
+    fn driver_supervises_live(&self, has_local_child: bool) -> bool {
         self.driver_owned
-            && stored.local_child.is_none()
+            && !has_local_child
             && matches!(self.state, Some(LocalChildLiveness::Live))
     }
 }
 
-/// Whether a controller job is checkpointed work whose only executor was the
-/// daemon itself: its driver declares no external execution owner
-/// (`execution_owner` is `None`), no local child was recorded, and a durable
-/// checkpoint (or a driver-derived recovery checkpoint) exists.
-///
-/// Such work cannot outlive the daemon process, yet it may not be finished:
-/// a driver can hand work to another machine and stay checkpointed while it
-/// observes it. The daemon's controller recovery resumes it from that
-/// checkpoint, so a dead lease owner is resolved by resuming, not by an
-/// operator attesting absence or by failing the job (#15420).
-///
-/// Uncheckpointed work keeps its existing fail-closed interpretation.
-fn resumable_in_daemon_controller_work(stored: &StoredJob) -> bool {
-    use crate::daemon::controller_job_driver;
-    let Some(controller) = stored.controller_job.as_ref() else {
-        return false;
-    };
-    if stored.local_child.is_some() {
-        return false;
-    }
-    let Ok(driver) = controller_job_driver::driver(&controller.job_type, controller.version) else {
-        return false;
-    };
-    if !matches!(
-        driver.execution_owner(&controller.request, controller.checkpoint.as_ref()),
-        Ok(None)
-    ) {
-        return false;
-    }
-    controller.checkpoint.is_some()
-        || matches!(driver.recovery_checkpoint(&controller.request), Ok(Some(_)))
+fn controller_execution_owner(
+    controller: &ControllerJobState,
+    driver: Option<&dyn crate::daemon::controller_job_driver::ControllerJobDriver>,
+) -> Option<crate::daemon::controller_job_driver::ControllerJobExecutionOwner> {
+    use crate::daemon::controller_job_driver::ControllerJobExecutionOwner;
+    driver
+        .and_then(|driver| {
+            driver
+                .execution_owner(&controller.request, controller.checkpoint.as_ref())
+                .ok()
+        })
+        .unwrap_or(Some(ControllerJobExecutionOwner::Unavailable))
 }
 
 /// One ownership interpretation shared by read-only status and lease recovery.
@@ -4708,7 +4661,20 @@ fn stored_job_execution_liveness(
     stored: &StoredJob,
     inspect_local_child: &impl Fn(&LocalChildExecution) -> LocalChildLiveness,
 ) -> JobExecutionLiveness {
-    use crate::daemon::controller_job_driver::{self, ControllerJobExecutionOwner};
+    let owner = stored.controller_job.as_ref().and_then(|controller| {
+        let driver =
+            crate::daemon::controller_job_driver::driver(&controller.job_type, controller.version)
+                .ok();
+        controller_execution_owner(controller, driver.as_deref())
+    });
+    execution_liveness(stored, owner, inspect_local_child)
+}
+
+fn execution_liveness(
+    stored: &StoredJob,
+    owner: Option<crate::daemon::controller_job_driver::ControllerJobExecutionOwner>,
+    inspect_local_child: &impl Fn(&LocalChildExecution) -> LocalChildLiveness,
+) -> JobExecutionLiveness {
     let local = || match &stored.local_child {
         Some(child) => JobExecutionLiveness {
             pid: child.process.as_ref().map(|process| process.pid),
@@ -4721,16 +4687,7 @@ fn stored_job_execution_liveness(
             driver_owned: false,
         },
     };
-    if let Some(controller) = &stored.controller_job {
-        let projection = controller_job_driver::driver(&controller.job_type, controller.version)
-            .and_then(|driver| {
-                driver.execution_owner(&controller.request, controller.checkpoint.as_ref())
-            });
-        let owner = match projection {
-            Ok(Some(owner)) => owner,
-            Ok(None) => return local(),
-            Err(_) => ControllerJobExecutionOwner::Unavailable,
-        };
+    if let Some(owner) = owner {
         let (mut pid, observed) = owner.inspect_with_pid();
         let mut state = match observed {
             ProcessIdentityState::Live => LocalChildLiveness::Live,
@@ -4770,13 +4727,22 @@ fn stored_job_execution_liveness(
 }
 
 fn local_child_liveness(child: &LocalChildExecution) -> LocalChildLiveness {
+    local_child_liveness_with_root(child, None)
+}
+
+fn local_child_liveness_with_root(
+    child: &LocalChildExecution,
+    root: Option<ProcessIdentityState>,
+) -> LocalChildLiveness {
     if let Some(child) = &child.process {
         if let Some(expected) = child.discriminator.start_identity() {
-            match process::process_identity_state_with_start_identity(
-                child.pid,
-                None,
-                Some(&expected),
-            ) {
+            match root.unwrap_or_else(|| {
+                process::process_identity_state_with_start_identity(
+                    child.pid,
+                    None,
+                    Some(&expected),
+                )
+            }) {
                 ProcessIdentityState::Live => return LocalChildLiveness::Live,
                 ProcessIdentityState::IdentityMismatch => {
                     return LocalChildLiveness::IdentityMismatch
@@ -5448,7 +5414,9 @@ mod local_child_tests {
 
         {
             let inner = store.inner.lock().unwrap();
-            assert!(!inner.jobs[&job.id].re_adoptable_across_daemon_restart());
+            assert!(!store
+                .restart_disposition(&inner.jobs[&job.id])
+                .continues_after_restart());
         }
         assert!(store.adopt_runner_exec_job(job.id).is_err());
         store

@@ -34,6 +34,7 @@ ask it rather than re-deriving the answer.
 | Is the daemon alive, fresh, reachable? | `read_status_at_paths` (`daemon/mod.rs`) builds the one `DaemonStatus`. |
 | Is the lease's daemon really alive? | The owner lock. A lease its holder did not publish is dead, even if its PID was reused. |
 | Which ledger jobs does this daemon answer for? | `JobStore::answers_for` and `active_daemon_job_recovery_evidence` (`api_jobs/store/reconciliation.rs`). |
+| What happens to a ledger job across restart? | `JobStore::restart_disposition` (`api_jobs/store/restart_disposition.rs`) supplies startup recovery and status evidence from the same ownership rules. |
 | Can it admit new root work? | `DaemonStatus::admits_work`. |
 | May a client of another build replace it now? | `DaemonStatus::in_flight_job_ids` and `work_holds_daemon` (`daemon/control.rs`), asked by `ensure_running` and `ensure_running_current_build`. |
 | Is it draining? | `DaemonStatus::draining` for status readers; `intake_draining` inside the serving daemon. |
@@ -67,6 +68,11 @@ A daemon is draining when either:
 - its build is stale (version, build identity, or replaced executable) and it
   still has active jobs, or
 - `daemon recover --drain` wrote its lease ID to `state.drain`.
+
+The ledger's restart verdict distinguishes work a successor can continue from
+work that permits immediate replacement. For example, a runner child with a
+verified start identity can be re-adopted, but a live child still holds the
+current daemon during drain.
 
 A compatible daemon (same lease schema and Lab contract) is never stopped
 because a client of another build connected while it has work in flight,
