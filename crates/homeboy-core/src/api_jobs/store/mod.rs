@@ -733,9 +733,9 @@ impl JobStore {
 
     /// Compact retained terminal history when it exceeds its budget.
     ///
-    /// Measuring retention reads the whole terminal history, so it runs from
-    /// the daemon's maintenance tick, never inside a job write: every write
-    /// holds the store lock, and a per-write history scan serializes them all.
+    /// Indexed deadline probes skip the budget calculation when nothing can
+    /// be collected. Keep the calculation and collection on the maintenance
+    /// tick so neither runs inside a job write.
     pub(crate) fn compact_retained_history(&self) -> Result<()> {
         self.durable_transaction(|inner| {
             let Some(persistence) = &self.persistence else {

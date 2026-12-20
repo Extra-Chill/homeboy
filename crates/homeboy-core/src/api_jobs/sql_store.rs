@@ -153,6 +153,9 @@ pub(super) fn open_sql_store(path: &Path) -> Result<Connection> {
             )
             .map_err(|error| store_error(path, "initialize daemon job store", error))?;
     }
+    connection
+        .execute_batch(include_str!("job_retention.sql"))
+        .map_err(|error| store_error(path, "initialize daemon maintenance indexes", error))?;
     Ok(connection)
 }
 
@@ -228,6 +231,20 @@ pub(super) fn terminal_history_rows(
     Ok(history)
 }
 
+const TERMINAL_RETENTION_BUDGET_QUERY: &str = "SELECT COUNT(*),
+    COALESCE(SUM(length(j.body) + COALESCE((SELECT SUM(length(e.body)) FROM daemon_job_events e WHERE e.job_id = j.job_id), 0)), 0)
+    FROM daemon_jobs j INDEXED BY daemon_jobs_collectible
+    WHERE j.active = 0 AND json_extract(j.body, '$.controller_job.job_type') IS NOT 'workflow'";
+
+const COLLECTION_WINDOW_QUERY: &str = "SELECT EXISTS (SELECT 1 FROM daemon_jobs INDEXED BY daemon_jobs_collectible
+    WHERE active = 0 AND json_extract(body, '$.controller_job.job_type') IS NOT 'workflow'
+      AND COALESCE(json_extract(body, '$.job.finished_at_ms'), json_extract(body, '$.job.updated_at_ms')) <= ?1)";
+
+const WORKFLOW_EXPIRY_QUERY: &str = "SELECT EXISTS (SELECT 1 FROM daemon_jobs INDEXED BY daemon_jobs_workflow_expiry
+    WHERE active = 0 AND json_extract(body, '$.controller_job.job_type') = 'workflow'
+      AND json_extract(body, '$.controller_job.request.expired_at_ms') IS NULL
+      AND COALESCE(json_extract(body, '$.job.finished_at_ms'), json_extract(body, '$.job.updated_at_ms')) <= ?1)";
+
 /// Whether compaction needs the terminal history that the live mirror no
 /// longer holds. This applies the same rules as `compact_terminal_jobs`:
 /// - Non-workflow terminal jobs count against the count and byte budgets.
@@ -246,50 +263,44 @@ pub(super) fn retention_due(
     inner: &super::store::JobStoreInner,
 ) -> Result<bool> {
     let workflow = crate::daemon::workflow_job::WORKFLOW_JOB_TYPE;
-    let (mut count, mut size): (usize, usize) = connection
-        .query_row(
-            "SELECT COUNT(*), COALESCE(SUM(length(j.body) + COALESCE((SELECT SUM(length(e.body)) FROM daemon_job_events e WHERE e.job_id = j.job_id), 0)), 0)
-             FROM daemon_jobs j
-             WHERE j.active = 0 AND COALESCE(json_extract(j.body, '$.controller_job.job_type'), '') != ?1",
-            [workflow],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(|error| store_error(path, "measure terminal retention", error))?;
-    for stored in inner.jobs.values().filter(|stored| {
-        stored.job.status.is_terminal()
-            && stored
-                .controller_job
-                .as_ref()
-                .is_none_or(|controller| controller.job_type != workflow)
-    }) {
-        count += 1;
-        size += serde_json::to_vec(stored)
-            .map_err(|error| serialize_error(error, "terminal retention"))?
-            .len();
-    }
-    let deadline = super::persistence::timestamp_ms().saturating_sub(collection_window_ms);
-    let eligible: bool = connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM daemon_jobs WHERE active = 0
-         AND COALESCE(json_extract(body, '$.controller_job.job_type'), '') != ?1
-         AND COALESCE(json_extract(body, '$.job.finished_at_ms'), json_extract(body, '$.job.updated_at_ms')) <= ?2)",
-        params![workflow, deadline as i64],
-        |row| row.get(0),
-    ).map_err(|error| store_error(path, "measure collection window", error))?;
-    let eligible = eligible
-        || inner.jobs.values().any(|stored| {
+    let ordinary_terminal = || {
+        inner.jobs.values().filter(|stored| {
             stored.job.status.is_terminal()
                 && stored
                     .controller_job
                     .as_ref()
                     .is_none_or(|controller| controller.job_type != workflow)
-                && stored
-                    .job
-                    .finished_at_ms
-                    .unwrap_or(stored.job.updated_at_ms)
-                    <= deadline
-        });
-    if eligible && (count > limit || size > bytes) {
-        return Ok(true);
+        })
+    };
+    let deadline = super::persistence::timestamp_ms().saturating_sub(collection_window_ms);
+    let eligible: bool = connection
+        .prepare_cached(COLLECTION_WINDOW_QUERY)
+        .and_then(|mut probe| probe.query_row([deadline as i64], |row| row.get(0)))
+        .map_err(|error| store_error(path, "measure collection window", error))?;
+    // Age is a hard floor even when the store exceeds its budgets. Do not
+    // count rows or read event bodies when collection cannot remove anything.
+    if eligible
+        || ordinary_terminal().any(|stored| {
+            stored
+                .job
+                .finished_at_ms
+                .unwrap_or(stored.job.updated_at_ms)
+                <= deadline
+        })
+    {
+        let (mut count, mut size): (usize, usize) = connection
+            .prepare_cached(TERMINAL_RETENTION_BUDGET_QUERY)
+            .and_then(|mut budget| budget.query_row([], |row| Ok((row.get(0)?, row.get(1)?))))
+            .map_err(|error| store_error(path, "measure terminal retention", error))?;
+        for stored in ordinary_terminal() {
+            count += 1;
+            size += serde_json::to_vec(stored)
+                .map_err(|error| serialize_error(error, "terminal retention"))?
+                .len();
+        }
+        if count > limit || size > bytes {
+            return Ok(true);
+        }
     }
     let retention_ms = crate::defaults::load_config()
         .retention
@@ -297,16 +308,73 @@ pub(super) fn retention_due(
         .saturating_mul(86_400_000);
     let deadline = super::persistence::timestamp_ms().saturating_sub(retention_ms);
     connection
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM daemon_jobs
-                 WHERE active = 0
-                   AND json_extract(body, '$.controller_job.job_type') = ?1
-                   AND json_extract(body, '$.controller_job.request.expired_at_ms') IS NULL
-                   AND COALESCE(json_extract(body, '$.job.finished_at_ms'), json_extract(body, '$.job.updated_at_ms')) <= ?2)",
-            params![workflow, deadline as i64],
-            |row| row.get(0),
-        )
+        .prepare_cached(WORKFLOW_EXPIRY_QUERY)
+        .and_then(|mut probe| probe.query_row([deadline as i64], |row| row.get(0)))
         .map_err(|error| store_error(path, "measure workflow expiry", error))
+}
+
+#[cfg(test)]
+#[test]
+fn retention_poll_skips_ineligible_terminal_history() {
+    use rusqlite::StatementStatus;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("retention.sqlite");
+    let connection = open_sql_store(&path).unwrap();
+    let seed = |first, last| {
+        connection
+            .execute(
+                "WITH RECURSIVE history(n) AS (
+                    VALUES (?1) UNION ALL SELECT n + 1 FROM history WHERE n < ?2
+                 )
+                 INSERT INTO daemon_jobs (job_id, status, active, created_at_ms, updated_at_ms, body)
+                 SELECT n, 'succeeded', 0, 0, 0, CASE n % 3
+                     WHEN 0 THEN '{\"job\":{\"finished_at_ms\":0},\"controller_job\":{\"job_type\":\"workflow\",\"request\":{\"expired_at_ms\":1}}}'
+                     WHEN 1 THEN json_object('job', json_object('updated_at_ms', ?3))
+                     ELSE json_object('job', json_object('updated_at_ms', ?3), 'controller_job', json_object('job_type', 'workflow'))
+                 END FROM history",
+                params![first, last, super::persistence::timestamp_ms() as i64],
+            )
+            .unwrap();
+    };
+    let measure = || {
+        let queries = [
+            COLLECTION_WINDOW_QUERY,
+            WORKFLOW_EXPIRY_QUERY,
+            TERMINAL_RETENTION_BUDGET_QUERY,
+        ];
+        for query in queries {
+            connection
+                .prepare_cached(query)
+                .unwrap()
+                .reset_status(StatementStatus::VmStep);
+        }
+        let inner = Default::default();
+        assert!(!retention_due(&connection, &path, 1, 1, 86_400_000, &inner).unwrap());
+        queries.map(|query| {
+            connection
+                .prepare_cached(query)
+                .unwrap()
+                .get_status(StatementStatus::VmStep)
+        })
+    };
+    seed(1, 100);
+    let small = measure();
+    seed(101, 10_000);
+    let large = measure();
+    assert_eq!(small, large);
+    assert!(large[..2].iter().all(|steps| (1..50).contains(steps)));
+    assert_eq!(large[2], 0, "no budget scan when no job is eligible");
+
+    // Updating a record into the collection window must make the next poll
+    // see it, without relying on a process-local cache or a restart.
+    connection
+        .execute(
+            "UPDATE daemon_jobs SET body = '{\"job\":{\"finished_at_ms\":0}}' WHERE job_id = '1'",
+            [],
+        )
+        .unwrap();
+    assert!(retention_due(&connection, &path, 1, 1, 86_400_000, &Default::default()).unwrap());
 }
 
 fn load_sql_store_view(
