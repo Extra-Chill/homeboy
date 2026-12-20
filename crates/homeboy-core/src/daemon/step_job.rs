@@ -2746,7 +2746,11 @@ mod tests {
                     !matches!(*name, "PWD" | "SHLVL" | "_") && *name != STEP_JOB_STORE_ENV
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(names, vec![STEP_JOB_ID_ENV, "STEP_DECLARED"], "{log}");
+            assert_eq!(
+                names,
+                vec![STEP_JOB_ID_ENV, "STEP_DECLARED", "TEMP", "TMP", "TMPDIR"],
+                "{log}"
+            );
             assert!(log.contains("STEP_DECLARED=declared"));
             assert!(!log.contains("daemon-only"));
             assert_eq!(recorded_step_exit_code(&job.id.to_string()), Some(0));

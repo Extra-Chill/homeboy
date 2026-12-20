@@ -843,11 +843,11 @@ Lab gates always use private HOME and XDG directories. Preview and admission
 reject `--isolate-gate-home false` or `--isolate-gate-xdg false` for Lab gates
 before starting a provider attempt.
 
-With `--isolate-gate-home` or `--isolate-gate-xdg`, Homeboy puts the isolated
-roots under the gate's temporary directory and sets `TMPDIR`, `TMP`, and `TEMP`
-to that directory. It uses the invocation's managed scratch when the gate
-path leaves room for Unix sockets, and otherwise creates a short, private
-scratch directory that it removes when the gate environment is released.
+Homeboy sets `TMPDIR`, `TMP`, and `TEMP` to a private [scratch lease](scratch.md)
+on the runner's runtime data volume and releases it when the gate ends.
+`--isolate-gate-home` and `--isolate-gate-xdg` put the isolated roots inside that
+lease. If gates bind Unix sockets under `TMPDIR`, configure a short on-disk
+`HOMEBOY_RUNTIME_TMPDIR` so the full socket path fits the platform limit.
 
 ### File-backed verification gates
 

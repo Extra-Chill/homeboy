@@ -1460,9 +1460,8 @@ fn rust_gate_cache_hydrates_once_coordinates_waiters_and_separates_identities() 
         ..AgentTaskGateEnvironmentPolicy::default()
     };
     let cache_identity = rust_cache_identity(workspace.path()).expect("cache identity");
-    let hydration_log = root
-        .path()
-        .join("controller-state/gate-rust-cache")
+    let cache_root = root.path().join("controller-state/gate-rust-cache");
+    let hydration_log = cache_root
         .join(&cache_identity)
         .join("cargo/registry/hydration.log");
 
@@ -1515,9 +1514,10 @@ fn rust_gate_cache_hydrates_once_coordinates_waiters_and_separates_identities() 
         .configure_rust_cache(workspace.path())
         .expect("cache hit");
     for name in ["CARGO_HOME", "RUSTUP_HOME"] {
-        let value = repeated.values.get(name).expect("gate overlay path");
+        let value = Path::new(repeated.values.get(name).expect("gate overlay path"));
         assert!(value.starts_with(repeated.values.get("HOME").expect("isolated HOME")));
-        assert!(!value.starts_with(root.path().to_string_lossy().as_ref()));
+        // The private overlay and shared cache can live on the same data volume.
+        assert!(!value.starts_with(&cache_root));
     }
     let cargo_on_path = std::env::split_paths(&std::ffi::OsString::from(
         repeated.values.get("PATH").expect("gate PATH"),

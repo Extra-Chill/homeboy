@@ -65,10 +65,16 @@ fn promotion_gate_binds_a_socket_in_the_short_invocation_tmpdir_for_a_long_run_i
     if std::env::var_os(SOCKET_HELPER_ENV).is_some() {
         let path = PathBuf::from(std::env::var_os("TMPDIR").expect("TMPDIR")).join("gate.sock");
         std::os::unix::net::UnixListener::bind(&path).expect("bind gate socket");
-        println!("{}", path.display());
+        println!("gate-socket={}", path.display());
         std::process::exit(0);
     }
 
+    let _home = homeboy_core::test_support::HomeGuard::new();
+    // Socket length depends on the actual data path as well as the lease ID.
+    // Give this test a fixed, short runtime base even under a deep CI HOME.
+    let scratch_root = tempfile::tempdir_in("/var/tmp").expect("short scratch root");
+    let _scratch_root =
+        homeboy_core::test_support::EnvVarGuard::set("HOMEBOY_RUNTIME_TMPDIR", scratch_root.path());
     let temp = tempfile::tempdir().expect("tempdir");
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace).expect("workspace");
@@ -144,8 +150,15 @@ fn promotion_gate_binds_a_socket_in_the_short_invocation_tmpdir_for_a_long_run_i
         homeboy::agents::agent_task_promotion::AgentTaskPromotionStatus::Applied,
         "promotion report: {report:#?}"
     );
-    let socket_path = report.deterministic_gates[0].stdout.trim();
-    assert!(socket_path.ends_with("gate.sock"));
+    let socket_path = report.deterministic_gates[0]
+        .stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("gate-socket="))
+        .expect("gate reported the bound socket path");
+    assert_eq!(
+        Path::new(socket_path).parent().and_then(Path::parent),
+        Some(scratch_root.path())
+    );
     assert!(socket_path.len() < 104, "socket path: {socket_path}");
     assert!(!socket_path.contains(&run_id));
 }
