@@ -750,14 +750,28 @@ fn base_admission_key(
         source.path = None;
         source.label = None;
     }
-    let inputs = serde_json::json!([identity, base_sha, gates]);
+    // An admission that ran an empty gate is not evidence of a skip.
+    let empty_gates = admission_commands(&gates)
+        .enumerate()
+        .filter_map(|(index, (command, visibility))| {
+            gates
+                .gate_empty_on_base(command, visibility, Some(base_sha))
+                .then_some(index)
+        })
+        .collect::<Vec<_>>();
+    let inputs = if empty_gates.is_empty() {
+        serde_json::json!([identity, base_sha, gates])
+    } else {
+        serde_json::json!([identity, base_sha, gates, empty_gates])
+    };
     format!(
         "admission-{:x}",
         Sha256::digest(inputs.to_string().as_bytes())
     )
 }
 
-/// Observe all declared gates on the base. The cache includes placement and
+/// Observe declared gates on the base, recording empty differential gates
+/// without executing them. The cache includes placement and
 /// gate inputs, not just the SHA, so hosts never share verdicts. It keys on
 /// repository identity rather than the per-Cook worktree path, so concurrent
 /// Cooks on one component and base share a single base run under the
@@ -807,15 +821,30 @@ pub(super) fn admit_base_gates_observed(
 }
 
 pub(super) fn has_base_gates(gates: &VerifyGateOptions) -> bool {
-    gates.test_execution_plan.is_some() || base_admission_commands(gates).next().is_some()
+    gates.test_execution_plan.is_some() || admission_commands(gates).next().is_some()
 }
 
-pub(super) fn base_admission_commands(gates: &VerifyGateOptions) -> impl Iterator<Item = &String> {
+fn admission_commands(
+    gates: &VerifyGateOptions,
+) -> impl Iterator<Item = (&String, AgentTaskGateVisibility)> {
     gates
         .verify
         .iter()
+        // Repros already ran before dispatch; benches compare base and candidate themselves.
         .filter(|command| crate::agent_task_gate::base_explainable(command, &gates.repro))
-        .chain(&gates.private_verify)
+        .map(|command| (command, AgentTaskGateVisibility::Visible))
+        .chain(
+            gates
+                .private_verify
+                .iter()
+                .map(|command| (command, AgentTaskGateVisibility::Private)),
+        )
+}
+
+pub(super) fn base_admission_commands(gates: &VerifyGateOptions) -> impl Iterator<Item = &String> {
+    admission_commands(gates).filter_map(|(command, visibility)| {
+        (!gates.gate_empty_on_base(command, visibility, None)).then_some(command)
+    })
 }
 
 /// Red base evidence for a gate that has a base prerequisite.
@@ -986,17 +1015,16 @@ pub(super) fn workflow_red_base(
         branch,
     );
     let store = lifecycle.open_observation_initialized()?;
-    let commands = gates
-        .verify
-        .iter()
-        .filter(|command| crate::agent_task_gate::base_explainable(command, &gates.repro))
-        .map(|command| (Some(command), true))
-        .chain(
-            gates
-                .private_verify
-                .iter()
-                .map(|command| (Some(command), false)),
-        )
+    let commands = admission_commands(gates)
+        .filter(|(command, visibility)| {
+            !gates.gate_empty_on_base(command, *visibility, Some(&base_sha))
+        })
+        .map(|(command, visibility)| {
+            (
+                Some(command),
+                visibility == AgentTaskGateVisibility::Visible,
+            )
+        })
         .chain(gates.test_execution_plan.iter().map(|_| (None, true)));
     for (command, visible) in commands {
         let key = admission_gate_key(&identity, &base_sha, gates, &environment, command, visible);
@@ -1030,10 +1058,27 @@ fn observe_base_gates(
     let component = environment.admitted_component_id.as_deref();
     let identity = admission_identity(root, component, holder.cook_id, base_branch);
     let key = base_admission_key(&identity, base_sha, gates);
+    let declared: Vec<_> = admission_commands(gates).collect();
+    let gate_count = declared.len() + usize::from(gates.test_execution_plan.is_some());
+    let report_skip = |gate: &Value| {
+        progress(serde_json::json!({
+            "scope": "gate", "gate_index": gate["gate_index"], "gate_count": gate_count,
+            "command": gate["label"].as_str().or_else(|| gate["command"].as_str()),
+            "state": "skipped", "reason": gate["reason"],
+        }));
+    };
+    let report_cached_skips = |results: &Value| {
+        for gate in results.as_array().into_iter().flatten() {
+            if gate["status"] == "skipped" {
+                report_skip(gate);
+            }
+        }
+    };
     // Completed admissions are immutable. A warm hit needs neither a lock nor
     // a base checkout. On a miss, recheck after taking the lock so concurrent
     // Cooks don't both pay for the same base observation.
     if let Some(record) = store.coordination_record(BASELINE_RECORDS, &key)? {
+        report_cached_skips(&record.payload);
         return Ok(record.payload);
     }
     let lock_root = baseline_lock_root(store)?;
@@ -1054,6 +1099,7 @@ fn observe_base_gates(
         progress,
     )?;
     if let Some(record) = store.coordination_record(BASELINE_RECORDS, &key)? {
+        report_cached_skips(&record.payload);
         return Ok(record.payload);
     }
     let mut supervision = gates.declared_supervision();
@@ -1102,44 +1148,83 @@ fn observe_base_gates(
             Ok(())
         }
     });
+    let empty: Vec<_> = declared
+        .iter()
+        .map(|(command, visibility)| gates.gate_empty_on_base(command, *visibility, Some(base_sha)))
+        .collect();
+    let needs_checkout = gates.test_execution_plan.is_some() || empty.contains(&false);
     let results = crate::agent_task_promotion::with_gate_supervision(supervision, || {
-        with_detached_base_checkout(root, base_sha, |base| {
-            // Repro gates already ran on this base before dispatch, and a
-            // base failure never excuses them, so admission skips them.
-            // Bench gates compare base and candidate themselves (#18869).
+        let observe = |base: &std::path::Path| {
             // Linked worktrees still sit at their base before dispatch, so
             // their candidate paths are the base paths too (#20274).
-            let declared: Vec<_> = base_admission_commands(gates).collect();
-            let public_count = declared.len() - gates.private_verify.len();
             let commands: Vec<_> = declared
                 .iter()
-                .map(|command| {
-                    let command = command.replace("__HOMEBOY_COOK_BASE_SHA__", base_sha);
-                    match gates.linked_components.as_ref() {
-                        Some(linked) => linked.bind_placeholders(&command, base),
-                        None => command,
-                    }
+                .zip(&empty)
+                .map(|((command, _), empty)| {
+                    (!empty).then(|| {
+                        let command = command.replace(
+                            crate::agent_task_gate::lint_scope::COOK_BASE_SHA_PLACEHOLDER,
+                            base_sha,
+                        );
+                        match gates.linked_components.as_ref() {
+                            Some(linked) => linked.bind_placeholders(&command, base),
+                            None => command,
+                        }
+                    })
                 })
                 .collect();
             let mut timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
-            timing.time_live("stage.baseline_gate_admission.hydration", || {
-                hydrate_base_gate_workspace(
-                    base,
-                    &environment,
-                    component,
-                    &commands,
-                    gates.gate_timeout(),
-                )
-            })?;
+            if needs_checkout {
+                let hydration_commands: Vec<_> = commands.iter().flatten().cloned().collect();
+                timing.time_live("stage.baseline_gate_admission.hydration", || {
+                    hydrate_base_gate_workspace(
+                        base,
+                        &environment,
+                        component,
+                        &hydration_commands,
+                        gates.gate_timeout(),
+                    )
+                })?;
+            }
             let mut results = Vec::new();
-            for index in 0..(commands.len() + usize::from(gates.test_execution_plan.is_some())) {
-                let visible = index < public_count || commands.get(index).is_none();
+            let mut stopped = false;
+            for index in 0..gate_count {
+                let declaration = declared.get(index).map(|(command, _)| *command);
+                let visible = declared
+                    .get(index)
+                    .is_none_or(|(_, visibility)| *visibility == AgentTaskGateVisibility::Visible);
+                let display_command = if visible {
+                    declaration
+                        .map(String::as_str)
+                        .unwrap_or("declared test execution plan")
+                } else {
+                    "private gate"
+                };
+                let label = visible
+                    .then(|| {
+                        crate::agent_task_gate::gate_label(display_command, &gates.input_sources)
+                    })
+                    .flatten();
+                let gate_id = format!("gate-{}", index + 1);
+                if empty.get(index) == Some(&true) {
+                    let observation = serde_json::json!({
+                        "gate": gate_id, "gate_index": index + 1,
+                        "label": label, "base_sha": base_sha,
+                        "command": display_command, "status": "skipped", "reason": "empty_on_base",
+                    });
+                    report_skip(&observation);
+                    results.push(observation);
+                    continue;
+                }
+                if stopped {
+                    continue;
+                }
                 let observation_key = admission_gate_key(
                     &identity,
                     base_sha,
                     gates,
                     &environment,
-                    declared.get(index).copied(),
+                    declaration,
                     visible,
                 );
                 let gate_lock = std::fs::OpenOptions::new()
@@ -1149,28 +1234,19 @@ fn observe_base_gates(
                     .write(true)
                     .open(lock_root.join(&observation_key))
                     .map_err(|error| Error::internal_unexpected(error.to_string()))?;
-                let command = commands.get(index).cloned();
+                let command = commands.get(index).and_then(Option::as_ref);
                 let runner_id = environment.lab_runner.clone().or_else(|| {
-                    command.as_deref().and_then(|command| {
+                    command.and_then(|command| {
                         crate::agent_task_gate::placement::declared_runner(command)
                             .ok()
                             .flatten()
                             .filter(|runner| !runner.is_empty())
                     })
                 });
-                let display_command = if visible {
-                    declared
-                        .get(index)
-                        .map(|command| command.as_str())
-                        .unwrap_or("declared test execution plan")
-                } else {
-                    "private gate"
-                };
                 let gate = serde_json::json!({
                     "scope": "gate",
                     "gate_index": index + 1,
-                    "gate_count": commands.len()
-                        + usize::from(gates.test_execution_plan.is_some()),
+                    "gate_count": gate_count,
                     "command": display_command,
                     "runner_id": runner_id,
                 });
@@ -1187,13 +1263,10 @@ fn observe_base_gates(
                     let mut reused = gate;
                     reused["state"] = serde_json::json!("reused");
                     progress(reused);
-                    let stop = stop_on_red
+                    stopped = stop_on_red
                         && baseline_red_reason(&record.payload, base_sha, gates.baseline_policy)
                             .is_some();
                     results.push(record.payload);
-                    if stop {
-                        break;
-                    }
                     continue;
                 }
                 let mut preparing = gate;
@@ -1223,7 +1296,7 @@ fn observe_base_gates(
                         } else {
                             crate::agent_task_gate::AgentTaskGateVisibility::Private
                         };
-                        if let Some(command) = commands.get(index) {
+                        if let Some(command) = command {
                             run_gate_command_with_timeout(
                                 base,
                                 index + 1,
@@ -1278,19 +1351,14 @@ fn observe_base_gates(
                     && !gate.environment_unavailable()
                     && gate.termination
                         == crate::agent_task_gate::AgentTaskGateTermination::Completed;
-                let gate_id = format!("gate-{}", index + 1);
                 let reveal_output = visible
                     || gates.private_gate_reveal
                         == crate::agent_task_gate::AgentTaskGateRevealPolicy::FullEvidence;
                 let mut observation = serde_json::json!({
                     "gate": gate_id,
-                    "label": if visible {
-                        crate::agent_task_gate::gate_label(display_command, &gates.input_sources)
-                    } else {
-                        None
-                    },
+                    "label": label,
                     "base_sha": base_sha,
-                    "command": if declared.get(index).is_none() { gate.command.join(" ") } else { display_command.to_owned() },
+                    "command": if declaration.is_none() { gate.command.join(" ") } else { display_command.to_owned() },
                     "status": if red { "baseline_red" } else if gate.status == AgentTaskGateStatus::Succeeded { "passed" } else { "inconclusive" },
                     "duration_ms": started.elapsed().as_millis(),
                     "summary_line": if reveal_output && gate.status != AgentTaskGateStatus::Succeeded {
@@ -1298,12 +1366,9 @@ fn observe_base_gates(
                     } else { None },
                     "facts": if reveal_output { payload } else { serde_json::json!({"exit_code": gate.exit_code}) },
                 });
-                if let Some(policy) = gates.gate_baseline_override(
-                    declared
-                        .get(index)
-                        .filter(|_| visible)
-                        .map(|command| command.as_str()),
-                ) {
+                if let Some(policy) = gates
+                    .gate_baseline_override(declaration.filter(|_| visible).map(String::as_str))
+                {
                     observation["baseline_policy"] = serde_json::json!(policy);
                 }
                 if red {
@@ -1316,7 +1381,7 @@ fn observe_base_gates(
                         facts.incomplete_test_failures
                             || (facts.failure_records.is_empty()
                                 && (command.is_none()
-                                    || command.as_deref().is_some_and(
+                                    || command.map(String::as_str).is_some_and(
                                         crate::agent_task_gate::is_component_review_test
                                     )))
                     );
@@ -1370,15 +1435,17 @@ fn observe_base_gates(
                         expires_at_ms: None,
                     },
                 )?;
-                let stop = stop_on_red
+                stopped = stop_on_red
                     && baseline_red_reason(&observation, base_sha, gates.baseline_policy).is_some();
                 results.push(observation);
-                if stop {
-                    break;
-                }
             }
             Ok(Value::Array(results))
-        })
+        };
+        if needs_checkout {
+            with_detached_base_checkout(root, base_sha, observe)
+        } else {
+            observe(root)
+        }
     })?;
     if results
         .as_array()
@@ -1453,10 +1520,14 @@ pub fn check_gates_on_base(
             });
             return Err(error);
         }
-        results.push(serde_json::json!({
+        let mut result = serde_json::json!({
             "gate": gate["gate"], "status": gate["status"], "duration_ms": gate["duration_ms"],
             "failing_tests": gate["failing_tests"], "baseline_policy": gate["baseline_policy"],
-        }));
+        });
+        if let Some(reason) = gate.get("reason") {
+            result["reason"] = reason.clone();
+        }
+        results.push(result);
     }
     Ok(serde_json::json!({ "base": base_branch, "base_sha": base_sha, "gates": results }))
 }
@@ -1509,12 +1580,16 @@ pub fn preview_gates_on_base(
         .into_iter()
         .flatten()
         .map(|gate| {
-            serde_json::json!({
+            let mut result = serde_json::json!({
                 "gate": gate["gate"], "command": gate["command"],
                 "status": gate["status"], "duration_ms": gate["duration_ms"],
                 "summary_line": gate["summary_line"], "exit_code": gate["facts"]["exit_code"],
                 "failing_tests": gate["failing_tests"], "baseline_policy": gate["baseline_policy"],
-            })
+            });
+            if let Some(reason) = gate.get("reason") {
+                result["reason"] = reason.clone();
+            }
+            result
         })
         .collect();
     Ok(serde_json::json!({ "base": branch, "base_sha": sha, "gates": results }))
@@ -2324,6 +2399,7 @@ mod tests {
         first.verify = vec![program.into()];
         first.input_sources = vec![AgentTaskGateInputSource {
             require_pass: false,
+            cook_base_diff_only: false,
             label: None,
             visibility: AgentTaskGateVisibility::Visible,
             source_kind: "file".into(),
