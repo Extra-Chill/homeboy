@@ -1,8 +1,15 @@
 # Ship
 
-`homeboy agent-task ship` is an opt-in, workflow-callable landing step
-for one or more already-published child Cooks. Shipping is separate from running
-`fanout cook-batch`; publishing does not automatically merge a PR. Supply each
+Use `homeboy agent-task cook --ship` (or `ship: true` on a workflow Cook step)
+to start landing automatically after successful PR publication. Automatic landing
+uses the standalone Ship policy's defaults and the Cook's notification route.
+`agent-task cook-feedback` carries the opt-in forward: when a continuation
+publishes, it arms landing for that publication. `agent-task status` reports the
+landing state, including waiting on CI, merged, or failed with a reason.
+Publishing without this opt-in does not start landing.
+
+`homeboy agent-task ship` is the standalone, workflow-callable landing step
+for already-published Cooks, including Cooks from `fanout cook-batch`. Supply each
 child's published PR URL. A bare URL binds to the newest Cook that published to
 that PR; `COOK_ID=PR_URL` pins a specific Cook:
 

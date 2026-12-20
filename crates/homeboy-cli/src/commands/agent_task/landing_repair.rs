@@ -561,6 +561,7 @@ esac
             .unwrap();
             let mut child = Child {
                 cook: "cook".into(),
+                ship_intent: None,
                 url: url.into(),
                 repo: "o/r".into(),
                 run: "run-1".into(),
@@ -648,6 +649,7 @@ esac
             .unwrap();
             let mut child = Child {
                 cook: "cook".into(),
+                ship_intent: None,
                 url: "https://github.com/o/r/pull/1".into(),
                 repo: "o/r".into(),
                 run: "run-1".into(),
