@@ -1954,6 +1954,48 @@ pub(crate) struct ExtensionDependencyProvider {
 }
 
 impl ExtensionDependencyProvider {
+    pub(crate) fn preview_installs(
+        &self,
+        path: &Path,
+        checkout: &Path,
+        lab: bool,
+    ) -> Result<Vec<super::DependencySetupCommand>> {
+        let manifest = crate::extension::catalog::load_extension(&self.context.extension_id)?;
+        let Some(deps) = manifest.deps else {
+            return Ok(Vec::new());
+        };
+        let script = if lab {
+            format!(
+                "~/.config/homeboy/extensions/{}/{}",
+                self.context.extension_id, self.context.script_path
+            )
+        } else {
+            self.context
+                .extension_path
+                .join(&self.context.script_path)
+                .display()
+                .to_string()
+        };
+        Ok(deps
+            .preview_installs
+            .into_iter()
+            .filter(|step| path.join(&step.manifest).is_file())
+            .map(|step| {
+                let argv = ["bash".to_string(), script.clone()]
+                    .into_iter()
+                    .chain(step.args)
+                    .collect::<Vec<_>>();
+                super::DependencySetupCommand::new(
+                    &step.package_manager,
+                    "install",
+                    &argv,
+                    path,
+                    checkout,
+                )
+            })
+            .collect())
+    }
+
     fn status(
         &self,
         request: DependencyProviderStatusRequest<'_>,

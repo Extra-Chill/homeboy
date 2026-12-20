@@ -164,7 +164,11 @@
     "format": "scripts/format.sh"
   },
   "deps": {
-    "extension_script": "scripts/deps/deps-runner.sh"
+    "extension_script": "scripts/deps/deps-runner.sh",
+    "preview_installs": [
+      { "package_manager": "composer", "manifest": "composer.json", "args": ["install", "composer"] },
+      { "package_manager": "npm", "manifest": "package.json", "args": ["install", "npm"] }
+    ]
   },
   "component_env": {
     "detect_script": "scripts/env/detect.sh"
