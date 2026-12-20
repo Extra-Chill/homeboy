@@ -9,6 +9,7 @@ use crate::agent_task::AgentTaskOutcome;
 use homeboy_core::observation::ObservationStore;
 use homeboy_core::output::{OutputBudget, OutputPresentation, OutputTruncation};
 use homeboy_core::{git, paths, Error, Result};
+use homeboy_error::posix_quote_arg;
 
 pub const CONTROLLER_SCRATCH_SCHEMA: &str = "homeboy/controller-scratch/v1";
 const INTERRUPTED_RETENTION: &str = "P1D";
@@ -551,10 +552,9 @@ struct ControllerScratchIndex {
     schema: String,
     #[serde(default)]
     resources: Vec<ControllerScratchResource>,
-    /// Where the last cursorless apply pass stopped its lease walk. The walk
-    /// is oldest-first and deadline-bounded, so without this every unattended
-    /// or bare `--apply` pass restarted at the head and never reached the
-    /// leases behind a long prefix of removed or retained rows.
+    /// Where the last cursorless apply stopped in the lease or recovery walk.
+    /// Automatic retention and bare `--apply` resume instead of restarting
+    /// behind the same prefix of removed or retained rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     walk_resume: Option<String>,
 }
@@ -575,7 +575,10 @@ pub struct ControllerScratchCleanupOutput {
     pub candidate_count: usize,
     pub applied_count: usize,
     pub skipped_count: usize,
+    /// Byte totals exclude resources whose size was unavailable within budget.
     pub estimated_bytes: u64,
+    pub unknown_candidate_size_count: usize,
+    pub unknown_reclaimed_size_count: usize,
     /// Bytes that would be eligible under the DEFAULT lifecycle retention
     /// policy (i.e. with no `--older-than-days` override). Equal to
     /// `estimated_bytes` when no override is active; smaller when an override
@@ -596,9 +599,8 @@ pub struct ControllerScratchCleanupOutput {
     pub preserved_workspaces: Vec<serde_json::Value>,
     pub candidates: Vec<ControllerScratchCandidate>,
     pub candidate_detail: OutputTruncation,
-    /// Reclaimable terminal-run recovery directories. They are inspected on
-    /// the first page only and are included in the counts and byte totals
-    /// above.
+    /// Reclaimable terminal-run recovery directories. They are inspected after
+    /// the lease walk and are included in the counts and byte totals above.
     pub recovery_candidates: Vec<ControllerScratchRecovery>,
     pub recovery_candidate_detail: OutputTruncation,
     /// Recovery directories retention still holds.
@@ -626,7 +628,7 @@ pub struct ControllerScratchCandidate {
     pub path: String,
     pub run_id: String,
     pub task_id: String,
-    pub size_bytes: u64,
+    pub size_bytes: Option<u64>,
     pub owner_pid: u32,
     pub lease_id: String,
     pub reason: String,
@@ -690,7 +692,7 @@ pub struct ControllerScratchRetainedResource {
     pub reason: String,
     pub liveness: String,
     pub age_seconds: Option<u64>,
-    pub size_bytes: u64,
+    pub size_bytes: Option<u64>,
 }
 
 pub fn retained_storage_inventory() -> Result<Vec<ControllerScratchRetainedResource>> {
@@ -699,6 +701,7 @@ pub fn retained_storage_inventory() -> Result<Vec<ControllerScratchRetainedResou
         let index = read_index_unlocked()?;
         let now = chrono::Utc::now();
         let mut resources = Vec::new();
+        let mut sizing = ScratchSizing::new(None);
         for resource in index.resources {
             let path = PathBuf::from(&resource.path);
             if !path.exists() {
@@ -737,7 +740,7 @@ pub fn retained_storage_inventory() -> Result<Vec<ControllerScratchRetainedResou
                 reason: reason.to_string(),
                 liveness: liveness.to_string(),
                 age_seconds,
-                size_bytes: path_size(&path)?,
+                size_bytes: resource.size_bytes.or_else(|| sizing.measure(&path)),
             });
         }
         Ok(resources)
@@ -755,7 +758,7 @@ pub struct ControllerScratchRecovery {
     pub run_id: String,
     pub state: ControllerScratchRecoveryState,
     pub age_seconds: u64,
-    pub size_bytes: u64,
+    pub size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -833,7 +836,17 @@ fn recovery_inventory(
     observation: &ObservationStore,
     now: std::time::SystemTime,
 ) -> Result<Vec<ControllerScratchRecovery>> {
-    Ok(recovery_inventory_page(retention, index, observation, now, None, usize::MAX, None)?.0)
+    Ok(recovery_inventory_page(
+        retention,
+        index,
+        observation,
+        now,
+        None,
+        usize::MAX,
+        None,
+        &mut ScratchSizing::new(None),
+    )?
+    .0)
 }
 
 /// Walk recovery evidence only as far as this page can report. Recursive sizing
@@ -846,6 +859,7 @@ fn recovery_inventory_page(
     cursor: Option<&str>,
     limit: usize,
     deadline: Option<Instant>,
+    sizing: &mut ScratchSizing,
 ) -> Result<(Vec<ControllerScratchRecovery>, Option<String>)> {
     let root = retention.artifact_root.join(RECOVERY_DIR);
     let entries = match fs::read_dir(&root) {
@@ -937,7 +951,7 @@ fn recovery_inventory_page(
             ControllerScratchRecoveryState::Reclaimable
         };
         recoveries.push(ControllerScratchRecovery {
-            size_bytes: path_size(&path)?,
+            size_bytes: sizing.measure(&path),
             path: path.display().to_string(),
             run_id: run_ids[0].to_string(),
             state,
@@ -1208,6 +1222,12 @@ fn cleanup_unlocked(
             None,
         ));
     }
+    let mut index = read_index_at_unlocked(index_path)?;
+    // Cursorless apply resumes either phase; dry runs and explicit cursors
+    // never alter the saved walk position.
+    let resumes_walk = cursor.is_none() && options.apply;
+    let resume_key = resumes_walk.then(|| index.walk_resume.clone()).flatten();
+    let cursor = cursor.or_else(|| resume_key.as_deref().filter(|key| key.contains(':')));
     let recovery_cursor =
         cursor.and_then(|value| value.strip_prefix("controller-scratch-recovery:"));
     let cursor_key = cursor
@@ -1231,12 +1251,8 @@ fn cleanup_unlocked(
                 })
         })
         .transpose()?;
-    let mut index = read_index_at_unlocked(index_path)?;
-    // A cursorless apply pass resumes where the previous one stopped; an
-    // explicit cursor (or a read-only inventory) walks exactly as asked.
-    let resumes_walk = cursor.is_none() && options.apply;
-    let resume_key = resumes_walk.then(|| index.walk_resume.clone()).flatten();
-    let cursor_key = cursor_key.or(resume_key.as_deref());
+    // Older indexes store the lease digest without the cursor prefix.
+    let cursor_key = cursor_key.or_else(|| resume_key.as_deref().filter(|key| !key.contains(':')));
     // Enumerate identity only before walking. Filesystem walks, Git probes and
     // lifecycle lookups happen only for resources the walk reaches. Oldest
     // creation time wins, with path as a deterministic tie-breaker. The cursor
@@ -1306,6 +1322,7 @@ fn cleanup_unlocked(
         let now = Instant::now();
         now + end.saturating_duration_since(now) / 2
     });
+    let mut sizing = ScratchSizing::new(walk_deadline);
     for &(_, position) in &ordered {
         if eligible.len() >= options.limit
             || (inspected_count > 0
@@ -1402,14 +1419,14 @@ fn cleanup_unlocked(
             )?;
             continue;
         }
-        let size_bytes = path_size(&path)?;
+        let size_bytes = resource.size_bytes.or_else(|| sizing.measure(&path));
         // Would this candidate also be eligible under the DEFAULT policy (no
         // override)? The override only relaxes the retention time window, and
         // every other guard has already passed, so default-eligibility reduces
         // to the default retention window still being expired.
         let owning_run = observation.get_run(&resource.run_id)?;
         if resource_retention_window_expired(resource, owning_run.as_ref(), &path, now) {
-            default_policy_eligible_bytes += size_bytes;
+            default_policy_eligible_bytes += size_bytes.unwrap_or(0);
         }
         eligible.push(ControllerScratchCandidate {
             path: resource.path.clone(),
@@ -1433,15 +1450,8 @@ fn cleanup_unlocked(
         });
     }
     let uninspected_resource_count = ordered.len().saturating_sub(inspected_count);
-    let resume_digest =
-        (uninspected_resource_count > 0).then(|| ordered[inspected_count - 1].0.clone());
-    let mut next_cursor = resume_digest
-        .as_ref()
-        .map(|digest| format!("controller-scratch:{digest}"));
-    if resumes_walk && index.walk_resume != resume_digest {
-        index.walk_resume = resume_digest;
-        reconciled = true;
-    }
+    let mut next_cursor = (uninspected_resource_count > 0)
+        .then(|| format!("controller-scratch:{}", ordered[inspected_count - 1].0));
     let stale_registration_count = stranded.len();
     let mut stale_registrations_pruned = 0;
     if options.apply {
@@ -1460,7 +1470,15 @@ fn cleanup_unlocked(
         }
     }
     let candidate_count = eligible.len();
-    let estimated_bytes: u64 = eligible.iter().map(|candidate| candidate.size_bytes).sum();
+    let estimated_bytes: u64 = eligible
+        .iter()
+        .filter_map(|candidate| candidate.size_bytes)
+        .sum();
+    let mut unknown_candidate_size_count = eligible
+        .iter()
+        .filter(|candidate| candidate.size_bytes.is_none())
+        .count();
+    let mut unknown_reclaimed_size_count = 0;
     let mut has_more = uninspected_resource_count > 0;
     let mutation_candidate_count = candidate_count;
     let mutation_candidates = eligible;
@@ -1481,11 +1499,7 @@ fn cleanup_unlocked(
             next_cursor = resume
                 .as_ref()
                 .map(|key| format!("controller-scratch:{key}"));
-            if resumes_walk {
-                index.walk_resume = resume;
-            }
             has_more = true;
-            reconciled = true;
             break;
         }
         if options.apply {
@@ -1505,8 +1519,10 @@ fn cleanup_unlocked(
             };
             reconciled = true;
             match removal {
-                ScratchRemoval::Removed(bytes) => {
+                ScratchRemoval::Removed => {
                     applied_count += 1;
+                    unknown_reclaimed_size_count += usize::from(candidate.size_bytes.is_none());
+                    let bytes = candidate.size_bytes.unwrap_or(0);
                     reclaimed_bytes += bytes;
                     if let Some(recovery) = index
                         .resources
@@ -1523,7 +1539,7 @@ fn cleanup_unlocked(
                         }
                         preserved_workspaces.push(serde_json::json!({
                             "run_id": candidate.run_id,
-                            "reclaimed_bytes": bytes,
+                            "reclaimed_bytes": candidate.size_bytes,
                             "partial": partial,
                             "omitted_untracked_bytes": recovery
                                 .pointer("/omitted_untracked/bytes")
@@ -1538,7 +1554,7 @@ fn cleanup_unlocked(
                         &mut retained_bytes_by_reason,
                         &mut retained_unknown_bytes_count_by_reason,
                         &reason,
-                        Some(candidate.size_bytes),
+                        candidate.size_bytes,
                     );
                     all_skips.push((
                         retention_reason_key(&reason).to_string(),
@@ -1561,9 +1577,6 @@ fn cleanup_unlocked(
             }
         }
     }
-    if reconciled {
-        write_index_at_unlocked(index_path, &index)?;
-    }
     // Recovery evidence is a second resumable phase, inspected after lease
     // removal so a reclaimed lease no longer pins its run's recovery.
     let recoveries = if has_more {
@@ -1580,7 +1593,8 @@ fn cleanup_unlocked(
             std::time::SystemTime::now(),
             recovery_cursor,
             options.limit.saturating_sub(candidate_count),
-            deadline,
+            walk_deadline,
+            &mut sizing,
         )?;
         if let Some(continuation) = continuation {
             next_cursor = Some(format!("controller-scratch-recovery:{continuation}"));
@@ -1598,10 +1612,20 @@ fn cleanup_unlocked(
         .collect();
     let recovery_bytes: u64 = recovery_candidates
         .iter()
-        .map(|recovery| recovery.size_bytes)
+        .filter_map(|recovery| recovery.size_bytes)
         .sum();
+    unknown_candidate_size_count += recovery_candidates
+        .iter()
+        .filter(|candidate| candidate.size_bytes.is_none())
+        .count();
     if options.apply {
-        for candidate in &recovery_candidates {
+        let mut resume = recovery_cursor.unwrap_or_default();
+        for (attempted, candidate) in recovery_candidates.iter().enumerate() {
+            if attempted > 0 && deadline.is_some_and(|end| Instant::now() >= end) {
+                next_cursor = Some(format!("controller-scratch-recovery:{resume}"));
+                has_more = true;
+                break;
+            }
             fs::remove_dir_all(&candidate.path).map_err(|error| {
                 Error::internal_io(
                     error.to_string(),
@@ -1609,8 +1633,20 @@ fn cleanup_unlocked(
                 )
             })?;
             applied_count += 1;
-            reclaimed_bytes += candidate.size_bytes;
+            unknown_reclaimed_size_count += usize::from(candidate.size_bytes.is_none());
+            reclaimed_bytes += candidate.size_bytes.unwrap_or(0);
+            resume = Path::new(&candidate.path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
         }
+    }
+    if resumes_walk && index.walk_resume != next_cursor {
+        index.walk_resume.clone_from(&next_cursor);
+        reconciled = true;
+    }
+    if reconciled {
+        write_index_at_unlocked(index_path, &index)?;
     }
     let recovery_candidate_count = recovery_candidates.len();
     let (recovery_candidates, recovery_candidate_detail) = present_detail(
@@ -1646,6 +1682,8 @@ fn cleanup_unlocked(
         applied_count,
         skipped_count,
         estimated_bytes,
+        unknown_candidate_size_count,
+        unknown_reclaimed_size_count,
         default_policy_eligible_bytes,
         override_unlocked_bytes: estimated_bytes.saturating_sub(default_policy_eligible_bytes),
         reclaimed_bytes,
@@ -1666,8 +1704,8 @@ fn cleanup_unlocked(
         inspected_count,
         uninspected_resource_count,
         next_command: next_cursor
-            .as_ref()
-            .map(|cursor| format!("{} --cursor {cursor}", cleanup_command(options))),
+            .as_deref()
+            .map(|cursor| cleanup_page_command(options, Some(cursor))),
         next_cursor,
         drain_command: cleanup_command(ControllerScratchCleanupOptions {
             apply: true,
@@ -2135,7 +2173,7 @@ fn retention_expired(
 /// so a lease retained for an unregisterable Git worktree is reported as such
 /// rather than as an anonymous "changed or disappeared".
 enum ScratchRemoval {
-    Removed(u64),
+    Removed,
     Skipped(String),
 }
 
@@ -2191,7 +2229,6 @@ fn remove_candidate_from_index(
     {
         return Ok(ScratchRemoval::Skipped(REMOVAL_RACE_REASON.to_string()));
     }
-    let bytes = path_size(&path)?;
     // Git first. A registered worktree deleted behind Git leaves a live
     // registration in a shared repository that nothing reaps (#10568).
     if let Some(reason) = unregister_scratch_git_worktrees(&path) {
@@ -2213,7 +2250,7 @@ fn remove_candidate_from_index(
     // that has already converged.
     index.resources[position].git_worktree = None;
     prune_reclaimed_attempt_dirs(index, position);
-    Ok(ScratchRemoval::Removed(bytes))
+    Ok(ScratchRemoval::Removed)
 }
 
 /// Directory levels below `attempts/<run>` down to a lease:
@@ -2934,7 +2971,11 @@ use homeboy_engine_primitives::content_hash::{sha256_file as file_sha256, sha256
 
 fn cleanup_page_command(options: ControllerScratchCleanupOptions, cursor: Option<&str>) -> String {
     match cursor {
-        Some(cursor) => format!("{} --cursor {cursor}", cleanup_command(options)),
+        Some(cursor) => format!(
+            "{} --cursor {}",
+            cleanup_command(options),
+            posix_quote_arg(cursor)
+        ),
         None => cleanup_command(options),
     }
 }
@@ -2957,39 +2998,57 @@ fn is_git_checkout(path: &Path) -> bool {
     .is_some_and(|(top_level, path)| top_level == path)
 }
 
-/// Bytes under `path`. Scratch is removed concurrently by its owners and by
-/// other cleanup passes, so an entry that vanishes mid-walk counts as zero.
-fn path_size(path: &Path) -> Result<u64> {
+/// Best-effort accounting, separate from lifecycle and deletion decisions.
+/// Bound both a single large tree and the total work spent on one inventory.
+struct ScratchSizing {
+    deadline: Instant,
+    remaining_entries: usize,
+}
+
+impl ScratchSizing {
+    fn new(deadline: Option<Instant>) -> Self {
+        let ceiling = Instant::now() + std::time::Duration::from_secs(2);
+        Self {
+            deadline: deadline.map_or(ceiling, |end| end.min(ceiling)),
+            remaining_entries: 20_000,
+        }
+    }
+
+    fn measure(&mut self, path: &Path) -> Option<u64> {
+        let deadline = self
+            .deadline
+            .min(Instant::now() + std::time::Duration::from_millis(50));
+        path_size(path, deadline, &mut self.remaining_entries)
+    }
+}
+
+/// Entries that vanish mid-walk count as zero; an incomplete walk never
+/// produces a byte estimate. Symlinks are measured without following them.
+fn path_size(path: &Path, deadline: Instant, remaining_entries: &mut usize) -> Option<u64> {
+    if *remaining_entries == 0 || Instant::now() >= deadline {
+        return None;
+    }
+    *remaining_entries -= 1;
     #[cfg(test)]
     tests::SIZE_WALK_CALLS.with(|calls| calls.set(calls.get() + 1));
     let vanished = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if vanished(&error) => return Ok(0),
-        Err(error) => {
-            return Err(Error::internal_io(
-                error.to_string(),
-                Some(format!("stat {}", path.display())),
-            ))
-        }
+        Err(error) if vanished(&error) => return Some(0),
+        Err(_) => return None,
     };
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Ok(metadata.len());
+    if !metadata.is_dir() {
+        return Some(metadata.len());
     }
     let mut entries = match fs::read_dir(path) {
         Ok(entries) => entries,
-        Err(error) if vanished(&error) => return Ok(0),
-        Err(error) => {
-            return Err(Error::internal_io(
-                error.to_string(),
-                Some(format!("read {}", path.display())),
-            ))
-        }
+        Err(error) if vanished(&error) => return Some(0),
+        Err(_) => return None,
     };
     entries.try_fold(metadata.len(), |total, entry| match entry {
-        Ok(entry) => Ok(total + path_size(&entry.path())?),
-        Err(error) if vanished(&error) => Ok(total),
-        Err(error) => Err(Error::internal_io(error.to_string(), None)),
+        Ok(entry) => Some(total + path_size(&entry.path(), deadline, remaining_entries)?),
+        Err(error) if vanished(&error) => Some(total),
+        Err(_) => None,
     })
 }
 
@@ -4134,7 +4193,10 @@ mod tests {
         // Concurrent removal is normal for this store: a vanished path is zero
         // bytes, not an IO failure that aborts the whole pass.
         let root = tempfile::tempdir().unwrap();
-        assert_eq!(path_size(&root.path().join("vanished")).unwrap(), 0);
+        assert_eq!(
+            ScratchSizing::new(None).measure(&root.path().join("vanished")),
+            Some(0)
+        );
     }
 
     /// A scheduler attempt: a pushed source repository with some history and
@@ -4674,7 +4736,7 @@ mod tests {
         assert_eq!(plan.recovery_candidates.len(), 1);
         assert_eq!(plan.recovery_candidates[0].path, aged.display().to_string());
         assert_eq!(plan.recovery_retained_count, 3);
-        let aged_bytes = path_size(&aged).expect("aged size");
+        let aged_bytes = ScratchSizing::new(None).measure(&aged).expect("aged size");
         assert_eq!(plan.estimated_bytes, aged_bytes);
         assert!(aged.exists());
 
@@ -5350,6 +5412,64 @@ mod tests {
     }
 
     #[test]
+    fn short_deadline_reclaims_oldest_lease_without_sizing_and_resumes() {
+        let data_root = tempfile::tempdir().expect("data root");
+        let (_observation_root, observation) = observation_store();
+        let root = tempfile::tempdir().expect("scratch root");
+        let lease = |name: &str, created_at: &str| {
+            let path = root.path().join(name);
+            fs::create_dir(&path).expect("lease directory");
+            fs::write(path.join("payload"), "reconstructable data").expect("payload");
+            let mut resource = resource(&path, root.path());
+            resource.lease_id = name.to_string();
+            resource.lifecycle_state = "released".to_string();
+            resource.ephemeral = true;
+            resource.created_at = created_at.to_string();
+            resource
+        };
+        let newest = lease("a-newest", "2024-01-03T00:00:00Z");
+        let oldest = lease("z-oldest", "2024-01-01T00:00:00Z");
+        write_index_at(
+            data_root.path(),
+            &ControllerScratchIndex {
+                schema: schema(),
+                resources: vec![newest.clone(), oldest.clone()],
+                walk_resume: None,
+            },
+        );
+        let pass = || {
+            cleanup_at_index(
+                &data_root.path().join("controller-scratch/resources.json"),
+                &observation,
+                &test_recovery_retention(data_root.path()),
+                ControllerScratchCleanupOptions {
+                    apply: true,
+                    limit: 10,
+                    full: true,
+                    retention_override_seconds: None,
+                },
+                None,
+                // Deterministically exhaust the scan budget, without sleeps or
+                // assumptions about disk speed. One lease must still converge.
+                Some(Instant::now()),
+            )
+            .expect("cleanup pass")
+        };
+        SIZE_WALK_CALLS.with(|calls| calls.set(0));
+        let first = pass();
+        assert_eq!(first.applied_count, 1);
+        assert_eq!(first.unknown_candidate_size_count, 1);
+        assert_eq!(first.unknown_reclaimed_size_count, 1);
+        assert_eq!(first.candidates[0].size_bytes, None);
+        assert!(first.next_cursor.is_some());
+        assert!(!Path::new(&oldest.path).exists());
+        assert!(Path::new(&newest.path).exists());
+        SIZE_WALK_CALLS.with(|calls| assert_eq!(calls.get(), 0));
+        assert_eq!(pass().applied_count, 1);
+        assert!(!Path::new(&newest.path).exists());
+    }
+
+    #[test]
     fn override_unlocked_bytes_are_reported_separately_from_default_policy() {
         let data_root = tempfile::tempdir().expect("data root");
         let (_observation_root, observation) = observation_store();
@@ -5527,7 +5647,7 @@ mod tests {
             path: scratch.display().to_string(),
             run_id: "missing-terminal-run".to_string(),
             task_id: "task-1".to_string(),
-            size_bytes: 0,
+            size_bytes: Some(0),
             owner_pid: u32::MAX,
             lease_id: "test-lease".to_string(),
             reason: String::new(),
