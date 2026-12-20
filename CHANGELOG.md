@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.559.2] - 2026-12-20
+
+### Changed
+- skip changed-since-base gates during Cook base-gate admission
+- one restart-survival verdict from the daemon job ledger
+- stop scanning settled history during idle maintenance
+
 ## [0.559.1] - 2026-12-20
 
 ### Fixed
