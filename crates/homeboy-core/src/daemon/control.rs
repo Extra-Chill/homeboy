@@ -228,7 +228,7 @@ fn defers_to_drain(status: &super::DaemonStatus) -> bool {
 /// daemon cannot serve the client, and its restart-safe jobs move to the
 /// successor (#17870).
 fn work_holds_daemon(status: &super::DaemonStatus) -> bool {
-    status.freshness.active_jobs > 0 || (status.fresh && !status.in_flight_job_ids().is_empty())
+    status.has_restart_blocking_work() || (status.fresh && !status.in_flight_job_ids().is_empty())
 }
 
 /// Return a daemon running this client's exact build, for callers that hand
