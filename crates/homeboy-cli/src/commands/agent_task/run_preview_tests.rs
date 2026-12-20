@@ -1356,7 +1356,7 @@ fn cook_preview_labels_each_gate() {
 }
 
 #[test]
-fn cook_preview_lists_nested_promotion_setup_with_the_argv_and_cwd_the_gate_runs() {
+fn cook_preview_lists_nested_setup_with_the_argv_and_cwd_the_gate_runs() {
     use crate::commands::agent_task_summary::{render_agent_task_summary, AgentTaskSummaryKind};
     use homeboy::agents::agent_task_gate::{
         legacy_gate_argv, placement, AgentTaskGateEnvironmentPolicy, AgentTaskGateRevealPolicy,
@@ -1432,21 +1432,20 @@ fn cook_preview_lists_nested_promotion_setup_with_the_argv_and_cwd_the_gate_runs
         let setup = preview["resolved"]["dependency_setup"]["steps"]
             .as_array()
             .unwrap();
-        let promotion: Vec<_> = setup
+        let installs: Vec<_> = setup
             .iter()
-            .filter(|step| step["stage"] == "promotion.gate_setup")
+            .filter(|step| step["action"] == "install")
             .collect();
         assert!(
-            promotion
+            installs
                 .iter()
                 .any(|step| step["cwd"] == "components/Blueprints"),
             "{setup:?}"
         );
-        assert!(promotion.iter().any(|step| step["cwd"] == "."), "{setup:?}");
+        assert!(installs.iter().any(|step| step["cwd"] == "."), "{setup:?}");
         let human = render_agent_task_summary(AgentTaskSummaryKind::Cook, &preview).unwrap();
         assert!(
-            human.contains("promotion.gate_setup:")
-                && human.contains("(cwd: components/Blueprints)"),
+            human.contains("hydration:") && human.contains("(cwd: components/Blueprints)"),
             "{human}"
         );
         assert!(!nested.join("hydration-count").exists());
@@ -1468,9 +1467,9 @@ fn cook_preview_lists_nested_promotion_setup_with_the_argv_and_cwd_the_gate_runs
         .unwrap();
         let skipped: Vec<_> = skipped
             .iter()
-            .filter(|step| step.stage == "promotion.gate_setup")
+            .filter(|step| step.command.action == "install")
             .collect();
-        assert_eq!(skipped.len(), promotion.len());
+        assert_eq!(skipped.len(), installs.len());
         assert!(skipped
             .iter()
             .all(|step| step.status == "skipped" && step.reason == Some("--skip-deps-hydration")));
@@ -1517,8 +1516,8 @@ fn cook_preview_lists_nested_promotion_setup_with_the_argv_and_cwd_the_gate_runs
             "{:?}",
             receipt.setup
         );
-        assert_eq!(promotion.len(), receipt.setup.len());
-        for (step, actual) in promotion.into_iter().zip(&receipt.setup) {
+        assert_eq!(installs.len(), receipt.setup.len());
+        for (step, actual) in installs.into_iter().zip(&receipt.setup) {
             let cwd = std::path::Path::new(&actual.cwd)
                 .strip_prefix(&workspace)
                 .unwrap();

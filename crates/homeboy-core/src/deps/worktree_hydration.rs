@@ -3,8 +3,8 @@
 //! cache when it matches and installing (then saving to the cache) otherwise.
 use super::{
     hydrate_declared_dependencies_with_component, provider, resolve_component_path,
-    DependencyHydrationOutcome, DependencyHydrationPolicy, DependencyHydrationStatus,
-    HydrationCacheStatus,
+    DependencyHydrationOutcome, DependencyHydrationPolicy, DependencyHydrationRoots,
+    DependencyHydrationStatus, HydrationCacheStatus,
 };
 use crate::{Error, Result};
 use serde::Serialize;
@@ -56,6 +56,7 @@ pub fn hydrate(
         "component_deps_hydrate",
         ".",
         &DependencyHydrationPolicy::default(),
+        &mut DependencyHydrationRoots::default(),
     )?;
     let providers = outcomes
         .iter()

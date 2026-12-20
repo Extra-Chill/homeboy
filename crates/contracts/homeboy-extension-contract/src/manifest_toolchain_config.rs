@@ -264,6 +264,17 @@ pub struct BuildCacheConfig {
 pub struct DepsConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extension_script: Option<String>,
+    /// Static install hints for read-only planning. Execution still asks the
+    /// extension for the full install and cache policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preview_installs: Vec<DepsPreviewInstall>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DepsPreviewInstall {
+    pub package_manager: String,
+    pub manifest: String,
+    pub args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

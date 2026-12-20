@@ -691,13 +691,15 @@ extension-inferred gates, and Homeboy-injected gates such as the lint baseline.
 Private entries show their source but omit the command and file path.
 
 Preview also shows dependency setup in `resolved.dependency_setup.steps` and in
-`--human` output. Each step names its stage (for example, `hydration` or
-`promotion.gate_setup`), provider, argv, and repository-relative working
+`--human` output. Setup is listed once per package manager and install root
+across the gates, with its provider, argv, and repository-relative working
 directory (`.` means the repository root). Steps disabled by
-`--skip-deps-hydration` are marked skipped. The list comes from the available
-checkout; a later candidate can change it, and cache hits or reusable outputs
-can avoid installs. Preview does not run the listed setup commands. If there is
-no source checkout to inspect, it reports setup planning as deferred.
+`--skip-deps-hydration` are marked skipped. Preview reads declarations from the
+available checkout and does not invoke dependency-provider scripts. Scripted
+extensions opt in to this projection with `deps.preview_installs`. If there is
+no source checkout to inspect, setup planning is deferred. A real Cook hydrates
+on the selected runner and reuses lockfile-keyed outputs when the provider
+can safely cache them; the candidate may declare different dependencies.
 
 ### Gate command validation
 

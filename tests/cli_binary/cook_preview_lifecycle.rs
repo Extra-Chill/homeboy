@@ -34,6 +34,124 @@ fn preflight_fixture() -> (
     (home, repository, repo, path)
 }
 
+#[cfg(unix)]
+#[test]
+fn cook_preview_plans_dependency_setup_without_running_the_provider() {
+    let (home, _repository, repo, path) = preflight_fixture();
+    let extension = home.path().join(".config/homeboy/extensions/wordpress");
+    let script = extension.join("scripts/deps/deps-runner.sh");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(
+        extension.join("wordpress.json"),
+        include_str!("../../extensions/wordpress/wordpress.json"),
+    )
+    .unwrap();
+    homeboy_test_support::write_executable(
+        &script,
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "${0%/*}/invocations"
+case "$1" in
+  status) printf '%s\n' '{"package_manager":"wordpress","packages":[]}' ;;
+  install-command) printf '%s\n' "{\"steps\":[{\"package_manager\":\"composer\",\"command\":[\"bash\",\"$0\",\"install\",\"composer\"]},{\"package_manager\":\"npm\",\"command\":[\"bash\",\"$0\",\"install\",\"npm\"]}]}" ;;
+  *) exit 1 ;;
+esac
+"#,
+        0o755,
+    )
+    .unwrap();
+    for file in [
+        "composer.json",
+        "composer.lock",
+        "package.json",
+        "package-lock.json",
+    ] {
+        std::fs::write(repo.join(file), "{}\n").unwrap();
+    }
+    std::fs::write(repo.join("fixture.php"), "<?php\n").unwrap();
+    run_homeboy(
+        home.path(),
+        ["component", "set", "repo", "--extension", "wordpress"],
+    );
+    let workspace = repo.with_file_name("candidate");
+    for args in [
+        vec!["add", "."],
+        vec!["commit", "-qm", "dependency manifests"],
+        vec![
+            "worktree",
+            "add",
+            "-qb",
+            "candidate",
+            workspace.to_str().unwrap(),
+        ],
+    ] {
+        let output = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    let invocations = script.with_file_name("invocations");
+    let output = fixture_command(home.path(), &workspace, &path)
+        .args([
+            "--placement",
+            "local",
+            "agent-task",
+            "cook",
+            "--preview",
+            "--to-worktree",
+            workspace.to_str().unwrap(),
+            "--repo",
+            "repo",
+            "--base",
+            "main",
+            "--prompt",
+            "Inspect the checkout",
+            "--no-finalize",
+            "--gate-runner",
+            "lab",
+            "--verify",
+            "true",
+            "--verify",
+            "test -f composer.json",
+            "--verify",
+            "test -f package.json",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{stderr}\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let preview: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let setup = &preview["data"]["resolved"]["dependency_setup"];
+    let mut managers = setup["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|step| step["action"] == "install")
+        .map(|step| {
+            assert_eq!(step["cwd"], ".", "{step}");
+            assert_eq!(step["status"], "planned", "{step}");
+            assert_eq!(
+                step["argv"][1],
+                "~/.config/homeboy/extensions/wordpress/scripts/deps/deps-runner.sh",
+                "{step}"
+            );
+            step["provider_id"].as_str().unwrap()
+        })
+        .collect::<Vec<_>>();
+    managers.sort_unstable();
+    assert_eq!(managers, ["composer", "npm"], "{preview}");
+    assert!(
+        !invocations.exists(),
+        "preview invoked deps-runner: {:?}",
+        std::fs::read_to_string(invocations)
+    );
+}
+
 fn fixture_command(
     home: &std::path::Path,
     repo: &std::path::Path,

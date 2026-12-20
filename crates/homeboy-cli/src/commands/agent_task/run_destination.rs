@@ -566,23 +566,26 @@ pub(super) fn issue_closing_pull_requests(
     repo: &str,
     number: &str,
     url: &str,
+    preview: bool,
 ) -> homeboy::core::Result<Vec<String>> {
     const QUERY: &str = "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){issue(number:$number){closedByPullRequestsReferences(first:20,includeClosedPrs:false){nodes{url state}}}}}";
+    let args = [
+        "api",
+        "graphql",
+        "-f",
+        &format!("query={QUERY}"),
+        "-f",
+        &format!("owner={owner}"),
+        "-f",
+        &format!("repo={repo}"),
+        "-F",
+        &format!("number={number}"),
+        "--jq",
+        ".data.repository.issue.closedByPullRequestsReferences.nodes",
+    ];
     let output = task_url_github_lookup(
-        homeboy_core::git::GhClient::for_host("github.com").output(&[
-            "api",
-            "graphql",
-            "-f",
-            &format!("query={QUERY}"),
-            "-f",
-            &format!("owner={owner}"),
-            "-f",
-            &format!("repo={repo}"),
-            "-F",
-            &format!("number={number}"),
-            "--jq",
-            ".data.repository.issue.closedByPullRequestsReferences.nodes",
-        ]),
+        homeboy_core::git::GhClient::for_host("github.com")
+            .output(&destination_api_args(&args, preview)),
         "issue's linked PRs",
         url,
     )?;
@@ -646,7 +649,7 @@ pub(super) fn resolve_cook_issue(args: &mut AgentTaskCookArgs) -> homeboy::core:
         ));
     };
     let prs: std::collections::BTreeSet<String> =
-        issue_closing_pull_requests(owner, repo, number, &url)?
+        issue_closing_pull_requests(owner, repo, number, &url, args.preview)?
             .into_iter()
             .collect();
     if prs.len() > 1 {
@@ -823,7 +826,7 @@ pub(super) fn resolve_cook_pull_request(args: &mut AgentTaskCookArgs) -> homeboy
         base,
         head,
         head_sha,
-    } = cook_pull_request_refs(url)?;
+    } = cook_pull_request_refs(url, args.preview)?;
     // A pull request given directly with a --head other than its own head is
     // context for a fresh branch, not the branch this Cook reworks (#20442).
     let routed_fresh = args
@@ -925,6 +928,9 @@ fn prepare_pull_request_rematerialization(
     preview: bool,
 ) -> homeboy::core::Result<Value> {
     let remote_sha = match checkout {
+        // The PR lookup already checked that the head exists. Preview uses
+        // that cached API response rather than probing the remote again.
+        Some(_) if preview && head_sha.is_some() => None,
         Some(path) => {
             let path_str = path.to_string_lossy();
             let Some(sha) = homeboy::core::git::remote_branch_commit(&path_str, head)? else {
@@ -994,7 +1000,18 @@ pub(super) struct CookPullRequestRefs {
     pub(super) head_sha: Option<String>,
 }
 
-pub(super) fn cook_pull_request_refs(url: &str) -> homeboy::core::Result<CookPullRequestRefs> {
+fn destination_api_args<'a>(args: &[&'a str], preview: bool) -> Vec<&'a str> {
+    let mut args = args.to_vec();
+    if preview {
+        args.extend(["--cache", "60s"]);
+    }
+    args
+}
+
+pub(super) fn cook_pull_request_refs(
+    url: &str,
+    preview: bool,
+) -> homeboy::core::Result<CookPullRequestRefs> {
     let invalid_url = || {
         homeboy::core::Error::validation_invalid_argument(
             "task_url",
@@ -1011,12 +1028,10 @@ pub(super) fn cook_pull_request_refs(url: &str) -> homeboy::core::Result<CookPul
     let endpoint = format!("repos/{}/{}/pulls/{number}", repo.owner, repo.repo);
     // The PR's base repository supplies its default branch in the same response.
     let output = task_url_github_lookup(
-        homeboy_core::git::GhClient::for_repo(&repo).output(&[
-            "api",
-            &endpoint,
-            "--hostname",
-            &repo.host,
-        ]),
+        homeboy_core::git::GhClient::for_repo(&repo).output(&destination_api_args(
+            &["api", &endpoint, "--hostname", &repo.host],
+            preview,
+        )),
         "canonical pull request refs",
         url,
     )?;
