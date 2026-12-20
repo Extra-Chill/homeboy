@@ -1,5 +1,6 @@
 mod preflight;
 mod prepare;
+mod release_batch;
 mod release_plan;
 mod strategies;
 
@@ -7,6 +8,7 @@ pub(super) use prepare::{
     artifact_selection_evidence, execute_preflighted_component_deploy, prepare_component_deploy,
     PreparedComponentDeploy,
 };
+pub(super) use release_batch::{apply_release_batch, batch_policy};
 pub(super) use release_plan::{
     rejects_unbound_artifact, release_artifact_plan, resolve_planned_release_artifact,
     ReleaseArtifactPlan, UNBOUND_ARTIFACT,
