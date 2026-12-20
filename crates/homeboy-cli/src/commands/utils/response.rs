@@ -30,6 +30,9 @@ pub struct CommandResultEnvelope<T: Serialize> {
     pub success: bool,
     pub exit_code: i32,
     pub status: String,
+    /// Explicitly false for a plan-only result that did not admit work.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admitted: Option<bool>,
     /// Lifecycle state of the command's subject, distinct from this envelope's
     /// query/execution result (`success` and `status`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -354,6 +357,7 @@ impl<T: Serialize> CommandResultEnvelope<T> {
             success: true,
             exit_code: 0,
             status: "succeeded".to_string(),
+            admitted: None,
             subject_state: None,
             run: None,
             refs: CommandResultRefs::default(),
@@ -406,6 +410,7 @@ impl CommandResultEnvelope<()> {
             success: false,
             exit_code,
             status: status_for_result(None, exit_code),
+            admitted: None,
             subject_state: None,
             run: None,
             refs: CommandResultRefs::default(),
@@ -640,6 +645,7 @@ impl CommandResultEnvelope<()> {
             success: self.success,
             exit_code: self.exit_code,
             status: self.status,
+            admitted: self.admitted,
             subject_state: self.subject_state,
             run: self.run,
             refs: self.refs,
@@ -704,14 +710,16 @@ fn envelope_for_data(
         actionable.next_actions
     };
 
+    let status = subject_envelope_status(subject_state.as_deref(), exit_code)
+        .unwrap_or_else(|| status_for_result(Some(&data), exit_code));
     CommandResultEnvelope {
         schema: COMMAND_RESULT_SCHEMA,
         command: identity.command.clone(),
         operation: identity.operation.clone(),
         success,
         exit_code,
-        status: subject_envelope_status(subject_state.as_deref(), exit_code)
-            .unwrap_or_else(|| status_for_result(Some(&data), exit_code)),
+        admitted: (status == "plan_only" && subject_state.is_none()).then_some(false),
+        status,
         subject_state,
         run,
         refs,
@@ -2187,12 +2195,9 @@ fn normalize_status(status: &str) -> Option<&'static str> {
         "queued" => Some("queued"),
         "running" | "in_progress" | "active" => Some("running"),
         "succeeded" | "success" | "passed" | "pass" | "complete" | "completed" => Some("succeeded"),
-        // A payload that self-describes as `ready` planned work without
-        // executing it (cook-batch without `--run-plan`, or `--dry-run`).
-        // Reporting `succeeded` told orchestrators the wave shipped when no
-        // agent ran (#13702); `planned` matches the vocabulary already used by
-        // fuzz planning and refactor operations.
+        // A `ready` payload (e.g. `--dry-run`) planned work without executing it.
         "ready" => Some("planned"),
+        "plan_only" => Some("plan_only"),
         "partial_failure" | "partial-failure" | "partial" => Some("partial_failure"),
         "failed" | "failure" | "error" => Some("failed"),
         "cancelled" | "canceled" => Some("cancelled"),

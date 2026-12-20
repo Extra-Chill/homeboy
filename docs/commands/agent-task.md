@@ -469,10 +469,13 @@ Machine-readable `cook`, `recover`, and `recover --candidate-ref` responses defa
 
 `agent-task fanout cook-batch` is shorthand for one `homeboy/workflow/v1`
 instance (see [`homeboy workflow`](workflow.md)). It compiles the batch into three
-steps and admits that workflow on the local daemon. Neither `--preview` nor
-`--run-plan` runs gate preflight or any Lab readiness check: `--run-plan`
-persists the instance and prints its id first, so a caller timeout never loses
-the submission.
+steps. Without `--run-plan` (including with `--preview`), it admits nothing.
+The JSON envelope reports `status: "plan_only"` and `admitted: false` and the
+CLI prints the same plan-only summary to stderr, even when stdout is piped.
+The preview still exits zero when compilation succeeds. Pass `--run-plan`
+to admit the workflow on the local daemon. Neither mode runs gate preflight
+or a Lab readiness check in the submission command: `--run-plan` persists the
+instance and prints its id first, so a caller timeout never loses the submission.
 
 - **`preflight`** runs `homeboy agent-task batch-preflight`: the gate preflight
   a single Cook runs at admission, once for the batch and on the children's Lab
