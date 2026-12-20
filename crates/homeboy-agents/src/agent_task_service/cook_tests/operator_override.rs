@@ -216,6 +216,15 @@ fn gate_failed_operator_override_publishes_the_same_candidate_and_records_proof(
 
 #[test]
 fn infrastructure_only_operator_override_publishes_with_evidence() {
+    assert_infrastructure_draft_publication(false);
+}
+
+#[test]
+fn lab_transport_only_operator_override_publishes_a_draft_for_ci() {
+    assert_infrastructure_draft_publication(true);
+}
+
+fn assert_infrastructure_draft_publication(lab_transport: bool) {
     with_corrected_gate_failure(false, |options, target| {
         let run = &options.identity.initial_run_id;
         let store = test_lifecycle_store();
@@ -227,11 +236,21 @@ fn infrastructure_only_operator_override_publishes_with_evidence() {
         store
             .record_run_aggregate(run, &options.identity.initial_plan, &aggregate)
             .unwrap();
-        let failed = record_failed_gate(
-            run,
-            &target,
-            r#"echo 'homeboy-gate-test-artifact {"reference":"homeboy://run/test/artifact/diagnosis","contents":"{\"cause\":\"recipe_run_no_executions\",\"category\":\"infrastructure\",\"executed_tests\":0}"}'; exit 1"#,
-        );
+        let (failed, gate_id) = if lab_transport {
+            (
+                persist_lab_transport_unavailable_fixture(run, &target),
+                "gate-2",
+            )
+        } else {
+            (
+                record_failed_gate(
+                    run,
+                    &target,
+                    r#"echo 'homeboy-gate-test-artifact {"reference":"homeboy://run/test/artifact/diagnosis","contents":"{\"cause\":\"recipe_run_no_executions\",\"category\":\"infrastructure\",\"executed_tests\":0}"}'; exit 1"#,
+                ),
+                "gate-0",
+            )
+        };
         assert!(failed.infrastructure_only_blocking_gates());
         assert_eq!(
             crate::agent_task_service::plan_cook_recovery(run)
@@ -240,7 +259,11 @@ fn infrastructure_only_operator_override_publishes_with_evidence() {
             CookRecoveryStep::Regate
         );
         let recovery = PublishingRecovery::default();
-        let evidence = "The candidate passed the review suite on the controller";
+        let evidence = if lab_transport {
+            "Lab verification was unavailable; defer verification to the PR's required CI checks"
+        } else {
+            "The candidate passed the review suite on the controller"
+        };
         let (report, exit) = recover_cook(
             run,
             CookRecoveryRequest {
@@ -262,12 +285,12 @@ fn infrastructure_only_operator_override_publishes_with_evidence() {
         assert_eq!(receipt["operator_acceptance"]["evidence"], evidence);
         assert_eq!(
             receipt["operator_acceptance"]["infrastructure_gates"],
-            json!([{"id": "gate-0", "classification": "environment"}])
+            json!([{"id": gate_id, "classification": "environment"}])
         );
         let backend = recovery.0.borrow();
-        assert!(backend
-            .body
-            .contains("Infrastructure waiver: gate(s) gate-0 overridden by"));
+        assert!(backend.body.contains(&format!(
+            "Infrastructure waiver: gate(s) {gate_id} overridden by"
+        )));
         assert!(backend.body.contains(evidence));
     });
 }

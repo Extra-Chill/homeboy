@@ -2271,6 +2271,43 @@ impl AgentTaskGateReport {
         )
     }
 
+    /// Older Lab reports could store a transport diagnostic as a red gate.
+    /// Do not erase an actual command verdict (including structured test
+    /// failures) just because its output also contains a transport error.
+    pub(crate) fn reclassify_lab_transport_failure(&mut self) {
+        if self.status != AgentTaskGateStatus::Failed || self.has_command_failure_evidence() {
+            return;
+        }
+        let legacy_environment_failure = self.failure_evidence.as_ref().is_some_and(|evidence| {
+            evidence.classification == AgentTaskGateFailureClassification::Environment
+                && failure_evidence::gate_transport_diagnostic(&evidence.summary)
+        });
+        if self.lab_transport_non_execution() || legacy_environment_failure {
+            self.status = AgentTaskGateStatus::Unavailable;
+            placement::rebuild_terminal_step(self);
+        }
+    }
+
+    fn has_command_failure_evidence(&self) -> bool {
+        self.workspace_mutation.is_some()
+            || self
+                .test_result
+                .as_ref()
+                .is_some_and(|result| result.failed > 0)
+            || self
+                .failure_evidence
+                .as_ref()
+                .is_some_and(|evidence| !evidence.failed_tests.is_empty())
+    }
+
+    pub(crate) fn lab_transport_non_execution(&self) -> bool {
+        let code = homeboy_core::ErrorCode::RunnerLabTransportFailure.as_str();
+        self.lab_receipt.as_ref().is_some_and(|receipt| {
+            receipt["executed"] == false
+                && (receipt["error_code"] == code || receipt["diagnostic"]["code"] == code)
+        }) && !self.has_command_failure_evidence()
+    }
+
     /// Whether the gate environment failed before the command reached a
     /// verdict (a structured Homeboy setup error, a missing tool, disk or
     /// toolchain exhaustion). Like a supervision stop, this is infrastructure:

@@ -900,6 +900,17 @@ fn gate_materialization_error(mut error: Error) -> Error {
     error
 }
 
+// The candidate couldn't be installed, and no gate job was submitted. Do
+// not mistake a missing pinned object closure for a capacity/admission wait.
+fn gate_candidate_materialization_error(mut error: Error) -> Error {
+    if error.details["reason"] == "controller_git_object_closure_unavailable" {
+        error.details["stage"] = serde_json::json!("candidate_materialization");
+        error.details["gate_disposition"] = serde_json::json!("unavailable");
+        return error.with_retryable(false);
+    }
+    gate_materialization_error(error)
+}
+
 /// Observe the runner once and project the gate admission from it. Whether
 /// the gate is admitted is unchanged (accepting, connected, fresh daemon); the
 /// reasons come from the `RunnerAvailability` projection `runner status`
@@ -1261,7 +1272,7 @@ fn execute_owned(
         &control,
         workspace_reuse::AgentStageWorkspace::of_current_attempt(),
     )
-    .map_err(gate_materialization_error)?;
+    .map_err(gate_candidate_materialization_error)?;
     let binary = runner.settings.homeboy_path.as_deref().ok_or_else(|| {
         Error::invalid_argument(
             "gate.runtime",

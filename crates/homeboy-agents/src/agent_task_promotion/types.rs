@@ -113,11 +113,18 @@ impl AgentTaskPromotionReport {
             .filter(|gate| !gate_finalization_eligible(gate))
     }
 
-    /// Explicit operator evidence may waive completed infrastructure failures,
-    /// never a code verdict or a timeout/unavailable gate.
+    /// Explicit operator evidence may waive infrastructure failures, including
+    /// typed Lab transport non-execution, but never a code verdict or timeout.
     pub(crate) fn infrastructure_only_blocking_gates(&self) -> bool {
         let mut blocking = self.finalization_blocking_gates().peekable();
-        blocking.peek().is_some() && blocking.all(AgentTaskGateReport::environment_unavailable)
+        blocking.peek().is_some()
+            && blocking.all(|gate| {
+                gate.environment_unavailable()
+                    || (gate.status == AgentTaskGateStatus::Unavailable
+                        && gate.termination
+                            == crate::agent_task_gate::AgentTaskGateTermination::Completed
+                        && gate.lab_transport_non_execution())
+            })
     }
 
     /// Inherited failures that still block finalization (#19943).
@@ -194,6 +201,7 @@ impl AgentTaskPromotionReport {
         // verdict, including in reports persisted before it was classified.
         for gate in &mut self.deterministic_gates {
             gate.reclassify_setup_stall();
+            gate.reclassify_lab_transport_failure();
         }
         let outcome = self.gate_outcome();
         let status_changed = self.status != outcome.status;

@@ -429,9 +429,10 @@ pub(crate) fn sync_gate_tree(
         };
         let bundle = index.join("workspace.bundle");
         super::super::git::validate_controller_git_bundle_source(root, control)?;
-        if prerequisites.is_empty() {
-            super::super::git::hydrate_controller_bundle_objects_controlled(root, &refs, control)?;
-        }
+        // A candidate can exist only in this checkout. Export its exact objects
+        // rather than requiring publication to origin (including for a thin
+        // bundle when the runner already has the base).
+        super::super::git::hydrate_controller_bundle_range(root, &refs, &prerequisites, control)?;
         let output = super::super::git::create_controller_bundle(
             root,
             &bundle,

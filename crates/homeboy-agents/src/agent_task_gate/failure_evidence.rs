@@ -610,6 +610,7 @@ fn environment_error_line<'a>(
 pub(crate) fn gate_transport_diagnostic(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
     text.contains("runner.lab_transport_failure")
+        || text.contains("terminal runner gate has no result event")
         || (text.contains("gate transport") && (text.contains("failed") || text.contains("error")))
 }
 

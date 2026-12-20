@@ -1010,15 +1010,13 @@ fn validate_gate_proof_binding(
     use crate::agent_task_promotion::AgentTaskPromotionStatus;
     if options.gate_failed_draft
         && (options.manual_finalization
-            || (gate_proof.promotion.status
-                != AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
-                && !gate_proof.promotion.infrastructure_only_blocking_gates())
             || gate_proof.promotion.changed_files.is_empty()
-            || !gate_proof
-                .promotion
-                .deterministic_gates
-                .iter()
-                .any(|gate| gate.status == crate::agent_task_gate::AgentTaskGateStatus::Failed))
+            || (!gate_proof.promotion.infrastructure_only_blocking_gates()
+                && !(gate_proof.promotion.status
+                    == AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
+                    && gate_proof.promotion.deterministic_gates.iter().any(|gate| {
+                        gate.status == crate::agent_task_gate::AgentTaskGateStatus::Failed
+                    }))))
     {
         return Err(Error::validation_invalid_argument(
             "gate_failed_draft",

@@ -630,6 +630,18 @@ fn step_in_flight_receipt(run_id: &str, intent_id: &str, job_id: Option<&str>) -
 /// delivery. The step withdraws its queued or running runner work on SIGTERM.
 pub const RECOVERY_STEP_CANCEL_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 
+fn recovery_gate_lease_held(store: &AgentTaskLifecycleStore, run_id: &str) -> Result<bool> {
+    for key in [
+        super::cook_promotion::replacement_gate_operation_key(run_id),
+        super::cook_admission::promotion_operation_key(run_id),
+    ] {
+        if crate::agent_task_lifecycle::operation_lease_is_active_in_store(store, run_id, &key)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Stop the in-flight recovery step of `run_id` the same way a daemon
 /// cancellation stops any step: the step child receives SIGTERM, withdraws
 /// its runner work and releases its operation lease. Waits up to `wait` for
@@ -637,14 +649,24 @@ pub const RECOVERY_STEP_CANCEL_WAIT: std::time::Duration = std::time::Duration::
 /// `status` is `no_step_in_flight`, `step_cancelled` or `cancel_pending`.
 pub fn cancel_recovery_step(run_id: &str, wait: std::time::Duration) -> Result<Value> {
     let store = AgentTaskLifecycleStore::from_environment()?;
+    let deadline = std::time::Instant::now() + wait;
     let Some(receipt) = recovery_step_in_flight(run_id)? else {
+        // The daemon may already have delivered the cancelled step while its
+        // last lease is still active (e.g. the child was killed).
+        while recovery_gate_lease_held(&store, run_id)? {
+            if std::time::Instant::now() >= deadline {
+                return Ok(json!({"status": "cancel_pending", "run_id": run_id}));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
         return Ok(json!({"status": "no_step_in_flight", "run_id": run_id}));
     };
     if receipt["step"] == "terminal_continuation" {
         let record = store.read_record(run_id)?;
         if crate::agent_task_lifecycle::request_cook_continuation_cancel(&store, run_id)? {
-            let deadline = std::time::Instant::now() + wait;
-            while super::live_cook_continuation(&store.read_record(run_id)?).is_some() {
+            while super::live_cook_continuation(&store.read_record(run_id)?).is_some()
+                || recovery_gate_lease_held(&store, run_id)?
+            {
                 if std::time::Instant::now() >= deadline {
                     return Ok(continuation_step_receipt(&record, "cancel_pending"));
                 }
@@ -668,13 +690,14 @@ pub fn cancel_recovery_step(run_id: &str, wait: std::time::Duration) -> Result<V
     client.cancel(&job_id, "operator cancelled the recovery step")?;
     let delivered = || -> Result<bool> {
         let record = store.read_record(run_id)?;
+        if record.metadata["execution_scheduling"]["current_intent_id"] != intent_id.as_str() {
+            return Ok(true);
+        }
         Ok(
             record.metadata["recovery_step_terminal"]["intent_id"] == intent_id.as_str()
-                || record.metadata["execution_scheduling"]["current_intent_id"]
-                    != intent_id.as_str(),
+                && !recovery_gate_lease_held(&store, run_id)?,
         )
     };
-    let deadline = std::time::Instant::now() + wait;
     let mut done = delivered()?;
     while !done && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(500));

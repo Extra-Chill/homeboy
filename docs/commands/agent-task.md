@@ -1866,11 +1866,14 @@ commit, push, or pull-request mutation.
 
 When the operator has verified the acceptance that an agent could not reach, use `homeboy agent-task recover <attempt> --evidence 'Live acceptance passed with this candidate build: …'` (or `--evidence @evidence.txt`). This requires a valid recorded incomplete form and passing candidate gates. Homeboy retains the original form, binds the operator attestation to the candidate and gate proof, and includes it under `## Evidence` as operator-verified. It publishes as complete without filing a follow-up; the lifecycle state is `succeeded` and the publication summary is `review_ready`. `--preflight` validates without recording an attestation or publishing. This cannot be combined with partial publication, form replacements, or regating.
 
-If the candidate's only blocking gates are classified as infrastructure failures,
-`recover <ID> --publish --evidence @FILE` can publish it as a draft. The original
-failures stay in the receipt and the PR identifies the waived gates and operator
-evidence. Free-text evidence cannot waive a code failure, baseline-red gate, or
-timeout.
+If the candidate's only blocking gates are infrastructure failures (including
+Lab transport non-execution), use `homeboy agent-task recover <ID> --publish
+--evidence 'Lab verification was unavailable; defer to the PR’s required CI checks'`
+to publish it as a draft for CI. The receipt and PR retain the original gate
+evidence and identify the operator authorizing publication. This does not mark
+the waived gates as passed or start Homeboy's `cook --verify-ci` watcher; use
+the PR's required checks to verify it before marking the draft ready. Free-text
+evidence cannot waive a code failure, baseline-red gate, or timeout.
 
 For a green candidate whose agent explicitly declares `completion: incomplete`, use `homeboy agent-task recover <attempt> --publish-partial`. This preserves the recorded form, quotes its remaining scope in a draft PR, files a follow-up on the source task's GitHub tracker, and links the PR and both tracker entries. Status and batch summaries report `succeeded_partial`; the source task is referenced rather than closed unless the task explicitly requests closure. `--preflight` validates without publishing or filing issues. Both publication
 routes record their receipts only after the candidate and PR dossier pass
