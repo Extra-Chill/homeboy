@@ -1,6 +1,10 @@
 //! Cook workspace validation, base materialization and ancestry.
 
 use super::cook::*;
+use crate::agent_task::WorkspaceEvidence;
+use crate::agent_task_lifecycle::{
+    CookWorkspaceBase, CookWorkspaceBaseSnapshot, SupersededCandidate,
+};
 use homeboy_core::error::posix_quote_arg;
 
 pub(super) fn resumable_cook_run_id_in_store(
@@ -72,12 +76,12 @@ pub(super) fn bind_dispatch_workspace_attestations(plan: &mut AgentTaskPlan) -> 
                 None,
             )
         })?;
-        let prior = task.metadata.get("cook_workspace_identity").cloned();
+        let prior = WorkspaceEvidence::Identity.get(&task.metadata).cloned();
         let identity =
             crate::agent_task_workspace_identity::attest_workspace(std::path::Path::new(root))?;
-        task.metadata["cook_workspace_identity"] = identity;
+        WorkspaceEvidence::Identity.set(&mut task.metadata, identity);
         if let Some(prior) = prior {
-            task.metadata["cook_workspace_identity_predecessor"] = prior;
+            WorkspaceEvidence::Predecessor.set(&mut task.metadata, prior);
         }
     }
     Ok(())
@@ -223,9 +227,7 @@ pub(super) fn supersede_previous_cook_candidate(
         return Ok(());
     }
     for old in agent_task_lifecycle::list_records_in_store(store)? {
-        if old.run_id == options.identity.initial_run_id
-            || old.metadata.get("superseded_by_run_id").is_some()
-        {
+        if old.run_id == options.identity.initial_run_id || old.superseded_by_run_id().is_some() {
             continue;
         }
         let Some(delivery) = super::CookDelivery::from_run_metadata(&old.metadata) else {
@@ -286,21 +288,18 @@ pub(super) fn supersede_previous_cook_candidate(
             &["update-ref", &preserved_ref, stash.trim()],
             "retain superseded Cook candidate",
         )?;
-        let evidence = serde_json::json!({
-            "superseded_run_id": old.run_id,
-            "preserved_ref": preserved_ref,
-            "stash_oid": stash.trim(),
-            "workspace": target,
-        });
-        store.mutate_record(&options.identity.initial_run_id, |record| {
-            record.metadata["superseded_candidate"] = evidence.clone();
-            true
+        let evidence = SupersededCandidate {
+            superseded_run_id: old.run_id.clone(),
+            preserved_ref,
+            stash_oid: stash.trim().to_owned(),
+            workspace: target.to_path_buf(),
+        };
+        store.advance_cook_workspace(&options.identity.initial_run_id, |binding| {
+            binding.superseded_candidate = Some(evidence.clone());
         })?;
-        store.mutate_record(&old.run_id, |record| {
-            record.metadata["superseded_by_run_id"] =
-                options.identity.initial_run_id.clone().into();
-            record.metadata["superseded_candidate"] = evidence.clone();
-            true
+        store.advance_cook_workspace(&old.run_id, |binding| {
+            binding.superseded_by_run_id = Some(options.identity.initial_run_id.clone());
+            binding.superseded_candidate = Some(evidence.clone());
         })?;
         return Ok(());
     }
@@ -312,7 +311,7 @@ pub(super) fn supersede_previous_cook_candidate(
 /// from being interpreted as an immutable workspace snapshot.
 #[derive(Debug)]
 pub(super) enum CookWorkspaceBaseValidation {
-    Snapshot(Value),
+    Snapshot(CookWorkspaceBaseSnapshot),
     Convergence(Value),
 }
 
@@ -394,7 +393,7 @@ fn pin_and_persist_cook_base_at(
         let captured = recipe
             .attempts
             .iter()
-            .any(|attempt| attempt.plan.metadata["cook_workspace_base"]["sha"].is_string());
+            .any(|attempt| attempt.plan.cook_workspace_base.is_some());
         // A checkout without an `origin` remote has no remote tip to pin, so
         // its persisted pre-dispatch boundary is the only base it will ever
         // have. Re-entry (daemon restart, recovery) must reuse it rather than
@@ -430,8 +429,8 @@ fn pin_and_persist_cook_base_at(
         // Only the pinned base joins the frozen attempt. The initial plan may be
         // a run's materialized continuation, and copying it would rewrite the
         // work a retry preparation validates against.
-        attempt.plan.metadata["cook_workspace_base"] =
-            options.identity.initial_plan.metadata["cook_workspace_base"].clone();
+        attempt.plan.cook_workspace_base =
+            options.identity.initial_plan.cook_workspace_base.clone();
         // The recipe's sensitive mapping projection is derived from its attempt
         // plans. Replacing a plan must recompute it, as every other recipe write
         // does, or the recipe fails validation the next time it is persisted or
@@ -476,6 +475,23 @@ pub(super) fn reconcile_persisted_task_base_plan(
                 None,
             )
         })?;
+    if let Some(base) = &attempt.plan.cook_workspace_base {
+        let run_id = &attempt.run_id;
+        if lifecycle_store.record_exists(run_id)? {
+            lifecycle_store.advance_when(
+                run_id,
+                crate::agent_task_lifecycle::AgentTaskAdvance::CookWorkspace,
+                |record, write| {
+                    let binding = record.cook_workspace_binding_mut(write);
+                    if binding.pinned_base.as_ref() == Some(base) {
+                        return false;
+                    }
+                    binding.pinned_base = Some(base.clone());
+                    true
+                },
+            )?;
+        }
+    }
     // The recipe write precedes the controller plan write. After an interruption,
     // its immutable attempt plan is the only authority needed to repair that
     // second projection without touching origin.
@@ -523,8 +539,10 @@ pub(super) fn apply_persisted_task_base(
 /// changes what they run against (#20078).
 pub(super) fn pinned_cook_base_sha(options: &CookRequest) -> Option<String> {
     options.workspace.task_base_sha.clone().or_else(|| {
-        options.identity.initial_plan.metadata["cook_workspace_base"]["sha"]
-            .as_str()
+        options
+            .identity
+            .initial_plan
+            .pinned_workspace_base_sha()
             .map(str::to_string)
     })
 }
@@ -549,8 +567,7 @@ pub(super) fn pin_cook_workspace_base_at(
     options: &mut CookRequest,
     workspace: &Path,
 ) -> Result<()> {
-    if let Some(sha) = options.identity.initial_plan.metadata["cook_workspace_base"]["sha"].as_str()
-    {
+    if let Some(sha) = options.identity.initial_plan.pinned_workspace_base_sha() {
         // A deferred destination can already have a controller-plan pin
         // when the Cook first resumes with a materialized workspace.
         options
@@ -612,12 +629,11 @@ pub(super) fn pin_cook_workspace_base_at(
         pin
     };
     options.workspace.task_base_sha = Some(pinned.sha.clone());
-    options.identity.initial_plan.metadata["cook_workspace_base"] = serde_json::json!({
-        "schema": "homeboy/cook-workspace-base/v1",
-        "base": pinned.base,
-        "sha": pinned.sha,
-        "provenance": pinned.provenance,
-        "remote_freshness": pinned.remote_freshness,
+    options.identity.initial_plan.cook_workspace_base = Some(CookWorkspaceBase {
+        base: pinned.base,
+        sha: pinned.sha,
+        provenance: pinned.provenance.to_owned(),
+        remote_freshness: pinned.remote_freshness.to_owned(),
     });
     Ok(())
 }
@@ -663,7 +679,7 @@ pub(super) fn preflight_cook_workspace_base_ancestry_with_provider(
         .tasks
         .first()
         .and_then(|task| task.workspace.task_url.as_deref());
-    let pin = plan.metadata["cook_workspace_base"]["sha"].as_str();
+    let pin = plan.pinned_workspace_base_sha();
     let pr_rework = is_cook_pr_rework(&plan.metadata["cook_issue_resolution"]);
     // PR rework starts at its head, and explicit CWDs are caller-owned. Neither
     // route may converge the checkout to the pinned base.
@@ -777,7 +793,7 @@ pub(super) fn preflight_cook_workspace_base_ancestry(
     base: &str,
     adopted_dirty_candidate: bool,
     task_url: Option<&str>,
-) -> Result<Option<Value>> {
+) -> Result<Option<CookWorkspaceBaseSnapshot>> {
     // A provider-owned Git destination can intentionally have no origin. When
     // origin is configured, resolve its authoritative base directly instead of
     // trusting a potentially absent shallow or single-branch tracking ref.
@@ -929,7 +945,7 @@ pub fn prepare_cook_workspace_base(
         base_sha: Some(resolved.sha),
         provenance: resolved.provenance,
         remote_freshness: resolved.remote_freshness,
-        topology,
+        topology: topology.map(|snapshot| snapshot.request_evidence()),
     })
 }
 
@@ -993,7 +1009,7 @@ pub(super) fn preflight_cook_workspace_resolved_base_ancestry(
     resolved_base: &str,
     adopted_dirty_candidate: bool,
     task_url: Option<&str>,
-) -> Result<Option<Value>> {
+) -> Result<Option<CookWorkspaceBaseSnapshot>> {
     let _ancestry = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
         .into_guard("resolve.git_base.destination_ancestry");
     let AgentTaskPromotionCandidate::Git { fingerprint } =
@@ -1066,15 +1082,14 @@ pub(super) fn preflight_cook_workspace_resolved_base_ancestry(
     if ahead == 0 {
         // Managed destinations converge at admission. Read-only preview and
         // caller-owned checkouts project the immutable scheduler snapshot.
-        return Ok(Some(serde_json::json!({
-            "schema": "homeboy/cook-workspace-base-snapshot/v1",
-            "base": declared_base,
-            "resolved_base": resolved_base,
-            "destination_head": fingerprint.head,
-            "base_only_commits": behind,
-            "candidate_only_commits": ahead,
-            "mode": "isolated_attempt_snapshot",
-        })));
+        return Ok(Some(CookWorkspaceBaseSnapshot {
+            base: declared_base.to_owned(),
+            resolved_base: resolved_base.to_owned(),
+            destination_head: fingerprint.head,
+            base_only_commits: Some(behind),
+            candidate_only_commits: Some(ahead),
+            delivery_repair: false,
+        }));
     }
     let direction = "diverged";
     let branch = homeboy_core::git::run_git(
@@ -1244,11 +1259,9 @@ pub(super) fn supersede_by_live_destination_owner(
     else {
         return Ok(None);
     };
-    lifecycle_store.record_metadata_value(
-        &options.identity.initial_run_id,
-        "superseded_by_active_cook",
-        owner.clone(),
-    )?;
+    lifecycle_store.advance_cook_workspace(&options.identity.initial_run_id, |binding| {
+        binding.superseded_by_active_cook = Some(owner.clone());
+    })?;
     // The attempt never executes: settle it so no queued record is
     // left for status, sweeps, or upgrade admission to wait on.
     agent_task_lifecycle::cancel_run_in_store(
@@ -1264,7 +1277,7 @@ pub(super) fn supersede_by_live_destination_owner(
         finalization: None,
         stop_reason: Some(format!(
             "destination owned by active Cook {}",
-            owner["cook_id"].as_str().unwrap_or_default()
+            owner.cook_id
         )),
         exit_code: 0,
         invocation_latest_run_id: Some(&options.identity.initial_run_id),
@@ -1294,9 +1307,7 @@ pub(super) fn materialize_pending_cook_workspace(
         options.workspace.task_base_sha = options
             .identity
             .initial_plan
-            .metadata
-            .pointer("/cook_workspace_base/sha")
-            .and_then(Value::as_str)
+            .pinned_workspace_base_sha()
             .map(str::to_string);
     }
     let provider = homeboy_core::worktree_provider::NativeWorktreeProvider;
@@ -1343,8 +1354,10 @@ pub(super) fn materialize_pending_cook_workspace(
     );
     for task in &mut options.identity.initial_plan.tasks {
         task.workspace.root = Some(target.display().to_string());
-        task.metadata["cook_workspace_identity"] =
-            crate::agent_task_workspace_identity::attest_workspace(&target)?;
+        WorkspaceEvidence::Identity.set(
+            &mut task.metadata,
+            crate::agent_task_workspace_identity::attest_workspace(&target)?,
+        );
     }
     options.identity.initial_plan.metadata["cook_provision"]["provider_identity"] =
         Value::String("native".to_string());
@@ -1638,12 +1651,15 @@ pub fn bind_materialized_cook_component_workspace(
     repository_root: &Path,
     selected_component_id: Option<&str>,
 ) -> Result<()> {
-    if plan.metadata["caller_workspace"].is_null() {
-        if let Some(repository) = plan.metadata["repo"].as_str() {
-            plan.metadata["caller_workspace"] = serde_json::json!({
-                "repository": repository,
-                "working_directory": repository_root,
-            });
+    if crate::caller_context::caller_workspace(&plan.metadata).is_none() {
+        if let Some(repository) = plan.metadata["repo"].as_str().map(str::to_owned) {
+            crate::caller_context::put_caller_workspace(
+                &mut plan.metadata,
+                serde_json::json!({
+                    "repository": repository,
+                    "working_directory": repository_root,
+                }),
+            );
         }
     }
     let Some(component_id) = selected_component_id
@@ -1752,7 +1768,7 @@ fn provision_pending_cook_workspace(
         let source = homeboy_core::worktree::create_source_checkout(&create_intent.repo)?;
         if workspace_has_origin_remote(&source) {
             pin_and_persist_cook_base_at(store, lifecycle_store, options, Some(&source))?;
-            let pin = options.identity.initial_plan.metadata["cook_workspace_base"]["sha"].as_str();
+            let pin = options.identity.initial_plan.pinned_workspace_base_sha();
             // A prepared or resumed pin might not be present in this clone.
             pin.map(|sha| materialize_prepared_cook_base(&source, &create_intent.base, sha))
                 .transpose()?
@@ -1906,8 +1922,7 @@ pub(super) fn tracked_promotion_continuation_in_store(
     }
     if lifecycle_store
         .read_record(&options.identity.initial_run_id)?
-        .metadata
-        .get("superseded_by_run_id")
+        .superseded_by_run_id()
         .is_some()
     {
         return Err(Error::validation_invalid_argument(

@@ -811,7 +811,6 @@ mod tests {
             rig_id: None,
             metadata_json: serde_json::json!({ "agent_task_run": {
                 "state": state,
-                "metadata": { "caller_workspace": null },
                 "detached_handoff": { "unmaterialized": { "state": admission_state } },
             }}),
         };

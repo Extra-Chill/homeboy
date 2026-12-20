@@ -2,6 +2,7 @@
 
 use super::cook::*;
 use super::cook_pre_execution::{cook_stop_reason, refusal_message};
+use crate::agent_task::WorkspaceEvidence;
 use homeboy_core::cook_status::GateVerdict;
 
 /// What Cook admission hands the attempt loop: the effective request and
@@ -39,6 +40,11 @@ fn resolve_cook_admission(
     // The local detached launcher persists this fence before spawn. Recheck it
     // at each durable/external boundary so a dead launcher cannot revive work.
     lifecycle_store.require_detached_cook_handoff_fence_open(&options.identity.cook_id)?;
+    let run_id = &options.identity.initial_run_id;
+    if lifecycle_store.record_exists(run_id)? {
+        let record = lifecycle_store.read_record_bounded(run_id)?;
+        agent_task_lifecycle::reject_retired_run_workspace_evidence(&record.metadata, run_id)?;
+    }
     // Validate new Cooks before provider discovery, workspace staging, recipe
     // persistence, or a detached handoff can spend provider work. Historical
     // immutable recipes retain their persisted behavior and receive actionable
@@ -169,6 +175,10 @@ fn resolve_cook_admission(
                 // Resolve the former back to its active path: the baseline is
                 // execution evidence, not a task-worktree identity.
                 let continuation_plan = lifecycle_store.read_controller_plan(&attempt.run_id)?;
+                agent_task_lifecycle::reject_retired_plan_workspace_evidence(
+                    &continuation_plan.metadata,
+                    &attempt.run_id,
+                )?;
                 rebind_baseline_continuation_workspace(&mut reconstructed, &continuation_plan)?;
                 reconstructed.identity.initial_plan = continuation_plan;
                 // Recipe-first correction can survive an interruption before
@@ -486,10 +496,11 @@ fn admit_cook_spine(
         if let Some(workspace_base) = workspace_base {
             match workspace_base {
                 CookWorkspaceBaseValidation::Snapshot(snapshot) => {
-                    lifecycle_store.record_metadata_value(
+                    lifecycle_store.advance_cook_workspace(
                         &options.identity.initial_run_id,
-                        "cook_workspace_base_snapshot",
-                        snapshot,
+                        |binding| {
+                            binding.base_snapshot = Some(snapshot.clone());
+                        },
                     )?;
                 }
                 CookWorkspaceBaseValidation::Convergence(evidence) => {
@@ -1491,7 +1502,11 @@ pub(super) fn run_cook_spine(
                     }
                     None => None,
                 }
-                .or_else(|| record.metadata.get("cook_workspace_base_snapshot").cloned());
+                .or_else(|| {
+                    record
+                        .cook_workspace_binding()
+                        .and_then(|binding| binding.base_snapshot.clone())
+                });
                 if options.provider_transport.attempt_dispatcher.is_none() {
                     homeboy_core::cleanup::admit_reconstructable_artifact_work(
                         plan.tasks
@@ -1591,27 +1606,29 @@ pub(super) fn run_cook_spine(
                 // persistence and external transports retain restart authority.
                 let mut dispatch_plan = plan.clone();
                 if let Some(snapshot) = base_snapshot {
-                    lifecycle_store.record_metadata_value(
-                        &run_id,
-                        "cook_workspace_base_snapshot",
-                        snapshot.clone(),
-                    )?;
+                    lifecycle_store.advance_cook_workspace(&run_id, |binding| {
+                        binding.base_snapshot = Some(snapshot.clone());
+                    })?;
                     for task in &mut dispatch_plan.tasks {
-                        task.metadata["cook_workspace_base_snapshot"] = snapshot.clone();
+                        WorkspaceEvidence::BaseSnapshot
+                            .set(&mut task.metadata, snapshot.request_evidence());
                     }
                 }
                 if let Some(baseline) = effective_baseline {
                     for task in &mut dispatch_plan.tasks {
                         // The baseline is immutable evidence for this dispatch,
                         // never the durable workspace a retry continues in.
-                        task.metadata["cook_continuation_workspace"] = serde_json::json!({
-                            "candidate_source_root": options.workspace.source_worktree_path,
-                            "task_workspace": {
-                                "root": task.workspace.root.clone(),
-                                "kind": task.workspace.kind.clone(),
-                                "materialization": task.workspace.materialization.clone(),
-                            },
-                        });
+                        WorkspaceEvidence::Continuation.set(
+                            &mut task.metadata,
+                            serde_json::json!({
+                                "candidate_source_root": options.workspace.source_worktree_path,
+                                "task_workspace": {
+                                    "root": task.workspace.root.clone(),
+                                    "kind": task.workspace.kind.clone(),
+                                    "materialization": task.workspace.materialization.clone(),
+                                },
+                            }),
+                        );
                         task.workspace.root = Some(baseline.path.display().to_string());
                         task.metadata["cook_initial_candidate_baseline"] = serde_json::json!({
                             "source_root": options.workspace.source_worktree_path,

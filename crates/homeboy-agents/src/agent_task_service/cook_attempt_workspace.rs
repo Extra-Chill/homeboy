@@ -384,7 +384,7 @@ pub(super) fn pin_delivery_repair_base(
 pub(super) fn delivery_repair_snapshot(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
     plan: &super::AgentTaskPlan,
-) -> Result<Option<Value>> {
+) -> Result<Option<agent_task_lifecycle::CookWorkspaceBaseSnapshot>> {
     let Some(pin) = record.delivery_repair_base() else {
         return Ok(None);
     };
@@ -407,14 +407,14 @@ pub(super) fn delivery_repair_snapshot(
         super::cook_workspace::materialize_prepared_cook_base(root, branch, base)?;
     }
     let head = run_git_trimmed(root, &["rev-parse", "HEAD"])?;
-    Ok(Some(serde_json::json!({
-        "schema": "homeboy/cook-workspace-base-snapshot/v1",
-        "mode": "isolated_attempt_snapshot",
-        "base": branch,
-        "resolved_base": base,
-        "destination_head": head,
-        "delivery_repair": true,
-    })))
+    Ok(Some(agent_task_lifecycle::CookWorkspaceBaseSnapshot {
+        base: branch.to_owned(),
+        resolved_base: base.to_owned(),
+        destination_head: head,
+        base_only_commits: None,
+        candidate_only_commits: None,
+        delivery_repair: true,
+    }))
 }
 
 /// Align the owned promotion destination, not the provider's checkout. Only
@@ -515,8 +515,7 @@ pub(crate) fn recorded_cook_base(recipe: &super::AgentTaskCookRecipe) -> Option<
             recipe
                 .attempts
                 .first()
-                .and_then(|attempt| attempt.plan.metadata.pointer("/cook_workspace_base/sha"))
-                .and_then(Value::as_str)
+                .and_then(|attempt| attempt.plan.pinned_workspace_base_sha())
                 .filter(|base| !base.trim().is_empty())
         })
         .map(|base| base.trim().to_string())

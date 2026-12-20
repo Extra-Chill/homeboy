@@ -2,6 +2,7 @@ use super::super::test_pi::FakePi;
 use super::common::{request, script};
 use super::*;
 use crate::agent_task::AgentTaskArtifactDeclaration;
+use crate::agent_task::WorkspaceEvidence;
 use homeboy_lifecycle_contract::RunExecutionState;
 
 use crate::agent_task_scheduler::{
@@ -97,10 +98,13 @@ fn remapped_lab_cook_spawns_and_harvests_from_runner_snapshot_identity() {
         "cook_workspace_identity": crate::agent_task_workspace_identity::attest_workspace(&controller)
             .expect("attest source"),
     });
-    request.metadata["cook_workspace_base_snapshot"] = json!({
-        "schema": "homeboy/cook-workspace-base-snapshot/v1",
-        "base": "trunk", "resolved_base": base, "destination_head": base
-    });
+    WorkspaceEvidence::BaseSnapshot.set(
+        &mut request.metadata,
+        json!({
+            "schema": "homeboy/cook-workspace-base-snapshot/v1",
+            "base": "trunk", "resolved_base": base, "destination_head": base
+        }),
+    );
     let mut plan = AgentTaskPlan::new("remapped-lab-cook-provider", vec![request]);
     crate::agent_task_service::bind_runner_snapshot_workspace_attestations(&mut plan)
         .expect("bind runner snapshot");
@@ -227,7 +231,7 @@ fn remapped_lab_cook_retry_retains_controller_predecessor_and_rebinds_directory_
     request.workspace.root = Some(runner.display().to_string());
     let controller_identity = crate::agent_task_workspace_identity::attest_workspace(&controller)
         .expect("attest controller source");
-    request.metadata = serde_json::json!({ "cook_workspace_identity": controller_identity });
+    WorkspaceEvidence::Identity.set(&mut request.metadata, controller_identity);
     let mut plan = AgentTaskPlan::new("remapped-lab-cook-retry", vec![request]);
 
     crate::agent_task_service::bind_runner_snapshot_workspace_attestations(&mut plan)
@@ -237,17 +241,18 @@ fn remapped_lab_cook_retry_retains_controller_predecessor_and_rebinds_directory_
 
     let metadata = &plan.tasks[0].metadata;
     assert_eq!(
-        metadata["cook_workspace_identity"]["git_representation"],
+        WorkspaceEvidence::Identity.get(metadata).unwrap()["git_representation"],
         "directory"
     );
     assert_eq!(
-        metadata["cook_workspace_identity_predecessor"]["git_representation"], "pointer_file",
+        WorkspaceEvidence::Predecessor.get(metadata).unwrap()["git_representation"],
+        "pointer_file",
         "resume must retain the controller attestation as provenance"
     );
     assert!(
         crate::agent_task_workspace_identity::workspace_matches_attestation(
             &runner,
-            &metadata["cook_workspace_identity"]
+            WorkspaceEvidence::Identity.get(metadata).unwrap()
         )
     );
 }

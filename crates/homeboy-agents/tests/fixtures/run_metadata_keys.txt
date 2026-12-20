@@ -121,7 +121,6 @@ decisional artifact
 decisional artifact_projection
 decisional attempt_dispatch
 decisional baseline_red
-decisional caller_workspace
 decisional cancel_reason
 decisional cancel_requested_at
 decisional cancellation_deferred_for_terminal_provider
@@ -146,9 +145,7 @@ decisional controller_identity
 decisional controller_job_cancellation
 decisional cook_admission_key
 decisional cook_attempt
-decisional cook_attempt_workspace_identity
 decisional cook_continuation_admission
-decisional cook_continuation_workspace
 decisional cook_delivery
 decisional cook_dispatch_acceptance_receipts
 decisional cook_gate_baseline
@@ -168,10 +165,6 @@ decisional cook_retry_placement
 decisional cook_retry_policy
 decisional cook_retry_recipe_recovery
 decisional cook_timeout_overrides
-decisional cook_workspace_base
-decisional cook_workspace_base_snapshot
-decisional cook_workspace_identity
-decisional cook_workspace_identity_predecessor
 decisional current_phase
 decisional detached_cook_handoff_cancellation
 decisional execution_placement_invalidated
@@ -212,7 +205,6 @@ decisional live_cancellation
 decisional live_cancellation_unsupported
 decisional local_command
 decisional local_provider_ownership
-decisional logical_workspace_branch
 decisional lost_accepted_runner_job
 decisional managed_recovery
 decisional managed_service_supervisor
@@ -298,9 +290,6 @@ decisional source_checkout
 decisional source_provenance
 decisional source_snapshot
 decisional stop_reason
-decisional superseded_by_active_cook
-decisional superseded_by_run_id
-decisional superseded_candidate
 decisional task_ids
 decisional terminal_failure_classification
 decisional terminal_phase

@@ -1,3 +1,4 @@
+use crate::agent_task::WorkspaceEvidence;
 use homeboy_core::git::run_git_trimmed;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -837,9 +838,8 @@ impl AgentTaskScheduler {
                     record_completed_outcome(&mut completed_by_task, &mut outcomes, outcome);
                     continue;
                 }
-                let source_identity_valid = request
-                    .metadata
-                    .get("cook_workspace_identity")
+                let source_identity_valid = WorkspaceEvidence::Identity
+                    .get(&request.metadata)
                     .map(|attestation| {
                         request.workspace.root.as_deref().is_some_and(|root| {
                             crate::agent_task_workspace_identity::workspace_matches_attestation(
@@ -1032,9 +1032,8 @@ impl AgentTaskScheduler {
                     cancellation: task_cancellation.clone(),
                     lifecycle_store: self.durable_lifecycle_store().ok().cloned(),
                     provider_capacity_key: scheduled.capacity_key.clone(),
-                    cook_attempt_scratch: request
-                        .metadata
-                        .get("cook_workspace_identity")
+                    cook_attempt_scratch: WorkspaceEvidence::Identity
+                        .get(&request.metadata)
                         .map(|_| scratch.path.clone()),
                 };
 
@@ -1391,10 +1390,8 @@ impl AgentTaskScheduler {
                     let candidate_ready_for_convergence = outcome.failure_classification
                         != Some(AgentTaskFailureClassification::Stalled)
                         && outcome.outcome_candidate().is_some();
-                    let cook_auth_blocked = running_task
-                        .request
-                        .metadata
-                        .get("cook_workspace_identity")
+                    let cook_auth_blocked = WorkspaceEvidence::Identity
+                        .get(&running_task.request.metadata)
                         .is_some()
                         && crate::agent_task_provider::credentials_rejected(&outcome);
                     let rotation_takes_over = !cook_auth_blocked
