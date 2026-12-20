@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.558.9] - 2026-12-20
+
+### Fixed
+- bound rendered gate names and label changed-component gates
+
 ## [0.558.8] - 2026-12-20
 
 ### Fixed
