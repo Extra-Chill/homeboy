@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.558.5] - 2026-12-20
+
+### Changed
+- skip terminal history scans when no jobs are due
+
+### Fixed
+- attribute Cook usage to recorded phases
+
 ## [0.558.4] - 2026-12-19
 
 ### Fixed
