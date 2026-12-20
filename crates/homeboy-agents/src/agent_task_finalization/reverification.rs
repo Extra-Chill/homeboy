@@ -46,6 +46,11 @@ pub enum TargetMove {
     },
     /// The replay onto the live tip re-ran its gates and one ran red.
     Red { gates: Vec<HomeboyGateResult> },
+    /// A clean replay whose target gates were explicitly deferred.
+    Skipped {
+        commit: String,
+        changed_files: Vec<String>,
+    },
     /// Re-verification reached no verdict: the `blocked` gates never
     /// executed, or (manual finalization) there is no gate contract to run.
     Unverifiable { blocked: Vec<HomeboyGateResult> },
@@ -94,7 +99,7 @@ impl TargetMove {
         let branch = target.branch.as_str();
         let live = target.live_sha.clone().unwrap_or_default();
         let (verdict, code, mut error, tip, paths) = match self {
-            Self::Unmoved | Self::Disjoint { .. } | Self::Reverified { .. } => return None,
+            Self::Unmoved | Self::Disjoint { .. } | Self::Reverified { .. } | Self::Skipped { .. } => return None,
             Self::Contained { tip } => (
                 "contained",
                 CookDeliveryBlockerCode::ResolvedExternally,
@@ -190,7 +195,10 @@ fn unverifiable(blocked: &[HomeboyGateResult], branch: &str, tip: &str, run_id: 
         })
         .collect::<Vec<_>>()
         .join("; ");
-    let next_command = format!("homeboy agent-task recover {run_id}");
+    let next_command = format!(
+        "homeboy agent-task recover {} --regate",
+        homeboy_core::error::posix_quote_arg(run_id)
+    );
     let mut error = Error::validation_invalid_argument(
         "publication_base_reverification",
         format!(
@@ -307,8 +315,25 @@ pub(super) fn reconcile_with_target(
             verified_commands: verified_commands_from_promotion(promotion),
         });
     }
+    if options.reverification_skip.is_some() && promotion.applied_with_passing_verdict() {
+        return Ok(TargetMove::Skipped {
+            commit,
+            changed_files,
+        });
+    }
     replayed.candidate_sha.clone_from(&commit);
-    let verified = verify(promotion, &replayed)?;
+    let mut verified = verify(promotion, &replayed)?;
+    // A prerequisite that could not execute can also leave dependent gates
+    // skipped. Those skips did not judge the replay either.
+    for gate in &mut verified.gate_results {
+        if verified
+            .deterministic_gates
+            .iter()
+            .any(|detail| detail.id == gate.id && detail.environment_unavailable())
+        {
+            gate.status = HomeboyGateStatus::Blocked;
+        }
+    }
     let non_retryable = verified
         .finalization_blocking_gates()
         .any(|gate| gate.non_retryable_lab_failure());
@@ -347,7 +372,10 @@ pub(super) fn reverified_verdict(
         !matches!(
             gate.status,
             HomeboyGateStatus::Passed | HomeboyGateStatus::Blocked
-        )
+        ) && !(gate.status == HomeboyGateStatus::Skipped
+            && gate.evidence["skip_reason"]["blocking_gate_id"]
+                .as_str()
+                .is_some_and(|id| blocked.iter().any(|blocker| blocker.id == id)))
     });
     if !blocked.is_empty() && !judged_red {
         return TargetMove::Unverifiable { blocked };
@@ -401,6 +429,10 @@ pub(super) fn run_publication_gates(
             .as_ref()
             .map(|recipe| &recipe.gate_policy["gate_environment"]),
     )?;
+    let gates = match &options.reverification {
+        Some(inputs) => inputs.apply(gates),
+        None => gates,
+    };
     let store = lifecycle_store.open_observation_initialized()?;
     let dir = tempfile::tempdir().map_err(|error| Error::internal_io(error.to_string(), None))?;
     let path = dir.path().join("candidate");

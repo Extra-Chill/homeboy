@@ -3040,6 +3040,8 @@ fn cook_finalization_options_with_receipt(
         inherited_gate_evidence: None,
         protected_branches: options.finalization.protected_branches.clone(),
         draft_pr,
+        reverification: None,
+        reverification_skip: None,
         gate_failed_draft: infrastructure_waiver
             || (options.finalization.publish_incomplete_draft && failed_draft_candidate(promotion)),
         publish_mode: options.finalization.publish_mode,
@@ -3219,6 +3221,7 @@ enum RecoveryScope<'a> {
 
 pub(crate) enum CookPublication<'a> {
     Automatic(&'a CookRequest, &'a AgentTaskPromotionReport),
+    Reverify(&'a super::CookRegateInputs),
     ExhaustedDraft(&'a CookRequest),
     Recovery {
         request: &'a super::CookPublishRequest,
@@ -3238,14 +3241,21 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
         recipe: recipe_store,
         lifecycle: lifecycle_store,
     } = stores;
+    let reverification = match &scope_input {
+        CookPublication::Reverify(inputs) => Some(*inputs),
+        _ => None,
+    };
     let mut finalize = |run_id: &str,
                         options: &CookRequest,
                         promotion: &AgentTaskPromotionReport,
                         overrides,
                         supplied_form: Option<&AgentTaskSuppliedReviewForm>,
                         preflight,
-                        receipt: Option<&RecoveryPublicationReceipt>| {
-        let finalization = cook_finalization_options_with_receipt(
+                        (receipt, reverification_skip): (
+        Option<&RecoveryPublicationReceipt>,
+        Option<crate::agent_task_finalization::PublicationReverificationSkip>,
+    )| {
+        let mut finalization = cook_finalization_options_with_receipt(
             recipe_store,
             lifecycle_store,
             options,
@@ -3255,6 +3265,8 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
             supplied_form,
             receipt,
         )?;
+        finalization.reverification = reverification.cloned();
+        finalization.reverification_skip = reverification_skip;
         if let (false, Some(submission)) = (preflight, supplied_form) {
             persist_supplied_review_form(
                 lifecycle_store,
@@ -3285,6 +3297,7 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
             value,
         )
     };
+    let default_request = super::CookPublishRequest::default();
     let (request, preflight, tracker) = match scope_input {
         CookPublication::Automatic(options, promotion) => {
             let mut promotion = promotion.clone();
@@ -3310,7 +3323,7 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
                 Vec::new(),
                 supplied.as_ref(),
                 false,
-                None,
+                (None, None),
             );
         }
         CookPublication::ExhaustedDraft(options) => {
@@ -3329,7 +3342,7 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
                             Vec::new(),
                             None,
                             false,
-                            None,
+                            (None, None),
                         );
                     }
                 }
@@ -3341,10 +3354,38 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
             preflight,
             tracker,
         } => (request, preflight, tracker),
+        CookPublication::Reverify(_) => (
+            &default_request,
+            false,
+            &mut partial_tracker_command as &mut PartialTracker<'_>,
+        ),
     };
+    let target_skip_requested = request.publish
+        && !request.partial
+        && (request.evidence.is_some()
+            || request.verify_ci
+            || recipe_store
+                .load_recipe_for_attempt(run_or_cook_id, None)?
+                .is_some_and(|recipe| recipe.gate_policy["verify_ci"] == true));
+    let target_blocker = target_skip_requested
+        .then(|| {
+            lifecycle_store
+                .read_record(run_or_cook_id)
+                .ok()
+                .as_ref()
+                .and_then(super::cook_recovery::recorded_delivery_blocker)
+                .filter(|blocker| {
+                    blocker.recovery_step() == Some(super::CookRecoveryStep::Reverify)
+                })
+        })
+        .flatten();
     let scope = if request.partial {
         RecoveryScope::Partial(tracker)
-    } else if let Some(evidence) = request.evidence.as_deref() {
+    } else if let Some(evidence) = request
+        .evidence
+        .as_deref()
+        .filter(|_| target_blocker.is_none())
+    {
         if evidence.trim().is_empty() {
             return Err(Error::validation_invalid_argument(
                 "evidence",
@@ -3461,6 +3502,44 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
     )?;
     let promotion = &proof.promotion;
     let mut options = super::cook_recipe::reconstruct_options_without_dispatcher(&recipe)?;
+    use crate::agent_task_finalization::PublicationReverificationSkip;
+    let reverification_skip = if let Some(blocker) = target_blocker {
+        if !promotion.applied_with_passing_verdict()
+            || run_id != run_or_cook_id
+            || blocker.target_move.as_ref().is_some_and(|verdict| {
+                promotion
+                    .candidate
+                    .as_ref()
+                    .is_none_or(|candidate| candidate.candidate_sha != verdict.candidate_sha)
+            })
+        {
+            return Err(Error::invalid_argument(
+                "publish",
+                "target re-verification must have been blocked for this exact green candidate",
+            ));
+        }
+        match request.evidence.as_deref() {
+            Some(evidence) if !evidence.trim().is_empty() => Some(
+                PublicationReverificationSkip::OperatorEvidence(evidence.to_owned()),
+            ),
+            Some(_) => {
+                return Err(Error::invalid_argument(
+                    "evidence",
+                    "operator evidence must not be empty",
+                ))
+            }
+            None => Some(PublicationReverificationSkip::PrCi),
+        }
+    } else if request.verify_ci {
+        return Err(Error::validation_invalid_argument("verify-ci", "deferring target verification to CI requires a green candidate with a recorded target verification environment failure", Some(run_id.clone()), Some(vec![format!("homeboy agent-task recover {}", homeboy_core::error::posix_quote_arg(&run_id))])));
+    } else {
+        None
+    };
+    let verify_ci = options.gates.verify_ci
+        || matches!(
+            reverification_skip,
+            Some(PublicationReverificationSkip::PrCi)
+        );
     // The operator's recovery `--title` is the operator title publication
     // already ranks first; the title policy still validates it.
     if let Some(title) = request
@@ -3498,7 +3577,7 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
             request.review_overrides.clone(),
             supplied_form.as_ref(),
             preflight,
-            receipt,
+            (receipt, reverification_skip.clone()),
         )
     };
     if explicit_scope {
@@ -3515,6 +3594,20 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
     }
     let result = publish(preflight, None);
     if !preflight {
+        if let Some(url) = result
+            .as_ref()
+            .ok()
+            .filter(|_| verify_ci)
+            .and_then(|value| value["pr_url"].as_str())
+        {
+            super::cook_ci::save(
+                recipe_store,
+                &recipe.cook_id,
+                &json!({
+                    "cook_id": recipe.cook_id, "pr_url": url, "status": super::cook_ci::AWAITING_CI_PHASE,
+                }),
+            )?;
+        }
         if let Err(error) = &result {
             if let Some(blocker) = super::CookDeliveryBlocker::from_target_move(error)
                 .filter(|blocker| blocker.recovery_step().is_some())
@@ -3524,6 +3617,21 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
         }
     }
     result
+}
+
+pub(super) fn reverify_cook_candidate(
+    run_id: &str,
+    inputs: &super::CookRegateInputs,
+) -> Result<Value> {
+    publish_cook_candidate(
+        run_id,
+        CookPublication::Reverify(inputs),
+        &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
+        CookStores {
+            recipe: &super::CookRecipeStore::from_current_data_root()?,
+            lifecycle: &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
+        },
+    )
 }
 
 fn resolve_supplied_recovery_review_form(
@@ -7323,7 +7431,7 @@ fn gate_override_evidence(receipt: &Value, label: &str) -> AgentTaskReviewEviden
 }
 
 /// Each non-empty line of operator evidence becomes a reviewer evidence entry.
-pub(super) fn operator_acceptance_evidence(text: &str) -> Vec<AgentTaskReviewEvidence> {
+pub(crate) fn operator_acceptance_evidence(text: &str) -> Vec<AgentTaskReviewEvidence> {
     text.lines()
         .map(|line| line.trim().trim_start_matches(['-', '*']).trim())
         .filter(|line| !line.is_empty())

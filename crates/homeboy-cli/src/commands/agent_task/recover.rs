@@ -348,6 +348,7 @@ fn recovery_request(mut args: RecoverArgs) -> homeboy::core::Result<CookRecovery
     };
     let publish = CookPublishRequest {
         publish: args.publish,
+        verify_ci: args.gates.verify_ci,
         partial: args.publish_partial,
         evidence: args
             .evidence
@@ -569,7 +570,8 @@ pub(super) fn execute_admitted_step_with(
         ));
     }
     match step {
-        agent_task_service::CookRecoveryStep::Regate => performer.regate(run_id, regate),
+        agent_task_service::CookRecoveryStep::Regate
+        | agent_task_service::CookRecoveryStep::Reverify => performer.regate(run_id, regate),
         agent_task_service::CookRecoveryStep::Continue { rearm } => {
             agent_task_service::perform_admitted_continuation(run_id, *rearm, || {
                 continuation(continuation_args(run_id, *rearm, overrides))

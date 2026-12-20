@@ -1331,9 +1331,13 @@ pub(super) fn cook_diagnose_recovery_actions(
             actions.extend(lost_runner_actions(Some(runner)));
         }
     }
+    let id = match plan.step {
+        CookRecoveryStep::Reverify | CookRecoveryStep::RepairTarget => &plan.run_id,
+        _ => &plan.cook_id,
+    };
     actions.extend(
         plan.step
-            .next_actions(prefix, &plan.cook_id)
+            .next_actions(prefix, id)
             .into_iter()
             .map(command_next_action),
     );

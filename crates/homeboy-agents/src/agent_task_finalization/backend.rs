@@ -1815,6 +1815,24 @@ mod remote_base_tests {
                 },
             ),
             (
+                "operator skip",
+                Move::MainOverlap,
+                None,
+                Expect::Published(Some(PublicationBaseMove::SkippedWithOperatorEvidence)),
+            ),
+            (
+                "CI skip",
+                Move::MainOverlap,
+                None,
+                Expect::Published(Some(PublicationBaseMove::SkippedForPrCi)),
+            ),
+            (
+                "retry on local",
+                Move::MainOverlap,
+                None,
+                Expect::Published(Some(PublicationBaseMove::Reverified)),
+            ),
+            (
                 "reverified",
                 Move::MainOverlap,
                 Some(HomeboyGateStatus::Passed),
@@ -1985,6 +2003,14 @@ mod remote_base_tests {
                     base_move: None,
                 },
             );
+            use super::super::PublicationReverificationSkip;
+            options.reverification_skip = match name {
+                "operator skip" => Some(PublicationReverificationSkip::OperatorEvidence(
+                    "Observed acceptance check".into(),
+                )),
+                "CI skip" => Some(PublicationReverificationSkip::PrCi),
+                _ => None,
+            };
             let mut proof = successful_gate_proof();
             proof.promotion.target.path = Some(options.path.clone());
             proof.promotion.candidate = Some(candidate.clone());
@@ -1996,6 +2022,18 @@ mod remote_base_tests {
             proof.promotion.provenance["resume_contract"] = serde_json::json!({"gates": {
                 "verify": ["false"], "hydrate_dependencies": false,
             }});
+            if name == "retry on local" {
+                proof.promotion.provenance["resume_contract"]["gates"] = serde_json::json!({
+                    "verify": ["true"], "hydrate_dependencies": false,
+                    "gate_environment": {"lab_runner": "unavailable-runner"},
+                });
+                options.reverification = Some(crate::agent_task_service::CookRegateInputs {
+                    placement: Some(
+                        homeboy_control_plane_contract::ControlPlaneGatePlacement::Local,
+                    ),
+                    ..Default::default()
+                });
+            }
             let mut backend = MockBackend::default();
             backend.real_git = true;
             backend.lifecycle = Some(successful_lifecycle("openai/gpt-5.6-terra"));
@@ -2059,6 +2097,19 @@ mod remote_base_tests {
                         "{name}"
                     );
                     let body = backend.body();
+                    if name == "operator skip" {
+                        assert!(
+                            body.contains("infrastructure blocked; operator evidence supplied"),
+                            "{body}"
+                        );
+                        assert!(body.contains("Observed acceptance check"), "{body}");
+                    }
+                    if name == "CI skip" {
+                        assert!(
+                            body.contains("infrastructure blocked; deferred to required PR CI"),
+                            "{body}"
+                        );
+                    }
                     if base_move == Some(PublicationBaseMove::Unmoved) {
                         assert!(body.contains("unchanged."), "{body}");
                         assert!(!body.contains("re-verified"), "{body}");

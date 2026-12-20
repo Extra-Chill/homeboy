@@ -585,15 +585,37 @@ impl CookDeliveryBlocker {
 
     pub(super) fn recovery_step(&self) -> Option<super::CookRecoveryStep> {
         use CookDeliveryBlockerCode as Code;
+        // Older finalizers marked a blocked prerequisite followed by skipped
+        // dependents as red. Only reclassify the old verdict when no gate in
+        // the diagnostic actually returned a failing verdict.
+        if self.cause.as_deref() == Some("target_move.red")
+            && self
+                .message
+                .split_once("red gates: ")
+                .is_some_and(|(_, gates)| {
+                    gates.split(", ").any(|gate| {
+                        gate.ends_with("=Blocked") || gate.ends_with("=Blocked (exit 0)")
+                    }) && gates.split(", ").all(|gate| {
+                        gate.rsplit_once('=').is_some_and(|(_, status)| {
+                            matches!(
+                                status,
+                                "Blocked" | "Blocked (exit 0)" | "Skipped" | "Skipped (exit 0)"
+                            )
+                        })
+                    })
+                })
+        {
+            return Some(super::CookRecoveryStep::Reverify);
+        }
         match (self.code, self.cause.as_deref()) {
             (Code::BaseConflict, _)
             | (Code::Gate(GateVerdict::GateFailed), Some("target_move.red")) => {
-                Some(super::CookRecoveryStep::Repair)
+                Some(super::CookRecoveryStep::RepairTarget)
             }
             (
                 Code::Gate(GateVerdict::GateEnvironmentUnavailable),
                 Some("target_move.unverifiable"),
-            ) => Some(super::CookRecoveryStep::Publish),
+            ) => Some(super::CookRecoveryStep::Reverify),
             _ => None,
         }
     }

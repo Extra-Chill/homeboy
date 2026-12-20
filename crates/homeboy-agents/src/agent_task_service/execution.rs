@@ -2671,7 +2671,7 @@ fn bind_operator_revision(
     };
     let promotion = super::persisted_promotion_from_record(&worktree_owner.run_id, worktree_owner)?;
     let repair = super::cook_recovery::recorded_delivery_blocker(source)
-        .filter(|blocker| blocker.recovery_step() == Some(super::CookRecoveryStep::Repair));
+        .filter(|blocker| blocker.recovery_step() == Some(super::CookRecoveryStep::RepairTarget));
     if let Some(blocker) = &repair {
         super::cook_attempt_workspace::pin_delivery_repair_base(plan, recipe, blocker)?;
     }
