@@ -2,6 +2,11 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.29.4] - 2026-12-20
+
+### Fixed
+- release components touched by commits that land mid monorepo run
+
 ## [2.29.3] - 2026-12-16
 
 ### Fixed
