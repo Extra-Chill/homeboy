@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.559.0] - 2026-12-20
+
+### Added
+- replay retained runner results during Cook recovery
+
+### Fixed
+- re-adopt local children by portable process start identity
+
 ## [0.558.9] - 2026-12-20
 
 ### Fixed
