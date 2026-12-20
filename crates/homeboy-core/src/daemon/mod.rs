@@ -7034,13 +7034,7 @@ mod tests {
                     Error::internal_io(error.to_string(), Some("spawn test child".to_string()))
                 })?;
                 child_started.expect("daemon supplies child acknowledgement")(
-                    runner_exec_driver::RunnerChildIdentity {
-                        pid: child.id(),
-                        process_group_id: Some(child.id()),
-                        starttime_ticks: crate::process::linux_process_starttime_ticks(child.id())
-                            .ok()
-                            .flatten(),
-                    },
+                    runner_exec_driver::RunnerChildIdentity::capture(child.id(), Some(child.id())),
                 )?;
                 child.wait().map_err(|error| {
                     Error::internal_io(error.to_string(), Some("reap test child".to_string()))
@@ -7051,7 +7045,7 @@ mod tests {
                 runner_exec_driver::RunnerChildIdentity {
                     pid: std::process::id(),
                     process_group_id: None,
-                    starttime_ticks: None,
+                    start_identity: None,
                 },
             )?;
             Ok(DaemonExecOutput::default())

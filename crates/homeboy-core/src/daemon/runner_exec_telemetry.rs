@@ -55,7 +55,7 @@ impl Capture {
     ) -> Value {
         let after = Snapshot::read(
             &self.artifact_roots,
-            child.and_then(|child| child.process_group_id),
+            child.as_ref().and_then(|child| child.process_group_id),
         );
         let daemon = crate::build_identity::current();
         let pair =
@@ -79,7 +79,7 @@ impl Capture {
             "collector_rss_bytes": pair(self.before.rss, after.rss),
             "peak_job_rss_bytes": metrics.and_then(|m| m.get("peak_rss_bytes")),
             "peak_job_child_process_count": metrics.and_then(|m| m.get("child_process_count_peak")),
-            "process_group": child.map(|child| json!({"root_pid": child.pid, "id": child.process_group_id, "starttime_ticks": child.starttime_ticks, "live_members_after": after.group_members})),
+            "process_group": child.map(|child| json!({"root_pid": child.pid, "id": child.process_group_id, "starttime_ticks": child.starttime_ticks(), "live_members_after": after.group_members})),
             "stale_child_process_count": after.group_members,
             "artifact_dir_bytes": pair(self.before.artifact_bytes, after.artifact_bytes),
             "artifact_dir_growth_bytes": self.before.artifact_bytes.zip(after.artifact_bytes).map(|(before, after)| i128::from(after) - i128::from(before)),

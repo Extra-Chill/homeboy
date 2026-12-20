@@ -520,9 +520,6 @@ pub fn process_identity_state_with_start_identity(
         let Some(starttime_ticks) = parse_linux_process_starttime_ticks(&stat) else {
             return ProcessIdentityState::Unverifiable;
         };
-        if linux_process_state_from_stat(&stat) == Some('Z') {
-            return ProcessIdentityState::Dead;
-        }
         if matches!(
             expected_start_identity,
             Some(ProcessStartIdentity::Linux {
@@ -534,31 +531,27 @@ pub fn process_identity_state_with_start_identity(
         {
             return ProcessIdentityState::IdentityMismatch;
         }
-        return ProcessIdentityState::Live;
+        return if linux_process_state_from_stat(&stat) == Some('Z') {
+            ProcessIdentityState::Dead
+        } else {
+            ProcessIdentityState::Live
+        };
     }
 
     #[cfg(target_os = "macos")]
     {
-        let actual = match process_start_identity(pid) {
-            Ok(Some(identity)) => identity,
+        let info = match macos_process_info(pid) {
+            Ok(Some(info)) => info,
             Ok(None) => return ProcessIdentityState::Dead,
-            Err(_) => {
-                // proc_pidinfo may fail even for an absent process (for
-                // example ENOENT on macOS). ESRCH from kill is independent,
-                // conclusive death evidence; EPERM remains fail-closed.
-                if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-                {
-                    return ProcessIdentityState::Dead;
-                }
-                return ProcessIdentityState::Unverifiable;
-            }
+            Err(_) => return ProcessIdentityState::Unverifiable,
         };
         match expected_start_identity {
-            Some(expected) if expected != &actual => ProcessIdentityState::IdentityMismatch,
-            Some(_) => ProcessIdentityState::Live,
+            Some(expected) if expected != &macos_start_identity(&info) => {
+                ProcessIdentityState::IdentityMismatch
+            }
             None if expected_linux_starttime_ticks.is_some() => ProcessIdentityState::Unverifiable,
-            None => ProcessIdentityState::Live,
+            _ if info.pbi_status == libc::SZOMB => ProcessIdentityState::Dead,
+            _ => ProcessIdentityState::Live,
         }
     }
 
@@ -603,40 +596,55 @@ pub fn process_start_identity(
 
     #[cfg(target_os = "macos")]
     {
-        if pid == 0 || pid > i32::MAX as u32 {
-            return Err(format!("invalid process PID {pid}"));
-        }
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let read = unsafe {
-            libc::proc_pidinfo(
-                pid as libc::c_int,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                &mut info as *mut libc::proc_bsdinfo as *mut libc::c_void,
-                std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int,
-            )
-        };
-        if read == 0 {
-            let error = std::io::Error::last_os_error();
-            return if error.raw_os_error() == Some(libc::ESRCH) {
-                Ok(None)
-            } else {
-                Err(format!("inspect process {pid}: {error}"))
-            };
-        }
-        if read != std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int {
-            return Err(format!("inspect process {pid}: incomplete proc_bsdinfo"));
-        }
-        Ok(Some(ProcessStartIdentity::Macos {
-            start_seconds: info.pbi_start_tvsec,
-            start_microseconds: info.pbi_start_tvusec,
-        }))
+        macos_process_info(pid).map(|info| info.as_ref().map(macos_start_identity))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         Ok(None)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_process_info(pid: u32) -> std::result::Result<Option<libc::proc_bsdinfo>, String> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return Err(format!("invalid process PID {pid}"));
+    }
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::pid_t,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            &mut info as *mut libc::proc_bsdinfo as *mut libc::c_void,
+            size,
+        )
+    };
+    if read == size {
+        return Ok(Some(info));
+    }
+    if read == 0 {
+        let error = std::io::Error::last_os_error();
+        // proc_pidinfo can also report ENOENT for an absent process. Use
+        // kill's ESRCH as independent confirmation; EPERM is not death.
+        if error.raw_os_error() == Some(libc::ESRCH)
+            || (unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
+        {
+            return Ok(None);
+        }
+        return Err(format!("inspect process {pid}: {error}"));
+    }
+    Err(format!("inspect process {pid}: incomplete proc_bsdinfo"))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_start_identity(info: &libc::proc_bsdinfo) -> ProcessStartIdentity {
+    ProcessStartIdentity::Macos {
+        start_seconds: info.pbi_start_tvsec,
+        start_microseconds: info.pbi_start_tvusec,
     }
 }
 
