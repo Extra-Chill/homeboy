@@ -209,6 +209,9 @@ fn lab_capacity_gate_weight_light_gate_admits_beside_heavy_gates_up_to_its_cap()
         let report = store.pending_admission_report(heavy[4]).unwrap();
         assert_eq!(report["gate_weight"]["cpu_weight"], 8);
         assert_eq!(report["gate_weight"]["weight_source"], "measured");
+        assert!(report["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("gate CPU reserve")));
 
         // Light gates admit beside them, despite the hot host and the queue.
         assert!(admit(&store, light[0]));
