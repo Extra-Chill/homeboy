@@ -50,6 +50,144 @@ fn record_failed_gate(run: &str, target: &Path, command: &str) -> AgentTaskPromo
 }
 
 #[test]
+fn candidate_recoverable_verbs_do_not_cycle() {
+    use crate::agent_task_finalization::{PublicationTarget, PublicationTargetKind, TargetMove};
+    use homeboy_core::gate::{HomeboyGateKind, HomeboyGateResult, HomeboyGateStatus};
+
+    with_corrected_gate_candidate(|options, _, promotion| {
+        let run = options.identity.initial_run_id.as_str();
+        let store = test_lifecycle_store();
+        let candidate = promotion.candidate.as_ref().unwrap();
+        let target = PublicationTarget {
+            kind: PublicationTargetKind::BaseBranch,
+            branch: "main".into(),
+            live_sha: Some("moved-target".into()),
+            ahead: Some(0),
+            behind_by: Some(1),
+        };
+        let gate =
+            |status| HomeboyGateResult::new("gate-1", "tests", HomeboyGateKind::Command, status);
+        let recover = |request: CookRecoveryRequest| {
+            recover_cook(
+                run,
+                CookRecoveryRequest {
+                    preflight: true,
+                    ..request
+                },
+                &PublishingRecovery::default(),
+            )
+        };
+        let regate = || {
+            recover(CookRecoveryRequest {
+                regate: true,
+                regate_inputs: CookRegateInputs {
+                    placement: Some(
+                        homeboy_control_plane_contract::ControlPlaneGatePlacement::Lab {
+                            runner_id: "lab".into(),
+                        },
+                    ),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        };
+        for (verdict, expected) in [
+            (
+                TargetMove::Unverifiable {
+                    blocked: vec![gate(HomeboyGateStatus::Blocked)
+                        .summary("origin did not supply additional pinned commits")],
+                },
+                CookRecoveryStep::Reverify,
+            ),
+            (
+                TargetMove::Red {
+                    gates: vec![gate(HomeboyGateStatus::Failed)],
+                },
+                CookRecoveryStep::RepairTarget,
+            ),
+            (
+                TargetMove::Conflict {
+                    tip: "moved-target".into(),
+                    paths: vec!["tracked.txt".into()],
+                },
+                CookRecoveryStep::RepairTarget,
+            ),
+        ] {
+            let error = verdict
+                .refusal(&target, &candidate.candidate_sha, run)
+                .unwrap();
+            store
+                .record_cook_delivery_blocker(
+                    run,
+                    crate::agent_task_service::CookDeliveryBlocker::from_target_move(&error)
+                        .unwrap(),
+                )
+                .unwrap();
+            assert_eq!(
+                store.read_record(run).unwrap().state(),
+                homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable
+            );
+            let plan = crate::agent_task_service::plan_cook_recovery(run).unwrap();
+            assert_eq!(plan.step, expected);
+            let publish = |evidence: Option<&str>, verify_ci| {
+                recover(CookRecoveryRequest {
+                    publish: CookPublishRequest {
+                        publish: true,
+                        evidence: evidence.map(str::to_owned),
+                        verify_ci,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+            };
+            let refusal = publish(None, false).unwrap_err();
+            if expected == CookRecoveryStep::Reverify {
+                let suggested = plan.step.next_action("homeboy", run).command;
+                assert_eq!(refusal.details["next_command"], suggested);
+                assert_eq!(regate().unwrap().1, 0);
+                for (evidence, verify_ci) in [(Some("Live acceptance passed"), false), (None, true)]
+                {
+                    let (report, exit) = publish(evidence, verify_ci).unwrap();
+                    assert_eq!(exit, 0, "{report:?}");
+                    assert_eq!(report.step, CookRecoveryStep::Publish);
+                }
+                let replacement = recover(CookRecoveryRequest {
+                    regate: true,
+                    regate_inputs: CookRegateInputs {
+                        gates: Some(VerifyGateOptions {
+                            verify: vec!["true".into()],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .unwrap_err();
+                assert_eq!(replacement.details["next_command"], suggested);
+            } else {
+                assert_eq!(
+                    refusal.details["next_command"],
+                    format!("homeboy agent-task recover {run}")
+                );
+                let (report, exit) = recover(Default::default()).unwrap();
+                assert_eq!(exit, 0, "{report:?}");
+                assert_eq!(report.step, CookRecoveryStep::RepairTarget);
+                for error in [
+                    regate().unwrap_err(),
+                    publish(Some("Live acceptance passed"), false).unwrap_err(),
+                    publish(None, true).unwrap_err(),
+                ] {
+                    assert_eq!(
+                        error.details["next_command"],
+                        refusal.details["next_command"]
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[test]
 fn regate_host_placement_denial_preserves_latest_promotion() {
     use homeboy_control_plane_contract::ControlPlaneGatePlacement;
 

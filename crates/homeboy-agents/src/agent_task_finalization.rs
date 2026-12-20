@@ -419,6 +419,13 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             base_move: None,
         },
     );
+    if let Some(PublicationReverificationSkip::OperatorEvidence(evidence)) =
+        &options.reverification_skip
+    {
+        options.review_dossier.evidence.extend(
+            crate::agent_task_service::operator_acceptance_evidence(evidence),
+        );
+    }
     options.review_dossier.evidence.sort_by(|left, right| {
         left.summary
             .cmp(&right.summary)
@@ -595,6 +602,25 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
                 } else {
                     Some(PublicationBaseMove::ReusedGates)
                 }
+            }
+            TargetMove::Skipped {
+                commit,
+                changed_files: replayed_files,
+            } => {
+                published_sha = commit;
+                changed_files = replayed_files;
+                intent.changed_files.clone_from(&changed_files);
+                let move_kind = match options
+                    .reverification_skip
+                    .as_ref()
+                    .expect("explicit skip authorization")
+                {
+                    PublicationReverificationSkip::OperatorEvidence(_) => {
+                        PublicationBaseMove::SkippedWithOperatorEvidence
+                    }
+                    PublicationReverificationSkip::PrCi => PublicationBaseMove::SkippedForPrCi,
+                };
+                Some(move_kind)
             }
             // Only a manual finalization publishes past a refusal; it reports
             // the drift it did not reconcile, as before.
@@ -1320,6 +1346,12 @@ pub(crate) fn reverification_label(base_move: PublicationBaseMove, tip: &str) ->
         }
         PublicationBaseMove::Reverified => "yes".to_string(),
         PublicationBaseMove::ReusedGates => "skipped (same gated tree)".to_string(),
+        PublicationBaseMove::SkippedWithOperatorEvidence => {
+            "skipped (infrastructure blocked; operator evidence supplied)".to_string()
+        }
+        PublicationBaseMove::SkippedForPrCi => {
+            "skipped (infrastructure blocked; deferred to required PR CI)".to_string()
+        }
         PublicationBaseMove::NotReverified => "no".to_string(),
     };
     format!("target now {tip}, re-verified: {reverified}")
