@@ -95,13 +95,20 @@ durable apply, request `--full` when submitting, then retrieve the saved rows
 with `cleanup status <job-id> --full`. Replaying an apply observes a new pass,
 not the original results.
 
-The cursor orders stable resource-path identities, so retained rows do not
-starve later resources and deleting earlier candidates does not shift the next
-page. Follow the continuation until it is absent, then begin a fresh sweep to
+The cursor walks leases oldest first and uses stable resource-path identities,
+so deleting earlier candidates does not shift the next page. Cursorless apply
+(including automatic retention) saves its place across passes; dry runs do not.
+Follow an explicit continuation until it is absent, then begin a fresh sweep to
 reconsider retained resources and newly registered identities. Each apply
 still revalidates ownership, running processes, Git state, and retention at the
 destructive boundary. Per-resource probes remain subject to the category's
 existing process-group deadline.
+
+Sizing is best-effort, not a deletion guard. A candidate that cannot be measured
+within budget reports `size_bytes: null`. Byte totals exclude unknown sizes;
+cleanup reports `unknown_candidate_size_count` and `unknown_reclaimed_size_count`.
+`retained-storage` likewise marks totals incomplete and reports
+`controller_scratch_unknown_size_count` when scratch byte estimates are missing.
 
 ## Orphaned Artifact Bytes
 

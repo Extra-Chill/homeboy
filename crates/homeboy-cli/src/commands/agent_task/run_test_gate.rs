@@ -257,9 +257,14 @@ fn pull_request_paths(args: &AgentTaskCookArgs, component: &Component) -> Option
         "pull" => url,
         "issues" => {
             let (owner, repo) = repository.split_once('/')?;
-            let prs =
-                super::run_destination::issue_closing_pull_requests(owner, repo, number, &url)
-                    .ok()?;
+            let prs = super::run_destination::issue_closing_pull_requests(
+                owner,
+                repo,
+                number,
+                &url,
+                args.preview,
+            )
+            .ok()?;
             let [pr] = prs.as_slice() else { return None };
             pr.clone()
         }

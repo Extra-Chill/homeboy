@@ -377,6 +377,7 @@ esac
         let max_updates = args.max_updates.unwrap();
         let mut child = Child {
             cook: "cook".into(),
+            ship_intent: None,
             url: url.clone(),
             repo: "o/r".into(),
             run: "run-1".into(),

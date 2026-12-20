@@ -50,12 +50,13 @@ fn gate_dependency_roots(
     Ok((checkout, component_root))
 }
 
-/// Inspect dependency commands using the same candidate walk and provider plans
-/// as execution. All roots are visited because preview cannot predict a failure.
+/// Inspect dependency commands using the same candidate walk as execution,
+/// without invoking provider scripts.
 pub(crate) fn plan_gate_dependency_setup(
     checkout: &Path,
     environment: &AgentTaskGateEnvironmentPolicy,
     gate_commands: Option<&[String]>,
+    lab: bool,
 ) -> Result<Vec<homeboy_core::deps::DependencySetupCommand>> {
     let (checkout, component_root) = gate_dependency_roots(checkout, environment)?;
     let mut steps = Vec::new();
@@ -68,7 +69,7 @@ pub(crate) fn plan_gate_dependency_setup(
         gate_commands,
         |component, root, _| {
             let mut commands = homeboy_core::deps::plan_declared_dependency_setup(
-                component, root, &checkout, false,
+                component, root, &checkout, lab,
             )?;
             let planned = !commands.is_empty();
             steps.append(&mut commands);
@@ -139,6 +140,7 @@ fn hydrate_dependency_roots(
             "stage.dependency_hydration",
             || {
                 let mut evidence = Vec::new();
+                let mut roots = homeboy_core::deps::DependencyHydrationRoots::default();
                 if let Some(outcome) = walk_gate_dependency_roots(
                     checkout,
                     component_root,
@@ -149,7 +151,7 @@ fn hydrate_dependency_roots(
                     |component, root, relative| {
                         let mut outcomes =
                             homeboy_core::deps::hydrate_declared_dependencies_with_component(
-                                component, root, workspace, relative, policy,
+                                component, root, workspace, relative, policy, &mut roots,
                             )?;
                         let failed = outcomes.iter().any(|outcome| {
                             outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed
@@ -234,6 +236,11 @@ fn walk_gate_dependency_roots(
             // is allowed only in real directories beneath the checkout.
             if file_type.is_dir()
                 && path.file_name().is_none_or(|name| name != ".git")
+                && (component_root.starts_with(&path)
+                    || gate_commands.is_none_or(|commands| {
+                        let relative = checkout_relative_path(checkout, &path);
+                        commands.iter().any(|command| command.contains(&relative))
+                    }))
                 && !homeboy_core::deps::is_nested_repository(&path)
             {
                 children.push(path);

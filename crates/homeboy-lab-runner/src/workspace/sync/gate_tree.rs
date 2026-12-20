@@ -20,6 +20,8 @@ pub(super) struct GateTree {
     base: String,
     tree: String,
     origin: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    patch_from_head: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -45,6 +47,7 @@ impl GateCheckout {
 
 impl GateTree {
     fn validate(&self, root: &RootSummary) -> Result<()> {
+        source_materialization::validate_sanitized_git_remote(&self.origin)?;
         validate_absolute_path("remote_path", &root.remote_path)?;
         if root.content_hash != self.tree
             || [&self.head, &self.base, &self.tree]
@@ -77,101 +80,9 @@ pub(super) fn available_commits(
 ) -> Vec<String> {
     gate.commits()
         .into_iter()
-        .filter(|sha| {
-            control
-                .output(
-                    homeboy_core::git::git_command(
-                        Path::new(cache),
-                        &["rev-parse", "--verify", &format!("{sha}^{{commit}}")],
-                        &[],
-                    )
-                    .env("GIT_NO_LAZY_FETCH", "1"),
-                    "inventory runner gate Git cache",
-                )
-                .is_ok_and(|output| {
-                    output.status.success()
-                        && String::from_utf8_lossy(&output.stdout).trim() == *sha
-                })
-        })
+        .filter(|sha| super::origin::contains(Path::new(cache), sha, control))
         .map(str::to_owned)
         .collect()
-}
-
-fn can_seed(origin: &str, runner_id: &str) -> bool {
-    use crate::source_materialization::{
-        validate_lab_stack_repository, validate_runner_git_materialization,
-    };
-    !origin.chars().any(char::is_whitespace)
-        && validate_lab_stack_repository(origin, runner_id).is_ok()
-        && validate_runner_git_materialization(origin, runner_id).is_ok()
-}
-
-pub(super) fn seed_cache(
-    root: &RootSummary,
-    gate: &GateTree,
-    runner_id: &str,
-    control: &WorkspaceControl,
-) -> Result<Vec<String>> {
-    gate.validate(root)?;
-    let cached = available_commits(&root.object_cache, gate, control);
-    if cached.len() == gate.commits().len() || !can_seed(&gate.origin, runner_id) {
-        return Ok(cached);
-    }
-    let cache = Path::new(&root.object_cache);
-    let _lock = lock_cache(cache, control)?;
-    // Another gate may have seeded while this one was waiting for the lock.
-    let mut cached = available_commits(&root.object_cache, gate, control);
-    if cached.len() == gate.commits().len() {
-        return Ok(cached);
-    }
-    init_cache(cache, control)?;
-    // Check the destination after runner-local Git URL rewrites as well.
-    if !control
-        .read_git_evidence(cache, &["ls-remote", "--get-url", "--", &gate.origin])
-        .is_ok_and(|origin| can_seed(&origin, runner_id))
-    {
-        return Ok(cached);
-    }
-    for (sha, name) in [(&gate.base, "gate-seed"), (&gate.head, "gate-seed-head")] {
-        if cached.contains(sha) {
-            continue;
-        }
-        let refspec = format!("+{sha}:refs/homeboy/{name}");
-        let mut fetch = homeboy_core::git::git_command(
-            cache,
-            &[
-                "-c",
-                "gc.auto=0",
-                "-c",
-                "http.lowSpeedLimit=1",
-                "-c",
-                "http.lowSpeedTime=30",
-                "fetch",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--no-recurse-submodules",
-                "--",
-                &gate.origin,
-                &refspec,
-            ],
-            &[],
-        );
-        // Even after URL rewrites, do not let an origin select a local or
-        // external protocol. Only runner-owned transport configuration applies.
-        fetch
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("SSH_ASKPASS_REQUIRE", "never")
-            .env("GIT_ALLOW_PROTOCOL", "https:ssh");
-        // An unpushed commit or unavailable origin is normal here. Trust only
-        // the subsequent inventory, not the fetch exit status.
-        let _ = control.output(&mut fetch, "seed runner gate Git cache");
-        control.checkpoint()?;
-        cached = available_commits(&root.object_cache, gate, control);
-        if gate.base == gate.head {
-            break;
-        }
-    }
-    Ok(cached)
 }
 
 fn lock_cache(cache: &Path, control: &WorkspaceControl) -> Result<fs::File> {
@@ -206,27 +117,6 @@ fn planned_tips(response: PlanResponse) -> Result<Vec<String>> {
         .ok_or_else(|| io("missing gate plan root"))
 }
 
-/// Reuse the plan endpoint for the best-effort seed. Older gate runners
-/// ignore the opt-in field and just return their unchanged inventory.
-fn refresh_plan(
-    runner: &Runner,
-    directory: &Path,
-    summary: &RootSummary,
-    control: &WorkspaceControl,
-) -> Result<Vec<String>> {
-    write_json(
-        &directory.join("plan.json"),
-        &PlanRequest {
-            lab_contract_version: CONTRACT,
-            roots: vec![summary.clone()],
-            gate_seed_runner_id: Some(runner.id.clone()),
-            cook_probe: None,
-        },
-    )?;
-    let response = serde_json::from_value(invoke(runner, directory, None, control)?).map_err(io)?;
-    planned_tips(response)
-}
-
 /// `None` means this runner predates gate-tree support; no commit was sent.
 /// Repositories with validation sibling inputs also keep the snapshot path.
 pub(crate) fn sync_gate_tree(
@@ -249,7 +139,7 @@ pub(crate) fn sync_gate_tree(
     let cwd = homeboy_core::git::repo_root(cwd)
         .ok_or_else(|| io("gate repository root is unavailable"))?;
     let mut timer = PhaseTimer::current();
-    let Some((scratch, summary, gate)) =
+    let Some((scratch, mut summary, mut gate)) =
         timer.time_live(format!("{phase}.prepare"), || -> Result<_> {
             let git = |args: &[&str]| control.read_git_evidence(&cwd, args);
             let lint_base = homeboy_agents::agent_task_gate::component_lint_base(&request.label);
@@ -279,7 +169,9 @@ pub(crate) fn sync_gate_tree(
                 ])?,
                 origin: git(&["config", "--get", "remote.origin.url"])
                     .unwrap_or_else(|_| "homeboy-controller-bundle".into()),
+                patch_from_head: false,
             };
+            source_materialization::validate_sanitized_git_remote(&gate.origin)?;
             if gate.head != fingerprint.head || gate.tree != fingerprint.tree {
                 return Err(io("gate fingerprint is not a pinned Git identity"));
             }
@@ -337,7 +229,6 @@ pub(crate) fn sync_gate_tree(
                 &PlanRequest {
                     lab_contract_version: CONTRACT,
                     roots: vec![summary.clone()],
-                    gate_seed_runner_id: None,
                     cook_probe: None,
                 },
             )?;
@@ -355,32 +246,38 @@ pub(crate) fn sync_gate_tree(
     }
     let index = scratch.path().join("0");
     fs::create_dir(&index).map_err(io)?;
+    gate.patch_from_head = response.gate_head_patch_supported;
+    summary.gate_tree = Some(gate.clone());
     let mut cached = planned_tips(response)?;
     let mut seeded = false;
-    if cached.len() < gate.commits().len() && can_seed(&gate.origin, &runner.id) {
-        let step = format!("{phase}.runner_fetch");
-        let started = Instant::now();
-        let mut fetch = timer.start(step.clone());
-        fetch.observe();
-        let refreshed = refresh_plan(&runner, scratch.path(), &summary, control);
-        let error = match refreshed {
-            Ok(tips) => {
-                seeded = tips.iter().any(|tip| !cached.contains(tip));
-                cached = tips;
-                (!seeded).then(|| io("origin did not supply additional pinned commits"))
+    let mut fallback_reason = None;
+    if cached.len() < gate.commits().len()
+        && !source_materialization::controller_routes_source(&runner, &gate.origin)
+        && super::origin::allowed(&gate.origin)
+    {
+        let mut span = timer.start(format!("{phase}.runner_fetch"));
+        span.observe();
+        let pins = [&gate.base, &gate.head].into_iter().cloned().collect();
+        match super::cook_cost::fetch_cook_source(
+            &runner,
+            &summary.object_cache,
+            &gate.origin,
+            pins,
+            control,
+        ) {
+            Ok(inventory) => {
+                seeded = inventory.fetched;
+                fallback_reason = inventory.failure.map(|reason| reason.as_str());
+                for sha in inventory.verified {
+                    if gate.commits().contains(&sha.as_str()) && !cached.contains(&sha) {
+                        cached.push(sha);
+                    }
+                }
             }
-            Err(error) => Some(error),
-        };
-        fetch.complete(error.is_some());
-        control.checkpoint()?;
-        if let Some(error) = error {
-            super::super::control::record_materialization_retry(
-                &step,
-                1,
-                &error,
-                started.elapsed(),
-            );
+            Err(_) => fallback_reason = Some("runner_origin_fetch_unavailable"),
         }
+        span.complete(fallback_reason.is_some());
+        control.checkpoint()?;
     }
     let bundle = timer.time_live(format!("{phase}.prepare.delta"), || -> Result<_> {
         let patch = fs::File::create(index.join("candidate.patch")).map_err(io)?;
@@ -396,7 +293,11 @@ pub(crate) fn sync_gate_tree(
                     "--no-textconv",
                     "--src-prefix=a/",
                     "--dst-prefix=b/",
-                    &gate.base,
+                    if gate.patch_from_head {
+                        &gate.head
+                    } else {
+                        &gate.base
+                    },
                     &gate.tree,
                     "--",
                 ],
@@ -421,6 +322,8 @@ pub(crate) fn sync_gate_tree(
         let root = pinned.root();
         let (refs, prerequisites) = if cached.contains(&gate.base) {
             (vec!["HEAD".to_owned()], vec![gate.base.clone()])
+        } else if cached.contains(&gate.head) {
+            (vec![gate.base.clone()], vec![gate.head.clone()])
         } else {
             (
                 super::super::git::controller_bundle_refs("HEAD", Some(&gate.base), &[]),
@@ -473,12 +376,12 @@ pub(crate) fn sync_gate_tree(
         ..Default::default()
     };
     let bundle_bytes = bundle.as_ref().map_or(0, |(_, _, bytes)| *bytes);
-    let mode = if seeded && cached.contains(&gate.base) {
-        "runner_fetch"
+    let mode = if seeded && fallback_reason.is_none() {
+        "runner_origin_fetch"
     } else if bundle.is_some() {
         "controller_bundle"
     } else {
-        "gate_cached_base"
+        "runner_object_cache"
     };
     let mut metadata = workspace_metadata(WorkspaceMetadataRequest {
         runner_id: &runner.id,
@@ -486,7 +389,7 @@ pub(crate) fn sync_gate_tree(
         remote_path: &summary.remote_path,
         sync_mode: options.mode,
         actual_materialization_mode: Some(mode),
-        fallback_reason: None,
+        fallback_reason,
         source_transfer: None,
         snapshot_identity: &identity,
         snapshot_excludes: &[],
@@ -538,6 +441,7 @@ pub(crate) fn sync_gate_tree(
         mode,
     );
     plan.actual_materialization_mode = Some(mode.into());
+    plan.fallback_reason = fallback_reason.map(str::to_owned);
     plan.bundle_bytes = Some(bundle_bytes);
     plan.controller_git_bundle = bundle_provenance;
     let current_workspace =
@@ -698,14 +602,13 @@ pub(super) fn assemble(
         control.read_git_evidence(
             cache,
             &[
-                "fetch",
-                "--no-auto-maintenance",
-                "--no-tags",
-                "--no-write-fetch-head",
+                "bundle",
+                "unbundle",
                 bundle.to_str().ok_or_else(|| io("invalid bundle path"))?,
-                "+HEAD:refs/homeboy/gate-tip",
             ],
         )?;
+        control.read_git_evidence(cache, &["update-ref", "refs/homeboy/gate-tip", &gate.head])?;
+        control.read_git_evidence(cache, &["update-ref", "refs/homeboy/gate-base", &gate.base])?;
     }
     if available_commits(&root.summary.object_cache, gate, control).len() != gate.commits().len() {
         return Err(io("gate Git cache lost required commits"));
@@ -769,6 +672,11 @@ pub(super) fn assemble(
         || !git(&source, &["clean", "-ndffx"])?.is_empty()
     {
         return Err(io("dirty or mutated cached gate base; refusing reuse"));
+    }
+    // The verified Git closure supplies all committed changes; only the
+    // overlay from HEAD to the candidate tree needs a controller patch.
+    if gate.patch_from_head {
+        git(&source, &["read-tree", "--reset", "-u", &gate.head])?;
     }
     fs::write(source.join(".git/HEAD"), format!("{}\n", gate.head)).map_err(io)?;
     git(&source, &["remote", "add", "origin", &gate.origin])?;

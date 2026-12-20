@@ -74,9 +74,10 @@ a Cook still queued or waiting on admission reads `queued` or `running`, never
 `queued`, `running`, `failed`, or `succeeded`), and the human summary renders
 its headline and `Phase:` from the same projection.
 Status reads exit zero even when the subject needs action; use
-`--strict-subject-exit` to preserve the legacy nonzero exit behavior. A payload
-that planned work without executing it (cook-batch without `--run-plan`, or
-`--dry-run`) reports envelope status `planned` rather than `succeeded`.
+`--strict-subject-exit` to preserve the legacy nonzero exit behavior. A
+`cook-batch` preview (no `--run-plan`) reports envelope status `plan_only` and
+`admitted: false` with a zero exit code. Other planning payloads that report
+`ready` (such as `--dry-run`) still map to envelope status `planned`.
 
 Failure:
 
