@@ -4058,6 +4058,7 @@ mod tests {
         let file_program = "tests=$(git diff --name-only main -- tests)\nfor test in $tests; do sh \"$test\"; done\n";
         let source = |program: &str, kind: &str, path: Option<&str>| AgentTaskGateInputSource {
             require_pass: false,
+            cook_base_diff_only: false,
             visibility: AgentTaskGateVisibility::Visible,
             source_kind: kind.into(),
             path: path.map(str::to_string),
@@ -4121,6 +4122,7 @@ mod tests {
             verify: vec![declared.clone()],
             input_sources: vec![AgentTaskGateInputSource {
                 require_pass: false,
+                cook_base_diff_only: false,
                 visibility: AgentTaskGateVisibility::Visible,
                 source_kind: "homeboy-injected".into(),
                 path: None,
@@ -4212,6 +4214,7 @@ mod tests {
             let sources: Vec<AgentTaskGateInputSource> = path
                 .map(|path| AgentTaskGateInputSource {
                     require_pass: false,
+                    cook_base_diff_only: false,
                     label: None,
                     visibility: AgentTaskGateVisibility::Visible,
                     source_kind: "file".into(),
