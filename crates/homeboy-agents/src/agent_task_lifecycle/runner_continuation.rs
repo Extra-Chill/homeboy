@@ -145,6 +145,16 @@ pub trait RunnerContinuationProvider: Send + Sync {
         job_id: &str,
     ) -> Result<RunnerJobLogSnapshot>;
 
+    /// Read the exact job log for explicit recovery, restoring the owner
+    /// transport if necessary.
+    fn runner_job_log_snapshot_for_recovery(
+        &self,
+        runner_id: &str,
+        job_id: &str,
+    ) -> Result<RunnerJobLogSnapshot> {
+        self.runner_job_log_snapshot(runner_id, job_id)
+    }
+
     /// Durable execution history survives pruning of the transport job. This
     /// reads a run resource; it does not recreate a live claim or dispatch work.
     fn runner_run_record(

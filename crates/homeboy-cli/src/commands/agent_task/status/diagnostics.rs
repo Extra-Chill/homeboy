@@ -620,12 +620,20 @@ pub(super) fn runner_result_not_projected_diagnostic(
     let reason = projection
         .and_then(|projection| projection["reason"].as_str())
         .unwrap_or("unrecorded");
-    let next_action = runner_job_logs_command(record);
+    let not_retained = reason == "runner_job_not_retained";
+    let next_action = (!not_retained)
+        .then(|| runner_job_logs_command(record))
+        .flatten();
+    let retention = if not_retained {
+        "the job-owning daemon did not retain the job log"
+    } else {
+        "the runner result is retained"
+    };
     Some(CollectedDiagnostic {
         task_id: record.run_id.clone(),
         class: "agent_task.runner_result_not_projected".to_string(),
         message: format!(
-            "runner job succeeded, but no agent-task aggregate was projected from its result (projection failure: {reason}); the runner result is retained{}",
+            "runner job succeeded, but no agent-task aggregate was projected from its result (projection failure: {reason}); {retention}{}",
             next_action
                 .as_deref()
                 .map(|command| format!(", inspect it with `{command}`"))
@@ -636,7 +644,7 @@ pub(super) fn runner_result_not_projected_diagnostic(
             "runner_id": record.runner_id(),
             "runner_job_id": record.runner_job_id(),
             "runner_result_projection": projection,
-            "result_retained": true,
+            "result_retained": !not_retained,
             "next_action": next_action,
         }),
     })

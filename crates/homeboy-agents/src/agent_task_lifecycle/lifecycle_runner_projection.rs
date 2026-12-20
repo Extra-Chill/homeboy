@@ -583,6 +583,140 @@ pub fn project_terminal_runner_result_in_store(
     ))
 }
 
+pub(crate) const DAEMON_RUNNER_RESULT_REPLAY: &str = "daemon_runner_result_replay";
+
+/// Re-project only aggregate evidence from the exact daemon job. Unlike
+/// foreground projection, a transport-only result must not settle the run.
+/// Returns a typed fallback reason only when the evidence is missing.
+pub(crate) fn replay_runner_result_in_store(
+    store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    runner_id: &str,
+    job_id: &str,
+) -> Result<Option<Value>> {
+    if store
+        .read_record_with_aggregate_bounded(run_id)?
+        .1
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let snapshot = super::runner_continuation::with_runner_continuation(|provider| {
+        provider.runner_job_log_snapshot_for_recovery(runner_id, job_id)
+    });
+    let (mut record, aggregate) = store.read_record_with_aggregate_bounded(run_id)?;
+    if aggregate.is_some() {
+        return Ok(None);
+    }
+    if !record.state().is_terminal()
+        || record.runner_id() != Some(runner_id)
+        || record.runner_job_id() != Some(job_id)
+    {
+        return Err(Error::validation_invalid_argument(
+            "runner_job_id",
+            "the terminal attempt no longer matches the runner job selected for replay",
+            Some(run_id.into()),
+            None,
+        ));
+    }
+    let failure = match snapshot {
+        Ok(snapshot) => {
+            validate_runner_job_snapshot(&record, &snapshot)?;
+            if snapshot
+                .job
+                .target_runner_id
+                .as_deref()
+                .is_some_and(|id| id != runner_id)
+                || snapshot
+                    .events
+                    .iter()
+                    .any(|event| event.job_id != snapshot.job.id)
+            {
+                return Err(Error::validation_invalid_argument(
+                    "runner_job_id",
+                    "the daemon snapshot contains evidence from a different runner or job",
+                    Some(run_id.into()),
+                    None,
+                ));
+            }
+            if !snapshot.job.status.is_terminal() {
+                return Err(Error::internal_unexpected(
+                    "the daemon has not settled the runner job; retrying the provider would race it",
+                ));
+            }
+            let parse_error = match terminal_runner_lifecycle_event(&record, &snapshot.events) {
+                Ok(Some(event)) => {
+                    let metadata = record.ensure_metadata_object();
+                    metadata.remove("runner_result_projection");
+                    metadata.insert(
+                        "terminal_transport_recovery".to_string(),
+                        json!(DAEMON_RUNNER_RESULT_REPLAY),
+                    );
+                    project_terminal_runner_lifecycle_event_in_store(
+                        store,
+                        &mut record,
+                        &snapshot,
+                        &event,
+                    )?;
+                    return Ok(None);
+                }
+                Ok(None) => None,
+                Err(error) if error.code == homeboy_core::error::ErrorCode::InternalJsonError => {
+                    Some(error)
+                }
+                Err(error) => return Err(error),
+            };
+            let mut failure = super::agent_task_lifecycle_event::runner_result_projection_failure(
+                &snapshot.events,
+            );
+            if let Some(error) = parse_error {
+                failure["parse_error"] = error.details;
+            }
+            failure["message"] = json!(format!(
+                "Daemon job log yielded no aggregate ({})",
+                failure["reason"].as_str().unwrap_or_default()
+            ));
+            failure
+        }
+        Err(error)
+            if matches!(
+                error.details["runner_job_absence"].as_str(),
+                Some("ledger_absent")
+            ) =>
+        {
+            json!({
+                "reason": "runner_job_not_retained",
+                "message": format!("The job-owning daemon did not retain the exact job: {}", error.message),
+            })
+        }
+        Err(error) => return Err(error),
+    };
+    let mut failure = failure;
+    failure["source"] = json!("daemon_replay");
+    let committed = store.mutate_record(run_id, |stored| {
+        if stored.revision != record.revision {
+            return false;
+        }
+        stored
+            .ensure_metadata_object()
+            .insert("runner_result_projection".into(), failure.clone());
+        true
+    })?;
+    if committed.is_none() {
+        if store
+            .read_record_with_aggregate_bounded(run_id)?
+            .1
+            .is_some()
+        {
+            return Ok(None);
+        }
+        return Err(Error::internal_unexpected(
+            "the attempt changed while replaying its runner result; recover again",
+        ));
+    }
+    Ok(Some(failure))
+}
+
 fn record_pending_runner_synchronization(
     record: &mut AgentTaskRunRecord,
     snapshot: &homeboy_core::api_jobs::RunnerJobLogSnapshot,

@@ -179,6 +179,15 @@ fn render_recover_summary(payload: &Value) -> String {
             string_value(payload, &["status"]).unwrap_or("unknown")
         ),
     ];
+    if let Some(replay) = payload.pointer("/result/runner_result_replay") {
+        if let Some(reason) = string_value(replay, &["failure", "message"]) {
+            lines.push(format!("Runner result replay unavailable: {reason}"));
+        } else if let Some(step) = string_value(replay, &["next_step", "kind"]) {
+            lines.push(format!(
+                "Runner aggregate recovered; follow-up step: {step}"
+            ));
+        }
+    }
     // A regate's gates run where its recorded or operator-selected gate
     // placement says, not where the step job runs (#19701).
     if let Some(gates) = payload
