@@ -958,6 +958,252 @@ fn seed_candidate_commit_aggregate_in_store(
         .expect("persist candidate aggregate");
 }
 
+#[test]
+fn cook_recovery_replays_compacted_runner_result_or_falls_back() {
+    use crate::agent_task_service::{CookRecoveryPerformer, CookRecoveryReport, CookRecoveryStep};
+    use agent_task_lifecycle::{RunnerContinuationProvider, RunnerContinuationTestGuard};
+    use homeboy_core::api_jobs::{
+        JobEvent, JobEventKind, JobStatus, JobStore, RunnerJobLogSnapshot,
+    };
+    use serde_json::json;
+
+    struct Runner(Result<RunnerJobLogSnapshot>, Arc<AtomicUsize>);
+    impl RunnerContinuationProvider for Runner {
+        fn runner_job_log_snapshot(&self, runner: &str, job: &str) -> Result<RunnerJobLogSnapshot> {
+            assert_eq!(runner, "fixture-lab");
+            if let Ok(snapshot) = &self.0 {
+                assert_eq!(job, snapshot.job.id.to_string());
+            }
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.clone()
+        }
+        fn is_runner_connected(&self, _: &str) -> bool {
+            true
+        }
+        fn run_continuation_exec(&self, _: &str, _: &str, _: &[String], _: &str) -> Result<i32> {
+            unreachable!("replay only reads the runner job")
+        }
+    }
+    #[derive(Default)]
+    struct Recovery {
+        continues: AtomicUsize,
+        retries: AtomicUsize,
+    }
+    impl CookRecoveryPerformer for Recovery {
+        fn admit_step(
+            &self,
+            report: &CookRecoveryReport,
+            _: &crate::agent_task_service::CookRecoveryOverrides,
+        ) -> Result<Option<Value>> {
+            assert!(matches!(
+                report.step,
+                CookRecoveryStep::Continue { .. } | CookRecoveryStep::Regate
+            ));
+            let record = agent_task_lifecycle::exact_record(&report.run_id)?;
+            assert!(record.candidate.is_some());
+            self.continues.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(json!({"status": "admitted"})))
+        }
+        fn preflight_continue_cook(&self, _: &str, _: bool) -> Result<(Value, i32)> {
+            unreachable!()
+        }
+        fn retry(&self, run: &str) -> Result<(Value, i32)> {
+            super::super::retry_admission(run)?;
+            self.retries.fetch_add(1, Ordering::SeqCst);
+            Ok((json!({"status": "queued"}), 0))
+        }
+        fn reconcile(&self, _: &str) -> Result<(Value, i32)> {
+            unreachable!()
+        }
+        fn adopt(&self, _: &str, _: &str) -> Result<(Value, i32)> {
+            unreachable!()
+        }
+    }
+
+    for failure in [
+        None,
+        Some("runner_job_not_retained"),
+        Some("stdout_not_json"),
+    ] {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            // Keep the candidate local to the fixture's execution runner; this
+            // test does not need the separate bundle fetch transport.
+            let _runner = homeboy_core::test_support::EnvVarGuard::set(
+                homeboy_core::lab_contract::LAB_EXECUTION_RUNNER_ID_ENV,
+                "fixture-lab",
+            );
+            let cook_id = "cook-replay-compacted-result";
+            let mut options =
+                batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+            options.retry_policy.max_attempts = 2;
+            persist_initial_recipe(&options).unwrap();
+            super::super::materialize_initial_cook_attempt(&options).unwrap();
+            let run_id = &options.identity.initial_run_id;
+            let plan = &options.identity.initial_plan;
+            let mut job = JobStore::default().create("agent-task");
+            job.status = JobStatus::Succeeded;
+            job.target_runner_id = Some("fixture-lab".into());
+            job.event_count = 1;
+            let job_id = job.id.to_string();
+            agent_task_lifecycle::record_detached_lab_run(
+                agent_task_lifecycle::DetachedLabRunRecord {
+                    run_id,
+                    runner_id: "fixture-lab",
+                    runner_job_id: &job_id,
+                    remote_workspace: "/runner/workspace",
+                    remote_command: &["homeboy".into(), "agent-task".into()],
+                },
+            )
+            .unwrap();
+            let mut event = JobEvent {
+                sequence: 1,
+                job_id: job.id,
+                kind: JobEventKind::Result,
+                timestamp_ms: 2,
+                message: None,
+                data: Some(json!({"exit_code": 0, "stdout": "truncated=[REDACTED]"})),
+            };
+            agent_task_lifecycle::project_terminal_runner_result(
+                run_id,
+                &RunnerJobLogSnapshot {
+                    job: job.clone(),
+                    events: vec![event.clone()],
+                },
+            )
+            .unwrap();
+            let before = agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+                record.compact_runner_job_result();
+                record
+                    .ensure_metadata_object()
+                    .remove("runner_result_projection");
+            })
+            .unwrap();
+            assert!(before.state().is_terminal());
+            assert!(!before
+                .runner_job_terminal()
+                .unwrap()
+                .has_uncompacted_result());
+            assert!(super::super::runner_reported_success(&before));
+            let executions = before.provider_executions_consumed();
+            let store = test_lifecycle_store();
+            assert!(store
+                .read_record_with_aggregate_bounded(run_id)
+                .unwrap()
+                .1
+                .is_none());
+
+            if failure.is_none() {
+                let aggregate = crate::agent_task_scheduler::AgentTaskAggregate {
+                    schema: crate::agent_task::AGENT_TASK_AGGREGATE_SCHEMA.into(),
+                    plan_id: plan.plan_id.clone(),
+                    totals: crate::agent_task_scheduler::AgentTaskAggregateTotals {
+                        succeeded: 1,
+                        ..Default::default()
+                    },
+                    outcomes: vec![crate::agent_task::AgentTaskOutcome {
+                        task_id: plan.tasks[0].task_id.clone(),
+                        status: crate::agent_task::AgentTaskOutcomeStatus::Succeeded,
+                        candidate: Some(committed_fixture_candidate(
+                            &home.path().join("replayed-candidate"),
+                            run_id,
+                        )),
+                        outputs: test_review_form_outputs(),
+                        ..Default::default()
+                    }],
+                    events: vec![],
+                    artifact_lineage: vec![],
+                    child_runs: vec![],
+                    artifact_bindings: vec![],
+                    queue: Default::default(),
+                };
+                event.data = Some(json!({"exit_code": 0, "stdout": json!({
+                    "schema": "homeboy/command-result/v3", "command": "agent-task", "operation": "run-plan",
+                    "success": true, "data": aggregate,
+                }).to_string()}));
+            }
+            let snapshot = RunnerJobLogSnapshot {
+                job,
+                events: vec![event],
+            };
+            let reads = Arc::new(AtomicUsize::new(0));
+            let _runner = RunnerContinuationTestGuard::install(Box::new(Runner(
+                if failure == Some("runner_job_not_retained") {
+                    Err(Error::new(
+                        homeboy_core::ErrorCode::RunnerJobLost,
+                        "the job-owning daemon did not retain the exact job",
+                        json!({"runner_job_absence": "ledger_absent"}),
+                    ))
+                } else {
+                    Ok(snapshot)
+                },
+                reads.clone(),
+            )));
+            let performer = Recovery::default();
+            let replay = CookRecoveryStep::ReplayRunnerResult {
+                runner_id: "fixture-lab".into(),
+                runner_job_id: job_id.clone(),
+            };
+            let (preflight, exit) = crate::agent_task_service::recover_cook(
+                cook_id,
+                crate::agent_task_service::CookRecoveryRequest {
+                    preflight: true,
+                    ..Default::default()
+                },
+                &performer,
+            )
+            .unwrap();
+            assert_eq!(exit, 0, "{preflight:#?}");
+            assert_eq!(preflight.step, replay);
+            assert_eq!(
+                serde_json::to_value(preflight).unwrap()["step"]["kind"],
+                "replay_runner_result"
+            );
+            assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+            let (report, exit) =
+                crate::agent_task_service::recover_cook(cook_id, Default::default(), &performer)
+                    .unwrap();
+            assert_eq!(exit, 0, "{report:#?}");
+            let (record, aggregate) = store.read_record_with_aggregate_bounded(run_id).unwrap();
+            assert_eq!(record.provider_executions_consumed(), executions);
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+            if let Some(reason) = failure {
+                assert_eq!(
+                    report.step,
+                    CookRecoveryStep::Retry {
+                        replaces_checkpoint: false
+                    }
+                );
+                assert_eq!(
+                    report.result.unwrap()["runner_result_replay"]["failure"]["reason"],
+                    reason
+                );
+                assert_eq!(
+                    record.metadata["runner_result_projection"]["reason"],
+                    reason
+                );
+                assert!(aggregate.is_none());
+                assert_eq!(performer.retries.load(Ordering::SeqCst), 1);
+                assert_eq!(performer.continues.load(Ordering::SeqCst), 0);
+            } else {
+                assert_eq!(report.step, replay);
+                assert!(aggregate.unwrap().outcomes[0].candidate.is_some());
+                assert_eq!(performer.retries.load(Ordering::SeqCst), 0);
+                assert_eq!(performer.continues.load(Ordering::SeqCst), 1);
+                assert!(agent_task_lifecycle::replay_runner_result_in_store(
+                    &store,
+                    run_id,
+                    "fixture-lab",
+                    &job_id
+                )
+                .unwrap()
+                .is_none());
+                assert_eq!(store.read_record(run_id).unwrap().revision, record.revision);
+            }
+        });
+    }
+}
+
 fn no_change_side_effects(
     promotions: Arc<AtomicUsize>,
     finalizations: Arc<AtomicUsize>,

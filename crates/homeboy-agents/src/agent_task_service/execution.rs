@@ -2445,7 +2445,14 @@ fn retryable_cook_attempt(
             });
     let operator_revision = source.state().is_terminal()
         && crate::agent_task_feedback::has_pending(lifecycle_store, cook_id);
+    let replay_without_aggregate = source.state().is_terminal()
+        && super::cook_recovery::runner_result_replay_failed(source)
+        && lifecycle_store
+            .read_record_with_aggregate_bounded(&source.run_id)?
+            .1
+            .is_none();
     let source_is_retryable = retryable_pre_execution_failure
+        || replay_without_aggregate
         || failed_provider_without_candidate
         || acceptance_repair
         || operator_revision;
