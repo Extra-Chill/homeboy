@@ -693,6 +693,7 @@ impl VerifyGateArgs {
         program: String,
         source_kind: &str,
         label: Option<String>,
+        cook_base_diff_only: bool,
     ) {
         if self.verify.contains(&program) || self.private_verify.contains(&program) {
             return;
@@ -704,13 +705,18 @@ impl VerifyGateArgs {
         );
         source.source_kind = source_kind.to_string();
         source.label = label;
+        source.cook_base_diff_only = cook_base_diff_only;
         self.input_sources.push(source);
         self.verify.push(program);
     }
 
     /// Declare a controller-derived public gate ahead of every other gate, so
     /// a cheap check produces evidence before long suites run (#19718).
-    pub(crate) fn prepend_controller_verify(&mut self, program: String, label: Option<String>) {
+    pub(crate) fn prepend_changed_component_lint(
+        &mut self,
+        program: String,
+        label: Option<String>,
+    ) {
         if self.verify.contains(&program) || self.private_verify.contains(&program) {
             return;
         }
@@ -721,6 +727,7 @@ impl VerifyGateArgs {
         );
         source.source_kind = "homeboy-injected".to_string();
         source.label = label;
+        source.cook_base_diff_only = true;
         self.input_sources.insert(0, source);
         self.verify.insert(0, program);
     }
@@ -899,6 +906,7 @@ fn inline_gate_source(
         redaction_policy,
         label: None,
         require_pass: false,
+        cook_base_diff_only: false,
     }
 }
 
@@ -1063,6 +1071,7 @@ fn snapshot_gate_file(
             redaction_policy,
             label: None,
             require_pass: false,
+            cook_base_diff_only: false,
         },
     ))
 }

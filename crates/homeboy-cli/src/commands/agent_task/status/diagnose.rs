@@ -562,6 +562,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         value["terminal_outcome"] = json!(outcome);
     }
     attach_gate_cleanup_warnings(&mut value, &record);
+    attach_base_gate_evidence(&mut value, &record);
     attach_dependency_hydration_steps(&mut value, &record);
     super::super::candidate_location::attach_candidate_location(&mut value, &record);
     let mut gate_phases = Vec::new();
@@ -782,6 +783,7 @@ fn diagnose_live_cook(record: &AgentTaskRunRecord) -> CmdResult<Value> {
         "next_commands": commands,
     });
     attach_live_cook_observation(&mut value, record);
+    attach_base_gate_evidence(&mut value, record);
     attach_lab_admission_wait(&mut value, record, None);
     super::super::candidate_location::attach_candidate_location(&mut value, record);
     super::super::cook_summary::attach(
@@ -1033,6 +1035,7 @@ pub(in crate::commands::agent_task) fn attach_recorded_gate_and_hydration_eviden
     value: &mut Value,
     record: &AgentTaskRunRecord,
 ) {
+    attach_base_gate_evidence(value, record);
     let failures = recorded_gate_failure_summaries(record);
     if !failures.is_empty() {
         value["gate_failures"] = json!(failures);
@@ -1041,6 +1044,27 @@ pub(in crate::commands::agent_task) fn attach_recorded_gate_and_hydration_eviden
     if let Some(setup) = super::dependency_failure::project_pre_execution(record) {
         value["dependency_setup"] = setup;
     }
+}
+
+/// List admission verdicts without duplicating gate output or log evidence.
+fn attach_base_gate_evidence(value: &mut Value, record: &AgentTaskRunRecord) {
+    let Some(gates) = record.metadata["cook_gate_baseline"].as_array() else {
+        return;
+    };
+    value["base_gates"] = json!(gates
+        .iter()
+        .map(|gate| {
+            let mut entry = json!({
+                "gate": gate["gate"],
+                "label": gate["label"].as_str().or_else(|| gate["command"].as_str()),
+                "status": gate["status"],
+            });
+            if let Some(reason) = gate.get("reason") {
+                entry["reason"] = reason.clone();
+            }
+            entry
+        })
+        .collect::<Vec<_>>());
 }
 
 /// A Cook stopped by its dependency install names the failing package, its
