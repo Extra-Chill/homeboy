@@ -138,6 +138,35 @@ fn recorded_worktree_stash_rule_matches_branch_or_head_only() {
 
 #[test]
 fn linked_worktree_root_proof_rejects_untrusted_git_metadata() {
+    let child =
+        crate::test_support::harness_test_name(module_path!(), "linked_worktree_root_proof_child");
+    let path = homeboy_engine_primitives::command_path::runner_tool_path(None, None)
+        .expect("system Git tool path");
+    // Fixture setup and all three rev-parse probes inherit their process's
+    // environment. The release_download timeout test shadows Git on PATH with
+    // a sleeping script that can succeed with empty stdout; push_transport's
+    // rewrite tests inject GIT_CONFIG_COUNT and its key/value slots.
+    let output = crate::test_support::run_child_test(
+        std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", &child, "--ignored"])
+            .current_dir("/")
+            .env_clear()
+            .env("PATH", path)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1"),
+        &child,
+    );
+    assert!(
+        output.status.success(),
+        "linked-worktree proof fixture failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "runs under the parent test with an isolated Git environment"]
+fn linked_worktree_root_proof_child() {
     let temporary = tempfile::tempdir().expect("temporary directory");
     let primary = temporary.path().join("primary");
     initialize_git_repository(&primary);
