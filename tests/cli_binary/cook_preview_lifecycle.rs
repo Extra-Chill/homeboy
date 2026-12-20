@@ -1015,6 +1015,172 @@ pub(super) fn initialize_git_repository(path: &std::path::Path) {
     assert!(output.status.success(), "name fixture branch failed");
 }
 
+#[cfg(unix)]
+#[test]
+fn cook_ship_rearms_after_feedback() {
+    use homeboy::core::test_support::{HermeticTestContext, TestBinary};
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    let context = HermeticTestContext::new();
+    let source = context.root().join("ship-source");
+    initialize_git_repository(&source);
+    let origin = context.home().join("origin.git");
+    let worktree = context.root().join("ship-worktree");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&source)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    };
+    git(&["init", "--bare", origin.to_str().unwrap()]);
+    let remote = "https://github.com/example/ship-fixture.git";
+    git(&["remote", "add", "origin", remote]);
+    git(&["push", origin.to_str().unwrap(), "main"]);
+    git(&[
+        "worktree",
+        "add",
+        "-b",
+        "cook/ship",
+        worktree.to_str().unwrap(),
+        "main",
+    ]);
+    let path = super::fake_pi::offline_github(context.home());
+    let git_program = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("git"))
+        .find(|path| path.is_file())
+        .expect("git executable");
+    homeboy_test_support::write_executable(
+        &context.home().join("bin/git"),
+        format!(r#"#!/bin/sh
+case " $* " in
+  *' push '*|*' fetch '*|*' ls-remote '*) exec {git_program:?} -c 'url.{origin}.insteadOf={remote}' "$@" ;;
+  *) exec {git_program:?} "$@" ;;
+esac
+"#, origin = origin.display()),
+        0o755,
+    ).unwrap();
+    homeboy_test_support::write_executable(
+        &context.home().join("bin/gh"),
+        r#"#!/bin/sh
+set -eu
+url=https://github.com/example/ship-fixture/pull/1
+origin="$HOME/origin.git"
+[ "$1" != --version ] || exit 0
+case "$1 $2" in
+  'auth status') exit 0 ;;
+  'repo view') echo '{"nameWithOwner":"example/ship-fixture","defaultBranchRef":{"name":"main"}}' ;;
+  'pr list')
+    if [ -f "$HOME/published" ]; then
+      printf '[{"number":1,"title":"feat: exercise automatic landing","url":"%s","state":"OPEN","isDraft":true,"baseRefName":"main","headRefName":"cook/ship"}]\n' "$url"
+    else echo '[]'; fi ;;
+  'pr create') touch "$HOME/published"; echo "$url" ;;
+  'api -X') [ "$3" = PATCH ]; printf '{"html_url":"%s","number":1}\n' "$url" ;;
+  'pr view')
+    test -f "$HOME/published"
+    head=$(git --git-dir="$origin" rev-parse refs/heads/cook/ship)
+    printf '{"number":1,"title":"feat: exercise automatic landing","body":"fixture","url":"%s","state":"OPEN","isDraft":true,"headRefName":"cook/ship","baseRefName":"main","headRefOid":"%s","headRepository":{"name":"ship-fixture","nameWithOwner":"example/ship-fixture"},"headRepositoryOwner":{"login":"example"},"mergeStateStatus":"CLEAN","statusCheckRollup":[{"name":"ci","status":"IN_PROGRESS"}]}\n' "$url" "$head" ;;
+  'api repos/example/ship-fixture/compare/'*)
+    printf '{"base_commit":{"sha":"%s"},"behind_by":0}\n' "$(git --git-dir="$origin" rev-parse refs/heads/main)" ;;
+  *) echo "unexpected gh command: $*" >&2; exit 1 ;;
+esac
+"#,
+        0o755,
+    ).unwrap();
+    let command = || {
+        let mut command = context.command(TestBinary::HomeboyFixture);
+        command
+            .current_dir(&worktree)
+            .env("PATH", &path)
+            .args(["--placement", "local"]);
+        command
+    };
+    let run = |args: &[&str]| {
+        let output = command().args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"].clone()
+    };
+    let provider = json!({"append_change": true, "outputs": {"review_form": {
+        "pr_title": "feat: exercise automatic landing", "summary": "A fixture change for the landing lifecycle.",
+        "what_changed": ["Append a line to the fixture."], "completion": "complete", "used_for": "Write the fixture change."
+    }}}).to_string();
+    let cooked = command()
+        .args([
+            "--wait",
+            "agent-task",
+            "cook",
+            "--run-id",
+            "ship-fixture",
+            "--ship",
+            "--repo",
+            "ship-fixture",
+            "--cwd",
+            worktree.to_str().unwrap(),
+            "--head",
+            "cook/ship",
+            "--base",
+            "main",
+            "--backend",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--prompt",
+            "Append a line to the fixture.",
+            "--verify",
+            "true",
+            "--max-attempts",
+            "1",
+            "--provider-config",
+            &provider,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cooked.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&cooked.stdout),
+        String::from_utf8_lossy(&cooked.stderr)
+    );
+    let wait_for_ship = |previous: Option<&Value>| {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let status = run(&["agent-task", "status", "ship-fixture"]);
+            let ship = &status["ship"];
+            if ship["state"] == "waiting_on_ci"
+                && previous.is_none_or(|previous| previous != &ship["intent_id"])
+            {
+                assert_eq!(ship["reason"], "checks pending", "{status}");
+                assert_eq!(
+                    ship["pr"], "https://github.com/example/ship-fixture/pull/1",
+                    "{status}"
+                );
+                break ship["intent_id"].clone();
+            }
+            assert_ne!(ship["state"], "failed", "{status}");
+            assert!(Instant::now() < deadline, "ship did not start: {status}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+    let initial = wait_for_ship(None);
+    let feedback = run(&[
+        "agent-task",
+        "cook-feedback",
+        "ship-fixture",
+        "--text",
+        "Append another line.",
+    ]);
+    assert_eq!(feedback["state"], "queued", "{feedback}");
+    wait_for_ship(Some(&initial));
+    let _ = command().args(["daemon", "stop"]).output();
+}
+
 fn replay_has_flag(argv: &[Value], flag: &str) -> bool {
     argv.iter().any(|value| {
         value

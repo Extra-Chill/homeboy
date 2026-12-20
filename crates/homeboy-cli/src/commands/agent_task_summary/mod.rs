@@ -1528,6 +1528,13 @@ fn render_status_summary(payload: &Value) -> Option<String> {
     };
     let mut lines = vec![format!("Agent task {headline}"), format!("Run: {run_id}")];
     lines.extend(feedback_refusal_lines(payload));
+    if let Some(state) = payload["ship"]["state"].as_str() {
+        let reason = payload["ship"]["reason"]
+            .as_str()
+            .map(|reason| format!(": {reason}"))
+            .unwrap_or_default();
+        lines.push(format!("Ship: {}{reason}", state.replace('_', " ")));
+    }
     if let Some(cook_id) = string_value(payload, &["cook_id"]) {
         lines.push(format!("Cook ID: {cook_id}"));
     }

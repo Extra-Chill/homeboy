@@ -584,6 +584,9 @@ pub struct CookDeclaration {
     pub gates: usize,
     /// The Cook asked Homeboy to publish its candidate as a pull request.
     pub publication_requested: bool,
+    /// Automatically land each successfully published attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ship: bool,
 }
 
 /// Why a run whose execution reads `succeeded` has not succeeded as a Cook
