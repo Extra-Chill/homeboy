@@ -24,10 +24,7 @@ use super::super::{
     load, source_materialization, Runner, RunnerKind, RunnerLifecycleOwner, RunnerWorkspaceLease,
 };
 use super::control::WorkspaceControl;
-use super::git::{
-    git_snapshot_controlled, materialize_git_bundle_controlled, materialize_git_controlled,
-    ControllerGitBundleMaterializationRequest, GitMaterializationRequest,
-};
+use super::git::{git_snapshot_controlled, ControllerGitBundleMaterializationRequest};
 use super::snapshot::{
     effective_snapshot_excludes, materialize_prepared_workspace_update, snapshot_identity,
     snapshot_manifest_delta, workspace_content_manifest_for_policy,
@@ -62,6 +59,7 @@ use sha2::Digest;
 mod blob_tests;
 pub(super) mod blobs;
 mod cook_cost;
+mod origin;
 pub use cook_cost::{estimate_cook_materialization, CookMaterializationEstimate};
 mod gate_tree;
 #[cfg(test)]
@@ -262,14 +260,8 @@ pub fn sync_workspace(
                 materialization_plan.actual_materialization_mode =
                     Some("prepared_source_view".to_string());
                 Ok(None)
-            } else if options.controller_routed_git
-                || requires_controller_objects(&git.git_fetch_refs)
-                || (git.branch.is_none() && !git.git_fetch_refs.contains(&git.head))
-                || source_materialization::requires_controller_routed_workspace_sync(
-                    &git.remote_url,
-                )
-            {
-                materialize_git_bundle_controlled(
+            } else {
+                cook_cost::materialize_source(
                     &runner,
                     ControllerGitBundleMaterializationRequest {
                         metadata_only: false,
@@ -282,53 +274,10 @@ pub fn sync_workspace(
                         git_fetch_refs: &git.git_fetch_refs,
                         allow_dirty_lab_workspace: options.allow_dirty_lab_workspace,
                     },
+                    options.controller_routed_git,
+                    &mut materialization_plan,
                     control,
                 )
-                .map(Some)
-            } else {
-                if runner.kind != RunnerKind::Local {
-                    source_materialization::validate_runner_git_materialization(
-                        &git.remote_url,
-                        &runner.id,
-                    )?;
-                }
-                match materialize_git_controlled(
-                    &runner,
-                    GitMaterializationRequest {
-                        remote_path: &remote_path,
-                        remote_url: &git.remote_url,
-                        head: &git.head,
-                        branch: git.branch.as_deref(),
-                        changed_since_base: git.changed_since_base.as_deref(),
-                        git_fetch_refs: &git.git_fetch_refs,
-                        allow_dirty_lab_workspace: options.allow_dirty_lab_workspace,
-                    },
-                    control,
-                ) {
-                    Ok(()) => Ok(None),
-                    Err(error) => {
-                        if !is_runner_git_auth_or_network_failure(&error) {
-                            Err(error)
-                        } else {
-                            materialize_git_bundle_controlled(
-                                &runner,
-                                ControllerGitBundleMaterializationRequest {
-                                    metadata_only: false,
-                                    local_path: &local_path,
-                                    remote_path: &remote_path,
-                                    head: &git.head,
-                                    branch: git.branch.as_deref(),
-                                    remote_url: &git.remote_url,
-                                    changed_since_base: git.changed_since_base.as_deref(),
-                                    git_fetch_refs: &git.git_fetch_refs,
-                                    allow_dirty_lab_workspace: options.allow_dirty_lab_workspace,
-                                },
-                                control,
-                            )
-                            .map(Some)
-                        }
-                    }
-                }
             };
             match materialized {
                 Ok(provenance) => materialization_plan.controller_git_bundle = provenance,
@@ -1246,6 +1195,7 @@ pub fn hydrate_prepared_workspace_source_snapshot(
     Ok(())
 }
 
+#[cfg(test)]
 fn is_runner_git_auth_or_network_failure(error: &Error) -> bool {
     let details = error.details.to_string();
     let evidence = std::iter::once(error.message.as_str())
