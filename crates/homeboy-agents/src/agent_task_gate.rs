@@ -247,6 +247,9 @@ pub struct AgentTaskGateInputSource {
     /// Require this visible gate program to pass on the candidate, without a base prerequisite.
     #[serde(default, skip_serializing_if = "is_false")]
     pub require_pass: bool,
+    /// This controller-generated program only checks changes since the Cook base.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cook_base_diff_only: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -293,6 +296,7 @@ pub(crate) fn must_pass_source(program: &str) -> AgentTaskGateInputSource {
         redaction_policy: AgentTaskGateRevealPolicy::FullEvidence,
         label: None,
         require_pass: true,
+        cook_base_diff_only: false,
     }
 }
 
@@ -754,6 +758,20 @@ impl VerifyGateOptions {
                 *program = bound;
             }
         }
+    }
+
+    /// Whether this gate measures only changes since the immutable Cook base.
+    pub(crate) fn gate_empty_on_base(
+        &self,
+        program: &str,
+        visibility: AgentTaskGateVisibility,
+        base_sha: Option<&str>,
+    ) -> bool {
+        self.input_sources.iter().any(|source| {
+            source.cook_base_diff_only
+                && source.visibility == visibility
+                && source.describes_program(program)
+        }) || gate_secret_env::is_cook_base_diff_review(program, base_sha)
     }
 
     /// Effective policy for a gate, using its declaration before command binding.

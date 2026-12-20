@@ -24,10 +24,7 @@ use super::super::{
     load, source_materialization, Runner, RunnerKind, RunnerLifecycleOwner, RunnerWorkspaceLease,
 };
 use super::control::WorkspaceControl;
-use super::git::{
-    git_snapshot_controlled, materialize_git_bundle_controlled, materialize_git_controlled,
-    ControllerGitBundleMaterializationRequest, GitMaterializationRequest,
-};
+use super::git::{git_snapshot_controlled, ControllerGitBundleMaterializationRequest};
 use super::snapshot::{
     effective_snapshot_excludes, materialize_prepared_workspace_update, snapshot_identity,
     snapshot_manifest_delta, workspace_content_manifest_for_policy,
@@ -62,6 +59,7 @@ use sha2::Digest;
 mod blob_tests;
 pub(super) mod blobs;
 mod cook_cost;
+mod origin;
 pub use cook_cost::{estimate_cook_materialization, CookMaterializationEstimate};
 mod gate_tree;
 #[cfg(test)]
@@ -262,14 +260,8 @@ pub fn sync_workspace(
                 materialization_plan.actual_materialization_mode =
                     Some("prepared_source_view".to_string());
                 Ok(None)
-            } else if options.controller_routed_git
-                || requires_controller_objects(&git.git_fetch_refs)
-                || (git.branch.is_none() && !git.git_fetch_refs.contains(&git.head))
-                || source_materialization::requires_controller_routed_workspace_sync(
-                    &git.remote_url,
-                )
-            {
-                materialize_git_bundle_controlled(
+            } else {
+                cook_cost::materialize_source(
                     &runner,
                     ControllerGitBundleMaterializationRequest {
                         metadata_only: false,
@@ -282,53 +274,10 @@ pub fn sync_workspace(
                         git_fetch_refs: &git.git_fetch_refs,
                         allow_dirty_lab_workspace: options.allow_dirty_lab_workspace,
                     },
+                    options.controller_routed_git,
+                    &mut materialization_plan,
                     control,
                 )
-                .map(Some)
-            } else {
-                if runner.kind != RunnerKind::Local {
-                    source_materialization::validate_runner_git_materialization(
-                        &git.remote_url,
-                        &runner.id,
-                    )?;
-                }
-                match materialize_git_controlled(
-                    &runner,
-                    GitMaterializationRequest {
-                        remote_path: &remote_path,
-                        remote_url: &git.remote_url,
-                        head: &git.head,
-                        branch: git.branch.as_deref(),
-                        changed_since_base: git.changed_since_base.as_deref(),
-                        git_fetch_refs: &git.git_fetch_refs,
-                        allow_dirty_lab_workspace: options.allow_dirty_lab_workspace,
-                    },
-                    control,
-                ) {
-                    Ok(()) => Ok(None),
-                    Err(error) => {
-                        if !is_runner_git_auth_or_network_failure(&error) {
-                            Err(error)
-                        } else {
-                            materialize_git_bundle_controlled(
-                                &runner,
-                                ControllerGitBundleMaterializationRequest {
-                                    metadata_only: false,
-                                    local_path: &local_path,
-                                    remote_path: &remote_path,
-                                    head: &git.head,
-                                    branch: git.branch.as_deref(),
-                                    remote_url: &git.remote_url,
-                                    changed_since_base: git.changed_since_base.as_deref(),
-                                    git_fetch_refs: &git.git_fetch_refs,
-                                    allow_dirty_lab_workspace: options.allow_dirty_lab_workspace,
-                                },
-                                control,
-                            )
-                            .map(Some)
-                        }
-                    }
-                }
             };
             match materialized {
                 Ok(provenance) => materialization_plan.controller_git_bundle = provenance,
@@ -1246,6 +1195,7 @@ pub fn hydrate_prepared_workspace_source_snapshot(
     Ok(())
 }
 
+#[cfg(test)]
 fn is_runner_git_auth_or_network_failure(error: &Error) -> bool {
     let details = error.details.to_string();
     let evidence = std::iter::once(error.message.as_str())
@@ -3690,14 +3640,16 @@ fn ssh_process_liveness(
     let output = client.execute_with_timeout(&command, WORKSPACE_PRUNE_TIMEOUT);
     match output.stdout.trim() {
         "inactive" if output.success => liveness("inactive", Vec::new()),
-        "live" if output.success => liveness("live", vec!["remote_process_ownership".to_string()]),
+        "live:remote_process_ownership" if output.success => {
+            liveness("live", vec!["remote_process_ownership".to_string()])
+        }
         _ => liveness("unknown", vec!["remote_process_probe_failed".to_string()]),
     }
 }
 
 pub(crate) fn ssh_process_liveness_command(path: &str) -> String {
     format!(
-        "p={}; command -v ps >/dev/null 2>&1 && command -v lsof >/dev/null 2>&1 || {{ printf unknown; exit 0; }}; if ps -eo pid=,ppid=,args= | awk -v p=\"$p\" -v self=\"$$\" -v parent=\"$PPID\" '$1 != self && $1 != parent && $2 != self && index($0, p) {{ found=1 }} END {{ exit !found }}' || lsof -w -Fn -a -d cwd +D \"$p\" 2>/dev/null | grep -q . || lsof -w -Fn +D \"$p\" 2>/dev/null | grep -q .; then printf live; else printf inactive; fi",
+        "p={}; {SSH_PRUNE_PROCESS_PROBE}printf inactive",
         posix_quote_arg(path)
     )
 }
@@ -4272,7 +4224,7 @@ pub(crate) fn ssh_prune_delete_command_with_terminal_authority(
     let owner = posix_quote_arg(terminal_owner_run_id.unwrap_or(""));
     let job = posix_quote_arg(terminal_job_id.unwrap_or(""));
     format!(
-        "root={root}; p={path}; meta_rel={meta}; owner={owner}; job={job}; case \"$p\" in \"$root\"/*) ;; *) printf unknown:workspace_path; exit 0 ;; esac; meta=\"$p$meta_rel\"; [ -f \"$meta\" ] && grep -Eq '\"schema\"[[:space:]]*:[[:space:]]*\"homeboy/runner-workspace/v1\"' \"$meta\" || {{ printf unknown:metadata; exit 0; }}; if grep -Eq '\"status\"[[:space:]]*:[[:space:]]*\"active\"' \"$meta\"; then compact=$(tr -d '[:space:]' < \"$meta\") || {{ printf unknown:metadata; exit 0; }}; {{ [ -n \"$owner\" ] && [ \"$(printf '%s' \"$compact\" | grep -Fo -- \"\\\"run_id\\\":\\\"$owner\\\"\" | wc -l | tr -d ' ')\" -ge 2 ]; }} || {{ [ -n \"$job\" ] && printf '%s' \"$compact\" | grep -Fq -- \"\\\"job_id\\\":\\\"$job\\\"\"; }} || {{ printf live:active_resource_lifecycle_lease; exit 0; }}; fi; command -v ps >/dev/null 2>&1 && command -v lsof >/dev/null 2>&1 || {{ printf unknown:process_probe_unavailable; exit 0; }}; ps_output=$(ps -eo pid=,ppid=,args=) || {{ printf unknown:process_probe_failed; exit 0; }}; printf '%s\\n' \"$ps_output\" | awk -v p=\"$p\" -v self=\"$$\" -v parent=\"$PPID\" '$1 != self && $1 != parent && $2 != self && index($0, p) {{ found=1 }} END {{ exit !found }}'; state=$?; [ \"$state\" -eq 0 ] && {{ printf live:remote_process_ownership; exit 0; }}; [ \"$state\" -eq 1 ] || {{ printf unknown:process_probe_failed; exit 0; }}; cwd=$(lsof -w -Fn -a -d cwd +D \"$p\" 2>&1); state=$?; [ \"$state\" -eq 0 ] && [ -n \"$cwd\" ] && {{ printf live:remote_process_ownership; exit 0; }}; {{ [ \"$state\" -eq 1 ] && [ -z \"$cwd\" ]; }} || {{ printf unknown:process_probe_failed; exit 0; }}; open=$(lsof -w -Fn +D \"$p\" 2>&1); state=$?; [ \"$state\" -eq 0 ] && [ -n \"$open\" ] && {{ printf live:remote_process_ownership; exit 0; }}; {{ [ \"$state\" -eq 1 ] && [ -z \"$open\" ]; }} || {{ printf unknown:process_probe_failed; exit 0; }}; rm -rf -- \"$p\" \"$p\"-homeboy-state && printf removed || printf unknown:delete_failed",
+        "root={root}; p={path}; meta_rel={meta}; owner={owner}; job={job}; case \"$p\" in \"$root\"/*) ;; *) printf unknown:workspace_path; exit 0 ;; esac; meta=\"$p$meta_rel\"; [ -f \"$meta\" ] && grep -Eq '\"schema\"[[:space:]]*:[[:space:]]*\"homeboy/runner-workspace/v1\"' \"$meta\" || {{ printf unknown:metadata; exit 0; }}; if grep -Eq '\"status\"[[:space:]]*:[[:space:]]*\"active\"' \"$meta\"; then compact=$(tr -d '[:space:]' < \"$meta\") || {{ printf unknown:metadata; exit 0; }}; {{ [ -n \"$owner\" ] && [ \"$(printf '%s' \"$compact\" | grep -Fo -- \"\\\"run_id\\\":\\\"$owner\\\"\" | wc -l | tr -d ' ')\" -ge 2 ]; }} || {{ [ -n \"$job\" ] && printf '%s' \"$compact\" | grep -Fq -- \"\\\"job_id\\\":\\\"$job\\\"\"; }} || {{ printf live:active_resource_lifecycle_lease; exit 0; }}; fi; {SSH_PRUNE_PROCESS_PROBE}{SSH_PRUNE_DELETE}",
         root = posix_quote_arg(root),
         path = posix_quote_arg(remote_path),
         meta = posix_quote_arg(&workspace_metadata_relative_to_checkout()),
@@ -4291,12 +4243,13 @@ pub(crate) fn ssh_prune_delete_materialized_workspace_command(
             "trap 'rm -f \"$expected\"' EXIT HUP INT TERM; cat > \"$expected\" || {{ printf unknown:metadata_transport; exit 0; }}; ",
             "meta=\"$p$meta_rel\"; [ -f \"$meta\" ] || {{ printf unknown:metadata; exit 0; }}; ",
             "cmp -s \"$meta\" \"$expected\" || {{ printf unknown:materialized_workspace_lifecycle_changed; exit 0; }}; ",
-            "{probe_and_delete}"
+            "{probe}{delete}"
         ),
         root = posix_quote_arg(root),
         path = posix_quote_arg(remote_path),
         meta = posix_quote_arg(&workspace_metadata_relative_to_checkout()),
-        probe_and_delete = SSH_PRUNE_PROBE_AND_DELETE,
+        probe = SSH_PRUNE_PROCESS_PROBE,
+        delete = SSH_PRUNE_DELETE,
     )
 }
 
@@ -4311,13 +4264,14 @@ pub(crate) fn ssh_prune_delete_orphan_artifact_dir_command(
             "root={root}; p={path}; suffix={suffix}; state_suffix={state_suffix}; ",
             "case \"$p\" in \"$root\"/*\"$suffix\") checkout=${{p%\"$suffix\"}} ;; \"$root\"/*\"$state_suffix\") checkout=${{p%\"$state_suffix\"}} ;; *) printf unknown:workspace_path; exit 0 ;; esac; ",
             "{{ [ -e \"$checkout\" ] || [ -L \"$checkout\" ]; }} && {{ printf unknown:artifact_dir_checkout_present; exit 0; }}; ",
-            "{probe_and_delete}"
+            "{probe}{delete}"
         ),
         root = posix_quote_arg(root),
         path = posix_quote_arg(remote_path),
         suffix = posix_quote_arg(RUNNER_ARTIFACT_ROOT_DIR_SUFFIX),
         state_suffix = posix_quote_arg(RUNNER_WORKSPACE_STATE_DIR_SUFFIX),
-        probe_and_delete = SSH_PRUNE_PROBE_AND_DELETE,
+        probe = SSH_PRUNE_PROCESS_PROBE,
+        delete = SSH_PRUNE_DELETE,
     )
 }
 
@@ -4329,28 +4283,29 @@ pub(crate) fn ssh_prune_delete_unowned_entry_command(root: &str, remote_path: &s
             "root={root}; p={path}; meta_rel={meta}; ",
             "case \"$p\" in \"$root\"/*) ;; *) printf unknown:workspace_path; exit 0 ;; esac; ",
             "[ -e \"$p$meta_rel\" ] && {{ printf unknown:workspace_metadata_present; exit 0; }}; ",
-            "{probe_and_delete}"
+            "{probe}{delete}"
         ),
         root = posix_quote_arg(root),
         path = posix_quote_arg(remote_path),
         meta = posix_quote_arg(&workspace_metadata_relative_to_checkout()),
-        probe_and_delete = SSH_PRUNE_PROBE_AND_DELETE,
+        probe = SSH_PRUNE_PROCESS_PROBE,
+        delete = SSH_PRUNE_DELETE,
     )
 }
 
-/// Process-ownership revalidation shared by the SSH prune deletes, ending in
-/// the delete itself. Expects `$p` to name the entry being removed.
-const SSH_PRUNE_PROBE_AND_DELETE: &str = concat!(
-            "command -v ps >/dev/null 2>&1 && command -v lsof >/dev/null 2>&1 || { printf unknown:process_probe_unavailable; exit 0; }; ",
-            "ps_output=$(ps -eo pid=,ppid=,args=) || { printf unknown:process_probe_failed; exit 0; }; ",
-            "printf '%s\n' \"$ps_output\" | awk -v p=\"$p\" -v self=\"$$\" -v parent=\"$PPID\" '$1 != self && $1 != parent && $2 != self && index($0, p) { found=1 } END { exit !found }'; state=$?; ",
-            "[ \"$state\" -eq 0 ] && { printf live:remote_process_ownership; exit 0; }; [ \"$state\" -eq 1 ] || { printf unknown:process_probe_failed; exit 0; }; ",
-            "cwd=$(lsof -w -Fn -a -d cwd +D \"$p\" 2>/dev/null); state=$?; ",
-            "[ \"$state\" -eq 0 ] && [ -n \"$cwd\" ] && { printf live:remote_process_ownership; exit 0; }; { [ \"$state\" -eq 1 ] && [ -z \"$cwd\" ]; } || { printf unknown:process_probe_failed; exit 0; }; ",
-            "open=$(lsof -w -Fn +D \"$p\" 2>/dev/null); state=$?; ",
-            "[ \"$state\" -eq 0 ] && [ -n \"$open\" ] && { printf live:remote_process_ownership; exit 0; }; { [ \"$state\" -eq 1 ] && [ -z \"$open\" ]; } || { printf unknown:process_probe_failed; exit 0; }; ",
-            "rm -rf -- \"$p\" \"$p\"-homeboy-state && printf removed || printf unknown:delete_failed"
+/// Shared by SSH prune planning and deletion. The transport embeds `$p` in
+/// ancestor argv, so command-line text is not ownership evidence. `+D` checks
+/// both cwd and open files; lsof can return 1 even with a matching PID.
+const SSH_PRUNE_PROCESS_PROBE: &str = concat!(
+    "command -v lsof >/dev/null 2>&1 || { printf unknown:process_probe_unavailable; exit 0; }; ",
+    "[ -d \"$p\" ] && [ ! -L \"$p\" ] || { printf unknown:workspace_path; exit 0; }; ",
+    "owners=$(lsof -w -Fp +D \"$p\" 2>&1); state=$?; ",
+    "case \"$owners\" in p[0-9]*) printf live:remote_process_ownership; exit 0 ;; esac; ",
+    "{ [ \"$state\" -eq 1 ] && [ -z \"$owners\" ]; } || { printf unknown:process_probe_failed; exit 0; }; "
 );
+
+const SSH_PRUNE_DELETE: &str =
+    "rm -rf -- \"$p\" \"$p\"-homeboy-state && printf removed || printf unknown:delete_failed";
 
 fn remove_workspace(runner: &super::super::Runner, root: &str, remote_path: &str) -> Result<()> {
     let root_path = Path::new(root);

@@ -15,15 +15,6 @@ fn preflight_fixture() -> (
     let repository = tempfile::tempdir().expect("repository");
     let repo = repository.path().join("repo");
     initialize_git_repository(&repo);
-    run_homeboy(
-        home.path(),
-        [
-            "component",
-            "create",
-            "--local-path",
-            repo.to_str().unwrap(),
-        ],
-    );
     // The gate runs `homeboy`, so the submission must find this build on PATH.
     let path = std::env::join_paths(
         std::iter::once(homeboy_bin().parent().unwrap().to_path_buf()).chain(
@@ -31,7 +22,135 @@ fn preflight_fixture() -> (
         ),
     )
     .unwrap();
+    let output = fixture_command(home.path(), &repo, &path)
+        .args([
+            "component",
+            "create",
+            "--local-path",
+            repo.to_str().unwrap(),
+        ])
+        .output()
+        .expect("register fixture repository");
+    assert!(output.status.success(), "{output:?}");
     (home, repository, repo, path)
+}
+
+#[cfg(unix)]
+#[test]
+fn cook_preview_plans_dependency_setup_without_running_the_provider() {
+    let (home, _repository, repo, path) = preflight_fixture();
+    let extension = home.path().join(".config/homeboy/extensions/wordpress");
+    let script = extension.join("scripts/deps/deps-runner.sh");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(
+        extension.join("wordpress.json"),
+        include_str!("../../extensions/wordpress/wordpress.json"),
+    )
+    .unwrap();
+    homeboy_test_support::write_executable(
+        &script,
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "${0%/*}/invocations"
+case "$1" in
+  status) printf '%s\n' '{"package_manager":"wordpress","packages":[]}' ;;
+  install-command) printf '%s\n' "{\"steps\":[{\"package_manager\":\"composer\",\"command\":[\"bash\",\"$0\",\"install\",\"composer\"]},{\"package_manager\":\"npm\",\"command\":[\"bash\",\"$0\",\"install\",\"npm\"]}]}" ;;
+  *) exit 1 ;;
+esac
+"#,
+        0o755,
+    )
+    .unwrap();
+    for file in [
+        "composer.json",
+        "composer.lock",
+        "package.json",
+        "package-lock.json",
+    ] {
+        std::fs::write(repo.join(file), "{}\n").unwrap();
+    }
+    std::fs::write(repo.join("fixture.php"), "<?php\n").unwrap();
+    run_homeboy(
+        home.path(),
+        ["component", "set", "repo", "--extension", "wordpress"],
+    );
+    let workspace = repo.with_file_name("candidate");
+    for args in [
+        vec!["add", "."],
+        vec!["commit", "-qm", "dependency manifests"],
+        vec![
+            "worktree",
+            "add",
+            "-qb",
+            "candidate",
+            workspace.to_str().unwrap(),
+        ],
+    ] {
+        let output = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    let invocations = script.with_file_name("invocations");
+    let output = fixture_command(home.path(), &workspace, &path)
+        .args([
+            "--placement",
+            "local",
+            "agent-task",
+            "cook",
+            "--preview",
+            "--to-worktree",
+            workspace.to_str().unwrap(),
+            "--repo",
+            "repo",
+            "--base",
+            "main",
+            "--prompt",
+            "Inspect the checkout",
+            "--no-finalize",
+            "--gate-runner",
+            "lab",
+            "--verify",
+            "true",
+            "--verify",
+            "test -f composer.json",
+            "--verify",
+            "test -f package.json",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{stderr}\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let preview: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let setup = &preview["data"]["resolved"]["dependency_setup"];
+    let mut managers = setup["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|step| step["action"] == "install")
+        .map(|step| {
+            assert_eq!(step["cwd"], ".", "{step}");
+            assert_eq!(step["status"], "planned", "{step}");
+            assert_eq!(
+                step["argv"][1],
+                "~/.config/homeboy/extensions/wordpress/scripts/deps/deps-runner.sh",
+                "{step}"
+            );
+            step["provider_id"].as_str().unwrap()
+        })
+        .collect::<Vec<_>>();
+    managers.sort_unstable();
+    assert_eq!(managers, ["composer", "npm"], "{preview}");
+    assert!(
+        !invocations.exists(),
+        "preview invoked deps-runner: {:?}",
+        std::fs::read_to_string(invocations)
+    );
 }
 
 fn fixture_command(
@@ -46,6 +165,8 @@ fn fixture_command(
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env_remove("HOMEBOY_CONFIG_ROOT")
+        .env_remove("HOMEBOY_DATA_DIR")
         .env("HOMEBOY_NO_UPDATE_CHECK", "1");
     command
 }
@@ -94,6 +215,79 @@ fn cook_submissions_refuse_gates_that_fail_preflight() {
     );
     assert!(!output.status.success(), "{text}");
     assert_unrunnable_gate_refusal(&text);
+}
+
+#[test]
+fn cook_batch_plan_only_envelope_disclaims_admission() {
+    let (home, _repository, repo, path) = preflight_fixture();
+    let output = fixture_command(home.path(), &repo, &path)
+        .args([
+            "--placement",
+            "local",
+            "agent-task",
+            "fanout",
+            "cook-batch",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--verify",
+            "true",
+            "https://github.com/Extra-Chill/homeboy/issues/1",
+            "https://github.com/Extra-Chill/homeboy/issues/2",
+        ])
+        .output()
+        .expect("compile batch without --run-plan");
+    assert!(output.status.success(), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).expect("JSON envelope");
+    let summary = "Plan only: nothing admitted. Re-run with --run-plan to start 2 cooks.";
+    assert_eq!(
+        serde_json::json!({
+            "success": result["success"],
+            "exit_code": result["exit_code"],
+            "status": result["status"],
+            "admitted": result["admitted"],
+            "summary": result["summary"],
+            "data": {
+                "status": result["data"]["status"],
+                "mode": result["data"]["mode"],
+                "children": result["data"]["children"],
+                "workflow_id": result["data"]["workflow"]["id"],
+            },
+        }),
+        serde_json::json!({
+            "success": true,
+            "exit_code": 0,
+            "status": "plan_only",
+            "admitted": false,
+            "summary": summary,
+            "data": {
+                "status": "plan_only",
+                "mode": "preview",
+                "children": 2,
+                "workflow_id": "cook-batch",
+            },
+        }),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.lines().any(|line| line == summary), "{stderr}");
+}
+
+#[test]
+fn cook_batch_plan_only_compact_help_shows_how_to_admit() {
+    let output = Command::new(homeboy_bin())
+        .args(["agent-task", "fanout", "cook-batch", "--help"])
+        .output()
+        .expect("cook-batch compact help");
+    assert!(output.status.success(), "{output:?}");
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        help.contains("Usage: homeboy agent-task fanout cook-batch [OPTIONS] [--run-plan]"),
+        "{help}"
+    );
+    assert!(
+        help.contains("homeboy agent-task fanout cook-batch --run-plan --repo REPO"),
+        "{help}"
+    );
+    assert!(help.contains("admits nothing"), "{help}");
 }
 
 /// #19514: a cook-batch admits its workflow instance before any gate
@@ -895,6 +1089,172 @@ pub(super) fn initialize_git_repository(path: &std::path::Path) {
         .output()
         .expect("name fixture branch");
     assert!(output.status.success(), "name fixture branch failed");
+}
+
+#[cfg(unix)]
+#[test]
+fn cook_ship_rearms_after_feedback() {
+    use homeboy::core::test_support::{HermeticTestContext, TestBinary};
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    let context = HermeticTestContext::new();
+    let source = context.root().join("ship-source");
+    initialize_git_repository(&source);
+    let origin = context.home().join("origin.git");
+    let worktree = context.root().join("ship-worktree");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&source)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    };
+    git(&["init", "--bare", origin.to_str().unwrap()]);
+    let remote = "https://github.com/example/ship-fixture.git";
+    git(&["remote", "add", "origin", remote]);
+    git(&["push", origin.to_str().unwrap(), "main"]);
+    git(&[
+        "worktree",
+        "add",
+        "-b",
+        "cook/ship",
+        worktree.to_str().unwrap(),
+        "main",
+    ]);
+    let path = super::fake_pi::offline_github(context.home());
+    let git_program = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("git"))
+        .find(|path| path.is_file())
+        .expect("git executable");
+    homeboy_test_support::write_executable(
+        &context.home().join("bin/git"),
+        format!(r#"#!/bin/sh
+case " $* " in
+  *' push '*|*' fetch '*|*' ls-remote '*) exec {git_program:?} -c 'url.{origin}.insteadOf={remote}' "$@" ;;
+  *) exec {git_program:?} "$@" ;;
+esac
+"#, origin = origin.display()),
+        0o755,
+    ).unwrap();
+    homeboy_test_support::write_executable(
+        &context.home().join("bin/gh"),
+        r#"#!/bin/sh
+set -eu
+url=https://github.com/example/ship-fixture/pull/1
+origin="$HOME/origin.git"
+[ "$1" != --version ] || exit 0
+case "$1 $2" in
+  'auth status') exit 0 ;;
+  'repo view') echo '{"nameWithOwner":"example/ship-fixture","defaultBranchRef":{"name":"main"}}' ;;
+  'pr list')
+    if [ -f "$HOME/published" ]; then
+      printf '[{"number":1,"title":"feat: exercise automatic landing","url":"%s","state":"OPEN","isDraft":true,"baseRefName":"main","headRefName":"cook/ship"}]\n' "$url"
+    else echo '[]'; fi ;;
+  'pr create') touch "$HOME/published"; echo "$url" ;;
+  'api -X') [ "$3" = PATCH ]; printf '{"html_url":"%s","number":1}\n' "$url" ;;
+  'pr view')
+    test -f "$HOME/published"
+    head=$(git --git-dir="$origin" rev-parse refs/heads/cook/ship)
+    printf '{"number":1,"title":"feat: exercise automatic landing","body":"fixture","url":"%s","state":"OPEN","isDraft":true,"headRefName":"cook/ship","baseRefName":"main","headRefOid":"%s","headRepository":{"name":"ship-fixture","nameWithOwner":"example/ship-fixture"},"headRepositoryOwner":{"login":"example"},"mergeStateStatus":"CLEAN","statusCheckRollup":[{"name":"ci","status":"IN_PROGRESS"}]}\n' "$url" "$head" ;;
+  'api repos/example/ship-fixture/compare/'*)
+    printf '{"base_commit":{"sha":"%s"},"behind_by":0}\n' "$(git --git-dir="$origin" rev-parse refs/heads/main)" ;;
+  *) echo "unexpected gh command: $*" >&2; exit 1 ;;
+esac
+"#,
+        0o755,
+    ).unwrap();
+    let command = || {
+        let mut command = context.command(TestBinary::HomeboyFixture);
+        command
+            .current_dir(&worktree)
+            .env("PATH", &path)
+            .args(["--placement", "local"]);
+        command
+    };
+    let run = |args: &[&str]| {
+        let output = command().args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"].clone()
+    };
+    let provider = json!({"append_change": true, "outputs": {"review_form": {
+        "pr_title": "feat: exercise automatic landing", "summary": "A fixture change for the landing lifecycle.",
+        "what_changed": ["Append a line to the fixture."], "completion": "complete", "used_for": "Write the fixture change."
+    }}}).to_string();
+    let cooked = command()
+        .args([
+            "--wait",
+            "agent-task",
+            "cook",
+            "--run-id",
+            "ship-fixture",
+            "--ship",
+            "--repo",
+            "ship-fixture",
+            "--cwd",
+            worktree.to_str().unwrap(),
+            "--head",
+            "cook/ship",
+            "--base",
+            "main",
+            "--backend",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--prompt",
+            "Append a line to the fixture.",
+            "--verify",
+            "true",
+            "--max-attempts",
+            "1",
+            "--provider-config",
+            &provider,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cooked.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&cooked.stdout),
+        String::from_utf8_lossy(&cooked.stderr)
+    );
+    let wait_for_ship = |previous: Option<&Value>| {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let status = run(&["agent-task", "status", "ship-fixture"]);
+            let ship = &status["ship"];
+            if ship["state"] == "waiting_on_ci"
+                && previous.is_none_or(|previous| previous != &ship["intent_id"])
+            {
+                assert_eq!(ship["reason"], "checks pending", "{status}");
+                assert_eq!(
+                    ship["pr"], "https://github.com/example/ship-fixture/pull/1",
+                    "{status}"
+                );
+                break ship["intent_id"].clone();
+            }
+            assert_ne!(ship["state"], "failed", "{status}");
+            assert!(Instant::now() < deadline, "ship did not start: {status}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+    let initial = wait_for_ship(None);
+    let feedback = run(&[
+        "agent-task",
+        "cook-feedback",
+        "ship-fixture",
+        "--text",
+        "Append another line.",
+    ]);
+    assert_eq!(feedback["state"], "queued", "{feedback}");
+    wait_for_ship(Some(&initial));
+    let _ = command().args(["daemon", "stop"]).output();
 }
 
 fn replay_has_flag(argv: &[Value], flag: &str) -> bool {

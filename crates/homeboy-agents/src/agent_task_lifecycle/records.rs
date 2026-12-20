@@ -1381,6 +1381,11 @@ impl AgentTaskRunRecord {
         self.cancellation = Some(Box::new(cancellation));
     }
 
+    #[cfg(test)]
+    pub(crate) fn clear_cancellation_for_test(&mut self) {
+        self.cancellation = None;
+    }
+
     pub(crate) fn delivery_repair_base(
         &self,
     ) -> Option<&crate::agent_task_schedule::DeliveryRepairBase> {

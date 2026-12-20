@@ -181,6 +181,7 @@ fn a_second_cancellation_commit_keeps_the_first_cause() {
                 ..RunCancellation::default()
             }),
             aggregate: None,
+            record_transition: true,
         }
     };
 

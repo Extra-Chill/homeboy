@@ -338,6 +338,7 @@ fn record_interrupted_local_owner_locked(
                 ..record.cancellation().cloned().unwrap_or_default()
             }),
             aggregate: Some(Box::new(aggregate.clone())),
+            record_transition: true,
         }
     } else {
         AgentTaskTransition::ProjectAggregate {

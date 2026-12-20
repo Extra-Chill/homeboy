@@ -95,8 +95,9 @@ in-process cleanup branch, which SIGKILL and OOM skip:
 
 - `<artifact_root>/<run_id>/.artifact-<uuid>.staging` — the staging sibling
   written before a file artifact is hard-linked into place.
-- `<artifact_root>/_scratch/patch-<label>-<uuid>/` — the working-tree baseline
-  copy taken by daemon patch capture, reclaimed only by `impl Drop`.
+- `<artifact_root>/_scratch/patch-<label>-<uuid>/` — daemon patch-capture
+  scratch space: temporary indexes and Git objects for checkouts, or filtered
+  directory copies for non-Git workspaces. Normally reclaimed when capture ends.
 
 It is deliberately **not** a generic "filesystem path with no database row"
 reaper. The artifact root is a shared namespace: `runner/`, `runner-attach/`,

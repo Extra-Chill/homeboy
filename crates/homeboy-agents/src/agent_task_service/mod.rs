@@ -91,6 +91,9 @@ pub use cook_feedback::{
     COOK_FEEDBACK_RESULT_SCHEMA,
 };
 pub use cook_feedback_work::register_cook_feedback_work;
+
+mod cook_ship;
+pub use cook_ship::{cook_ship_intent, cook_ship_status, COOK_SHIP_INTENT_KIND};
 pub(crate) use cook_steer::{amend_non_live_prompt, carry_admission_input, execution_mailbox};
 pub use cook_steer::{bind_runner_input, cook_steers, steer_cook};
 mod cook_lineage;

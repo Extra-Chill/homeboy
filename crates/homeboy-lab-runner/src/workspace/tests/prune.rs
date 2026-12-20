@@ -2040,11 +2040,47 @@ fn ssh_prune_scan_command_handles_paths_that_need_shell_quoting() {
 }
 
 #[test]
+fn ssh_prune_ignores_workspace_path_in_wrapper_argv() {
+    let root = tempfile::tempdir().expect("workspace root");
+    let workspace = root.path().join("orphan");
+    write_orphan_workspace(&workspace);
+
+    // Keep both wrapper shells alive. The outer shell's argv carries the
+    // workspace path, but the probe cannot exclude it by checking only $PPID.
+    let wrapped = |command: String| {
+        Command::new("sh")
+            .args([
+                "-c",
+                r#"sh -c 'sh -c "$1"; exit $?' sh "$1"; exit $?"#,
+                "sh",
+                &command,
+            ])
+            .output()
+            .expect("run wrapped SSH prune command")
+    };
+    let path = workspace.to_str().unwrap();
+    let output = wrapped(ssh_process_liveness_command(path));
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"inactive");
+    assert!(workspace.exists());
+
+    let output = wrapped(ssh_prune_delete_command_with_terminal_authority(
+        root.path().to_str().unwrap(),
+        path,
+        None,
+        None,
+    ));
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"removed");
+    assert!(!workspace.exists());
+}
+
+#[test]
 fn ssh_shaped_liveness_probe_detects_process_cwd_ownership() {
     let workspace = tempfile::tempdir().expect("workspace");
     let mut child = Command::new("sh")
         .arg("-c")
-        .arg("sleep 30")
+        .arg("exec sleep 30")
         .current_dir(workspace.path())
         .spawn()
         .expect("hold workspace cwd");
@@ -2060,7 +2096,7 @@ fn ssh_shaped_liveness_probe_detects_process_cwd_ownership() {
     child.kill().expect("stop held process");
     child.wait().expect("reap held process");
     assert!(output.status.success(), "{:?}", output);
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "live");
+    assert_eq!(output.stdout, b"live:remote_process_ownership");
 }
 
 #[test]
@@ -2211,12 +2247,12 @@ fn ssh_terminal_lifecycle_delete_revalidates_process_ownership() {
     )
     .expect("write terminal lifecycle metadata");
 
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg("sleep 30")
-        .current_dir(&workspace)
+    let mut child = Command::new("sleep")
+        .arg("30")
+        .current_dir(root.path())
+        .stdin(fs::File::open(workspace.join("file.txt")).expect("open workspace file"))
         .spawn()
-        .expect("hold workspace cwd after terminal authority");
+        .expect("hold workspace file after terminal authority");
     let output = Command::new("sh")
         .arg("-c")
         .arg(ssh_prune_delete_command_with_terminal_authority(
@@ -2231,7 +2267,7 @@ fn ssh_terminal_lifecycle_delete_revalidates_process_ownership() {
     child.kill().expect("stop held process");
     child.wait().expect("reap held process");
     assert!(output.status.success(), "{output:?}");
-    assert_ne!(String::from_utf8_lossy(&output.stdout), "removed");
+    assert_eq!(output.stdout, b"live:remote_process_ownership");
     assert!(workspace.exists());
 }
 

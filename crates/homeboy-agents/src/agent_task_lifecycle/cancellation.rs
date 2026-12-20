@@ -1239,6 +1239,7 @@ fn cancel_resolved_run_in_store(
                 prepared,
                 cancellation: Box::new(settled),
                 aggregate: None,
+                record_transition: false,
             })
         })?
         .unwrap_or(lifecycle_store.read_record(&record.run_id)?);
@@ -1401,6 +1402,7 @@ pub(super) fn reconcile_controller_job_cancellation_in_store(
                     prepared,
                     cancellation: Box::new(cancellation),
                     aggregate: None,
+                    record_transition: true,
                 })
             }
             observed => {
@@ -1683,6 +1685,7 @@ pub fn cancel(run_id: &str) -> Result<AgentTaskRunRecord> {
             prepared: Box::new(record),
             cancellation: Box::new(cancellation),
             aggregate: None,
+            record_transition: true,
         })
     })?;
     let Some(record) = committed else {

@@ -116,7 +116,17 @@ fn fixture_success_outcome(request: &AgentTaskRequest, artifact_root: &Path) -> 
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(&path, "after\n");
+        if request.executor.config["append_change"] == true {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .expect("open fixture change");
+            writeln!(file, "after").expect("append fixture change");
+        } else {
+            let _ = std::fs::write(&path, "after\n");
+        }
     }
     let _ = std::fs::write(
         &transcript_path,
@@ -152,6 +162,7 @@ fn fixture_success_outcome(request: &AgentTaskRequest, artifact_root: &Path) -> 
             data: json!({ "artifact_root": artifact_root.display().to_string() }),
         }],
         metadata,
+        outputs: request.executor.config["outputs"].clone(),
         ..Default::default()
     };
     let _ = std::fs::write(

@@ -66,6 +66,9 @@ pub enum AgentTaskTransition {
         prepared: Box<AgentTaskRunRecord>,
         cancellation: Box<RunCancellation>,
         aggregate: Option<Box<AgentTaskAggregate>>,
+        /// Whether this is an explicit terminal commit rather than a live
+        /// cancellation settlement, which has its own `run.cancelled` receipt.
+        record_transition: bool,
     },
     /// A typed non-terminal state or ownership change, prepared from the
     /// record at the expected revision and validated against it.
@@ -356,7 +359,14 @@ impl AgentTaskTransition {
     /// recorded by the state progress event its write emits, and annotations
     /// are not transitions; neither may grow the unpruned durable log.
     pub(crate) fn records_event(&self) -> bool {
-        !matches!(self, Self::Advance { .. })
+        !matches!(
+            self,
+            Self::Advance { .. }
+                | Self::SettleCancellation {
+                    record_transition: false,
+                    ..
+                }
+        )
     }
 
     /// The state this transition commits.
@@ -479,6 +489,7 @@ impl AgentTaskTransition {
                 prepared,
                 mut cancellation,
                 aggregate,
+                ..
             } => {
                 validate_prepared_terminal_record(
                     &prepared,
