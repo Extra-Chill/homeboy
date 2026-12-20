@@ -428,7 +428,7 @@ fn regate_inputs(args: &mut RecoverArgs) -> homeboy::core::Result<CookRegateInpu
     } else {
         None
     };
-    Ok(CookRegateInputs {
+    let inputs = CookRegateInputs {
         gates,
         gate_timeout_seconds,
         gate_no_progress_timeout_seconds,
@@ -438,7 +438,9 @@ fn regate_inputs(args: &mut RecoverArgs) -> homeboy::core::Result<CookRegateInpu
         external_proof,
         interrupted_rerun_authorization: args.reason.clone().filter(|_| args.promotion.is_none()),
         admission_timeout: args.admission_timeout,
-    })
+    };
+    inputs.validate_placement()?;
+    Ok(inputs)
 }
 
 /// The gate placement `--placement` selects for a regate (#19701): `local`
@@ -450,6 +452,7 @@ fn regate_placement(
     readiness: impl FnOnce() -> homeboy::core::Result<homeboy::runner::LabRunnerReadiness>,
 ) -> homeboy::core::Result<Option<ControlPlaneGatePlacement>> {
     use crate::cli_surface::Placement;
+    let alternatives = || agent_task_service::CookRecoveryStep::candidate_regate_actions(id);
     match placement {
         Placement::Auto => Ok(None),
         Placement::Local => Ok(Some(ControlPlaneGatePlacement::Local)),
@@ -465,19 +468,24 @@ fn regate_placement(
                         readiness.reasons.join(", ")
                     ),
                     Some(id.to_string()),
-                    Some(vec![format!(
-                        "homeboy --placement local agent-task recover {id} --regate"
-                    )]),
+                    {
+                        let (regate, external) = alternatives();
+                        // Lab readiness just failed, so do not suggest the same placement.
+                        Some(vec![regate
+                            .filter(|command| command.ends_with("--placement local"))
+                            .unwrap_or(external)])
+                    },
                 )),
             }
         }
         Placement::LabOrLocal => Err(homeboy::core::Error::validation_invalid_argument(
             "placement",
-            "a regate runs its gates in one place; use --placement local or --placement lab",
+            "a regate runs its gates in one place; lab-or-local is not supported",
             Some(id.to_string()),
-            Some(vec![format!(
-                "homeboy --placement local agent-task recover {id} --regate"
-            )]),
+            {
+                let (regate, external) = alternatives();
+                Some(vec![regate.unwrap_or(external)])
+            },
         )),
     }
 }

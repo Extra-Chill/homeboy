@@ -50,6 +50,52 @@ fn record_failed_gate(run: &str, target: &Path, command: &str) -> AgentTaskPromo
 }
 
 #[test]
+fn regate_host_placement_denial_preserves_latest_promotion() {
+    use homeboy_control_plane_contract::ControlPlaneGatePlacement;
+
+    with_corrected_gate_failure(false, |options, target| {
+        let cook = &options.identity.cook_id;
+        let run = &options.identity.initial_run_id;
+        let failed = record_failed_gate(run, &target, "exit 1");
+        let temp = tempfile::tempdir().unwrap();
+        let policy = temp.path().join("policy.json");
+        std::fs::write(&policy, r#"{"placement":{"local":"denied"}}"#).unwrap();
+        let _policy = homeboy_core::test_support::EnvVarGuard::set(
+            homeboy_core::placement_policy::HOST_POLICY_PATH_ENV,
+            &policy,
+        );
+
+        let error = crate::agent_task_service::with_recovery_step_submit_for_test(
+            |_| panic!("a policy-denied regate must not submit a step job"),
+            || {
+                recover_cook(
+                    cook,
+                    CookRecoveryRequest {
+                        regate: true,
+                        regate_inputs: CookRegateInputs {
+                            placement: Some(ControlPlaneGatePlacement::Local),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    &crate::recovery_action::ControlPlaneRecoveryPerformer,
+                )
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.code,
+            homeboy_core::ErrorCode::PlacementLocalDeniedByHost
+        );
+        assert!(error.message.contains("local execution is denied"));
+        assert_eq!(
+            serde_json::to_value(persisted_promotion_for_attempt(run).unwrap().unwrap()).unwrap(),
+            serde_json::to_value(failed).unwrap()
+        );
+    });
+}
+
+#[test]
 fn gate_failed_operator_override_publishes_the_same_candidate_and_records_proof() {
     with_corrected_gate_failure(false, |options, target| {
         let cook = &options.identity.cook_id;
@@ -65,7 +111,7 @@ fn gate_failed_operator_override_publishes_the_same_candidate_and_records_proof(
         assert!(state.recoverable);
 
         let recovery = PublishingRecovery::default();
-        let [local, external] = CookRecoveryStep::candidate_regate_actions(cook);
+        let (regate, external) = CookRecoveryStep::candidate_regate_actions(cook);
         for evidence in [None, Some("Looks good locally".into())] {
             let error = recover_cook(
                 cook,
@@ -80,7 +126,10 @@ fn gate_failed_operator_override_publishes_the_same_candidate_and_records_proof(
                 &recovery,
             )
             .unwrap_err();
-            assert_eq!(error.details["next_command"], local);
+            assert_eq!(
+                error.details["next_command"],
+                regate.as_ref().unwrap_or(&external).as_str()
+            );
             assert!(error.message.contains(&external));
         }
 

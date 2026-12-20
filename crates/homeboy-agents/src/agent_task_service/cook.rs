@@ -180,7 +180,8 @@ pub(super) fn cook_recovery_command_prefix_for_decision(
     match decision {
         Some(decision)
             if decision.requested == homeboy_lab_contract::Placement::Local
-                && decision.override_authorization.authorized =>
+                && decision.override_authorization.authorized
+                && homeboy_core::placement_policy::local_denial().is_none() =>
         {
             "homeboy --placement local".to_string()
         }
@@ -1873,9 +1874,10 @@ pub(super) fn gate_environment_unavailable_stop_reason(
         .finalization_blocking_gates()
         .any(|gate| gate.lab_dependency_hydration_error().is_some())
     {
+        let (regate, external) = super::CookRecoveryStep::candidate_regate_actions(cook_id);
+        let action = regate.unwrap_or(external);
         return format!(
-            "{causes}. The candidate patch is preserved and unverified. To verify on a different environment, run `homeboy agent-task recover {} --regate --placement local`.",
-            homeboy_core::error::posix_quote_arg(cook_id),
+            "{causes}. The candidate patch is preserved and unverified. Next: `{action}`."
         );
     }
     format!(

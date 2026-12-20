@@ -1750,9 +1750,9 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         Some("repair" | "regate")
     ) {
         let id = string_value(payload, &["recovery", "cook_id"]).unwrap_or(run_id);
-        let [local, external] =
+        let (regate, external) =
             homeboy::agents::agent_task_service::CookRecoveryStep::candidate_regate_actions(id);
-        if next == local {
+        if regate.as_deref() == Some(next.as_str()) {
             lines.push(format!("  Or record candidate-bound proof: {external}"));
         }
     }

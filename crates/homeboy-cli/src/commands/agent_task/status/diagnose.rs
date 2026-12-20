@@ -1292,8 +1292,10 @@ fn attach_gate_recovery_action(
         value["blocker"]["reason"] = json!(action.command);
     }
     if candidate_regate {
-        let [_, external] = CookRecoveryStep::candidate_regate_actions(&plan.cook_id);
-        commands.push(external);
+        let (regate, external) = CookRecoveryStep::candidate_regate_actions(&plan.cook_id);
+        if regate.is_some() {
+            commands.push(external);
+        }
     }
     value["next_commands"] = json!(commands);
     value["next_action_basis"] = json!(DIAGNOSE_ACTION_BASIS_DIAGNOSIS);
@@ -2142,6 +2144,14 @@ pub(super) fn retry_replay_action(record: &AgentTaskRunRecord) -> RetryReplayAct
         );
     }
     let generic_lab_replay = has_generic_lab_replay;
+    if !generic_lab_replay && local_owner["placement"] == "local" {
+        if let Some(policy) = homeboy::core::placement_policy::local_denial() {
+            return RetryReplayAction::unavailable(
+                local_owner,
+                format!("local execution is denied by {}", policy.label()),
+            );
+        }
+    }
     let admission = if generic_lab_replay {
         // Status advertises the exact persisted generic replay, rather than a
         // Cook-derived retry plan that may no longer carry its workspace proof.
@@ -2313,8 +2323,14 @@ pub(super) fn diagnose_next_commands(
 ) -> Vec<String> {
     let owner = record
         .runner_id()
-        .map(|runner| format!("--runner {runner}"))
-        .unwrap_or_else(|| "--placement local".to_string());
+        .map(|runner| format!("homeboy --runner {runner}"))
+        .unwrap_or_else(|| {
+            if homeboy::core::placement_policy::local_denial().is_some() {
+                "homeboy".to_string()
+            } else {
+                "homeboy --placement local".to_string()
+            }
+        });
     let run_id = &record.run_id;
     if current_lifecycle_denial {
         return current_lifecycle_next_actions(record)
@@ -2323,14 +2339,12 @@ pub(super) fn diagnose_next_commands(
             .collect();
     }
     if queued_runner_ownership {
-        return vec![format!(
-            "homeboy {owner} agent-task diagnose {run_id} --full"
-        )];
+        return vec![format!("{owner} agent-task diagnose {run_id} --full")];
     }
     let mut commands = vec![
-        format!("homeboy {owner} agent-task diagnose {run_id} --full"),
-        format!("homeboy {owner} runs artifacts {run_id}"),
-        format!("homeboy {owner} agent-task review {run_id}"),
+        format!("{owner} agent-task diagnose {run_id} --full"),
+        format!("{owner} runs artifacts {run_id}"),
+        format!("{owner} agent-task review {run_id}"),
     ];
     commands.extend(
         continuation_action

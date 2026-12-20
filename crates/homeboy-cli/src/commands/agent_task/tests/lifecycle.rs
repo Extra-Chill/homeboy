@@ -3513,8 +3513,12 @@ fn assert_gate_recovery_steps() {
             };
             let diagnosis = invoke(&["diagnose", run_id]);
             let command = diagnosis["next_action"]["command"].as_str().unwrap();
-            let [local, external] = service::CookRecoveryStep::candidate_regate_actions(cook_id);
-            assert_eq!(command, local, "{diagnosis:#}");
+            let (regate, external) = service::CookRecoveryStep::candidate_regate_actions(cook_id);
+            assert_eq!(
+                command,
+                regate.as_ref().unwrap_or(&external),
+                "{diagnosis:#}"
+            );
             assert!(diagnosis["next_commands"]
                 .as_array()
                 .unwrap()

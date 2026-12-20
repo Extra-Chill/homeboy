@@ -19,6 +19,7 @@ pub fn replace_live_gate(
     regate: &super::CookRegateInputs,
     reason: Option<String>,
 ) -> Result<Option<Value>> {
+    regate.validate_placement()?;
     let Some(placement) = regate.placement.clone() else {
         return Ok(None);
     };

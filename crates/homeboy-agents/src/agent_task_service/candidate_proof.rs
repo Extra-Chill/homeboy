@@ -83,15 +83,26 @@ impl From<CandidateProofRefusal> for Error {
                 blocking_gate,
                 baseline_red,
             } => {
-                let [mut regate, mut alternative] =
-                    super::CookRecoveryStep::candidate_regate_actions(&run_id);
-                if baseline_red {
-                    regate = super::baseline_red_regate_command(&run_id);
-                    alternative = format!(
-                        "homeboy agent-task recover {} --regate --reason '<TEXT>'",
-                        homeboy_core::error::posix_quote_arg(&run_id)
-                    );
-                }
+                let (regate, alternative) = if baseline_red {
+                    (
+                        Some(super::baseline_red_regate_command(&run_id)),
+                        format!(
+                            "homeboy agent-task recover {} --regate --reason '<TEXT>'",
+                            homeboy_core::error::posix_quote_arg(&run_id)
+                        ),
+                    )
+                } else {
+                    super::CookRecoveryStep::candidate_regate_actions(&run_id)
+                };
+                let mut suggestions: Vec<_> = regate
+                    .into_iter()
+                    .chain(std::iter::once(alternative))
+                    .collect();
+                let guidance = suggestions
+                    .iter()
+                    .map(|command| format!("`{command}`"))
+                    .collect::<Vec<_>>()
+                    .join(" or ");
                 let status = format!(
                     "homeboy agent-task status {}",
                     homeboy_core::error::posix_quote_arg(&run_id)
@@ -102,10 +113,13 @@ impl From<CandidateProofRefusal> for Error {
                 Error::validation_invalid_argument(
                     "cook_delivery.artifacts.promotion.status",
                     format!(
-                        "candidate gates are not finalization-eligible{gate}; inspect them with `{status}`, then re-verify the candidate with `{regate}` or `{alternative}`"
+                        "candidate gates are not finalization-eligible{gate}; inspect them with `{status}`, then re-verify the candidate with {guidance}"
                     ),
                     Some(run_id),
-                    Some(vec![regate, alternative, status]),
+                    {
+                        suggestions.push(status);
+                        Some(suggestions)
+                    },
                 )
             }
             CandidateProofRefusal::Store(error) => error,
