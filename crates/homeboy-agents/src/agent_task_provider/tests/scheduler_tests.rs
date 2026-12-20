@@ -131,7 +131,9 @@ fn remapped_lab_cook_spawns_and_harvests_from_runner_snapshot_identity() {
         .to_string_lossy()
         .contains("controller-scratch/attempts/"));
     assert_eq!(home, attempt.join("provider-home"));
-    assert_eq!(tmp, attempt.join("provider-tmp"));
+    assert!(tmp.is_absolute());
+    assert!(!tmp.starts_with(attempt));
+    assert!(!tmp.exists(), "Cook scratch was released");
     assert_ne!(std::env::var_os("HOME").as_deref(), Some(home.as_os_str()));
     assert!(provider_observation["files"]
         .as_array()

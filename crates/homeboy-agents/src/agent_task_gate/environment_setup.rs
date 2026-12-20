@@ -1,52 +1,6 @@
 use super::*;
 
-#[cfg(unix)]
-fn gate_temp_fits_socket_budget(path: &Path) -> bool {
-    use homeboy_core::engine::invocation::{
-        enforce_path_budget, SOCKET_HEADROOM_BYTES, SUN_PATH_CAPACITY,
-    };
-
-    // Some tools bind using the exported spelling; others resolve it first.
-    path.as_os_str().len() + 1 + SOCKET_HEADROOM_BYTES <= SUN_PATH_CAPACITY
-        && enforce_path_budget(path).is_ok()
-}
-
-#[cfg(not(unix))]
-fn gate_temp_fits_socket_budget(_path: &Path) -> bool {
-    true
-}
-
-fn short_gate_scratch() -> Result<tempfile::TempDir> {
-    let base = std::env::temp_dir();
-    #[cfg(unix)]
-    let base = if Path::new("/tmp").is_dir() {
-        PathBuf::from("/tmp")
-    } else {
-        base
-    };
-    // Atomically create a private directory. Its owner is the selected gate
-    // environment, including on setup failures and before the command starts.
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("hb-gate-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o700));
-    }
-    let scratch = builder.tempdir_in(&base).map_err(|error| {
-        Error::internal_io(
-            error.to_string(),
-            Some(format!("create gate scratch under {}", base.display())),
-        )
-    })?;
-    if !gate_temp_fits_socket_budget(scratch.path()) {
-        return Err(Error::internal_unexpected(format!(
-            "Gate scratch directory {} leaves insufficient room for Unix socket paths",
-            scratch.path().display()
-        )));
-    }
-    Ok(scratch)
-}
+use homeboy_core::engine::temp::WorkloadScratch;
 
 /// The gate environment for destination dependency setup. Setup runs under
 /// the same resolved environment as the gates that follow it (#16024), with its
@@ -145,6 +99,14 @@ pub(super) fn selected_gate_environment(
     policy: &AgentTaskGateEnvironmentPolicy,
     runtime_tmpdir: Option<&Path>,
 ) -> Result<SelectedGateEnvironment> {
+    select_gate_environment(policy, runtime_tmpdir, true)
+}
+
+pub(super) fn select_gate_environment(
+    policy: &AgentTaskGateEnvironmentPolicy,
+    runtime_tmpdir: Option<&Path>,
+    executes_workload: bool,
+) -> Result<SelectedGateEnvironment> {
     let mut report = AgentTaskGateEnvironment {
         component_cwd: policy.component_cwd.clone(),
         mode: policy.mode,
@@ -175,37 +137,44 @@ pub(super) fn selected_gate_environment(
         &mut report,
     );
 
-    // Keep managed invocation storage where possible. Use a real directory
-    // beneath any invocation alias (#11265), but check the final gate path:
-    // adding `tmp` can exhaust the invocation's socket headroom (#15059).
-    let invocation_scratch = runtime_tmpdir.map(|path| path.join("tmp")).filter(|path| {
-        gate_temp_fits_socket_budget(path)
-            && !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink())
-    });
-    let scratch = (invocation_scratch.is_none()
-        && (runtime_tmpdir.is_some() || policy.isolate_home || policy.isolate_xdg))
-        .then(short_gate_scratch)
-        .transpose()?;
-    if let Some(path) = &invocation_scratch {
-        fs::create_dir_all(path).map_err(|error| {
-            Error::internal_io(
-                error.to_string(),
-                Some(format!("create {}", path.display())),
-            )
-        })?;
-    }
-    // Preflight, dependency setup, and execution all export this same layout.
-    let root = invocation_scratch
-        .as_deref()
-        .or_else(|| scratch.as_ref().map(|dir| dir.path()));
-    if let Some(root) = root {
-        for name in TMPDIR_ENV_VARS {
-            set_isolated_environment_variable(&mut report, &mut values, name, root.to_path_buf());
-        }
+    let owner = [
+        homeboy_core::runner_job_execution_context::RUNNER_JOB_ID_ENV,
+        homeboy_core::observation::ACTIVE_RUN_ID_ENV,
+        homeboy_core::daemon::step_job::STEP_JOB_ID_ENV,
+    ]
+    .into_iter()
+    .find_map(|name| std::env::var(name).ok().filter(|id| !id.trim().is_empty()))
+    .or_else(|| {
+        runtime_tmpdir
+            .and_then(Path::file_name)
+            .map(|id| id.to_string_lossy().into_owned())
+    })
+    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    // Resolve-only preview must not create the runner's data root. It may
+    // materialize an isolated HOME for lookup, but never launches a probe.
+    let (scratch, lookup_root) = if executes_workload {
+        (
+            Some(WorkloadScratch::allocate(&owner, "deterministic gate")?),
+            None,
+        )
+    } else {
+        (
+            None,
+            Some(tempfile::tempdir().map_err(|error| {
+                Error::from_io_error(&error, Some("create executable lookup environment".into()))
+            })?),
+        )
+    };
+    let root = scratch
+        .as_ref()
+        .map(WorkloadScratch::path)
+        .or_else(|| lookup_root.as_ref().map(tempfile::TempDir::path))
+        .expect("gate environment root");
+    for name in TMPDIR_ENV_VARS {
+        set_isolated_environment_variable(&mut report, &mut values, name, root.to_path_buf());
     }
     let mut isolated_home = None;
     if policy.isolate_home {
-        let root = root.expect("isolated gate environment scratch root");
         let home = root.join("gate-home");
         fs::create_dir_all(&home).map_err(|error| {
             Error::internal_io(
@@ -235,7 +204,6 @@ pub(super) fn selected_gate_environment(
         return Err(extension_inputs_require_isolated_home());
     }
     if policy.isolate_xdg {
-        let root = root.expect("isolated gate environment scratch root");
         for name in XDG_ENV_VARS {
             let path = root.join("gate-xdg").join(name.to_ascii_lowercase());
             fs::create_dir_all(&path).map_err(|error| {
@@ -287,6 +255,7 @@ pub(super) fn selected_gate_environment(
         _cargo_target: None,
         cargo_source_lease: None,
         _scratch: scratch,
+        _lookup_root: lookup_root,
     })
 }
 

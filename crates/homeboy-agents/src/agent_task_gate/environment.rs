@@ -23,7 +23,8 @@ pub(super) struct SelectedGateEnvironment {
     pub(super) _pooled_rust_overlay: Option<PooledRustOverlay>,
     pub(super) _cargo_target: Option<homeboy_core::cleanup::ManagedCargoTarget>,
     pub(super) cargo_source_lease: Option<(File, PathBuf)>,
-    pub(super) _scratch: Option<tempfile::TempDir>,
+    pub(super) _scratch: Option<homeboy_core::engine::temp::WorkloadScratch>,
+    pub(super) _lookup_root: Option<tempfile::TempDir>,
     pub(super) _rust_overlay: Option<tempfile::TempDir>,
 }
 

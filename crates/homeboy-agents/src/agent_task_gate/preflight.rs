@@ -288,7 +288,14 @@ pub(super) fn preflight_gate_toolchains_local(
     prepare_runner_cache: bool,
 ) -> Result<()> {
     let (policy, _) = validate_package_artifacts(cwd, policy, package_artifacts)?;
-    let mut selected_environment = selected_gate_environment(&policy, runtime_tmpdir)?;
+    let executes_workload = requirements
+        .iter()
+        .any(|requirement| !requirement.resolve_only);
+    let mut selected_environment = super::environment_setup::select_gate_environment(
+        &policy,
+        runtime_tmpdir,
+        executes_workload,
+    )?;
     if prepare_runner_cache && !requirements.is_empty() {
         selected_environment.configure_rust_cache(cwd)?;
     }

@@ -92,11 +92,9 @@ fn runner_child_environment_keeps_daemon_state_with_redirected_home() {
         validate_require_paths_on_host: false,
     })
     .expect("prepare daemon child");
-    let temp_owner = homeboy_core::engine::temp::RuntimeTempOwner::allocate(
-        "homeboy-runner-tmp",
-        "runner_execution",
-    )
-    .expect("allocate child temp owner");
+    let temp_owner =
+        homeboy_core::engine::temp::WorkloadScratch::allocate("test-run", "runner exec")
+            .expect("allocate child temp owner");
     let mut child = Command::new(&plan.command[0]);
     child.args(&plan.command[1..]).current_dir(&plan.cwd);
     apply_runner_process_env(&mut child, &plan, &temp_owner).expect("prepare child environment");

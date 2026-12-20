@@ -14,7 +14,7 @@ use crate::agent_task_process_containment::{
     contained_group_recovery_commands, AgentTaskProcessContainment, AgentTaskProcessSupervisor,
 };
 use crate::agent_task_process_sweep::SweptProcess;
-use homeboy_core::error::posix_quote_arg;
+use homeboy_core::error::{posix_quote_arg, Error};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -1051,18 +1051,31 @@ pub(super) fn run_materialized_provider_command_once(
         ));
     }
 
-    if let Some(scratch) = &execution.cook_attempt_scratch {
-        if let Err(error) = super::cook_environment::isolate(scratch, &mut env) {
-            return failure_outcome(
+    let _cook_tmp = if let Some(scratch) = &execution.cook_attempt_scratch {
+        let mut setup = || {
+            super::cook_environment::isolate(scratch, &mut env)
+                .map_err(|error| Error::from_io_error(&error, Some("isolate Cook home".into())))?;
+            let owner = format!("{}/{}", run_id.unwrap_or(&execution.plan_id), attempt);
+            let tmp = homeboy_core::engine::temp::WorkloadScratch::allocate(&owner, "Cook attempt")?;
+            let vars = tmp.child_env_vars();
+            env.retain(|(name, _)| !vars.iter().any(|(key, _)| key == name));
+            env.extend(vars);
+            Ok::<_, Error>(tmp)
+        };
+        match setup() {
+            Ok(tmp) => Some(tmp),
+            Err(error) => return failure_outcome(
                 request,
                 AgentTaskOutcomeStatus::ProviderError,
                 AgentTaskFailureClassification::ExecutionFailed,
                 "agent_task.provider_scratch_environment_failed",
                 error.to_string(),
                 json!({ "provider": provider.id, "pre_provider": true }),
-            );
+            ),
         }
-    }
+    } else {
+        None
+    };
 
     let mut launch_context = match AgentTaskProviderLaunchContext::materialize(
         &request.request,

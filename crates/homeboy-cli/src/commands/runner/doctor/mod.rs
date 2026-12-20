@@ -25,6 +25,7 @@ mod probes;
 mod remote;
 mod repair;
 mod repair_policy;
+mod system_temp;
 mod target;
 mod types;
 

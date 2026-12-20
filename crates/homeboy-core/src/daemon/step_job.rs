@@ -35,6 +35,7 @@ use crate::daemon::controller_job_driver::{
     self, ControllerJobDriver, ControllerJobExecutionOwner, ControllerJobHandle,
     ControllerJobPublicError,
 };
+use crate::engine::temp::WorkloadScratch;
 use crate::env_materialization_plan::{EnvMaterializationPlan, EnvSecretRef};
 use crate::error::{Error, Result};
 use crate::job_cgroup::JobCgroup;
@@ -45,6 +46,7 @@ pub const STEP_JOB_VERSION: u32 = 1;
 pub const STEP_JOB_REQUEST_SCHEMA: &str = "homeboy/step-job-request/v1";
 const STEP_JOB_CHECKPOINT_SCHEMA: &str = "homeboy/step-job-checkpoint/v1";
 const STEP_EXIT_SCHEMA: &str = "homeboy/step-exit/v1";
+const STEP_SCRATCH_PURPOSE: &str = "step job";
 
 /// The daemon job id, injected into every step child so the child can bind
 /// its own durable records to the job that supervises it.
@@ -439,6 +441,8 @@ struct StepJobCheckpoint {
     /// The signal that ended the child, when this daemon reaped it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exit_signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scratch_path: Option<PathBuf>,
 }
 
 impl StepJobCheckpoint {
@@ -450,6 +454,7 @@ impl StepJobCheckpoint {
             child: None,
             exit_code: None,
             exit_signal: None,
+            scratch_path: None,
         }
     }
 
@@ -1011,7 +1016,33 @@ fn write_launch_error(path: &std::path::Path, error: &Error) {
     println!("{text}");
 }
 
-fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Result<Value> {
+fn run_step(checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Result<Value> {
+    let job_id = job.job_id();
+    if checkpoint.phase != StepPhase::Waiting {
+        let scratch_to_release = checkpoint.scratch_path.clone();
+        let child = checkpoint.child.clone();
+        let phase = checkpoint.phase;
+        let result = resume_step(checkpoint, job);
+        // An interrupted spawn may have a child we cannot identify. Leave
+        // that lease (or one with an unconfirmed stop) to TTL cleanup.
+        if phase != StepPhase::Spawning
+            && child.as_ref().is_none_or(|child| {
+                matches!(
+                    child_state(child),
+                    ProcessIdentityState::Dead | ProcessIdentityState::IdentityMismatch
+                )
+            })
+        {
+            if let Some(path) = scratch_to_release {
+                WorkloadScratch::release_owned(&path, &job_id, STEP_SCRATCH_PURPOSE);
+            }
+        }
+        return result;
+    }
+    launch_step(checkpoint, job)
+}
+
+fn resume_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Result<Value> {
     let job_id = job.job_id();
     match checkpoint.phase {
         StepPhase::Exited => return finish(&job_id, checkpoint),
@@ -1040,9 +1071,12 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
             job.checkpoint(to_value(&checkpoint)?)?;
             return finish(&job_id, checkpoint);
         }
-        StepPhase::Waiting => {}
+        StepPhase::Waiting => unreachable!("waiting step is not resumed"),
     }
+}
 
+fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Result<Value> {
+    let job_id = job.job_id();
     // Preserve a durable wait observation across daemon adoption.
     if job
         .job()
@@ -1149,6 +1183,8 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
         )
     })?;
 
+    let scratch = WorkloadScratch::allocate(&job_id, STEP_SCRATCH_PURPOSE)?;
+    checkpoint.scratch_path = Some(scratch.path().to_path_buf());
     checkpoint.phase = StepPhase::Spawning;
     job.checkpoint(to_value(&checkpoint)?)?;
 
@@ -1158,6 +1194,7 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
         .env_clear()
         .envs(&request.env.public_env)
         .envs(secrets)
+        .envs(scratch.child_env_vars())
         .env(STEP_JOB_ID_ENV, &job_id)
         .env(
             STEP_JOB_STORE_ENV,
@@ -1228,7 +1265,10 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
         error.details["step_child"] = to_value(&child)?;
         return Err(error);
     }
-    job.progress(checkpoint.progress())?;
+    if let Err(error) = job.progress(checkpoint.progress()) {
+        scratch.into_lease();
+        return Err(error);
+    }
 
     let mut child_wait = step_child_wait(&checkpoint.request);
     loop {
@@ -1248,10 +1288,11 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
             }
             Ok(None) => std::thread::sleep(SUPERVISE_POLL),
             Err(error) => {
+                scratch.into_lease();
                 return Err(Error::internal_io(
                     error.to_string(),
                     Some("observe step child".to_string()),
-                ))
+                ));
             }
         }
     }
@@ -2399,6 +2440,34 @@ mod tests {
         let job_id = harness.job().unwrap().id.to_string();
         std::fs::read_to_string(step_job_dir(&job_id).unwrap().join(STEP_LOG_FILE))
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn step_job_releases_temporary_files() {
+        with_isolated_home(|home| {
+            let root = tempfile::tempdir_in("/var/tmp").unwrap();
+            let _runtime =
+                crate::test_support::EnvVarGuard::set("HOMEBOY_RUNTIME_TMPDIR", root.path());
+            let script = r#"set -eu
+                test "$TMPDIR" = "$TMP"
+                test "$TMPDIR" = "$TEMP"
+                printf data > "$TMPDIR/workload"
+                printf '%s\n' "$TMPDIR""#;
+            let harness = step_harness(&request(script, Default::default()), home.path());
+            harness.start_via_controller_boundary().unwrap();
+            assert_eq!(
+                harness.wait_until_terminal().unwrap().status,
+                crate::api_jobs::JobStatus::Succeeded
+            );
+            let log = job_log(&harness);
+            let temp = Path::new(log.trim());
+            assert!(
+                temp.starts_with(root.path()),
+                "unexpected job temp path: {temp:?}"
+            );
+            assert!(!temp.starts_with("/tmp"));
+            assert!(!temp.exists(), "job left scratch behind: {temp:?}");
+        });
     }
 
     #[test]

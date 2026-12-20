@@ -92,6 +92,8 @@ pub fn report(
         ),
     });
 
+    checks.push(super::system_temp::local());
+
     let staging = workspace_root.join(".homeboy-tmp");
     let staging_probe = std::fs::create_dir_all(&staging)
         .ok()

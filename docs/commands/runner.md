@@ -268,6 +268,11 @@ and non-blocking `warn` reports exit `0`. The command has no report-only mode.
 Use `doctor` before `connect` when you need to know whether Homeboy, Git, SSH,
 and the configured workspace root are usable on the target machine.
 
+On Linux, the `disk.system_temp` check reports the `/tmp` filesystem, its
+capacity, and allocated bytes outside top-level Homeboy-owned runtime trees.
+It warns for tmpfs mounts below 64 GiB. If some entries cannot be read, the byte
+count is a lower bound. Doctor does not remove those files.
+
 General-scope doctor also reports a `pressure` block (`homeboy/runner-pressure/v1`):
 disk total/used/free for the volume holding Homeboy data, memory available and
 swap used, load per CPU, and `bytes`/`entries` for each Homeboy-owned root

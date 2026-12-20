@@ -1,8 +1,14 @@
 # Scratch
 
-Owned scratch space for verification, replay, proof and recovery work done
-outside a Cook. Put those bytes here instead of an ad hoc path such as
-`~/Developer/artifacts` or `~/.nr`. Nothing can see or reclaim an ad hoc path.
+Owned scratch space for jobs, verification, replay, proof, and recovery. Use it
+instead of an ad hoc path such as `~/Developer/artifacts` or `~/.nr` so Homeboy
+can track and reclaim the bytes.
+
+Cook provider attempts, deterministic gates, and runner step jobs automatically
+get private scratch on the runtime data volume, exposed as `TMPDIR`, `TMP`, and
+`TEMP`. Homeboy releases it when that execution ends. If the execution is lost,
+the seven-day lease lets normal runtime retention reclaim it. Write files that
+must outlive the job to a declared artifact location instead.
 
 ```sh
 dir=$(homeboy scratch allocate --owner 'issue-123' --purpose 'paired proof' --ttl 2d | jq -r .data.allocation.path)
