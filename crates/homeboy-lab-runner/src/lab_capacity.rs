@@ -1,5 +1,46 @@
 //! Read-only capacity observations from the execution host, not the controller.
+use serde::Deserialize;
 use serde_json::{json, Value};
+
+/// CPU-weight admission evidence from the daemon's `/capacity` observation.
+#[derive(Deserialize)]
+pub struct GateCpuReserve {
+    pub cpus: usize,
+    pub reserved: usize,
+    gates: Vec<GateCpuReservation>,
+}
+
+#[derive(Deserialize)]
+struct GateCpuReservation {
+    admitted: bool,
+    cpu_weight: usize,
+    #[serde(default)]
+    light: bool,
+}
+
+impl GateCpuReserve {
+    pub fn from_observation(observation: &Value) -> Option<Self> {
+        Self::deserialize(observation.pointer("/gate_reserve/cpu_weight")?).ok()
+    }
+
+    /// The queued weights, in observation order, if none can fit this pool.
+    /// Light gates have a separate lane and do not draw from the CPU reserve.
+    pub fn blocked_weights(&self) -> Option<Vec<usize>> {
+        let remaining = self.cpus.saturating_sub(self.reserved);
+        let mut weights = Vec::new();
+        for gate in self
+            .gates
+            .iter()
+            .filter(|gate| !gate.admitted && !gate.light)
+        {
+            if gate.cpu_weight <= remaining {
+                return None;
+            }
+            weights.push(gate.cpu_weight);
+        }
+        (!weights.is_empty()).then_some(weights)
+    }
+}
 
 pub fn report(runner_id: &str) -> homeboy_core::Result<Value> {
     let runner = crate::load(runner_id)?;

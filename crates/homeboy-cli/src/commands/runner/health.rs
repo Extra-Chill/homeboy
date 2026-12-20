@@ -1,4 +1,5 @@
 use homeboy::core::{error::posix_quote_arg, redaction::redact_string};
+use homeboy::runner::lab_capacity::GateCpuReserve;
 use homeboy::runner::runners::RunnerAdmissionSummary;
 use homeboy_engine_primitives::text::truncate_chars;
 use serde::Serialize;
@@ -28,7 +29,7 @@ impl RunnerStatusHealth {
             daemon_version: daemon_version.map(redact_string),
             controller_version: homeboy_product_identity::build_identity().version,
             healthy: blocker.is_none(),
-            verdict: admission_verdict(summary, daemon_version, capacity),
+            verdict: admission_verdict(summary, daemon_version, capacity, None),
         }
     }
 
@@ -70,6 +71,7 @@ pub(super) fn admission_verdict(
     summary: &RunnerAdmissionSummary,
     daemon_version: Option<&str>,
     capacity: Option<usize>,
+    gate_cpu_reserve: Option<&GateCpuReserve>,
 ) -> String {
     let id = &summary.runner_id;
     if let Some(blocker) = admission_blocker(summary) {
@@ -88,7 +90,19 @@ pub(super) fn admission_verdict(
     }
     let slots = capacity
         .zip(summary.held_slot_count)
-        .map(|(total, held)| format!(", {}/{} free", total.saturating_sub(held), total))
+        .map(|(total, held)| {
+            let free = total.saturating_sub(held);
+            if let Some(reserve) =
+                gate_cpu_reserve.filter(|reserve| free > 0 && reserve.blocked_weights().is_some())
+            {
+                format!(
+                    ", {free}/{total} slots free, gate CPU {}/{} reserved",
+                    reserve.reserved, reserve.cpus
+                )
+            } else {
+                format!(", {free}/{total} free")
+            }
+        })
         .unwrap_or_default();
     format!(
         "{}: healthy (connected, ready{slots}, daemon {})",

@@ -581,15 +581,20 @@ fn render_capacity_summary(payload: &Value) -> Option<String> {
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "unknown".to_string())
         };
+        let next = route.get("next_admission").unwrap_or(&Value::Null);
+        let slot_label = if next["hold"]["constraint"] == "gate_cpu_reserve" {
+            "unused job slots"
+        } else {
+            "free slots"
+        };
         let mut line = format!(
-            "Lab/{runner}: {} active slots, {} free slots",
+            "Lab/{runner}: {} active slots, {} {slot_label}",
             slots("active_slots"),
             slots("free_slots")
         );
         if let Some(budget) = route.get("effective_budget").and_then(Value::as_u64) {
             line.push_str(&format!(" (effective budget {budget})"));
         }
-        let next = route.get("next_admission").unwrap_or(&Value::Null);
         if next.get("refused").and_then(Value::as_bool) == Some(true) {
             let state = next
                 .get("readiness_state")
@@ -1557,10 +1562,7 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         }
     }
     lines.extend(continuation_deadline_line(payload));
-    // A gate queued in Lab daemon admission names what holds it (#20561).
-    if let Some(wait) = string_value(payload, &["live_phase", "admission_wait_summary"]) {
-        lines.push(format!("Gate admission: {wait}"));
-    }
+    lines.extend(gate_admission_line(payload));
     // What the Cook is waiting on before its provider starts (#19554).
     if let Some(line) = payload
         .get("wait")
@@ -1880,6 +1882,12 @@ fn provider_activity_line(payload: &Value) -> Option<String> {
     Some(line)
 }
 
+/// The recorded hold on this Cook's gate, shared by status and diagnose.
+fn gate_admission_line(payload: &Value) -> Option<String> {
+    string_value(payload, &["live_phase", "admission_wait_summary"])
+        .map(|wait| format!("Gate admission: {wait}"))
+}
+
 fn render_diagnosis(payload: &Value) -> Option<String> {
     let summary = string_value(payload, &["summary"])?;
     let mut lines = vec![summary.to_string()];
@@ -1890,6 +1898,7 @@ fn render_diagnosis(payload: &Value) -> Option<String> {
     }
     lines.extend(provider_activity_line(payload));
     lines.extend(continuation_deadline_line(payload));
+    lines.extend(gate_admission_line(payload));
     lines.extend(feedback_refusal_lines(payload));
     if let Some(remedy) = string_value(payload, &["baseline_stop_remedy"]) {
         lines.push(format!("Next: {remedy}"));
