@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.558.8] - 2026-12-20
+
+### Fixed
+- stage release batches before switching providers first
+- record step timeout kills as timed_out
+
 ## [0.558.7] - 2026-12-20
 
 ### Fixed
