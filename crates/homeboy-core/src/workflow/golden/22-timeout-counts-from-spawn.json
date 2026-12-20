@@ -51,8 +51,10 @@
     },
     {
       "event": {
+        "error": "wall-clock limit of 600000 ms exceeded; timed out after 600000 ms",
         "event": "step_finished",
         "key": "wf-golden/score/1/1",
+        "outcome": "timed_out",
         "status": "cancelled"
       },
       "now_ms": 1501000
@@ -170,7 +172,8 @@
         {
           "command": "cancel_step",
           "key": "wf-golden/score/1/1",
-          "reason": "step `score` timed out"
+          "reason": "wall-clock limit of 600000 ms exceeded; timed out after 600000 ms",
+          "timed_out": true
         }
       ],
       "event": {
@@ -197,25 +200,28 @@
       "commands": [
         {
           "command": "complete",
-          "reason": "step `score` did not succeed",
+          "reason": "step `score` did not succeed: wall-clock limit of 600000 ms exceeded; timed out after 600000 ms",
           "status": "failed"
         }
       ],
       "event": {
+        "error": "wall-clock limit of 600000 ms exceeded; timed out after 600000 ms",
         "event": "step_finished",
         "key": "wf-golden/score/1/1",
+        "outcome": "timed_out",
         "status": "cancelled"
       },
       "now_ms": 1501000,
       "state": {
         "failing": true,
         "iteration": 1,
-        "reason": "step `score` did not succeed",
+        "reason": "step `score` did not succeed: wall-clock limit of 600000 ms exceeded; timed out after 600000 ms",
         "status": "failed",
         "step_runs": 1,
         "steps": {
           "score": {
             "attempt": 1,
+            "error": "wall-clock limit of 600000 ms exceeded; timed out after 600000 ms",
             "key": "wf-golden/score/1/1",
             "outcome": "timed_out",
             "phase": "done"

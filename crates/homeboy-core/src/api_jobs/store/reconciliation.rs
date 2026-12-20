@@ -53,7 +53,7 @@ impl JobStore {
                 })
                 .collect();
             for (id, reason) in pending {
-                self.request_controller_cancellation_locked(inner, id, reason)?;
+                self.request_controller_cancellation_locked(inner, id, reason, false)?;
             }
             Ok(())
         })

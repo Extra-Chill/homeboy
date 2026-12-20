@@ -607,7 +607,7 @@ fn cancelled(
         ),
     }
     for command in commands {
-        if let Command::CancelStep { key, reason } = command {
+        if let Command::CancelStep { key, reason, .. } = command {
             if let Some(child) = store.controller_job_for_key(&key) {
                 if !child.status.is_terminal() {
                     let _ = crate::daemon::cancel_controller_job(child.id, &reason, store);
@@ -928,6 +928,12 @@ fn step_result(
     let mut cook_reason = None;
     let mut blocker_code = None;
     let mut recovery = None;
+    let cancellation = (status == FinishedStatus::Cancelled)
+        .then(|| store.controller_job_state(job.id).ok())
+        .flatten();
+    let timeout_error = cancellation
+        .as_ref()
+        .and_then(|controller| controller.workflow_timeout_error(job.status));
     let (outcome, output) = match kind {
         Some(crate::workflow::definition::StepKind::Cook(_)) => {
             let resolved = run_id.as_deref().and_then(|run_id| {
@@ -964,13 +970,17 @@ fn step_result(
         Some(_) => (None, output_path.and_then(|path| read_output(&path))),
         None => (None, None),
     };
-    // Downstream steps would resolve a dropped output as empty and quietly
-    // skip, so an output over the limit fails its step.
-    let (status, outcome) = match oversize {
-        Some(_) => (FinishedStatus::Failed, Some("failed".to_string())),
-        None => (status, outcome),
+    // A durable cancellation wins over Cook state and partial output. Otherwise,
+    // oversized output fails the step rather than letting downstream steps go without it.
+    let (status, outcome) = match (status, timeout_error, oversize) {
+        (FinishedStatus::Cancelled, Some(_), _) => (status, Some("timed_out".to_string())),
+        (FinishedStatus::Cancelled, None, _) => (status, None),
+        (_, _, Some(_)) => (FinishedStatus::Failed, Some("failed".to_string())),
+        _ => (status, outcome),
     };
-    let mut error = if let Some(bytes) = oversize {
+    let mut error = if status == FinishedStatus::Cancelled {
+        cancellation.and_then(|controller| controller.cancellation_reason)
+    } else if let Some(bytes) = oversize {
         Some(format!(
             "output_too_large: step output is {bytes} bytes, over the {MAX_OUTPUT_BYTES}-byte workflow output limit"
         ))
@@ -1040,8 +1050,9 @@ fn step_result(
             .flatten(),
         error,
         status,
-        blocker_code: blocker_code.filter(|_| oversize.is_none()),
-        recovery: recovery.filter(|_| oversize.is_none()),
+        blocker_code: blocker_code
+            .filter(|_| oversize.is_none() && status != FinishedStatus::Cancelled),
+        recovery: recovery.filter(|_| oversize.is_none() && status != FinishedStatus::Cancelled),
         outcome,
         output,
         run_id,
@@ -1140,9 +1151,11 @@ fn commit(
                     crate::daemon::controller_job_state(&envelope)?,
                 ));
             }
-            Command::CancelStep { key, reason } => {
-                cancellations.push((key.clone(), reason.clone()))
-            }
+            Command::CancelStep {
+                key,
+                reason,
+                timed_out,
+            } => cancellations.push((key.clone(), reason.clone(), *timed_out)),
             Command::Complete { .. } => {}
         }
     }
@@ -1159,7 +1172,7 @@ fn commit(
     for child in admitted {
         let _ = crate::daemon::start_controller_job(child, store);
     }
-    for (key, reason) in cancellations {
+    for (key, reason, _) in cancellations {
         if let Some(child) = store.controller_job_for_key(&key) {
             if !child.status.is_terminal() {
                 let _ = crate::daemon::cancel_controller_job(child.id, &reason, store);
@@ -1532,14 +1545,15 @@ fn progress_summary(state: &InstanceState) -> Value {
     })
 }
 
-/// Present settled steps in the same vocabulary as the instance. Keep the
-/// exact result (such as `timed_out`, `skipped`, or `rejected`) in `outcome`.
+/// Present the step's lifecycle status without losing the timeout distinction.
+/// More specific results (such as `skipped` or `rejected`) remain in `outcome`.
 fn step_status(phase: StepPhase, outcome: Option<&str>) -> &'static str {
     match phase {
         StepPhase::Pending => "pending",
         StepPhase::AwaitingApproval => "awaiting_approval",
         StepPhase::Running => InstanceStatus::Running.as_str(),
         StepPhase::Done => match outcome {
+            Some("timed_out") => "timed_out",
             Some("cancelled" | crate::workflow::advance::NEVER_STARTED) => {
                 InstanceStatus::Cancelled.as_str()
             }
@@ -1636,7 +1650,7 @@ pub fn projection(state: &InstanceState, store: Option<&JobStore>) -> Value {
         let attempt = entry["attempt"].as_u64().unwrap_or(0) as u32;
         if let Some(timing) = timings.get(&key).and_then(Value::as_object) {
             for (field, value) in timing {
-                if field != "job_id" && field != "status" {
+                if !matches!(field.as_str(), "job_id" | "status" | "timeout_error") {
                     entry[field] = value.clone();
                 }
             }
@@ -1646,6 +1660,10 @@ pub fn projection(state: &InstanceState, store: Option<&JobStore>) -> Value {
             .enumerate()
             .filter_map(|(index, key)| {
                 let mut timing = timings.get(key)?.clone();
+                if let Some(error) = timing.as_object_mut()?.remove("timeout_error") {
+                    timing["status"] = json!("timed_out");
+                    timing["error"] = error;
+                }
                 timing["attempt"] = json!(index + 1);
                 Some(timing)
             })
