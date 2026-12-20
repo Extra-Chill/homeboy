@@ -93,6 +93,8 @@ fn cook_startup_persists_the_route_resolved_from_caller_context() {
     let sentinel = home.path().join("resolver-invoked");
     install_default_notification_resolver(home.path(), &sentinel);
     let path = super::fake_pi::install(home.path(), "test model");
+    let repository = tempfile::tempdir().expect("repository");
+    super::cook_preview_lifecycle::initialize_git_repository(repository.path());
     let run_id = "agent-task-notification-route-fixture";
     let output = command(
         &home,
@@ -104,7 +106,7 @@ fn cook_startup_persists_the_route_resolved_from_caller_context() {
             "--run-id",
             run_id,
             "--repo",
-            "nonexistent-fixture",
+            repository.path().to_str().unwrap(),
             "--head",
             "fix/notification-route",
             "--base",
@@ -114,9 +116,11 @@ fn cook_startup_persists_the_route_resolved_from_caller_context() {
             "--no-finalize",
         ],
     )
+    .current_dir(repository.path())
     .env("PATH", path)
     .output()
     .expect("run Cook admission");
+    assert!(output.status.success(), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(sentinel.exists(), "resolver did not run: {stderr}");
     assert!(!stderr.contains("route is route-less"), "{stderr}");

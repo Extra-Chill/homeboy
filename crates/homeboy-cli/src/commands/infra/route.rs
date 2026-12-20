@@ -29,42 +29,23 @@ use crate::core::io::output_file::write_output_file;
 
 /// Pin the public Cook ID before any admission probes. Daemon and runner
 /// children already have an owner and must not announce a second receipt.
-/// Returns the receipt ID to announce once duplicate submission checks pass,
-/// so a refused duplicate's first stdout line names the existing Cook.
+/// Returns whether this invocation is a new, controller-owned submission.
 pub(crate) fn allocate_cli_cook_id(
     cli: &mut Cli,
     argv: &mut Vec<String>,
-) -> homeboy::core::Result<Option<String>> {
+) -> homeboy::core::Result<bool> {
     let has_owner = runs_on_runner(cli) || local_detach::is_cook_step_child(cli);
-    let waits = !cli.detach_after_handoff();
     let Commands::AgentTask(crate::commands::agent_task::AgentTaskArgs {
         command: crate::commands::agent_task::AgentTaskCommand::Cook(cook),
     }) = &mut cli.command
     else {
-        return Ok(None);
+        return Ok(false);
     };
     if cook.preview {
-        return Ok(None);
-    }
-    // Validate the global observation flag regardless of where it was passed.
-    if cook.detach && waits {
-        return Err(Error::validation_invalid_argument(
-            "detach",
-            "--detach cannot be combined with --wait",
-            None,
-            None,
-        ));
+        return Ok(false);
     }
     if has_owner {
-        if cook.detach {
-            return Err(Error::validation_invalid_argument(
-                "detach",
-                "an already supervised Cook cannot detach",
-                None,
-                None,
-            ));
-        }
-        return Ok(None);
+        return Ok(false);
     }
     if cook.dispatch.run_id.is_none() {
         let id = new_cook_id();
@@ -81,12 +62,7 @@ pub(crate) fn allocate_cli_cook_id(
             None,
         ));
     }
-    Ok((!cook.detach).then(|| homeboy::core::paths::sanitize_path_segment(cook_id)))
-}
-
-/// Announce a submitted Cook's ID before admission.
-pub(crate) fn emit_cli_cook_receipt(cook_id: &str) -> homeboy::core::Result<()> {
-    local_detach::emit_cook_receipt(cook_id, None)
+    Ok(true)
 }
 
 pub(crate) fn new_cook_id() -> String {
@@ -150,7 +126,6 @@ pub(crate) fn route_after_parse_with_provenance(
             output_file,
             runner_side,
             Some("local"),
-            None,
         )? {
             return Ok(Some(exit_code));
         }
@@ -342,7 +317,6 @@ pub(crate) fn route_after_parse_with_provenance(
             output_file,
             false,
             Some(provider_placement),
-            inferred_runner_id,
         )? {
             return Ok(Some(exit_code));
         }

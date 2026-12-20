@@ -143,28 +143,6 @@ fn lab_preflight_error(
     error
 }
 
-/// Resolve every executable the declared gates invoke on the gate PATH of
-/// each gate placement, without running any of them. Cook submission and
-/// preview both run this one check (#20236). Returns whether any gate invokes
-/// an inferred executable.
-pub(crate) fn preflight_gate_executables(cwd: &Path, gates: &VerifyGateOptions) -> Result<bool> {
-    let inferred = inferred_executables(gates);
-    if inferred.is_empty() {
-        return Ok(false);
-    }
-    for environment in gate_preflight_environments(gates)? {
-        preflight_gate_toolchains(
-            cwd,
-            &environment,
-            &inferred,
-            &[],
-            None,
-            gates.gate_timeout(),
-        )?;
-    }
-    Ok(true)
-}
-
 /// A resolve-only probe for every executable the declared gates invoke.
 fn inferred_executables(gates: &VerifyGateOptions) -> Vec<AgentTaskGateToolchainRequirement> {
     gates

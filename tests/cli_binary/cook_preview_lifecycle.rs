@@ -167,6 +167,7 @@ fn fixture_command(
         .env("XDG_DATA_HOME", home.join(".local/share"))
         .env_remove("HOMEBOY_CONFIG_ROOT")
         .env_remove("HOMEBOY_DATA_DIR")
+        .env_remove("HOMEBOY_DAEMON_STATE_DIR")
         .env("HOMEBOY_NO_UPDATE_CHECK", "1");
     command
 }
@@ -184,37 +185,85 @@ fn assert_unrunnable_gate_refusal(text: &str) {
     );
 }
 
+#[cfg(unix)]
 #[test]
-fn cook_submissions_refuse_gates_that_fail_preflight() {
+fn cook_validates_before_recording_and_returns_before_admission() {
     let (home, _repository, repo, path) = preflight_fixture();
-    let output = fixture_command(home.path(), &repo, &path)
-        .args([
-            "--placement",
-            "local",
-            "agent-task",
-            "cook",
-            "--goal",
-            "Check preflight",
-            "--head",
-            "fix/preflight",
-            "--repo",
-            repo.to_str().unwrap(),
-            "--base",
-            "main",
-            "--verify",
-            UNRUNNABLE_GATE,
-            "--task-url",
-            "https://github.com/Extra-Chill/homeboy/issues/17283",
-        ])
-        .output()
-        .expect("Cook submission");
+    let command = || fixture_command(home.path(), &repo, &path);
+    let gate = home.path().join("admission.gate");
+    let submit = |id: &str, verify: &str, mode: &[&str]| {
+        command()
+            .env("HOMEBOY_TEST_COOK_ADMISSION_GATE", &gate)
+            .args([
+                "--placement",
+                "local",
+                "agent-task",
+                "cook",
+                "--run-id",
+                id,
+                "--repo",
+                repo.to_str().unwrap(),
+                "--head",
+                "fix/preflight",
+                "--base",
+                "main",
+                "--backend",
+                "pi",
+                "--prompt",
+                "Check preflight",
+                "--no-finalize",
+                "--verify",
+                verify,
+            ])
+            .args(mode)
+            .output()
+            .expect("Cook submission")
+    };
+    let status = |id: &str| {
+        command()
+            .args(["agent-task", "status", id])
+            .output()
+            .unwrap()
+    };
+    let preview = submit("preview-cook", UNRUNNABLE_GATE, &["--preview"]);
+    let rejected = submit("rejected-cook", UNRUNNABLE_GATE, &[]);
     let text = format!(
         "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&rejected.stdout),
+        String::from_utf8_lossy(&rejected.stderr)
     );
-    assert!(!output.status.success(), "{text}");
+    assert!(!rejected.status.success(), "{text}");
     assert_unrunnable_gate_refusal(&text);
+    assert!(!preview.status.success(), "{preview:?}");
+    let error = |output: &std::process::Output| {
+        let result: Value = serde_json::from_slice(&output.stdout).expect("error JSON");
+        result["diagnostics"]["message"]
+            .as_str()
+            .expect("error message")
+            .to_owned()
+    };
+    assert_eq!(error(&rejected), error(&preview));
+    assert!(!status("preview-cook").status.success());
+    assert!(!status("rejected-cook").status.success());
+
+    let accepted = submit("queued-cook", "true", &[]);
+    let snapshot = status("queued-cook");
+    // Release the worker even if an assertion below fails, then stop the test daemon.
+    std::fs::write(gate.with_extension("release"), "").unwrap();
+    let _ = command().args(["daemon", "stop"]).output();
+    assert!(accepted.status.success(), "{accepted:?}");
+    let receipt: Value = serde_json::from_slice(&accepted.stdout).expect("one JSON receipt");
+    assert_eq!(receipt["run_id"], "queued-cook");
+    assert_eq!(receipt["state"], "queued");
+    assert_eq!(receipt["waiting_for"], "admission_step");
+    assert!(receipt["reason"]
+        .as_str()
+        .is_some_and(|text| !text.is_empty()));
+    assert!(snapshot.status.success(), "{snapshot:?}");
+    let snapshot: Value = serde_json::from_slice(&snapshot.stdout).expect("status JSON");
+    assert_eq!(snapshot["data"]["state"], "queued", "{snapshot}");
+    assert_eq!(snapshot["data"]["waiting_for"], receipt["waiting_for"]);
+    assert_eq!(snapshot["data"]["reason"], receipt["reason"]);
 }
 
 #[test]
@@ -1045,6 +1094,8 @@ where
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("HOMEBOY_CONFIG_ROOT", home.join(".config/homeboy"))
+        .env("HOMEBOY_DATA_DIR", home.join(".local/share/homeboy"))
         .env("HOMEBOY_NO_UPDATE_CHECK", "1")
         .output()
         .expect("run Homeboy setup command");

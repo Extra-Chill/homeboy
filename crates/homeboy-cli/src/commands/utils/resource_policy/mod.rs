@@ -2038,7 +2038,7 @@ mod tests {
         });
     }
 
-    /// #20297: `cook --detach --placement lab` on a host whose policy denies
+    /// #20297: `cook --placement lab` on a host whose policy denies
     /// local execution, during a Lab pressure or capacity hold, queues for Lab
     /// admission. It never fails as a local-execution denial; a hard Lab
     /// refusal still fails and names the Lab condition.
@@ -2059,7 +2059,6 @@ mod tests {
             "lab",
             "agent-task",
             "cook",
-            "--detach",
             "--prompt",
             "implement the fix",
             "--to-worktree",

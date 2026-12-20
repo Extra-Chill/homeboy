@@ -508,6 +508,15 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
         }
         attach_runner_heartbeat(&mut value, &record);
         attach_admission_replay(&mut value, &record);
+        if value["state"] == "queued" {
+            if let Some((waiting_for, reason)) = record
+                .detached_handoff()
+                .and_then(|handoff| handoff.step_wait())
+            {
+                value["waiting_for"] = json!(waiting_for);
+                value["reason"] = json!(reason);
+            }
+        }
     }
     if !candidate_branch_checked {
         super::candidate_location::attach_candidate_branch_status(&mut value, None);

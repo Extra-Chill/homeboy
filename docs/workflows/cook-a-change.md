@@ -32,21 +32,14 @@ partial Cook stays a draft. `finalize-pr --publish ready` behaves the same, and
 
 A formatting gate is not evidence that tests ran. Add
 project-specific gates or use [CI-deferred verification](../cook-ci-verification.md).
-Save the handoff's top-level `cook_id` to follow the whole Cook; `run_id`
-identifies the attempt. `handoff.state: accepted` means work was admitted,
-not that the change passed. Add global `--wait` if the caller needs to wait for
-a terminal result instead of the handoff.
-
-A live submission writes a compact
-`{"task_id":"<cook-id>","status_command":"homeboy agent-task status <cook-id>"}`
-line to stdout before admission, followed by the usual handoff or terminal
-output; it names the submission, not a successful admission. For automation
-that needs only the durable ID, pass `agent-task cook --detach`: it writes that
-single receipt (also to `--output`) once the controller takes ownership,
-without waiting for placement, runner capacity, or an executable attempt. With
-`--human`, stdout carries the same ID and status command as one line of text,
-whether or not stdout is a terminal, and `--output` keeps the JSON receipt.
-`--detach` cannot be combined with `--wait` or `--preview`.
+Cook validates the request before creating a run. Use `--preview` only if you
+want the dry-run report without launching. By default a valid launch writes one
+receipt to stdout (and to `--output` if set) as soon as the daemon owns the Cook,
+without waiting for capacity or an executable attempt. Save its top-level
+`run_id` as the Cook ID. The receipt includes `state`, `waiting_for`, `reason`,
+and `status_command`; `status` updates the wait as the Cook progresses.
+With `--human`, stdout presents the receipt as text while `--output` stays JSON.
+Use global `--wait` to observe execution instead of returning the launch receipt.
 
 ## 2. Follow the Cook and inspect the attempt
 

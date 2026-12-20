@@ -16,6 +16,8 @@ pub struct DetachedHandoff {
     pub launcher: Option<super::run_owner::ProcessOwner>,
     pub child: Option<super::run_owner::ProcessOwner>,
     pub supervisor_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_pending_reason: Option<String>,
     pub deadline: Option<DateTime<Utc>>,
     pub attempt_run_id: Option<String>,
     pub materializing_attempt_run_id: Option<String>,
@@ -30,6 +32,7 @@ impl DetachedHandoff {
             launcher: None,
             child: None,
             supervisor_job_id: None,
+            step_pending_reason: None,
             deadline: None,
             attempt_run_id: None,
             materializing_attempt_run_id: None,
@@ -58,6 +61,28 @@ impl DetachedHandoff {
         self.attempt_run_id
             .as_deref()
             .or(self.materializing_attempt_run_id.as_deref())
+    }
+
+    /// What holds the submitted Cook before its controller step binds.
+    pub fn step_wait(&self) -> Option<(&'static str, &'static str)> {
+        if self.admission != DetachedAdmission::StepAdmitted {
+            return None;
+        }
+        Some(
+            if self.step_pending_reason.as_deref()
+                == Some(homeboy_core::daemon::DAEMON_DRAINING_ADMISSION_REASON)
+            {
+                (
+                    "daemon_replacement",
+                    "The controller daemon is draining; its replacement will start this Cook.",
+                )
+            } else {
+                (
+                    "admission_step",
+                    "Waiting for the controller daemon to start Cook admission.",
+                )
+            },
+        )
     }
 
     /// Why this handoff stopped or is waiting: its failure, otherwise the
