@@ -2097,6 +2097,7 @@ fn orchestration_tick_loop(
     interval: std::time::Duration,
     shutdown: mpsc::Receiver<()>,
 ) {
+    let mut indexed = false;
     if let Some(state_dir) = paths::daemon_state_file()
         .ok()
         .and_then(|state| state.parent().map(Path::to_path_buf))
@@ -2104,6 +2105,15 @@ fn orchestration_tick_loop(
         isolated_tick(|| remove_pre_sqlite_job_store_files(&state_dir));
     }
     loop {
+        if !indexed {
+            observed_daemon_pass("orchestration_index", || {
+                crate::observation::ObservationStore::prepare_orchestration_work_index(
+                    &paths::observation_db()?,
+                )?;
+                indexed = true;
+                Ok(())
+            });
+        }
         isolated_tick(|| {
             observed_daemon_pass("orchestration", || {
                 orchestration::reconcile_stale_active_runs().map(|_| ())

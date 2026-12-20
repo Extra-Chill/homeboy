@@ -49,7 +49,10 @@ mod linux {
     use std::sync::mpsc::{Receiver, RecvTimeoutError};
     use std::time::{Duration, Instant};
 
-    const INTERVAL: Duration = Duration::from_secs(2);
+    const ACTIVE_INTERVAL: Duration = Duration::from_secs(2);
+    // Keep outside-job attribution available at idle without walking all of
+    // /proc every two seconds when there are no job trees to sample.
+    const IDLE_INTERVAL: Duration = Duration::from_secs(10);
     const SCAN_BUDGET: Duration = Duration::from_millis(250);
     const ENTRY_LIMIT: usize = 16_384;
     const TOP_LIMIT: usize = 5;
@@ -93,18 +96,32 @@ mod linux {
         let mut last = None;
         loop {
             let now = Instant::now();
-            let (sample, mut consumers) = scan(&previous, last);
-            consumers.sampled_at = chrono::Utc::now().to_rfc3339();
-            *LATEST.lock().expect("runner consumer snapshot") = last.map(|_| consumers);
-            previous = sample;
-            last = Some(now);
-            if stop.recv_timeout(INTERVAL) != Err(RecvTimeoutError::Timeout) {
+            let roots = ROOTS.lock().expect("runner roots").clone();
+            let interval = if roots.is_empty() {
+                IDLE_INTERVAL
+            } else {
+                ACTIVE_INTERVAL
+            };
+            if last.is_none_or(|last| now.duration_since(last) >= interval) {
+                let (sample, mut consumers) = scan(&previous, last, &roots);
+                consumers.sampled_at = chrono::Utc::now().to_rfc3339();
+                *LATEST.lock().expect("runner consumer snapshot") = last.map(|_| consumers);
+                previous = sample;
+                last = Some(now);
+            }
+            // Check the in-memory registry at the active cadence even when
+            // idle, so a new job does not wait for the next idle scan.
+            if stop.recv_timeout(ACTIVE_INTERVAL) != Err(RecvTimeoutError::Timeout) {
                 break;
             }
         }
     }
 
-    fn scan(previous: &Sample, last: Option<Instant>) -> (Sample, PressureConsumers) {
+    fn scan(
+        previous: &Sample,
+        last: Option<Instant>,
+        roots: &Roots,
+    ) -> (Sample, PressureConsumers) {
         let deadline = Instant::now() + SCAN_BUDGET;
         let mut report = PressureConsumers {
             window_ms: last.map_or(0, |last| last.elapsed().as_millis() as u64),
@@ -130,12 +147,11 @@ mod linux {
         } else {
             report.partial = true;
         }
-        let roots = ROOTS.lock().expect("runner roots").clone();
         let mut membership = HashMap::new();
         let mut groups = HashMap::new();
         let mut current = Sample::default();
         let mut cgroups = std::collections::HashSet::new();
-        for (id, (root, _)) in &roots {
+        for (id, (root, _)) in roots {
             if processes
                 .get(&root.pid)
                 .is_none_or(|process| Some(process.start) != root.starttime_ticks)
