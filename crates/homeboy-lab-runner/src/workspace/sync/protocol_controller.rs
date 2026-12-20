@@ -430,7 +430,6 @@ fn sync_workspace_batch_once(
     let plan = PlanRequest {
         lab_contract_version: CONTRACT,
         roots: summaries,
-        gate_seed_runner_id: None,
         cook_probe: None,
     };
     write_json(&transfer.path().join("plan.json"), &plan)?;
@@ -528,29 +527,64 @@ fn sync_workspace_batch_once(
         .enumerate()
     {
         let Some(head) = head else { continue };
-        let local_path = Path::new(&outputs[index].local_path);
+        let local_path = PathBuf::from(&outputs[index].local_path);
+        let local_path = local_path.as_path();
         let options = &requests[index].0;
         let refs = super::super::git::controller_bundle_refs(
             "HEAD",
             options.changed_since_base.as_deref(),
             &options.git_fetch_refs,
         );
-        let cached = response
+        source_materialization::validate_sanitized_git_remote(&remote_url)?;
+        let mut cached = response
             .tips
             .get(index)
-            .ok_or_else(|| io("plan root count mismatch"))?;
+            .ok_or_else(|| io("plan root count mismatch"))?
+            .clone();
+        let mut fetched = false;
+        let mut fallback_reason = None;
+        let mut required = Vec::new();
+        let mut verified = Vec::new();
+        if reuse_cached_git
+            && response.cached_git_install_supported
+            && !options.controller_routed_git
+            && !source_materialization::controller_routes_source(runner, &remote_url)
+            && super::origin::allowed(&remote_url)
+        {
+            required = super::super::git::bundled_ref_commits(local_path, &refs, control)?;
+            let pins = super::cook_cost::source_pins(local_path, &head, &required, control);
+            match super::cook_cost::fetch_cook_source(
+                runner,
+                &root.summary.object_cache,
+                &remote_url,
+                pins,
+                control,
+            ) {
+                Ok(inventory) => {
+                    fetched = inventory.fetched;
+                    fallback_reason = inventory.failure.map(|reason| reason.as_str());
+                    verified = inventory.verified;
+                    cached.extend(verified.iter().cloned());
+                }
+                Err(_) => fallback_reason = Some("runner_origin_fetch_unavailable"),
+            }
+            control.checkpoint()?;
+        }
+        outputs[index].materialization_plan.fallback_reason = fallback_reason.map(str::to_owned);
+        root.metadata.fallback_reason = fallback_reason.map(str::to_owned);
         let branch = control
             .read_git_evidence(local_path, &["symbolic-ref", "--short", "HEAD"])
             .ok();
         if reuse_cached_git
             && response.cached_git_install_supported
             && cached.contains(&head)
-            && super::super::git::source_refs_covered_by_head(
-                local_path,
-                &head,
-                &refs[1..],
-                control,
-            )
+            && ((verified.contains(&head) && required.iter().all(|sha| verified.contains(sha)))
+                || super::super::git::source_refs_covered_by_head(
+                    local_path,
+                    &head,
+                    &refs[1..],
+                    control,
+                ))
         {
             root.install_git = Some(GitInstall {
                 head,
@@ -559,16 +593,22 @@ fn sync_workspace_batch_once(
                 sha256: String::new(),
                 from_cache: true,
                 prerequisites: Vec::new(),
-                retain: Vec::new(),
+                retain: required,
             });
+            let mode = if fetched {
+                "runner_origin_fetch"
+            } else {
+                "runner_object_cache"
+            };
             outputs[index]
                 .materialization_plan
-                .actual_materialization_mode = Some("runner_object_cache".into());
-            root.metadata.actual_materialization_mode = Some("runner_object_cache".into());
+                .actual_materialization_mode = Some(mode.into());
+            root.metadata.actual_materialization_mode = Some(mode.into());
+            outputs[index].materialization_plan.bundle_bytes = Some(0);
             continue;
         }
         super::super::git::validate_controller_git_bundle_source(local_path, control)?;
-        let prerequisites = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        let mut prerequisites = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
             .time::<_, homeboy_core::Error>(
             "stage.lab.source_materialization.delta_computation",
             || {
@@ -580,6 +620,9 @@ fn sync_workspace_batch_once(
                 super::super::git::bundle_prerequisites(local_path, &head, tips, control)
             },
         )?;
+        if verified.contains(&head) {
+            prerequisites.push(head.clone());
+        }
         PhaseTimer::current().time(
             "stage.lab.source_materialization.bundle_object_closure",
             || {
@@ -620,11 +663,20 @@ fn sync_workspace_batch_once(
             || super::super::snapshot::snapshot_file_sha256(&bundle, control),
         )?;
         let retain = super::super::git::bundled_ref_commits(local_path, &refs, control)?;
-        bundle_bytes = bundle_bytes.saturating_add(
-            fs::metadata(&bundle)
-                .materialization("metadata", &bundle, "controller")?
-                .len(),
-        );
+        let bytes = fs::metadata(&bundle)
+            .materialization("metadata", &bundle, "controller")?
+            .len();
+        bundle_bytes = bundle_bytes.saturating_add(bytes);
+        let mode = if fetched && fallback_reason.is_none() {
+            "runner_origin_fetch"
+        } else {
+            "controller_bundle"
+        };
+        outputs[index]
+            .materialization_plan
+            .actual_materialization_mode = Some(mode.into());
+        root.metadata.actual_materialization_mode = Some(mode.into());
+        outputs[index].materialization_plan.bundle_bytes = Some(bytes);
         root.install_git = Some(GitInstall {
             from_cache: false,
             head: head.clone(),

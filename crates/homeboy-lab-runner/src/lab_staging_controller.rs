@@ -1130,8 +1130,7 @@ fn submit_deferred_runner_staging(
                 // the runner as a plain file copy, so a Cook attempt routed
                 // through it could never honor its plan's admission identity
                 // attestation nor harvest a candidate patch (#15831). Stage the
-                // workspace through the controller-routed bundle authority
-                // instead; the runner verifies that materialization and rebinds
+                // Git workspace instead; the runner verifies the exact source and rebinds
                 // the identity to it before execution.
                 (
                     None,
@@ -1166,8 +1165,7 @@ fn submit_deferred_runner_staging(
                         if !source_artifact_exceeds_transfer_bounds(&artifact_error) {
                             return Err(artifact_error);
                         }
-                        // Large clean Git worktrees are staged through the existing
-                        // controller-routed bundle authority. Non-Git sources retain the
+                        // Large clean Git worktrees use Git staging. Non-Git sources retain the
                         // bounded sealed-artifact contract and surface their original
                         // containment/filtering failure.
                         let git_status = control.output_exact(

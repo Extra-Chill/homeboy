@@ -2220,7 +2220,7 @@ mod tests {
             let lab = serde_json::json!({
                 "runner_id": "lab-excluded-context",
                 "remote_workspace": synced.remote_path.clone(),
-                "sync_mode": synced.materialization_plan.actual_materialization_mode,
+                "sync_mode": synced.sync_mode.as_str(),
                 "status": "offloaded",
                 "source_snapshot": snapshot,
                 "workspace_cleanliness": { "allow_dirty_lab_workspace": false },

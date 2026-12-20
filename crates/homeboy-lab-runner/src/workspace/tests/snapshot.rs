@@ -245,7 +245,7 @@ fn snapshot_git_reports_checkout_provenance_for_committed_harvest() {
                 .materialization_plan
                 .actual_materialization_mode
                 .as_deref(),
-            Some(RunnerWorkspaceSyncMode::SnapshotGit.as_str())
+            Some("controller_bundle")
         );
         assert_eq!(
             homeboy_test_support::git::output(
@@ -268,7 +268,7 @@ fn snapshot_git_reports_checkout_provenance_for_committed_harvest() {
         let lab = serde_json::json!({
             "runner_id": "lab-snapshot-harvest",
             "remote_workspace": synced.remote_path.clone(),
-            "sync_mode": synced.materialization_plan.actual_materialization_mode,
+            "sync_mode": synced.sync_mode.as_str(),
             "status": "offloaded",
             "source_snapshot": snapshot_json,
             "workspace_cleanliness": { "allow_dirty_lab_workspace": false },
@@ -1611,7 +1611,7 @@ fn snapshot_git_hydrates_partial_clone_on_controller_without_lab_remote_access()
                 .materialization_plan
                 .actual_materialization_mode
                 .as_deref(),
-            Some("snapshot-git")
+            Some("controller_bundle")
         );
         assert!(remote.join(".git").exists());
         assert_eq!(
@@ -1631,7 +1631,7 @@ fn snapshot_git_hydrates_partial_clone_on_controller_without_lab_remote_access()
             &fs::read_to_string(workspace_metadata_file(&remote)).expect("read workspace metadata"),
         )
         .expect("parse workspace metadata");
-        assert_eq!(metadata["actual_materialization_mode"], "snapshot-git");
+        assert_eq!(metadata["actual_materialization_mode"], "controller_bundle");
         assert_eq!(
             metadata["source_remote_url"],
             format!("file://{}", origin.path().display())

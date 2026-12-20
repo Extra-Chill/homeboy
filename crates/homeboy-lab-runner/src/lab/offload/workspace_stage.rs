@@ -294,14 +294,8 @@ fn prepare_lab_offload_workspace_stage_inner(
     let sync_options = RunnerWorkspaceSyncOptions {
         path: transfer_source_path.display().to_string(),
         mode: sync_mode,
-        // Retry handoffs must stage the controller checkout before the
-        // runner attempts Git transport: private origins are intentionally
-        // unavailable to the runner, and changed-since must resolve from
-        // the staged bundle.
         controller_routed_git: sync_mode == RunnerWorkspaceSyncMode::Git
-            && (request.require_controller_git_bundle
-                || contract.workspace_mode_policy
-                    != LabOffloadWorkspaceModePolicy::GitCheckoutRequired),
+            && request.require_controller_git_bundle,
         changed_since_base: changed_since_preflight.resolved_base.clone(),
         git_fetch_refs: git_fetch_refs.clone(),
         snapshot_includes: Vec::new(),
