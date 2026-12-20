@@ -534,7 +534,7 @@ fn gate_tree_seeds_pushed_commits_and_falls_back_for_an_unavailable_origin() {
         let base = commit("pushed base");
         let upstream = home.path().join("upstream.git");
         git(&["clone", "--bare", ".", upstream.to_str().unwrap()]);
-        commit("local candidate");
+        let head = commit("local candidate");
         fs::write(repo.join("content"), "dirty candidate").unwrap();
 
         // Use the actual Git SSH transport and refspecs without opening any
@@ -596,6 +596,22 @@ fn gate_tree_seeds_pushed_commits_and_falls_back_for_an_unavailable_origin() {
             workspace.sync.materialization_plan.clone()
         };
         let thin = run(origin);
+        assert!(
+            homeboy_core::git::run_git_trimmed(
+                &upstream,
+                &["rev-parse", "--verify", &format!("{head}^{{commit}}")],
+            )
+            .is_err(),
+            "materialization must not publish the candidate to origin"
+        );
+        assert_eq!(
+            homeboy_core::git::run_git_trimmed(
+                &warm_cache,
+                &["rev-parse", "refs/homeboy/gate-tip"]
+            )
+            .unwrap(),
+            head
+        );
         assert_eq!(
             homeboy_core::git::run_git_trimmed(
                 &warm_cache,

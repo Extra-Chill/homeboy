@@ -856,15 +856,7 @@ pub(super) fn observed_bundle_throughput(runner: &str) -> Option<u64> {
 /// use the source checkout's authenticated transport.
 #[cfg(test)]
 pub(super) fn hydrate_controller_bundle_objects(local_path: &Path, refs: &[String]) -> Result<()> {
-    hydrate_controller_bundle_objects_controlled(local_path, refs, &WorkspaceControl::default())
-}
-
-pub(super) fn hydrate_controller_bundle_objects_controlled(
-    local_path: &Path,
-    refs: &[String],
-    control: &WorkspaceControl,
-) -> Result<()> {
-    hydrate_controller_bundle_range(local_path, refs, &[], control)
+    hydrate_controller_bundle_range(local_path, refs, &[], &WorkspaceControl::default())
 }
 
 pub(super) fn hydrate_controller_bundle_range(

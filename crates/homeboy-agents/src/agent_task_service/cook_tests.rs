@@ -13147,7 +13147,8 @@ fn persist_lab_transport_unavailable_fixture(
     let mut original = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
     let passed = |index| crate::agent_task_gate::run_gate_command(target, index, "true").unwrap();
     let mut unavailable = passed(2);
-    unavailable.status = AgentTaskGateStatus::Unavailable;
+    // Historical reports recorded even this runner non-execution as red.
+    unavailable.status = AgentTaskGateStatus::Failed;
     unavailable.stdout.clear();
     unavailable.failure_evidence = None;
     unavailable.lab_receipt = Some(serde_json::json!({
@@ -13157,15 +13158,15 @@ fn persist_lab_transport_unavailable_fixture(
     }));
     original.deterministic_gates = vec![passed(0), passed(1), unavailable];
     original.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
-    original.normalize_gate_outcome();
-    assert_eq!(
-        original.status,
-        AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable)
-    );
     test_lifecycle_store()
         .record_promotion(run_id, serde_json::to_value(&original).unwrap())
         .unwrap();
-    original
+    let read = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
+    assert_eq!(
+        read.status,
+        AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable)
+    );
+    read
 }
 
 /// #20397: a green `recover --regate` of all three gates is accepted as
@@ -14367,6 +14368,7 @@ fn regate_after_interrupted_regate_fence_requires_reason() {
 struct FakeLabRunner {
     previous: Arc<dyn crate::agent_task_gate::placement::LabGateTransport>,
     at_capacity: AtomicBool,
+    lose_next_terminal_result: AtomicBool,
     daemon_job: Mutex<Option<crate::agent_task_gate::placement::LabGateJobState>>,
     /// The gate a finished daemon job ran, whose receipt the runner can still
     /// serve; `None` when the finished job's receipt is unretrievable.
@@ -14388,6 +14390,7 @@ impl FakeLabRunner {
         let transport = Arc::new(Self {
             previous: placement::active_transport(),
             at_capacity: AtomicBool::new(at_capacity),
+            lose_next_terminal_result: AtomicBool::new(false),
             daemon_job: Mutex::new(None),
             finished_gate: Mutex::new(None),
         });
@@ -14462,6 +14465,13 @@ impl crate::agent_task_gate::placement::LabGateTransport for FakeLabRunner {
                 next_action: None,
             }
             .refusal(&request.runner_id, None));
+        }
+        if !request.preflight_only && self.lose_next_terminal_result.swap(false, Ordering::SeqCst) {
+            return Err(Error::new(
+                homeboy_core::ErrorCode::RunnerLabTransportFailure,
+                "terminal runner gate has no result event",
+                serde_json::json!({"stage": "terminal_projection", "job_id": "lost-result", "gate_disposition": "unavailable"}),
+            ).with_retryable(true));
         }
         self.run_gate(cwd, request, supervision, None)
     }
@@ -14639,6 +14649,45 @@ fn lab_regate_fixture(options: &mut CookRequest, run_id: &str) -> (tempfile::Tem
     recipe.gate_policy = serde_json::to_value(&options.gates).unwrap();
     recipes.persist_recipe(&recipe).unwrap();
     (runs, ledger)
+}
+
+#[test]
+fn cancel_step_does_not_report_done_with_a_lingering_regate_lease() {
+    use crate::agent_task_service::cancel_recovery_step;
+    with_corrected_gate_failure(false, |options, _| {
+        let run_id = &options.identity.initial_run_id;
+        let key = super::super::cook_promotion::replacement_gate_operation_key(run_id);
+        let store = test_lifecycle_store();
+        let agent_task_lifecycle::ClaimOutcome::Acquired(lease) = store
+            .claim_cook_operation(run_id, &key, std::time::Duration::from_secs(30))
+            .unwrap()
+        else {
+            panic!("expected a new regate claim");
+        };
+        let cancel = || cancel_recovery_step(run_id, std::time::Duration::ZERO).unwrap();
+        assert_eq!(cancel()["status"], "cancel_pending");
+        lease
+            .fail(serde_json::json!({"code": "cancelled"}))
+            .unwrap();
+        assert_eq!(cancel()["status"], "no_step_in_flight");
+    });
+}
+
+#[test]
+fn lab_regate_retries_a_terminal_job_with_no_result_event() {
+    with_corrected_gate_failure(false, |mut options, target| {
+        let run_id = options.identity.initial_run_id.clone();
+        let (_runs, ledger) = lab_regate_fixture(&mut options, &run_id);
+        persist_lab_transport_unavailable_fixture(&run_id, &target);
+        let (runner, _restore) = FakeLabRunner::register(false);
+        runner
+            .lose_next_terminal_result
+            .store(true, Ordering::SeqCst);
+        let (report, exit) = recover_regate(&run_id, false);
+        assert_eq!(exit, 0, "{report:#?}");
+        assert!(!runner.lose_next_terminal_result.load(Ordering::SeqCst));
+        assert_eq!(std::fs::read_to_string(ledger).unwrap().lines().count(), 1);
+    });
 }
 
 /// A controller recorded its submitted gate job and died before its next

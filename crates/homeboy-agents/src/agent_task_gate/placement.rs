@@ -1445,9 +1445,25 @@ pub(super) fn dispatch(
                 execute_through_substrate_waits(cwd, request, supervision)
             }
         };
-        let result = match executed {
+        let mut result = match executed {
             Ok(receipt) => receipt,
             Err(error) if is_terminal_gate_validation_error(&error) => return Err(error),
+            // The old job is known terminal, so retrying cannot overlap it.
+            // Do not do this for observation gaps on an unsettled job.
+            Err(error)
+                if attempt == 0
+                    && error.code == homeboy_core::ErrorCode::RunnerLabTransportFailure
+                    && error.details["stage"] == "terminal_projection"
+                    && error.details["job_id"].is_string()
+                    && error.details["accepted_job_unsettled"] != true
+                    && error.details[super::GATE_REPLACED_DETAIL] != true
+                    && is_lab_gate_transport_failure(&error)
+                    && !supervision.is_some_and(|policy| {
+                        (policy.is_cancelled)() || policy.replaces_lab_runner(&request.runner_id)
+                    }) =>
+            {
+                continue;
+            }
             // Withdrawn from the queue for the operator's new placement: the
             // caller runs the gate there (#20563).
             Err(error) if error.details[super::GATE_REPLACED_DETAIL] == true => return Err(error),
@@ -1466,6 +1482,7 @@ pub(super) fn dispatch(
             );
             return Ok(non_execution_report(request, &error));
         }
+        result.report.reclassify_lab_transport_failure();
         let failed_setup = result.setup.iter().find(|outcome| {
             outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed
         });

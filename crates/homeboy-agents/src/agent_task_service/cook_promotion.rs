@@ -1627,6 +1627,10 @@ fn validate_replacement_proof_finalization_eligibility(
 /// Execute corrected gates against the exact failed applied candidate and record
 /// the resulting #11290 replacement proof without replaying provider work or
 /// applying the patch again.
+pub(super) fn replacement_gate_operation_key(run_id: &str) -> String {
+    format!("verify-replacement:{run_id}")
+}
+
 const REPLACEMENT_GATE_PROOF_CLAIM_LEASE: std::time::Duration =
     std::time::Duration::from_secs(30 * 60);
 const REPLACEMENT_GATE_EXECUTION_FENCES_KEY: &str = "replacement_gate_execution_fences";
@@ -1650,7 +1654,7 @@ pub(crate) fn regate_candidate_gates(
 ) -> Result<AgentTaskPromotionReport> {
     let run_id = super::cook_recipe::resolve_cook_continuation_run_id(cook_or_attempt_id)?;
     let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
-    let operation_key = format!("verify-replacement:{run_id}");
+    let operation_key = replacement_gate_operation_key(&run_id);
     match lifecycle_store.claim_cook_operation(
         &run_id,
         &operation_key,
@@ -1694,12 +1698,13 @@ pub(crate) fn regate_candidate_gates(
                 interrupted_rerun_authorization,
             );
             // Gates that returned, green or failing, are finished, not interrupted.
-            lifecycle_store.advance_when(
+            // Release the claim even if the lifecycle update fails during teardown.
+            let finished = lifecycle_store.advance_when(
                 &run_id,
                 AgentTaskAdvance::ReplacementGate,
                 finish_replacement_gate_execution,
-            )?;
-            match result {
+            );
+            match result.and_then(|report| finished.map(|_| report)) {
                 // A regate that ran but did not pass is persisted evidence, not
                 // a completed proof: fail the claim so the next regate runs
                 // fresh gates instead of replaying this result.
