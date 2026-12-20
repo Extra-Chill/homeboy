@@ -447,6 +447,62 @@ pub fn resource_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use homeboy_engine_primitives::phase_timing::{PhaseTimingReport, MAX_PHASE_SPANS_PER_EVENT};
+
+    #[test]
+    fn workflow_resources_attribute_recorded_cook_spans() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            ObservationStore::open_initialized_at(&dir.path().join("usage.sqlite")).unwrap();
+        let instance = "wf-cook-usage-0123456789ab";
+        let fixtures = [
+            (
+                "promotion",
+                include_str!("../../tests/fixtures/cook-usage/recorded-attempt.json"),
+            ),
+            (
+                "lab",
+                include_str!("../../tests/fixtures/cook-usage/recorded-lab-attempt.json"),
+            ),
+        ];
+        for (suffix, fixture) in fixtures {
+            let cook = store
+                .start_run_with_id(
+                    crate::observation::NewRunRecordBuilder::new("agent-task").build(),
+                    format!("{instance}-{suffix}"),
+                )
+                .unwrap();
+            let report: PhaseTimingReport = serde_json::from_str(fixture).unwrap();
+            for (index, spans) in report.spans.chunks(MAX_PHASE_SPANS_PER_EVENT).enumerate() {
+                store
+                    .record_phase_spans(
+                        &cook.id,
+                        &format!("fixture-{index}"),
+                        &PhaseTimingReport {
+                            spans: spans.to_vec(),
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+
+        let resources = run_resources(&store, instance).unwrap().unwrap();
+        assert_eq!(resources.cooks.len(), 2);
+        let lab = &resources.cooks[0].attempts[0];
+        assert_eq!(lab.attempt_id, None); // The recorded spans have no attempt tag.
+        assert!((lab.buckets[1].cpu_seconds - 1104.490406).abs() < 1e-6);
+        assert_eq!(lab.buckets[4].cpu_seconds, 0.0);
+        assert_eq!(lab.buckets[4].wall_ms, 0.0);
+        assert!(lab.other_spans.is_empty());
+
+        let report = serde_json::to_value(resources).unwrap();
+        let rows = &report["cooks"][1]["attempts"][0]["other_spans"];
+        assert_eq!(rows.as_array().unwrap().len(), 2);
+        assert_eq!(rows[0]["id"], "controller.job.driver");
+        assert_eq!(rows[0]["cpu_seconds"], 16856.464393);
+        assert_eq!(rows[0]["wall_ms"], 0.0);
+        assert_eq!(rows[1]["id"], "controller.job");
+    }
 
     #[test]
     fn resource_profile_names_workflows_and_folds_foreach_items() {

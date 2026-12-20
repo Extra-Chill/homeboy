@@ -591,6 +591,22 @@ fn resource_lines(run: &Value) -> Vec<String> {
                     bucket["wall_ms"].as_f64().unwrap_or_default() / 1000.0,
                 ));
             }
+            for span in attempt["other_spans"].as_array().into_iter().flatten() {
+                let cpu = span["cpu_seconds"]
+                    .as_f64()
+                    .map_or_else(|| "unrecorded".to_string(), |cpu| format!("{cpu:.2}s"));
+                let estimated = if span["estimated"].as_bool() == Some(true) {
+                    " (estimated)"
+                } else {
+                    ""
+                };
+                lines.push(format!(
+                    "    {}: cpu={} wall={:.3}s{estimated}",
+                    span["id"].as_str().unwrap_or_default(),
+                    cpu,
+                    span["wall_ms"].as_f64().unwrap_or_default() / 1000.0,
+                ));
+            }
         }
     }
     for phase in resources["phases"].as_array().into_iter().flatten() {
@@ -889,6 +905,31 @@ mod tests {
     fn non_show_variant_returns_none() {
         let payload = json!({ "variant": "list", "payload": { "runs": [] } });
         assert!(render_runs_show_summary(&payload).is_none());
+    }
+
+    #[test]
+    fn show_summary_names_unclassified_cook_spans() {
+        let payload = json!({
+            "variant": "show",
+            "payload": { "run": {
+                "id": "wf-example-0123456789ab",
+                "resources": { "cooks": [{
+                    "run_id": "cook-1",
+                    "attempts": [{
+                        "attempt_id": "attempt-1",
+                        "buckets": [{ "bucket": "other", "wall_ms": 1600 }],
+                        "other_spans": [
+                            { "id": "unknown.wait", "cpu_seconds": null, "wall_ms": 1100 },
+                            { "id": "unknown.execute", "cpu_seconds": 2.5, "wall_ms": 500, "estimated": true }
+                        ]
+                    }]
+                }] }
+            } }
+        });
+        let summary = render_runs_show_summary(&payload).unwrap();
+        assert!(summary.contains("Cook cook-1 (attempt-1):"));
+        assert!(summary.contains("unknown.wait: cpu=unrecorded wall=1.100s"));
+        assert!(summary.contains("unknown.execute: cpu=2.50s wall=0.500s (estimated)"));
     }
 
     #[test]

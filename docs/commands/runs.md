@@ -82,6 +82,18 @@ homeboy runs report failure-digest --output-dir <dir> --results <json>
 
 `homeboy runs` is the inspection and maintenance surface for Homeboy's local observation store. Producers such as `bench`, `rig`, and `trace` write run and artifact records; this command lets humans and agents inspect that evidence without opening SQLite directly, export/import portable bundles, render typed report projections, and run explicit cleanup or reconciliation tasks.
 
+### Cook usage
+
+`runs show` groups recorded Cook usage into setup, agent, verify, finalize,
+and other. A workflow instance includes the usage of the Cooks it launched.
+For each attempt, the `other` breakdown (`resources.cooks[].attempts[].other_spans`
+in JSON) shows the union of the top five unclassified span IDs by wall time
+and the top five by CPU. Repeated IDs are grouped within an attempt. Wall time
+is exclusive: intervals already owned by known work or another span ID are
+not counted again. CPU sums recorded span measurements, which can overlap;
+unmeasured CPU is shown as unrecorded, not zero. For large workflows, use
+`runs show <run-id> --output <path>` to save the full report.
+
 ### Writer contention diagnostics
 
 For Linux runner jobs with resource evidence, `runs show <run-id>` lists

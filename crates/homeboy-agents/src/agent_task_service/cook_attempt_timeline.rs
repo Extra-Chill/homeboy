@@ -269,9 +269,10 @@ fn attempt_timing(
     };
     for ((class, _, stage, _, id), ms) in owned {
         let bucket = USAGE_BUCKETS[class.bucket];
-        *buckets.entry(bucket).or_default() += ms;
         if let Some(stage) = stage {
             *stages.entry(stage).or_default() += ms;
+        } else {
+            *buckets.entry(bucket).or_default() += ms;
         }
         let phase = match stage {
             Some(SetupStage::Admission) => "admission",
@@ -295,11 +296,6 @@ fn attempt_timing(
     }
     let stage_ms = |stage: SetupStage| stages.get(&stage).copied().and_then(positive);
     let bucket_ms = |name: &str| buckets.get(name).copied().and_then(positive);
-    let split_ms: f64 = stages.values().sum();
-    let setup_remainder_ms = buckets
-        .get("setup")
-        .copied()
-        .and_then(|setup| positive(setup - split_ms));
     let gates: Vec<&Value> = promotion
         .and_then(|report| report.get("deterministic_gates"))
         .and_then(Value::as_array)
@@ -324,7 +320,7 @@ fn attempt_timing(
         admission_ms: stage_ms(SetupStage::Admission),
         pre_dispatch_gates_ms: stage_ms(SetupStage::PreDispatchGates),
         materialize_ms: stage_ms(SetupStage::Materialize),
-        setup_ms: setup_remainder_ms,
+        setup_ms: bucket_ms("setup"),
         agent_ms: positive(
             buckets.get("agent").copied().unwrap_or_default() + running_provider_ms as f64,
         ),
@@ -349,13 +345,13 @@ enum SetupStage {
     Materialize,
 }
 
-/// Which pre-provider stage a recorded setup span belongs to. `None` keeps
-/// the span in the generic `setup` remainder (and any non-setup span out).
+/// Which pre-provider stage a span belongs to in the status timeline.
+/// Baseline gate steps stay here even when usage classifies them as verify.
 fn setup_stage(id: &str) -> Option<SetupStage> {
     let is = |name: &str| id == name || id.starts_with(&format!("{name}."));
-    // Only spans the `setup` bucket holds are split; a bare `admit` span is
-    // the durable record commit, not a wait, and lands in `other`.
+    // Bare `admit` is a durable record commit, not an admission wait.
     if id.starts_with("admit.")
+        || id == "controller.queue.wait"
         || id == "schedule"
         || is("stage.lab.queue_admission")
         || is("stage.lab.wait_for_acceptance")
@@ -526,16 +522,26 @@ mod tests {
                             name: "acceptance".to_string(),
                             elapsed_ms: 216_000,
                         }),
-                        finalize_ms: Some(66_000),
+                        finalize_ms: Some(266_000),
                         phase_steps: [
-                            ("setup", "stage.workspace", 24_000),
-                            ("agent", "provider.command", 216_000),
-                            ("gate", "gate.test", 100_000),
-                            ("finalize", "publish.aggregate", 66_000),
-                            ("other", "promote", 200_000),
+                            step_entry(("setup", "stage.workspace", 24_000)),
+                            step_entry(("agent", "provider.command", 216_000)),
+                            step_entry(("gate", "gate.test", 100_000)),
+                            (
+                                "finalize".to_string(),
+                                vec![
+                                    CookPhaseStepTiming {
+                                        id: "promote".to_string(),
+                                        wall_ms: 200_000
+                                    },
+                                    CookPhaseStepTiming {
+                                        id: "publish.aggregate".to_string(),
+                                        wall_ms: 66_000
+                                    },
+                                ]
+                            ),
                         ]
                         .into_iter()
-                        .map(step_entry)
                         .collect(),
                         outcome: Some("passed".to_string()),
                         outcome_reason: None,
@@ -574,7 +580,7 @@ mod tests {
                 "{line}"
             );
             assert!(
-                line.contains("finalize 1.1m (publish.aggregate 1.1m) → passed"),
+                line.contains("finalize 4.4m (promote 3.3m) → passed"),
                 "{line}"
             );
             let absent = serde_json::to_value(&timeline[1]).unwrap();
@@ -674,6 +680,7 @@ mod tests {
                     ("stage.gate_toolchain_preflight", 18_000, 1_000_000),
                     ("stage.dependency_tool_preflight", 1_018_000, 880_000),
                     ("stage.baseline_gate_admission", 1_898_000, 2_651_000),
+                    ("stage.baseline_gate_admission.gate.1", 2_000_000, 60_000),
                     ("stage.lab.materializing", 4_549_000, 659_000),
                     ("stage.workspace", 5_208_000, 6_000),
                 ],
@@ -687,14 +694,15 @@ mod tests {
             let timing = &timeline[0];
             assert_eq!(timing.admission_ms, Some(16_000));
             assert_eq!(timing.pre_dispatch_gates_ms, Some(4_531_000));
+            assert_eq!(timing.gate_ms, None);
             assert_eq!(timing.materialize_ms, Some(659_000));
-            assert_eq!(timing.setup_ms, Some(6_000));
+            assert_eq!(timing.setup_ms, Some(8_000));
             assert_eq!(timing.agent_ms, None);
             let line = timing.summary_line();
             assert!(!line.contains("queued"), "{line}");
             assert!(
                 line.starts_with(
-                    "attempt 1: admission 0.3m (admit.runner.wait 0.3m) · gates 75.5m (stage.baseline_gate_admission 44.2m)"
+                    "attempt 1: admission 0.3m (admit.runner.wait 0.3m) · gates 75.5m (stage.baseline_gate_admission 43.2m)"
                 ),
                 "{line}"
             );
