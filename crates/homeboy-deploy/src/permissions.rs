@@ -10,10 +10,23 @@ pub(crate) fn fix_deployed_permissions_steps(
     remote_path: &str,
     remote_owner: Option<&str>,
 ) -> Vec<Step> {
+    let parent = remote_path
+        .trim_end_matches('/')
+        .rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .unwrap_or(remote_path);
+    fix_deployed_permissions_at(remote_path, parent, remote_owner)
+}
+
+pub(super) fn fix_deployed_permissions_at(
+    remote_path: &str,
+    owner_parent: &str,
+    remote_owner: Option<&str>,
+) -> Vec<Step> {
     let root = resolved_root(remote_path);
     let perms = defaults::load_defaults().permissions.remote;
     vec![
-        Step::best_effort(ownership_command(remote_path, remote_owner)),
+        Step::best_effort(ownership_command(remote_path, owner_parent, remote_owner)),
         chmod_step(
             format!(
                 "{root}; find \"$root\" -type d -exec chmod {} {{}} + 2>/dev/null",
@@ -68,16 +81,11 @@ fn chmod_step(command: String, operation: &'static str, remote_path: &str) -> St
 /// deploy user, while the parent (e.g. `wp-content/plugins/`) keeps the web
 /// server's ownership. An unprivileged user that cannot chown still applies
 /// the group so multi-writer access survives.
-fn ownership_command(remote_path: &str, remote_owner: Option<&str>) -> String {
+fn ownership_command(remote_path: &str, parent_path: &str, remote_owner: Option<&str>) -> String {
     let log = |message: &str| format!("echo \"{LOG_MARKER}{message}\"");
     let resolve_owner = match remote_owner {
         Some(owner) => format!("owner={}", posix_quote_arg(owner)),
         None => {
-            let parent_path = remote_path
-                .trim_end_matches('/')
-                .rsplit_once('/')
-                .map(|(parent, _)| parent)
-                .unwrap_or(remote_path);
             let parent = shell::quote_path(parent_path);
             let shown = shown(parent_path);
             format!(

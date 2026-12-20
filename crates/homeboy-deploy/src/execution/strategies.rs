@@ -388,12 +388,46 @@ pub(super) fn execute_artifact_deploy(
     observation: Option<&mut DeployObservation>,
 ) -> ComponentDeployResult {
     let component = &prepared.component;
-    let config = &prepared.config;
-    let install_dir = prepared.install_dir.as_str();
     let _generated_cleanup_guard = GeneratedBuildArtifactCleanupGuard::new(
         Path::new(&component.local_path),
         prepared.cleanup_local_artifact,
     );
+    let inputs = match checked_artifact(prepared, base_path) {
+        Ok(inputs) => inputs,
+        Err(result) => return result,
+    };
+    let install_dir = &prepared.install_dir;
+    let verification = find_deploy_verification(install_dir);
+    let deploy_override = find_deploy_override(install_dir);
+    let install = match &deploy_override {
+        Some((config, extension, _)) => ArtifactInstall::Override(OverrideInstall {
+            config,
+            extension,
+            site_root: Some(base_path),
+            domain: project.domain.as_deref(),
+            cli_path: component.cli_path.as_deref(),
+        }),
+        None => ArtifactInstall::Extract(component.extract_command.as_deref()),
+    };
+    let deploy_result = deploy_artifact(
+        &ctx.client,
+        prepared.artifact_path.as_ref().expect("checked artifact"),
+        install_dir,
+        &install,
+        verification.as_ref(),
+        component.remote_owner.as_deref(),
+        observation,
+    );
+    finish_artifact_deploy(prepared, ctx, base_path, project, inputs, deploy_result)
+}
+
+#[allow(clippy::result_large_err)]
+pub(super) fn checked_artifact(
+    prepared: &PreparedComponentDeploy,
+    base_path: &str,
+) -> std::result::Result<Vec<artifact_inputs::ResolvedArtifactInput>, ComponentDeployResult> {
+    let component = &prepared.component;
+    let install_dir = &prepared.install_dir;
     let Some(artifact_path) = prepared.artifact_path.as_ref() else {
         let result = ComponentDeployResult::failed(
             component,
@@ -406,7 +440,7 @@ pub(super) fn execute_artifact_deploy(
             ),
         )
         .with_build_exit_code(prepared.build_exit_code);
-        return with_prepared_artifact_source(result, prepared);
+        return Err(with_prepared_artifact_source(result, prepared));
     };
     // Hash the artifact once for both the post-preflight drift check and the
     // canonical release asset check.
@@ -439,7 +473,7 @@ pub(super) fn execute_artifact_deploy(
             )
             .with_remote_path(install_dir.to_string())
             .with_build_exit_code(prepared.build_exit_code);
-            return with_prepared_artifact_source(result, prepared);
+            return Err(with_prepared_artifact_source(result, prepared));
         }
     }
     if let Some(artifact) = prepared.canonical_release_artifact.as_ref() {
@@ -462,11 +496,11 @@ pub(super) fn execute_artifact_deploy(
             )
             .with_remote_path(install_dir.to_string())
             .with_build_exit_code(prepared.build_exit_code);
-            return with_prepared_artifact_source(result, prepared);
+            return Err(with_prepared_artifact_source(result, prepared));
         }
     }
-    let artifact_input_metadata = match artifact_inputs::resolve_metadata(component) {
-        Ok(inputs) => inputs,
+    match artifact_inputs::resolve_metadata(component) {
+        Ok(inputs) => Ok(inputs),
         Err(err) => {
             let result = ComponentDeployResult::failed(
                 component,
@@ -477,35 +511,22 @@ pub(super) fn execute_artifact_deploy(
             )
             .with_remote_path(install_dir.to_string())
             .with_build_exit_code(prepared.build_exit_code);
-            return with_prepared_artifact_source(result, prepared);
+            Err(with_prepared_artifact_source(result, prepared))
         }
-    };
+    }
+}
 
-    // Look up verification from extensions
-    let verification = find_deploy_verification(install_dir);
-
-    // Check for extension-defined deploy override
-    let deploy_override = find_deploy_override(install_dir);
-    let install = match &deploy_override {
-        Some((config, extension)) => ArtifactInstall::Override(OverrideInstall {
-            config,
-            extension,
-            site_root: Some(base_path),
-            domain: project.domain.as_deref(),
-            cli_path: component.cli_path.as_deref(),
-        }),
-        None => ArtifactInstall::Extract(component.extract_command.as_deref()),
-    };
-    let deploy_result = deploy_artifact(
-        &ctx.client,
-        artifact_path,
-        install_dir,
-        &install,
-        verification.as_ref(),
-        component.remote_owner.as_deref(),
-        observation,
-    );
-
+pub(super) fn finish_artifact_deploy(
+    prepared: &PreparedComponentDeploy,
+    ctx: &RemoteProjectContext,
+    base_path: &str,
+    project: &Project,
+    artifact_input_metadata: Vec<artifact_inputs::ResolvedArtifactInput>,
+    deploy_result: Result<DeployResult>,
+) -> ComponentDeployResult {
+    let component = &prepared.component;
+    let config = &prepared.config;
+    let install_dir = prepared.install_dir.as_str();
     match deploy_result {
         Ok(DeployResult {
             success: true,
@@ -564,7 +585,10 @@ pub(super) fn execute_artifact_deploy(
             };
 
             if prepared.cleanup_local_artifact {
-                cleanup_deploy_build_artifact(component, artifact_path);
+                cleanup_deploy_build_artifact(
+                    component,
+                    prepared.artifact_path.as_ref().expect("checked artifact"),
+                );
             }
 
             if let Ok(Some(summary)) = cleanup_build_dependencies(component, config) {

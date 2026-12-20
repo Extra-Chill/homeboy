@@ -24,20 +24,39 @@ pub fn infer_deploy_dependencies(component: &Component) -> Vec<String> {
     let Some(dir_name) = local.file_name().and_then(|name| name.to_str()) else {
         return Vec::new();
     };
+    infer_with_reader(component, dir_name, |relative| {
+        std::fs::read_to_string(local.join(relative)).ok()
+    })
+    .0
+}
+
+/// Evaluate linked extension rules against a caller-supplied source (e.g. a
+/// packaged release). The flag says whether any rule's file was readable.
+pub fn infer_with_reader(
+    component: &Component,
+    dir_name: &str,
+    mut read: impl FnMut(&Path) -> Option<String>,
+) -> (Vec<String>, bool) {
     let Some(extensions) = component.extensions.as_ref() else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
 
+    let mut read_any = false;
     let mut found = BTreeSet::new();
     for extension_id in extensions.keys() {
         let Ok(extension) = load_extension_in_optional_root(None, extension_id) else {
             continue;
         };
         for rule in extension.deploy_dependency_inference_rules() {
-            found.extend(evaluate_rule(rule, local, &component.id, dir_name));
+            if let Some(path) = rule_path(rule, &component.id, dir_name) {
+                if let Some(content) = read(&path) {
+                    read_any = true;
+                    found.extend(parse_rule(rule, &content));
+                }
+            }
         }
     }
-    found.into_iter().collect()
+    (found.into_iter().collect(), read_any)
 }
 
 /// Evaluate one rule against a component directory.
@@ -47,18 +66,33 @@ pub fn evaluate_rule(
     component_id: &str,
     dir_name: &str,
 ) -> Vec<String> {
-    let relative_file = render_remote_path_template(&rule.file, component_id, dir_name);
-    let relative_path = Path::new(&relative_file);
+    rule_path(rule, component_id, dir_name)
+        .and_then(|path| std::fs::read_to_string(local.join(path)).ok())
+        .map(|content| parse_rule(rule, &content))
+        .unwrap_or_default()
+}
+
+fn rule_path(
+    rule: &DeployDependencyInferenceRule,
+    component_id: &str,
+    dir_name: &str,
+) -> Option<std::path::PathBuf> {
+    let relative_path = std::path::PathBuf::from(render_remote_path_template(
+        &rule.file,
+        component_id,
+        dir_name,
+    ));
     if relative_path.is_absolute()
         || relative_path
             .components()
             .any(|part| matches!(part, std::path::Component::ParentDir))
     {
-        return Vec::new();
+        return None;
     }
-    let Ok(content) = std::fs::read_to_string(local.join(relative_path)) else {
-        return Vec::new();
-    };
+    Some(relative_path)
+}
+
+fn parse_rule(rule: &DeployDependencyInferenceRule, content: &str) -> Vec<String> {
     let Ok(regex) = regex::RegexBuilder::new(&rule.pattern)
         .multi_line(true)
         .build()
@@ -68,7 +102,7 @@ pub fn evaluate_rule(
     let separator = rule.separator.as_deref().unwrap_or(",");
 
     let mut slugs = Vec::new();
-    for captures in regex.captures_iter(&content) {
+    for captures in regex.captures_iter(content) {
         let Some(list) = captures.get(1) else {
             continue;
         };

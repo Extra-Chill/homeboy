@@ -9,8 +9,9 @@ use homeboy_engine_primitives::phase_timing::{PhaseTimer, PhaseTimingReport};
 use homeboy_version::version;
 
 use super::execution::{
-    artifact_selection_evidence, execute_preflighted_component_deploy, release_artifact_plan,
-    resolve_planned_release_artifact, ReleaseArtifactPlan,
+    apply_release_batch, artifact_selection_evidence, batch_policy,
+    execute_preflighted_component_deploy, release_artifact_plan, resolve_planned_release_artifact,
+    PreparedComponentDeploy, ReleaseArtifactPlan,
 };
 use super::lifecycle::DeployObservation;
 use super::orchestration_ref_checkout::{
@@ -1097,123 +1098,158 @@ pub(super) fn apply_prepared_components(
     let mut failed: u32 = 0;
     let mut deferred: u32 = 0;
 
-    for prepared in prepared_deployments.iter() {
+    let mut pending = prepared_deployments.iter().peekable();
+    while let Some(prepared) = pending.next() {
         let component = &prepared.component;
-        if prepared.package_manifest.is_some() {
-            let version = prepared.local_version.as_deref().unwrap_or_default();
-            if let Err(error) = super::receipt::invalidate(
-                data_root,
-                &project,
-                &component.id,
-                &prepared.install_dir,
-                version,
-            ) {
-                failed += 1;
-                results.push(ComponentDeployResult::failed(
-                    component,
-                    base_path,
-                    prepared.local_version.clone(),
-                    prepared.remote_version.clone(),
-                    format!(
-                        "unable to invalidate prior deployed-package receipt: {}",
-                        super::content_manifest::diagnostic_text(&error)
+        let mut batch_results = Vec::new();
+        {
+            // Preserve the sorted order across strategy boundaries; opaque
+            // deploy commands cannot participate in the stage/activate protocol.
+            let mut batch = Vec::new();
+            if let Some(policy) = batch_policy(prepared) {
+                batch.push((prepared, policy));
+                while let Some(policy) = pending.peek().and_then(|p| batch_policy(p)) {
+                    batch.push((pending.next().expect("peeked component"), policy));
+                }
+            }
+            if batch.len() > 1 {
+                let invalidation = batch.iter().find_map(|(p, _)| {
+                    invalidate_deploy_receipt(data_root, &project, p)
+                        .err()
+                        .map(|error| (&p.component.id, error))
+                });
+                let rows = if let Some((id, error)) = invalidation {
+                    let reason = format!("Release batch did not switch: could not invalidate receipt for {id}: {error}");
+                    batch
+                        .iter()
+                        .map(|(p, _)| {
+                            ComponentDeployResult::failed(
+                                &p.component,
+                                base_path,
+                                p.local_version.clone(),
+                                p.remote_version.clone(),
+                                reason.clone(),
+                            )
+                        })
+                        .collect()
+                } else {
+                    apply_release_batch(
+                        &batch,
+                        ctx,
+                        base_path,
+                        &project,
+                        observation.as_deref_mut(),
+                    )
+                };
+                batch_results.extend(batch.iter().map(|(p, _)| *p).zip(rows));
+            } else {
+                let row = match invalidate_deploy_receipt(data_root, &project, prepared) {
+                    Ok(()) => execute_preflighted_component_deploy(
+                        prepared,
+                        ctx,
+                        base_path,
+                        &project,
+                        observation.as_deref_mut(),
                     ),
-                ));
-                continue;
+                    Err(error) => ComponentDeployResult::failed(
+                        component,
+                        base_path,
+                        prepared.local_version.clone(),
+                        prepared.remote_version.clone(),
+                        format!("unable to invalidate prior deployed-package receipt: {error}"),
+                    ),
+                };
+                batch_results.push((prepared, row));
             }
         }
+        for (prepared, mut result) in batch_results {
+            let component = &prepared.component;
+            result.warnings.extend(artifact_selection_evidence(
+                &prepared.config,
+                prepared.canonical_release_artifact.as_ref(),
+            ));
+            let mut timings = phase_timings.remove(&component.id).unwrap_or_default();
+            timings
+                .spans
+                .extend(result.phase_timings.take().unwrap_or_default().spans);
+            result = result.with_phase_timings(timings);
+            result.content_key = prepared.build_key.clone();
 
-        let mut result = execute_preflighted_component_deploy(
-            prepared,
-            ctx,
-            base_path,
-            &project,
-            observation.as_deref_mut(),
-        );
-        result.warnings.extend(artifact_selection_evidence(
-            &prepared.config,
-            prepared.canonical_release_artifact.as_ref(),
-        ));
-        let mut timings = phase_timings.remove(&component.id).unwrap_or_default();
-        timings
-            .spans
-            .extend(result.phase_timings.take().unwrap_or_default().spans);
-        result = result.with_phase_timings(timings);
-        result.content_key = prepared.build_key.clone();
+            let exact_ref_identity = exact_ref_identities.get(&component.id);
+            let deployed_ref = deployed_refs.get(&component.id).cloned();
 
-        let exact_ref_identity = exact_ref_identities.get(&component.id);
-        let deployed_ref = deployed_refs.get(&component.id).cloned();
+            if let Some(ref git_ref) = deployed_ref {
+                result = result.with_deployed_ref(git_ref.clone());
+            }
+            if let Some(identity) = exact_ref_identity {
+                result = result.with_exact_ref_identity(
+                    &identity.requested_ref,
+                    &identity.resolved_sha,
+                    &identity.source,
+                    &identity.resolution_mode,
+                );
+            }
+            if let Some(prepared_artifact) = config.prepared_artifact.clone() {
+                result = result.with_prepared_artifact(prepared_artifact);
+            }
+            if let Some(evidence) = deployment_provenance.get(&component.id) {
+                result = result.with_deployment_provenance(evidence.clone());
+            }
+            if result.status == "deployed" {
+                // `prepared.remote_version` is the version observed before install;
+                // the result's own `remote_version` now reports the installed one.
+                result = result.with_deployment_log(
+                    component,
+                    prepared.remote_version.clone(),
+                    prepared.artifact_path.as_deref(),
+                );
+            }
 
-        if let Some(ref git_ref) = deployed_ref {
-            result = result.with_deployed_ref(git_ref.clone());
-        }
-        if let Some(identity) = exact_ref_identity {
-            result = result.with_exact_ref_identity(
-                &identity.requested_ref,
-                &identity.resolved_sha,
-                &identity.source,
-                &identity.resolution_mode,
-            );
-        }
-        if let Some(prepared_artifact) = config.prepared_artifact.clone() {
-            result = result.with_prepared_artifact(prepared_artifact);
-        }
-        if let Some(evidence) = deployment_provenance.get(&component.id) {
-            result = result.with_deployment_provenance(evidence.clone());
-        }
-        if result.status == "deployed" {
-            // `prepared.remote_version` is the version observed before install;
-            // the result's own `remote_version` now reports the installed one.
-            result = result.with_deployment_log(
-                component,
-                prepared.remote_version.clone(),
-                prepared.artifact_path.as_deref(),
-            );
-        }
+            // Attach explicit build provenance to every result, regardless of strategy.
+            let mut build_provenance = prepared.build_provenance.clone();
+            build_provenance.built_from_ref = deployed_ref;
+            build_provenance.built_from_commit = built_from_commits.get(&component.id).cloned();
+            result = result.with_build_provenance(build_provenance.clone());
 
-        // Attach explicit build provenance to every result, regardless of strategy.
-        let mut build_provenance = prepared.build_provenance.clone();
-        build_provenance.built_from_ref = deployed_ref;
-        build_provenance.built_from_commit = built_from_commits.get(&component.id).cloned();
-        result = result.with_build_provenance(build_provenance.clone());
-
-        if result.status == "deployed" {
-            if let (Some(manifest), Some(payload_sha256)) = (
-                prepared.package_manifest.clone(),
-                prepared.payload_sha256.clone(),
-            ) {
-                let exclusions = resolve_component_scope(component, ScopeCommand::Deploy).exclude;
-                let version = prepared.local_version.as_deref().unwrap_or_default();
-                if let Err(error) = super::receipt::write(
-                    data_root,
-                    super::receipt::ReceiptWrite {
-                        project: &project,
-                        component_id: &component.id,
-                        target: &prepared.install_dir,
-                        version,
-                        manifest,
-                        payload_sha256,
-                        build_provenance,
-                        exclusions,
-                    },
+            if result.status == "deployed" {
+                if let (Some(manifest), Some(payload_sha256)) = (
+                    prepared.package_manifest.clone(),
+                    prepared.payload_sha256.clone(),
                 ) {
-                    result.status = "failed".to_string();
-                    result.error = Some(format!(
+                    let exclusions =
+                        resolve_component_scope(component, ScopeCommand::Deploy).exclude;
+                    let version = prepared.local_version.as_deref().unwrap_or_default();
+                    if let Err(error) = super::receipt::write(
+                        data_root,
+                        super::receipt::ReceiptWrite {
+                            project: &project,
+                            component_id: &component.id,
+                            target: &prepared.install_dir,
+                            version,
+                            manifest,
+                            payload_sha256,
+                            build_provenance,
+                            exclusions,
+                        },
+                    ) {
+                        result.status = "failed".to_string();
+                        result.error = Some(format!(
                         "deployment completed but authoritative deployed-package receipt could not be persisted: {}",
                         super::content_manifest::diagnostic_text(&error)
                     ));
+                    }
                 }
             }
-        }
 
-        if result.status == "deployed" {
-            succeeded += 1;
-        } else if result.status == "deferred" {
-            deferred += 1;
-        } else {
-            failed += 1;
+            if result.status == "deployed" {
+                succeeded += 1;
+            } else if result.status == "deferred" {
+                deferred += 1;
+            } else {
+                failed += 1;
+            }
+            results.push(result);
         }
-        results.push(result);
     }
 
     // Project-scoped `post:deploy:project` hook. Runs once per deploy
@@ -1299,6 +1335,24 @@ pub(super) fn apply_prepared_components(
     Ok(result)
 }
 
+fn invalidate_deploy_receipt(
+    data_root: &std::path::Path,
+    project: &Project,
+    prepared: &PreparedComponentDeploy,
+) -> std::result::Result<(), String> {
+    if prepared.package_manifest.is_some() {
+        super::receipt::invalidate(
+            data_root,
+            project,
+            &prepared.component.id,
+            &prepared.install_dir,
+            prepared.local_version.as_deref().unwrap_or_default(),
+        )
+        .map_err(|error| super::content_manifest::diagnostic_text(&error))?;
+    }
+    Ok(())
+}
+
 fn append_release_failures(
     result: &mut DeployOrchestrationResult,
     failures: Vec<ComponentDeployResult>,
@@ -1328,9 +1382,7 @@ fn order_prepared_deployments(
                 .find(|attachment| attachment.id == component.id)
                 .and_then(|attachment| attachment.depends_on.clone())
                 .unwrap_or_default();
-            for inferred in
-                homeboy_core::component::deploy_dependencies::infer_deploy_dependencies(component)
-            {
+            for inferred in prepared_deploy_dependencies(prepared) {
                 if !depends_on.contains(&inferred) {
                     depends_on.push(inferred);
                 }
@@ -1346,6 +1398,15 @@ fn order_prepared_deployments(
             )
         })
         .collect();
+    if !nodes.iter().any(|node| {
+        node.depends_on.iter().any(|dep| {
+            nodes
+                .iter()
+                .any(|other| other.id != node.id && other.aliases.contains(dep.trim()))
+        })
+    }) {
+        homeboy_core::log_status!("deploy", "Keeping planned apply order: no declared dependencies matched another component in this deploy");
+    }
     if super::deploy_order::reorder(deployments, &nodes)? {
         homeboy_core::log_status!(
             "deploy",
@@ -1358,6 +1419,48 @@ fn order_prepared_deployments(
         );
     }
     Ok(())
+}
+
+/// Read dependencies from the shipped archive before falling back to the
+/// checkout, which may be absent or at a different version than the artifact.
+fn prepared_deploy_dependencies(prepared: &PreparedComponentDeploy) -> Vec<String> {
+    use homeboy_core::component::deploy_dependencies::{
+        infer_deploy_dependencies, infer_with_reader,
+    };
+    use std::io::Read;
+
+    let component = &prepared.component;
+    let slug = std::path::Path::new(&prepared.install_dir)
+        .file_name()
+        .and_then(|n| n.to_str());
+    if let Some((slug, mut zip)) = slug.zip(
+        prepared
+            .artifact_path
+            .as_ref()
+            .filter(|path| path.extension().is_some_and(|ext| ext == "zip"))
+            .and_then(|path| std::fs::File::open(path).ok())
+            .and_then(|file| zip::ZipArchive::new(file).ok()),
+    ) {
+        let (dependencies, read_any) = infer_with_reader(component, slug, |relative| {
+            let relative = relative.to_str()?.trim_start_matches("./");
+            let nested = format!("{slug}/{relative}");
+            let name = [nested.as_str(), relative]
+                .into_iter()
+                .find(|name| zip.file_names().any(|entry| entry == *name))?;
+            // Dependency declarations are headers, not arbitrary ZIP payloads.
+            let mut bytes = Vec::new();
+            zip.by_name(name)
+                .ok()?
+                .take(65_536)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        });
+        if read_any {
+            return dependencies;
+        }
+    }
+    infer_deploy_dependencies(component)
 }
 
 fn attach_version_sources(result: &mut DeployOrchestrationResult, components: &[Component]) {
@@ -3242,6 +3345,179 @@ if [ "$status" = 1 ]; then printf '\n200'; fi
                 deployed_file.exists(),
                 "artifact bytes must actually land on the target: {}",
                 deployed_file.display()
+            );
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deploy_release_batch_stages_every_plugin_then_switches_provider_first() {
+        use std::io::Write;
+        with_isolated_home(|home| {
+            let root = home.path();
+            let plugins = root.join("plugins");
+            let live = |id: &str| plugins.join(id);
+            let trace = root.join("trace");
+            let fail_stage = root.join("fail-stage");
+            let extension_dir = root.join(".config/homeboy/extensions/batch-fixture");
+            std::fs::create_dir_all(&extension_dir).unwrap();
+            let stage_check = format!(
+                "test \"$(cat {}/version)\" = old && test \"$(cat {}/version)\" = old && \
+                 echo 'stage {slug}' >> {} && \
+                 {{ [ '{slug}' != 'consumer' ] || [ ! -f {} ]; }}",
+                live("provider").display(),
+                live("consumer").display(),
+                trace.display(),
+                fail_stage.display(),
+                slug = "{{targetBasename}}",
+            );
+            let after_switch = format!(
+                "test \"$(cat {}/version)\" = 2.0.0 && test \"$(cat {}/version)\" = 1.0.0 && \
+                 echo 'refresh {slug}' >> {}",
+                live("provider").display(),
+                live("consumer").display(),
+                trace.display(),
+                slug = "{{targetBasename}}",
+            );
+            std::fs::write(extension_dir.join("batch-fixture.json"), serde_json::json!({
+                "name": "batch-fixture", "version": "1.0.0", "deploy": {
+                    "dependency_inference": [{"file":"{{id}}.php", "pattern":"Requires Plugins: ([^\\n]+)"}],
+                    "archive_install": [{
+                        "path_pattern": format!("{}/", plugins.display()),
+                        "staging_path": root.join("uploads"),
+                        "root_must_match_target_basename": true,
+                        "required_header": {"file_glob": "*.php", "contains": "Version:"},
+                        "skip_permissions_fix": true,
+                        "after_switch_command": after_switch,
+                        "release_layout": {"precondition_command": stage_check}
+                    }]
+                }
+            }).to_string()).unwrap();
+
+            let mut paths = Vec::new();
+            for (id, version) in [("consumer", "1.0.0"), ("provider", "2.0.0")] {
+                let source = root.join(id);
+                std::fs::create_dir_all(&source).unwrap();
+                let previous = plugins.join(format!("previous-{id}"));
+                std::fs::create_dir_all(&previous).unwrap();
+                std::fs::write(previous.join("version"), "old").unwrap();
+                std::os::unix::fs::symlink(&previous, live(id)).unwrap();
+                let deps = if id == "consumer" {
+                    "Requires Plugins: provider\n"
+                } else {
+                    ""
+                };
+                let header = format!("<?php\nVersion: {version}\n{deps}");
+                // The dependency is shipped in the ZIP only; the checkout cannot supply it.
+                std::fs::write(
+                    source.join(format!("{id}.php")),
+                    format!("<?php\nVersion: {version}\n"),
+                )
+                .unwrap();
+                let mut zip =
+                    zip::ZipWriter::new(std::fs::File::create(source.join("plugin.zip")).unwrap());
+                for (file, contents) in [
+                    ("version".to_string(), version),
+                    (format!("{id}.php"), &header),
+                ] {
+                    zip.start_file(format!("{id}/{file}"), zip::write::FileOptions::default())
+                        .unwrap();
+                    zip.write_all(contents.as_bytes()).unwrap();
+                }
+                zip.finish().unwrap();
+                std::fs::write(source.join("homeboy.json"), serde_json::json!({
+                    "id": id, "remote_path": live(id), "build_artifact": "plugin.zip",
+                    "extensions": {"batch-fixture": {}},
+                    "version_targets": [{"file":format!("{id}.php"), "pattern":"Version: ([0-9.]+)"}]
+                }).to_string()).unwrap();
+                paths.push((id, source));
+            }
+            let project = project_with_component_dirs(
+                &paths
+                    .iter()
+                    .map(|(id, path)| (*id, path.as_path()))
+                    .collect::<Vec<_>>(),
+            );
+            let base = root.to_str().unwrap();
+            let bin = root.join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            homeboy_test_support::write_executable(
+                bin.join("mv"),
+                format!("#!/bin/sh\n/bin/mv \"$@\" || exit $?\nif [ \"$1\" = -fT ]; then printf 'switch %s\\n' \"${{3##*/}}\" >> {}; fi\n", trace.display()),
+                0o755,
+            ).unwrap();
+            let mut client = crate::test_support::local_client();
+            client
+                .env
+                .insert("PATH".into(), format!("{}:$PATH", bin.display()));
+            let ctx = RemoteProjectContext {
+                project: project.clone(),
+                server_id: "test-server".into(),
+                server: serde_json::from_value(
+                    serde_json::json!({"id":"test-server","host":"localhost","user":"test"}),
+                )
+                .unwrap(),
+                client,
+                base_path: Some(base.into()),
+            };
+            let config = DeployConfig {
+                all: true,
+                skip_build: true,
+                no_pull: true,
+                force: true,
+                ..Default::default()
+            };
+            let data_root = homeboy_core::paths::homeboy_data().unwrap();
+            let run = || {
+                let mut artifacts = crate::preparation::DeploymentArtifactStore::default();
+                let PreparedDeployment::Apply(mut plan) = prepare_components(
+                    &data_root,
+                    &config,
+                    &project,
+                    &ctx,
+                    base,
+                    &mut artifacts,
+                    None,
+                )
+                .unwrap() else {
+                    panic!("expected apply plan");
+                };
+                // Explicitly put the older consumer first in the incoming plan.
+                plan.prepared_deployments
+                    .deployments
+                    .sort_by_key(|p| p.local_version.clone());
+                assert_eq!(plan.prepared_deployments[0].component.id, "consumer");
+                apply_prepared_components(&data_root, *plan, &ctx, base, None).unwrap()
+            };
+            std::fs::write(&fail_stage, "").unwrap();
+            let failed = run();
+            assert_eq!(failed.summary.failed, 2, "{:?}", failed.results);
+            for id in ["provider", "consumer"] {
+                assert_eq!(
+                    std::fs::read_to_string(live(id).join("version")).unwrap(),
+                    "old"
+                );
+            }
+            assert_eq!(
+                std::fs::read_to_string(&trace).unwrap(),
+                "stage provider\nstage consumer\n"
+            );
+            std::fs::remove_file(&trace).unwrap();
+            std::fs::remove_file(&fail_stage).unwrap();
+
+            let success = run();
+            assert_eq!(success.summary.succeeded, 2, "{:?}", success.results);
+            assert_eq!(
+                success
+                    .results
+                    .iter()
+                    .map(|row| row.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["provider", "consumer"]
+            );
+            assert_eq!(
+                std::fs::read_to_string(&trace).unwrap(),
+                "stage provider\nstage consumer\nswitch provider\nswitch consumer\nrefresh provider\nrefresh consumer\n"
             );
         });
     }

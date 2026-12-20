@@ -325,7 +325,7 @@ fn is_archive(local_path: &Path) -> bool {
         .is_some_and(|ext| matches!(ext, "zip" | "tar" | "gz" | "tgz"))
 }
 
-fn artifact_file_name(local_path: &Path) -> Result<&str> {
+pub(super) fn artifact_file_name(local_path: &Path) -> Result<&str> {
     local_path
         .file_name()
         .and_then(|name| name.to_str())

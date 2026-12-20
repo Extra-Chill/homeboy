@@ -101,29 +101,9 @@ pub(super) fn run_collecting_warnings(
     if steps.is_empty() {
         return Ok(None);
     }
-    let mut script = String::new();
-    for (index, step) in steps.iter().enumerate() {
-        // A subshell scopes each step's `cd`, `exit`, and EXIT traps to the
-        // step, exactly as when it ran as its own command.
-        script.push_str(&format!(
-            "printf '\\n{STEP_MARKER}{index}\\n'; printf '\\n{STEP_MARKER}{index}\\n' >&2\n( {}\n); rc=$?\n",
-            step.command
-        ));
-        if step.on_failure.is_some() {
-            script.push_str(&format!(
-                "if [ \"$rc\" -ne 0 ]; then printf '\\n{FAIL_MARKER}{index} %s\\n' \"$rc\"; exit \"$rc\"; fi\n"
-            ));
-        }
-    }
+    let script = render_steps(steps);
     let output = ssh_client.execute(&script);
-    for line in output.stdout.lines() {
-        if let Some(message) = line.strip_prefix(LOG_MARKER) {
-            homeboy_core::log_status!("deploy", "{}", message);
-        } else if let Some(message) = line.strip_prefix(WARN_MARKER) {
-            homeboy_core::log_status!("deploy", "Warning: {}", message);
-            warnings.push(message.trim().to_string());
-        }
-    }
+    collect_warnings(&output.stdout, warnings);
     if output.success {
         return Ok(None);
     }
@@ -157,6 +137,52 @@ pub(super) fn run_collecting_warnings(
             exit_code,
             step_output.detail().to_string(),
         ))),
+    }
+}
+
+/// Run steps inside another install step, without emitting nested protocol markers.
+pub(super) fn render_nested_steps(steps: &[Step]) -> String {
+    let mut script = String::new();
+    for step in steps {
+        script.push_str(&format!(
+            "( {}\n) {}\n",
+            step.command,
+            if step.on_failure.is_some() {
+                "|| exit $?"
+            } else {
+                "|| true"
+            }
+        ));
+    }
+    script
+}
+
+fn render_steps(steps: &[Step]) -> String {
+    let mut script = String::new();
+    for (index, step) in steps.iter().enumerate() {
+        // A subshell scopes each step's `cd`, `exit`, and EXIT traps to the
+        // step, exactly as when it ran as its own command.
+        script.push_str(&format!(
+            "printf '\\n{STEP_MARKER}{index}\\n'; printf '\\n{STEP_MARKER}{index}\\n' >&2\n( {}\n); rc=$?\n",
+            step.command
+        ));
+        if step.on_failure.is_some() {
+            script.push_str(&format!(
+                "if [ \"$rc\" -ne 0 ]; then printf '\\n{FAIL_MARKER}{index} %s\\n' \"$rc\"; exit \"$rc\"; fi\n"
+            ));
+        }
+    }
+    script
+}
+
+pub(super) fn collect_warnings(stdout: &str, warnings: &mut Vec<String>) {
+    for line in stdout.lines() {
+        if let Some(message) = line.strip_prefix(LOG_MARKER) {
+            homeboy_core::log_status!("deploy", "{}", message);
+        } else if let Some(message) = line.strip_prefix(WARN_MARKER) {
+            homeboy_core::log_status!("deploy", "Warning: {}", message);
+            warnings.push(message.trim().to_string());
+        }
     }
 }
 

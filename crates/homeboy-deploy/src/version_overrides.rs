@@ -438,16 +438,21 @@ pub(super) fn find_deploy_verification(target_path: &str) -> Option<DeployVerifi
 /// Find deploy override config from extensions.
 pub(super) fn find_deploy_override(
     target_path: &str,
-) -> Option<(DeployOverride, ExtensionManifest)> {
+) -> Option<(
+    DeployOverride,
+    ExtensionManifest,
+    Option<DeployArchiveInstallPolicy>,
+)> {
     for extension in homeboy_core::extension::catalog::load_all_extensions().unwrap_or_default() {
         for override_config in extension.deploy_overrides() {
             if target_path.contains(&override_config.path_pattern) {
-                return Some((override_config.clone(), extension));
+                return Some((override_config.clone(), extension, None));
             }
         }
         for policy in extension.deploy_archive_installs() {
             if target_path.contains(&policy.path_pattern) {
-                return Some((archive_install_override(policy), extension));
+                let policy = policy.clone();
+                return Some((archive_install_override(&policy), extension, Some(policy)));
             }
         }
     }
@@ -467,6 +472,14 @@ pub(super) fn find_deploy_override(
 pub(crate) const RENAMEAT2_EXCHANGE_PY: &str = "import ctypes, sys; libc = ctypes.CDLL(None, use_errno=True); f = libc.renameat2; f.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]; f.restype = ctypes.c_int; sys.exit(0 if f(-100, sys.argv[1].encode(), -100, sys.argv[2].encode(), 2) == 0 else 1)";
 
 pub(crate) fn archive_install_override(policy: &DeployArchiveInstallPolicy) -> DeployOverride {
+    archive_install(policy, None)
+}
+
+/// Generate the ordinary install or just its non-live staging phase.
+pub(super) fn archive_install(
+    policy: &DeployArchiveInstallPolicy,
+    batch: Option<(&str, &str)>,
+) -> DeployOverride {
     let root_check = if policy.root_must_match_target_basename {
         " && target_slug=$(basename \"$target\") && if [ \"$zip_root\" != \"$target_slug\" ]; then echo \"ERROR: archive root $zip_root does not match target basename $target_slug\" && exit 1; fi"
     } else {
@@ -603,12 +616,17 @@ fi \
         // Release layout (#18365): publish a new release by symlink flip or
         // migration, or fail closed (#20290). Never the in-place flow above.
         // GC runs only after a successful flip.
-        Some(layout) => format!(
-            "{cleanup_helper}{prelude} || {{ echo 'ERROR: archive staging failed' && exit 1; }}\n\
-{decide}{after_switch_block}{gc}",
-            decide = super::release_layout::decide_and_install(layout, &exchange_py),
-            gc = super::release_layout::garbage_collect(layout),
-        ),
+        Some(layout) => {
+            let stage = super::release_layout::stage(layout, batch.map(|(id, _)| id));
+            let start = format!("{cleanup_helper}{prelude} || {{ echo 'ERROR: archive staging failed' && exit 1; }}\n");
+            if let Some((_, verify_staged)) = batch {
+                format!("{start}{stage}\n( {verify_staged}\n) || {{ rm -f -- \"$link_tmp\"; exit 1; }}\ndiscard_release=\n")
+            } else {
+                let activate = super::release_layout::activate(&exchange_py);
+                let gc = super::release_layout::garbage_collect(layout);
+                format!("{start}{stage}{activate}{after_switch_block}{gc}")
+            }
+        }
     };
     DeployOverride {
         path_pattern: policy.path_pattern.clone(),

@@ -367,12 +367,12 @@ The manifest pins only components selected for deployment, not components alread
 
 ## Apply order
 
-A multi-component deploy writes components one at a time. Homeboy applies them in dependency order, so a component never goes live before a component it depends on that ships in the same run. Without that ordering, the target briefly runs the new dependent against the old dependency. With no dependencies declared, the project's attachment order is kept.
+Homeboy orders a multi-component deploy so providers ship before their consumers. If no declared dependency matches another component in the deploy, Homeboy keeps the planned order and logs why.
 
 Dependencies come from two sources, merged:
 
 - **Project attachment** `components[].depends_on`: component ids, local directory names, or remote directory names.
-- **Extension inference** `deploy.dependency_inference` in the extension manifest. Each rule names a component-relative file (`{{id}}` and `{{dir_name}}` templates) and a regex whose first capture group is a separator-delimited list (`separator`, default `,`). The bundled WordPress extension reads the plugin header's `Requires Plugins:` line, so WordPress plugins are ordered with no configuration.
+- **Extension inference** `deploy.dependency_inference` in the extension manifest. Each rule names a component-relative file (`{{id}}` and `{{dir_name}}` templates) and a regex whose first capture group is a separator-delimited list (`separator`, default `,`). The bundled WordPress extension reads the plugin header's `Requires Plugins:` line. Homeboy reads the rule's file from the selected ZIP when available and falls back to the checkout when it cannot read a rule file from the ZIP.
 
 A dependency that is not part of the current deploy is ignored. A dependency cycle fails the deploy before the first remote write.
 
@@ -394,6 +394,17 @@ target becomes a relative symlink flipped by a single `rename(2)`:
 - Garbage collection keeps the active release, the 2 most recent previous
   releases, and anything deactivated in the last 15 minutes (all
   configurable). It is best-effort and never fails a deploy.
+
+For consecutive release-layout archive installs in the ordered plan,
+Homeboy stages and verifies every new release directory before changing any
+live link in that batch. A staging failure leaves all of its live links
+unchanged. Otherwise one remote script activates the releases back-to-back,
+then runs their existing `after_switch_command` hooks (including PHP-FPM
+opcache refresh). Non-layout deploy strategies retain their place in the
+ordered plan and separate release batches.
+
+The batch is not a transaction: a failed flip stops later flips but does not
+roll back earlier ones, and an in-flight request can still straddle two flips.
 
 An extension `precondition_command` decides whether the layout is safe on
 the target. When the precondition fails, or the layout cannot be used, the
