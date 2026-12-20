@@ -19,6 +19,7 @@ pub const TRANSIENT_ADMISSION_REASONS: &[&str] = &[
     "capacity_reached",
     "capacity_unknown",
     "pressure",
+    crate::lab_capacity::WORKSPACE_DISK_PRESSURE,
     "daemon_freshness_unavailable",
     "daemon_unverified",
     "active_jobs_unavailable",
