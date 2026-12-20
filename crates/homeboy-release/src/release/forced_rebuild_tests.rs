@@ -91,6 +91,8 @@ fn release(path: &str, dry_run: bool) -> super::types::ReleaseCommandResult {
 
 #[test]
 fn explicit_bump_without_new_commits_releases_with_rebuild_changelog_entry() {
+    // The release workflow persists observations even when publishing is skipped.
+    let _home = homeboy_core::test_support::HomeGuard::new();
     for (component_dir, sibling_release_at_head, tag) in [
         // HEAD is this component's own release commit (release-already-at-head).
         (".", false, "v1.2.4"),

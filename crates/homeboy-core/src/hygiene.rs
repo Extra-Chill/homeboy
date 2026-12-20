@@ -1479,6 +1479,7 @@ mod tests {
 
     #[test]
     fn dependency_hygiene_reads_validation_dependencies_from_runtime_settings() {
+        let _home = crate::test_support::HomeGuard::new();
         let source = tempfile::tempdir().unwrap();
         let dependency = tempfile::tempdir().unwrap();
         init_repo(dependency.path());
