@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.559.3] - 2026-12-20
+
+### Fixed
+- eliminate the gate containment test PID race
+
 ## [0.559.2] - 2026-12-20
 
 ### Changed
