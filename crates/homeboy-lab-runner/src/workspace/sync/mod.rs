@@ -102,10 +102,6 @@ fn workspace_metadata_relative_to_checkout() -> String {
     format!("{RUNNER_WORKSPACE_STATE_DIR_SUFFIX}/{RUNNER_WORKSPACE_METADATA_FILE_NAME}")
 }
 
-use crate::staging_temp::{
-    MIN_STAGING_FREE_BYTES as MIN_RUNNER_WORKSPACE_FREE_BYTES,
-    MIN_STAGING_FREE_RATIO as MIN_RUNNER_WORKSPACE_FREE_RATIO,
-};
 const METADATA_SSH_RECOVERY_ATTEMPTS: usize = 2;
 const WORKSPACE_METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 const WORKSPACE_METADATA_OUTPUT_LIMIT: usize = 4 * 1024;
@@ -3009,12 +3005,7 @@ pub(crate) fn require_runner_workspace_disk_headroom(
 }
 
 fn runner_workspace_disk_is_critical(probe: RunnerWorkspaceDiskProbe) -> bool {
-    if probe.available_bytes < MIN_RUNNER_WORKSPACE_FREE_BYTES {
-        return true;
-    }
-    probe.total_bytes > 0
-        && (probe.available_bytes as f64 / probe.total_bytes as f64)
-            < MIN_RUNNER_WORKSPACE_FREE_RATIO
+    homeboy_core::lab_capacity::lab_disk_is_critical(probe.available_bytes, probe.total_bytes)
 }
 
 fn runner_workspace_disk_probe(

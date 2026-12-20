@@ -278,6 +278,11 @@ impl InvocationGuard {
         })
     }
 
+    /// Associate this invocation's temporary storage with its runner job.
+    pub fn bind_runner_job(&self, job_id: &str) -> Result<()> {
+        super::temp::bind_run_dir_owner(&self.runtime_tmp_dir, Some(job_id), None)
+    }
+
     pub fn env_vars(&self) -> Vec<(String, String)> {
         let context = self.context();
         let mut vars = vec![

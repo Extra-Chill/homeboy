@@ -1,5 +1,51 @@
 use super::*;
 
+#[cfg(unix)]
+#[test]
+fn lab_gate_waits_for_temp_space_even_with_workspace_headroom() {
+    use crate::observation::disk_budget::{test_seam::*, FilesystemCapacity};
+    crate::test_support::with_isolated_home(|home| {
+        let workspace = home.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let root = crate::engine::invocation::invocation_runtime_root().unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let _workspace = ample_disk_capacity_for_test(&workspace);
+        std::env::set_var(
+            crate::runner_pressure::SAMPLE_ENV,
+            r#"{"cpu":0,"io":0,"memory":0,"observed_load_per_cpu":0}"#,
+        );
+        let store = JobStore::open_without_reconciliation(
+            &home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
+        )
+        .unwrap();
+        let job = store.create_test_local_runner_job(Some(LocalRunnerJob {
+            runner_id: "lab".into(),
+            command: ["homeboy", "agent-task", "gate-execute"]
+                .map(String::from)
+                .to_vec(),
+            cwd: Some(workspace.display().to_string()),
+            lifecycle: None,
+            workspace_owner_lease: None,
+        }));
+        let pressure = override_disk_capacity_for_test(
+            &root,
+            FilesystemCapacity {
+                available_bytes: Some(0),
+                ..FilesystemCapacity::AMPLE_FOR_TEST
+            },
+        );
+        assert!(!store.reconcile_direct_admission(job.id).unwrap());
+        assert_eq!(
+            store.pending_admission_report(job.id).unwrap()["pending_admission_reason"],
+            "workspace_disk_pressure"
+        );
+        drop(pressure);
+        let _temp = ample_disk_capacity_for_test(&root);
+        assert!(store.reconcile_direct_admission(job.id).unwrap());
+        std::env::remove_var(crate::runner_pressure::SAMPLE_ENV);
+    });
+}
+
 #[test]
 fn reserved_gate_shares_the_step_pressure_predicate_and_waits_for_slots() {
     crate::test_support::with_isolated_home(|home| {

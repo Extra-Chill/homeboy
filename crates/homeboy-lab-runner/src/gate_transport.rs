@@ -454,6 +454,12 @@ fn missing_terminal_artifact_evidence(
             .or_else(|| envelope.get("summary"))
             .and_then(serde_json::Value::as_str)
     };
+    if code == Some(homeboy_core::ErrorCode::StorageExhausted.as_str())
+        || envelope_message().is_some_and(homeboy_core::error::message_reports_storage_exhaustion)
+    {
+        return Error::storage_exhausted("Lab runner gate setup ran out of space", None)
+            .with_retryable(true);
+    }
     // The runner reported that it never judged the candidate (for example a
     // workspace that is not the admitted candidate): keep its named cause and
     // stage, retryable, so the same candidate is re-gated (#20079).
@@ -934,6 +940,15 @@ fn observe_gate_admission(
         Some(refusal) => LabGateFreshness::Refused(refusal.code().to_string()),
     };
     let mut reasons = projected.summary.reasons;
+    let disk_pressure = homeboy_core::lab_capacity::WORKSPACE_DISK_PRESSURE;
+    if snapshot
+        .summary
+        .reasons
+        .iter()
+        .any(|reason| reason == disk_pressure)
+    {
+        reasons.push(disk_pressure.into());
+    }
     if !status.connected && !reasons.iter().any(|reason| reason == "not_connected") {
         reasons.insert(0, "not_connected".to_string());
     }
@@ -1174,6 +1189,21 @@ fn execute_owned(
             next_action: snapshot.summary.next_action.clone(),
         };
         return Err(admission.refusal(&request.runner_id, None));
+    }
+    let disk_pressure = homeboy_core::lab_capacity::WORKSPACE_DISK_PRESSURE;
+    if snapshot
+        .summary
+        .reasons
+        .iter()
+        .any(|reason| reason == disk_pressure)
+    {
+        return Err(LabGateAdmission {
+            accepts_jobs: false,
+            reasons: vec![disk_pressure.into()],
+            freshness: LabGateFreshness::Fresh,
+            next_action: snapshot.summary.next_action,
+        }
+        .refusal(&request.runner_id, None));
     }
     let status = &snapshot.status;
     let resolve_only = request.toolchains.iter().any(|tool| tool.resolve_only);
@@ -1828,9 +1858,11 @@ fn terminal_gate_result(
     crate::execution::result_event_data(&terminal.events).ok_or_else(|| {
         // Setup may fail before the receipt-producing command starts.
         let evidence = serde_json::to_string(&terminal.events).unwrap_or_default();
-        let storage = Error::internal_io(evidence, Some("runner gate materialization".into()));
-        if storage.is_storage_exhausted() {
-            storage.with_retryable(true)
+        if homeboy_core::error::message_reports_storage_exhaustion(&evidence)
+            || evidence.contains(homeboy_core::ErrorCode::StorageExhausted.as_str())
+        {
+            Error::storage_exhausted("Lab runner gate materialization ran out of space", None)
+                .with_retryable(true)
         } else {
             missing_terminal_receipt(job_id, "terminal runner gate has no result event")
         }
@@ -1855,6 +1887,12 @@ fn settle_terminal_gate_job(
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
     if stdout.trim().is_empty() {
+        if homeboy_core::error::message_reports_storage_exhaustion(stderr) {
+            return Err(
+                Error::storage_exhausted("Lab runner gate ran out of space", None)
+                    .with_retryable(true),
+            );
+        }
         return Err(gate_printed_nothing(job_id, &result, stderr, private));
     }
     // gate-execute that printed no envelope still names its stderr (#17649).

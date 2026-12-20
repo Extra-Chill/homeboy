@@ -6,7 +6,8 @@ pub use implementation::scratch::{
 };
 pub(crate) use implementation::{
     bind_run_dir_owner, managed_run_temp_dir, mark_run_dir_succeeded, pin_runtime_temp_dir,
-    retain_failed_run_dir, socket_safe_run_temp_dir, RuntimeTempPin, TempPlacement,
+    reap_invocation_temp_dirs, retain_failed_run_dir, socket_safe_run_temp_dir, RuntimeTempPin,
+    TempPlacement,
 };
 pub use implementation::{
     cleanup_runtime_tmp, cleanup_runtime_tmp_bounded, runtime_temp_dir, runtime_tmp_root,

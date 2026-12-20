@@ -116,6 +116,46 @@ pub const READINESS_LANE_SLOTS: usize = 2;
 /// A readiness job waits for one of the [`READINESS_LANE_SLOTS`].
 pub const READINESS_SLOT_REASON: &str = "readiness_slot";
 
+pub const WORKSPACE_DISK_PRESSURE: &str = "workspace_disk_pressure";
+pub const MIN_LAB_FREE_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MIN_LAB_FREE_RATIO: f64 = 0.01;
+
+pub fn lab_disk_is_critical(available: u64, total: u64) -> bool {
+    available < MIN_LAB_FREE_BYTES
+        || (total > 0 && available as f64 / (total as f64) < MIN_LAB_FREE_RATIO)
+}
+
+pub(crate) fn gate_disk_pressure(workspace: Option<&std::path::Path>) -> Option<&'static str> {
+    use crate::engine::{invocation::invocation_runtime_root, temp::runtime_tmp_root};
+    let roots = [
+        workspace.map(std::path::Path::to_path_buf),
+        invocation_runtime_root().ok(),
+        runtime_tmp_root().ok(),
+        Some(std::env::temp_dir()),
+        #[cfg(unix)]
+        Some(std::path::PathBuf::from("/tmp")),
+    ];
+    roots
+        .into_iter()
+        .flatten()
+        .any(|root| {
+            root.ancestors()
+                .find(|path| path.exists())
+                .is_some_and(|path| {
+                    let disk = crate::observation::disk_budget::disk_budget(
+                        path,
+                        "Lab gate storage",
+                        "capacity unavailable",
+                    );
+                    disk.available_inodes == Some(0)
+                        || disk.available_bytes.is_some_and(|available| {
+                            lab_disk_is_critical(available, disk.total_bytes.unwrap_or(0))
+                        })
+                })
+        })
+        .then_some(WORKSPACE_DISK_PRESSURE)
+}
+
 /// Why a readiness job must wait, or `None` to admit it. `active` is the
 /// number of other readiness jobs holding a child. Only the memory guard and
 /// the lane bound hold it; full gate capacity and CPU pressure never do.

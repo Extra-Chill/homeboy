@@ -2237,6 +2237,12 @@ fn spawn_local_child_reservation_reconciler(
             }
             reconcile_pending_workspace_owner_releases();
             reconcile_terminal_workspace_owner_leases(&job_store);
+            crate::engine::temp::reap_invocation_temp_dirs(|id| {
+                uuid::Uuid::parse_str(id)
+                    .ok()
+                    .and_then(|id| job_store.get(id).ok())
+                    .is_some_and(|job| job.status.is_terminal())
+            });
         });
         if shutdown.recv_timeout(std::time::Duration::from_secs(
             LOCAL_CHILD_RESERVATION_RECONCILE_INTERVAL_SECS,
