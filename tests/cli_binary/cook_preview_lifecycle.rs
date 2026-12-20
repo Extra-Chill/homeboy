@@ -15,15 +15,6 @@ fn preflight_fixture() -> (
     let repository = tempfile::tempdir().expect("repository");
     let repo = repository.path().join("repo");
     initialize_git_repository(&repo);
-    run_homeboy(
-        home.path(),
-        [
-            "component",
-            "create",
-            "--local-path",
-            repo.to_str().unwrap(),
-        ],
-    );
     // The gate runs `homeboy`, so the submission must find this build on PATH.
     let path = std::env::join_paths(
         std::iter::once(homeboy_bin().parent().unwrap().to_path_buf()).chain(
@@ -31,6 +22,16 @@ fn preflight_fixture() -> (
         ),
     )
     .unwrap();
+    let output = fixture_command(home.path(), &repo, &path)
+        .args([
+            "component",
+            "create",
+            "--local-path",
+            repo.to_str().unwrap(),
+        ])
+        .output()
+        .expect("register fixture repository");
+    assert!(output.status.success(), "{output:?}");
     (home, repository, repo, path)
 }
 
@@ -46,6 +47,8 @@ fn fixture_command(
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env_remove("HOMEBOY_CONFIG_ROOT")
+        .env_remove("HOMEBOY_DATA_DIR")
         .env("HOMEBOY_NO_UPDATE_CHECK", "1");
     command
 }
@@ -94,6 +97,79 @@ fn cook_submissions_refuse_gates_that_fail_preflight() {
     );
     assert!(!output.status.success(), "{text}");
     assert_unrunnable_gate_refusal(&text);
+}
+
+#[test]
+fn cook_batch_plan_only_envelope_disclaims_admission() {
+    let (home, _repository, repo, path) = preflight_fixture();
+    let output = fixture_command(home.path(), &repo, &path)
+        .args([
+            "--placement",
+            "local",
+            "agent-task",
+            "fanout",
+            "cook-batch",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--verify",
+            "true",
+            "https://github.com/Extra-Chill/homeboy/issues/1",
+            "https://github.com/Extra-Chill/homeboy/issues/2",
+        ])
+        .output()
+        .expect("compile batch without --run-plan");
+    assert!(output.status.success(), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).expect("JSON envelope");
+    let summary = "Plan only: nothing admitted. Re-run with --run-plan to start 2 cooks.";
+    assert_eq!(
+        serde_json::json!({
+            "success": result["success"],
+            "exit_code": result["exit_code"],
+            "status": result["status"],
+            "admitted": result["admitted"],
+            "summary": result["summary"],
+            "data": {
+                "status": result["data"]["status"],
+                "mode": result["data"]["mode"],
+                "children": result["data"]["children"],
+                "workflow_id": result["data"]["workflow"]["id"],
+            },
+        }),
+        serde_json::json!({
+            "success": true,
+            "exit_code": 0,
+            "status": "plan_only",
+            "admitted": false,
+            "summary": summary,
+            "data": {
+                "status": "plan_only",
+                "mode": "preview",
+                "children": 2,
+                "workflow_id": "cook-batch",
+            },
+        }),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.lines().any(|line| line == summary), "{stderr}");
+}
+
+#[test]
+fn cook_batch_plan_only_compact_help_shows_how_to_admit() {
+    let output = Command::new(homeboy_bin())
+        .args(["agent-task", "fanout", "cook-batch", "--help"])
+        .output()
+        .expect("cook-batch compact help");
+    assert!(output.status.success(), "{output:?}");
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        help.contains("Usage: homeboy agent-task fanout cook-batch [OPTIONS] [--run-plan]"),
+        "{help}"
+    );
+    assert!(
+        help.contains("homeboy agent-task fanout cook-batch --run-plan --repo REPO"),
+        "{help}"
+    );
+    assert!(help.contains("admits nothing"), "{help}");
 }
 
 /// #19514: a cook-batch admits its workflow instance before any gate
