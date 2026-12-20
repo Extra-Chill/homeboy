@@ -440,7 +440,7 @@ exit 2
 
 #[cfg(unix)]
 #[test]
-fn toolchain_preflight_runs_in_the_invocation_tmpdir() {
+fn toolchain_preflight_runs_in_owned_scratch() {
     // Deliberately hermetic: the probe is addressed by absolute path so the
     // test never mutates PATH. Sibling tests spawn `sh` without holding
     // ENV_MUTEX, so clobbering PATH here would break them under the test
@@ -448,16 +448,13 @@ fn toolchain_preflight_runs_in_the_invocation_tmpdir() {
     let workspace = tempfile::tempdir().expect("workspace");
     let runtime_tmpdir = tempfile::tempdir_in("/tmp").expect("short runtime tmpdir");
     let bin = homeboy_core::test_support::exec_capable_tempdir();
-    let gate_tmpdir = runtime_tmpdir.path().join("tmp");
-
-    // Fails unless every temp-dir variable points at the invocation temp
-    // dir. An unset variable compares as empty and exits non-zero too.
     let tool = bin.path().join("record-tmpdir");
-    homeboy_test_support::write_executable(&tool, format!(
-                "#!/bin/sh\n[ \"$TMPDIR\" = '{dir}' ] || exit 3\n[ \"$TEMP\" = '{dir}' ] || exit 4\n[ \"$TMP\" = '{dir}' ] || exit 5\nexit 0\n",
-                dir = gate_tmpdir.display()
-            ), 0o755)
-        .expect("tool");
+    homeboy_test_support::write_executable(
+        &tool,
+        "#!/bin/sh\nset -eu\ntest \"$TMPDIR\" = \"$TMP\"\ntest \"$TMPDIR\" = \"$TEMP\"\ntest -f \"$TMPDIR/.homeboy-run-owner-v1.json\"\n",
+        0o755,
+    )
+    .expect("tool");
 
     preflight_gate_toolchains(
         workspace.path(),
@@ -471,7 +468,7 @@ fn toolchain_preflight_runs_in_the_invocation_tmpdir() {
         Some(runtime_tmpdir.path()),
         Duration::from_secs(10),
     )
-    .expect("preflight probes run in the invocation temp dir");
+    .expect("preflight probes run in owned scratch");
 }
 
 #[cfg(unix)]
@@ -911,19 +908,13 @@ fn npm_missing_script_is_a_non_retryable_gate_declaration_failure() {
 #[cfg(unix)]
 #[test]
 fn isolated_gate_temp_supports_unix_sockets_with_or_without_invocation_scratch() {
+    let _guard = env_mutex();
+    let scratch = tempfile::tempdir_in("/var/tmp").expect("short disk root");
+    let _env = EnvVarGuard::set(&[("HOMEBOY_RUNTIME_TMPDIR", scratch.path())]);
     let workspace = tempfile::tempdir().expect("workspace");
     let runtime = tempfile::tempdir_in("/tmp").expect("short runtime");
     let deep_runtime = runtime.path().join("deep".repeat(35));
     fs::create_dir(&deep_runtime).expect("deep runtime directory");
-    use homeboy_core::engine::invocation::{
-        enforce_path_budget, SOCKET_HEADROOM_BYTES, SUN_PATH_CAPACITY,
-    };
-    let canonical_runtime = runtime.path().canonicalize().expect("canonical runtime");
-    let boundary = canonical_runtime.join("x".repeat(
-        SUN_PATH_CAPACITY - SOCKET_HEADROOM_BYTES - 2 - canonical_runtime.as_os_str().len(),
-    ));
-    fs::create_dir(&boundary).expect("boundary runtime");
-    enforce_path_budget(&boundary).expect("invocation fits before appending tmp");
     let short_alias = runtime.path().join("short");
     let deep_alias = runtime.path().join("deep");
     std::os::unix::fs::symlink(runtime.path(), &short_alias).expect("short alias");
@@ -940,8 +931,7 @@ for key in ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_S
     path = os.environ[key]
     assert os.path.commonpath([root, path]) == root
     assert os.path.isdir(path) and not os.path.islink(path)
-if root != os.environ["EXPECTED_MANAGED_TMP"]:
-    assert stat.S_IMODE(os.stat(root).st_mode) == 0o700
+assert stat.S_IMODE(os.stat(root).st_mode) == 0o700
 for parent in [root, os.path.realpath(root)]:
     path = os.path.join(parent, "tsx-1000", "123456789.sock")
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -950,19 +940,12 @@ for parent in [root, os.path.realpath(root)]:
     os.unlink(path)
 print(root, end="")
 '"#;
-    let expected_managed = short_alias.join("tmp");
-    let mut policy = AgentTaskGateEnvironmentPolicy::default();
-    policy.variables.insert(
-        "EXPECTED_MANAGED_TMP".into(),
-        expected_managed.display().to_string(),
-    );
-    let mut fallback_paths = std::collections::BTreeSet::new();
-    for (runtime_tmpdir, managed) in [
-        (Some(short_alias.as_path()), true),
-        (Some(deep_runtime.as_path()), false),
-        (Some(deep_alias.as_path()), false),
-        (Some(boundary.as_path()), false),
-        (None, false),
+    let policy = AgentTaskGateEnvironmentPolicy::default();
+    let mut scratch_paths = std::collections::BTreeSet::new();
+    for runtime_tmpdir in [
+        Some(short_alias.as_path()),
+        Some(deep_alias.as_path()),
+        None,
     ] {
         let report = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
             workspace.path(),
@@ -982,13 +965,8 @@ print(root, end="")
             report.stderr
         );
         let gate_tmp = PathBuf::from(report.stdout);
-        if managed {
-            assert_eq!(gate_tmp, expected_managed);
-            assert!(gate_tmp.is_dir(), "invocation owner keeps its scratch");
-        } else {
-            assert!(!gate_tmp.exists(), "gate fallback must be cleaned up");
-            assert!(fallback_paths.insert(gate_tmp), "scratch must be unique");
-        }
+        assert!(!gate_tmp.exists(), "gate scratch must be cleaned up");
+        assert!(scratch_paths.insert(gate_tmp), "scratch must be unique");
     }
     assert!(!deep_runtime.join("tmp").exists());
 }

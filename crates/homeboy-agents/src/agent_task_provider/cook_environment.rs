@@ -6,9 +6,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) fn isolate(attempt: &Path, env: &mut Vec<(String, String)>) -> io::Result<()> {
     let home = attempt.join("provider-home");
-    let tmp = attempt.join("provider-tmp");
     private_dir(&home)?;
-    private_dir(&tmp)?;
 
     let lookup = |name: &str| {
         env.iter()
@@ -96,9 +94,6 @@ pub(super) fn isolate(attempt: &Path, env: &mut Vec<(String, String)>) -> io::Re
 
     for (name, path) in [
         ("HOME", home.clone()),
-        ("TMPDIR", tmp.clone()),
-        ("TMP", tmp.clone()),
-        ("TEMP", tmp),
         ("XDG_CONFIG_HOME", home.join(".config")),
         ("XDG_CACHE_HOME", home.join(".cache")),
         ("XDG_DATA_HOME", home.join(".local/share")),

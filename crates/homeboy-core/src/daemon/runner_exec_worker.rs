@@ -415,6 +415,7 @@ impl RunnerExecWork {
                     "reap_error": error.to_string(),
                 }));
                 error.details["retain_active"] = serde_json::Value::Bool(true);
+                custody.abandon();
                 return Err(error);
             }
             Err(error) => return Err(error),

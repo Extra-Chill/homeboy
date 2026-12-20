@@ -24,6 +24,7 @@ use crate::daemon::runner_exec_driver::RunnerChildIdentity;
 use crate::engine::command::{
     capture_file_tail, CommandCaptureMetadata, DEFAULT_CAPTURE_LIMIT_BYTES,
 };
+use crate::engine::temp::WorkloadScratch;
 use crate::error::{Error, Result};
 
 /// Child stdout lines carrying structured progress, not command output.
@@ -34,6 +35,18 @@ const EXIT_FILE: &str = "exit.json";
 const REDACTION_FILE: &str = "redaction.json";
 const REDACTION_SCHEMA: &str = "homeboy/runner-exec-redaction/v1";
 const CUSTODY_FILE: &str = "custody.lock";
+const SCRATCH_FILE: &str = "scratch-path";
+pub const SCRATCH_PURPOSE: &str = "runner exec";
+
+/// Transfer the workload lease to custody before starting the child, so a
+/// replacement daemon can release it after adopting the job.
+pub fn attach_scratch(dir: &Path, scratch: WorkloadScratch) -> Result<()> {
+    let path = dir.join(SCRATCH_FILE);
+    fs::write(&path, scratch.path().display().to_string())
+        .map_err(|error| io_error(error, &path))?;
+    scratch.into_lease();
+    Ok(())
+}
 const EXIT_SCHEMA: &str = "homeboy/runner-exec-exit/v1";
 /// Bytes of each stream a live output read returns.
 const LIVE_OUTPUT_TAIL_BYTES: usize = 16 * 1024;
@@ -98,8 +111,8 @@ impl RunnerExecCustody {
         &self.dir
     }
 
-    /// Release custody but keep the files, as a daemon that died would.
-    #[cfg(all(test, target_os = "linux"))]
+    /// Release supervision without tearing down files or scratch for a child
+    /// whose exit has not been confirmed.
     pub(crate) fn abandon(mut self) {
         self.lock = None;
     }
@@ -108,6 +121,12 @@ impl RunnerExecCustody {
 impl Drop for RunnerExecCustody {
     fn drop(&mut self) {
         if self.lock.is_some() {
+            if let (Some(job_id), Ok(path)) = (
+                self.dir.file_name().and_then(|id| id.to_str()),
+                fs::read_to_string(self.dir.join(SCRATCH_FILE)),
+            ) {
+                WorkloadScratch::release_owned(Path::new(&path), job_id, SCRATCH_PURPOSE);
+            }
             let _ = fs::remove_dir_all(&self.dir);
         }
     }
@@ -266,6 +285,7 @@ pub(crate) fn recover_runner_exec_jobs(store: &JobStore) {
             continue;
         };
         if store.adopt_runner_exec_job(job_id).is_err() {
+            custody.abandon();
             continue;
         }
         let store = store.clone();
@@ -298,6 +318,9 @@ fn supervise_adopted(
     while root_is_live(pid, ticks) {
         if super::replacement_stop::cancellation_actionable(&job) {
             let _ = crate::process::terminate_isolated_process_group(pid, CANCEL_GRACE);
+            if root_is_live(pid, ticks) {
+                custody.abandon();
+            }
             return;
         }
         std::thread::sleep(SUPERVISE_POLL);

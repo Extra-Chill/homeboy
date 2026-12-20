@@ -1,5 +1,4 @@
-//! Agent and operator scratch: verification, replay and recovery bytes that
-//! are not part of any Cook (#17240).
+//! Leased scratch for jobs, agents and operators.
 //!
 //! A scratch allocation is a runtime-temp directory with producer
 //! [`SCRATCH_PRODUCER`] and a [`ScratchLease`] in its owner record. It lives
@@ -64,6 +63,10 @@ pub struct ScratchAllocation {
 /// Allocate a scratch directory. The owner record carries the lease before
 /// the path is returned, so no caller ever holds unowned scratch.
 pub fn allocate_scratch(owner: &str, purpose: &str, ttl: Duration) -> Result<ScratchAllocation> {
+    allocate(owner, purpose, ttl, false)
+}
+
+fn allocate(owner: &str, purpose: &str, ttl: Duration, short: bool) -> Result<ScratchAllocation> {
     for (field, value) in [("owner", owner), ("purpose", purpose)] {
         if value.trim().is_empty() {
             return Err(Error::validation_invalid_argument(
@@ -77,7 +80,18 @@ pub fn allocate_scratch(owner: &str, purpose: &str, ttl: Duration) -> Result<Scr
     let ttl = chrono::Duration::from_std(ttl).map_err(|_| {
         Error::validation_invalid_argument("ttl", "scratch TTL is too large", None, None)
     })?;
-    let (path, pin) = managed_run_temp_dir_for_producer(SCRATCH_PREFIX, Some(SCRATCH_PRODUCER))?;
+    let (path, pin) = if short {
+        // Leave room for IPC socket names without moving bytes onto /tmp.
+        managed_run_temp_dir_in_root(
+            &ensure_runtime_tmp_dir()?,
+            &crate::engine::invocation::short_invocation_id(),
+            SCRATCH_PREFIX,
+            Some(SCRATCH_PRODUCER),
+            TempPlacement::DataRoot,
+        )?
+    } else {
+        managed_run_temp_dir_for_producer(SCRATCH_PREFIX, Some(SCRATCH_PRODUCER))?
+    };
     let lease = ScratchLease {
         owner: owner.trim().to_string(),
         purpose: purpose.trim().to_string(),
@@ -166,14 +180,79 @@ pub fn release_scratch(id: &str) -> Result<ScratchAllocation> {
     let path = scratch_path(id)?;
     let owner = read_run_owner(&path)?;
     let mut released = allocation(&path, &owner, true);
-    fs::remove_dir_all(&path).map_err(|error| {
+    remove(&path)?;
+    released.reclaimable = true;
+    Ok(released)
+}
+
+fn remove(path: &Path) -> Result<()> {
+    fs::remove_dir_all(path).map_err(|error| {
         Error::internal_io(
             error.to_string(),
             Some(format!("release scratch {}", path.display())),
         )
-    })?;
-    released.reclaimable = true;
-    Ok(released)
+    })
+}
+
+/// A workload's scratch lease. Normal teardown releases it without an inventory
+/// scan; loss of the supervising process leaves the lease for TTL cleanup.
+#[derive(Debug)]
+pub struct WorkloadScratch(PathBuf);
+
+impl WorkloadScratch {
+    pub fn allocate(owner: &str, purpose: &str) -> Result<Self> {
+        let allocation = allocate(owner, purpose, Duration::from_secs(7 * 86400), true)?;
+        let scratch = Self(PathBuf::from(allocation.path));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o700)).map_err(
+                |error| Error::from_io_error(&error, Some("restrict workload scratch".into())),
+            )?;
+        }
+        Ok(scratch)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub fn child_env_vars(&self) -> [(String, String); 3] {
+        let path = self.0.display().to_string();
+        ["TMPDIR", "TMP", "TEMP"].map(|name| (name.to_string(), path.clone()))
+    }
+
+    /// Transfer release responsibility to durable job custody.
+    pub fn into_lease(mut self) -> PathBuf {
+        std::mem::take(&mut self.0)
+    }
+
+    /// Release a persisted allocation, checking its owner before removal.
+    pub fn release_owned(path: &Path, owner: &str, purpose: &str) {
+        if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+            && read_run_owner(path).is_ok_and(|record| {
+                record
+                    .scratch
+                    .is_some_and(|lease| lease.owner == owner && lease.purpose == purpose)
+            })
+        {
+            Self::release(path);
+        }
+    }
+
+    fn release(path: &Path) {
+        if let Err(error) = remove(path) {
+            crate::log_status!("scratch", "{}", error);
+        }
+    }
+}
+
+impl Drop for WorkloadScratch {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            Self::release(&self.0);
+        }
+    }
 }
 
 fn allocation(path: &Path, owner: &RuntimeRunOwner, measure: bool) -> ScratchAllocation {

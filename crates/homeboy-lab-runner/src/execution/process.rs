@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use homeboy_core::build_identity::ProvenanceBuildSkew;
+use homeboy_core::daemon::runner_exec_job;
 use homeboy_core::engine::command::StdoutLineObserver;
+use homeboy_core::engine::temp::WorkloadScratch;
 use homeboy_core::error::{Error, Result};
 use homeboy_core::redaction::{redact_argv, RedactionPolicy};
 use homeboy_core::runner_execution_envelope::{
@@ -516,7 +518,7 @@ fn controller_loopback_proxy(value: &str) -> bool {
 }
 
 pub(crate) fn execute_runner_process(plan: &PreparedRunnerProcess) -> Result<ProcessOutput> {
-    let temp_owner = runner_temp_owner(&plan.env)?;
+    let temp_owner = runner_temp_owner(&plan.env, None)?;
     let mut command = std::process::Command::new(&plan.command[0]);
     command.args(&plan.command[1..]).current_dir(&plan.cwd);
     apply_runner_process_env(&mut command, plan, &temp_owner)?;
@@ -534,9 +536,9 @@ pub(crate) fn execute_runner_process_until_cancelled_with_progress(
     output_dir: Option<&Path>,
     cpus: Option<&[usize]>,
 ) -> Result<ProcessOutput> {
-    let temp_owner = runner_temp_owner(&plan.env)?;
+    let temp_owner = runner_temp_owner(&plan.env, output_dir)?;
     let mut command = match output_dir {
-        Some(dir) => homeboy_core::daemon::runner_exec_job::command(dir, &plan.command)?,
+        Some(dir) => runner_exec_job::command(dir, &plan.command)?,
         None => {
             let mut command = std::process::Command::new(&plan.command[0]);
             command.args(&plan.command[1..]);
@@ -553,6 +555,12 @@ pub(crate) fn execute_runner_process_until_cancelled_with_progress(
     }
     apply_runner_process_env(&mut command, plan, &temp_owner)?;
 
+    let _local_scratch = if let Some(dir) = output_dir {
+        runner_exec_job::attach_scratch(dir, temp_owner)?;
+        None
+    } else {
+        Some(temp_owner)
+    };
     #[cfg(test)]
     test_spawn_hook::invoke();
     command_output_until_cancelled_with_progress(
@@ -1357,10 +1365,10 @@ mod tests {
         );
         let _temp_root = ProcessEnvVarGuard::set("HOMEBOY_RUNTIME_TMPDIR", root.path().as_os_str());
         let run_id = "runner-workload-1";
-        let owner = runner_temp_owner(&HashMap::from([(
-            "HOMEBOY_RUN_ID".to_string(),
-            run_id.to_string(),
-        )]))
+        let owner = runner_temp_owner(
+            &HashMap::from([("HOMEBOY_RUN_ID".to_string(), run_id.to_string())]),
+            None,
+        )
         .expect("runner temp owner");
         let path = owner.path().to_path_buf();
         let child = std::process::Command::new("sh")
@@ -1395,9 +1403,8 @@ mod tests {
             .iter()
             .find(|row| row.path == path.display().to_string())
             .expect("managed runner row");
-        assert_eq!(active_row.producer.as_deref(), Some("runner_execution"));
-        assert_eq!(active_row.run_id.as_deref(), Some(run_id));
-        assert!(active_row.reason.contains("pin owner PID"));
+        assert_eq!(active_row.producer.as_deref(), Some("scratch"));
+        assert!(active_row.reason.contains(run_id));
         assert!(active.rows.iter().any(|row| {
             row.path == unknown.display().to_string()
                 && row.reason == "entry is newer than retention cutoff"
@@ -1406,27 +1413,12 @@ mod tests {
         options.apply = true;
         let _protected = homeboy_core::engine::temp::cleanup_runtime_tmp_bounded(options)
             .expect("active cleanup apply");
-        // `HOMEBOY_RUNTIME_TMPDIR` is a process-wide environment variable, and
-        // `execute_runner_process`/`execute_runner_process_until_cancelled_with_progress`
-        // (production entry points exercised by many other tests in this
-        // crate) allocate their own `RuntimeTempOwner` by reading it fresh on
-        // every call, with no awareness of this test's `home_env_guard()`.
-        // When one of those unrelated tests runs on another thread while this
-        // guard is held, its managed temp dir lands inside `root` too, and it
-        // is free to be created and dropped within this test's own window,
-        // inflating `removed_count` (homeboy#14984). Assert on this test's
-        // own entries by path/existence, which is immune to that noise,
-        // rather than on the process-wide aggregate count.
+        // Other tests may also allocate under the process-wide override.
+        // Check these entries by path rather than an aggregate count.
         assert!(path.exists());
         assert!(unknown.exists());
 
         drop(owner);
-        let terminal = homeboy_core::engine::temp::cleanup_runtime_tmp_bounded(options)
-            .expect("terminal cleanup apply");
-        assert!(
-            terminal.removed_count >= 1,
-            "expected at least this test's own managed directory to be removed: {terminal:#?}"
-        );
         assert!(!path.exists());
         assert!(unknown.exists());
     }
@@ -1448,14 +1440,17 @@ mod tests {
         );
         std::env::set_var("HOMEBOY_RUNTIME_TMPDIR", durable_root.path());
         let run_id = format!("runner-workload-{}", "long-identity-segment-".repeat(12));
-        let owner = runner_temp_owner(&HashMap::from([("HOMEBOY_RUN_ID".to_string(), run_id)]))
-            .expect("runner temp owner");
+        let owner = runner_temp_owner(
+            &HashMap::from([("HOMEBOY_RUN_ID".to_string(), run_id)]),
+            None,
+        )
+        .expect("runner temp owner");
         let env = owner
             .child_env_vars()
             .into_iter()
             .collect::<HashMap<_, _>>();
         let exported = PathBuf::from(env.get("TMPDIR").expect("exported TMPDIR"));
-        let exported_is_owner = exported == owner.path();
+        assert_eq!(exported, owner.path());
         let socket_dir = exported.join("tsx-1000");
         fs::create_dir(&socket_dir).expect("socket parent");
         let socket = socket_dir.join("123456.pipe");
@@ -1464,11 +1459,7 @@ mod tests {
         assert!(socket.as_os_str().len() < 108);
         drop(listener);
         drop(owner);
-        assert_eq!(
-            exported.exists(),
-            exported_is_owner,
-            "a separate short alias is removed, while a directly exported owner remains for managed cleanup"
-        );
+        assert!(!exported.exists());
 
         std::env::remove_var(homeboy_core::engine::invocation::HOMEBOY_INVOCATION_RUNTIME_DIR_ENV);
         std::env::remove_var("HOMEBOY_RUNTIME_TMPDIR");
@@ -1478,7 +1469,7 @@ mod tests {
 pub(super) fn apply_runner_process_env(
     command: &mut std::process::Command,
     plan: &PreparedRunnerProcess,
-    temp_owner: &homeboy_core::engine::temp::RuntimeTempOwner,
+    temp_owner: &WorkloadScratch,
 ) -> Result<()> {
     command.env_clear();
     for key in inherited_runner_process_env_keys() {
@@ -1504,7 +1495,7 @@ pub(super) fn apply_runner_process_env(
 
 fn configure_bash_runtime_path(
     env: &mut HashMap<String, String>,
-    temp_owner: &homeboy_core::engine::temp::RuntimeTempOwner,
+    temp_owner: &WorkloadScratch,
 ) -> Result<()> {
     let Some(homeboy_command) = env.get("HOMEBOY_COMMAND") else {
         return Ok(());
@@ -1545,19 +1536,21 @@ fn configure_bash_runtime_path(
 
 fn runner_temp_owner(
     env: &HashMap<String, String>,
-) -> Result<homeboy_core::engine::temp::RuntimeTempOwner> {
-    let owner = homeboy_core::engine::temp::RuntimeTempOwner::allocate(
-        "homeboy-runner-tmp",
-        "runner_execution",
-    )?;
-    if let Some(run_id) = RUNNER_EXEC_RUN_ID_ENV_NAMES
-        .iter()
-        .find_map(|name| env.get(*name))
-        .filter(|run_id| !run_id.trim().is_empty())
-    {
-        owner.bind_run_id(run_id)?;
-    }
-    Ok(owner)
+    output_dir: Option<&Path>,
+) -> Result<WorkloadScratch> {
+    let owner = output_dir
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .or_else(|| {
+            RUNNER_EXEC_RUN_ID_ENV_NAMES
+                .iter()
+                .find_map(|name| env.get(*name).map(String::as_str))
+        })
+        .filter(|id| !id.trim().is_empty());
+    WorkloadScratch::allocate(
+        owner.unwrap_or(&uuid::Uuid::new_v4().to_string()),
+        runner_exec_job::SCRATCH_PURPOSE,
+    )
 }
 
 const PROVENANCE_ENV_INLINE_MAX_BYTES: usize = 8 * 1024;

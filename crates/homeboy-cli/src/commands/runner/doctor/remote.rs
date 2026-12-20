@@ -213,6 +213,8 @@ pub fn report(
         });
     }
 
+    checks.push(super::system_temp::remote(client));
+
     let disk = (!scoped)
         .then(|| probes::remote_disk_probe(client, &workspace_root))
         .flatten();

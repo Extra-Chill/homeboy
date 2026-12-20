@@ -150,7 +150,7 @@ fn accepted_inherited_failure_rebuilds_the_embedded_plan_step() {
 }
 
 #[test]
-fn gate_command_uses_the_declared_runtime_scratch_root() {
+fn gate_command_exports_and_releases_its_scratch_root() {
     let worktree = tempfile::tempdir().expect("worktree");
     #[cfg(unix)]
     let scratch = tempfile::tempdir_in("/tmp").expect("short scratch");
@@ -167,8 +167,10 @@ fn gate_command_uses_the_declared_runtime_scratch_root() {
     )
     .expect("gate report");
 
-    let expected = scratch.path().join("tmp").display().to_string();
-    assert_eq!(report.stdout, format!("{expected}:{expected}:{expected}"));
+    let path = report.stdout.split(':').next().expect("TMPDIR");
+    assert!(!path.is_empty());
+    assert_eq!(report.stdout, format!("{path}:{path}:{path}"));
+    assert!(!Path::new(path).exists());
 }
 
 #[test]
@@ -476,35 +478,7 @@ fn isolated_gate_discovers_only_selected_extension_copies_with_replayable_proven
             .as_deref(),
         Some("revision-123")
     );
-    let copied = worktree
-        .path()
-        .join("tmp/gate-home/.config/homeboy/extensions/selected-fixture");
-    assert!(!fs::symlink_metadata(&copied)
-        .expect("copied extension metadata")
-        .file_type()
-        .is_symlink());
-    assert!(copied.join("gate-owned").exists());
     assert!(!selected.join("gate-owned").exists());
-    let gate_home = worktree.path().join("tmp/gate-home");
-    let gate_config_root = gate_home.join(".config/homeboy");
-    assert_eq!(
-        homeboy_core::paths::homeboy_root_env_default_under_home(
-            homeboy_core::paths::HOMEBOY_CONFIG_ROOT_ENV,
-            &gate_home,
-        )
-        .as_deref(),
-        Some(gate_config_root.as_path())
-    );
-    {
-        let _env = EnvVarGuard::set(&[(
-            homeboy_core::paths::HOMEBOY_CONFIG_ROOT_ENV,
-            gate_config_root.as_path(),
-        )]);
-        assert_eq!(
-            homeboy_core::extension::catalog::available_extension_ids(),
-            vec!["selected-fixture"]
-        );
-    }
     assert_eq!(
         candidate.environment.extension_inputs,
         baseline.environment.extension_inputs
@@ -549,7 +523,7 @@ fn isolated_gate_resolves_a_symlinked_extension_root_with_source_provenance() {
     let report = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
         worktree.path(),
         1,
-        "test -f \"$HOME/.config/homeboy/extensions/selected-fixture/selected-fixture.json\"",
+        "extension=\"$HOME/.config/homeboy/extensions/selected-fixture\"; test ! -L \"$extension\" && test -f \"$extension/selected-fixture.json\"",
         AgentTaskGateVisibility::Visible,
         AgentTaskGateRevealPolicy::FullEvidence,
         Some(worktree.path()),
@@ -564,14 +538,7 @@ fn isolated_gate_resolves_a_symlinked_extension_root_with_source_provenance() {
         input.identity,
         extension_tree_identity(&source).expect("source identity")
     );
-    let copied = worktree
-        .path()
-        .join("tmp/gate-home/.config/homeboy/extensions/selected-fixture");
-    assert!(!fs::symlink_metadata(&copied)
-        .expect("copied extension metadata")
-        .file_type()
-        .is_symlink());
-    assert!(copied.join("selected-fixture.json").is_file());
+    assert_eq!(report.status, AgentTaskGateStatus::Succeeded);
 }
 
 #[test]
@@ -1493,9 +1460,8 @@ fn rust_gate_cache_hydrates_once_coordinates_waiters_and_separates_identities() 
         ..AgentTaskGateEnvironmentPolicy::default()
     };
     let cache_identity = rust_cache_identity(workspace.path()).expect("cache identity");
-    let hydration_log = root
-        .path()
-        .join("controller-state/gate-rust-cache")
+    let cache_root = root.path().join("controller-state/gate-rust-cache");
+    let hydration_log = cache_root
         .join(&cache_identity)
         .join("cargo/registry/hydration.log");
 
@@ -1548,9 +1514,10 @@ fn rust_gate_cache_hydrates_once_coordinates_waiters_and_separates_identities() 
         .configure_rust_cache(workspace.path())
         .expect("cache hit");
     for name in ["CARGO_HOME", "RUSTUP_HOME"] {
-        let value = repeated.values.get(name).expect("gate overlay path");
+        let value = Path::new(repeated.values.get(name).expect("gate overlay path"));
         assert!(value.starts_with(repeated.values.get("HOME").expect("isolated HOME")));
-        assert!(!value.starts_with(root.path().to_string_lossy().as_ref()));
+        // The private overlay and shared cache can live on the same data volume.
+        assert!(!value.starts_with(&cache_root));
     }
     let cargo_on_path = std::env::split_paths(&std::ffi::OsString::from(
         repeated.values.get("PATH").expect("gate PATH"),
