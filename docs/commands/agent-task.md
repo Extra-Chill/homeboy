@@ -854,6 +854,14 @@ on the runner's runtime data volume and releases it when the gate ends.
 lease. If gates bind Unix sockets under `TMPDIR`, configure a short on-disk
 `HOMEBOY_RUNTIME_TMPDIR` so the full socket path fits the platform limit.
 
+When Rust dependency caching is enabled, each gate gets its own Cargo home.
+Completed registry archives and extracted sources, and immutable Git database
+objects, are hardlinked on the same filesystem and copied across filesystems.
+Cargo's locks, registry index, Git refs and checkouts, and other writable state
+stay private. Gate scripts should treat shared dependency files as read-only:
+replacing or removing an overlay entry is local to the gate, but writing in
+place to a hardlinked file changes the shared inode.
+
 ### File-backed verification gates
 
 Use `--verify-file <path>` or `--private-verify-file <path>` for shell programs

@@ -436,7 +436,7 @@ impl SelectedGateEnvironment {
             )
         })?;
         let overlay = self.rust_overlay(&home)?;
-        copy_tree_preserving_safe_symlinks(&cache.join("cargo"), &overlay.join("cargo"))?;
+        hydrate_gate_cargo(&cache.join("cargo"), &overlay.join("cargo"))?;
         hydrate_gate_rustup(&cache.join("rustup"), &overlay.join("rustup"))?;
         self.values.insert(
             "CARGO_HOME".to_string(),
