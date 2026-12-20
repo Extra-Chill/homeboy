@@ -314,6 +314,7 @@ fn declaring(mut record: AgentTaskRunRecord) -> AgentTaskRunRecord {
     record.set_cook_declaration(Some(crate::agent_task_lifecycle::CookDeclaration {
         gates: 1,
         publication_requested: true,
+        ship: false,
     }));
     record
 }

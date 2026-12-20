@@ -159,6 +159,12 @@ pub struct RunnerSecretEnvRef {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunnerPolicy {
+    /// Source transport override for Lab staging. Defaults to runner-origin fetch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_transport: Option<RunnerSourceTransport>,
+    /// Origin hosts this runner must access through the controller.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controller_routed_hosts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepted_peer_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -183,6 +189,13 @@ pub struct RunnerPolicy {
     pub snapshot_includes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supported_extensions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerSourceTransport {
+    RunnerDirect,
+    Controller,
 }
 
 /// Secret-env + policy security configuration shared by runner-shaped structs.
@@ -212,7 +225,9 @@ pub struct ServerRunner {
 
 impl RunnerPolicy {
     pub fn is_empty(&self) -> bool {
-        self.accepted_peer_ids.is_empty()
+        self.source_transport.is_none()
+            && self.controller_routed_hosts.is_empty()
+            && self.accepted_peer_ids.is_empty()
             && self.accepted_peer_fingerprints.is_empty()
             && self.allowed_projects.is_empty()
             && self.allowed_commands.is_empty()

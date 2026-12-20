@@ -492,13 +492,7 @@ fn replaced_executable_plan(status: &DaemonStatus) -> Option<DaemonRecoveryPlan>
 pub fn authorizes_automatic_idle_restart(status: &DaemonStatus) -> bool {
     let plan = plan_recovery(status);
     !status.fresh
-        && status.freshness.active_jobs == 0
-        // Restart-safe jobs survive the replacement; see
-        // `blocks_daemon_replacement`.
-        && status
-            .active_job_recovery_evidence
-            .iter()
-            .all(|evidence| !evidence.disposition.blocks_daemon_replacement())
+        && !status.has_restart_blocking_work()
         && status.freshness.restartable
         && plan.executable
         && plan.required_confirmations.is_empty()

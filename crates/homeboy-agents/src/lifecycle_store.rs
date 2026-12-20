@@ -2618,6 +2618,10 @@ pub(super) fn write_record_guarded(
 fn work_intents_for_record(
     record: &AgentTaskRunRecord,
 ) -> Result<Vec<homeboy_core::observation::WorkIntent>> {
+    let mut intents = Vec::new();
+    if let Some(intent) = crate::agent_task_service::cook_ship_intent(record) {
+        intents.push(intent);
+    }
     let Some(super::CookContinuationWork {
         cook_id,
         stage: super::CookContinuationStage::Pending { .. },
@@ -2625,9 +2629,9 @@ fn work_intents_for_record(
         ..
     }) = record.cook_continuation_work()
     else {
-        return Ok(Vec::new());
+        return Ok(intents);
     };
-    Ok(vec![homeboy_core::observation::WorkIntent {
+    intents.push(homeboy_core::observation::WorkIntent {
         id: format!("terminal-cook:{cook_id}:{}:{generation}", record.run_id),
         run_id: record.run_id.clone(),
         kind: "terminal-cook-continuation".to_string(),
@@ -2639,7 +2643,8 @@ fn work_intents_for_record(
             "run_id": record.run_id,
             "generation": generation,
         }),
-    }])
+    });
+    Ok(intents)
 }
 /// Rebuild one record's projection without disturbing Cook alias ownership.
 ///

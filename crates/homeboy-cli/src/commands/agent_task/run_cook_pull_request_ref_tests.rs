@@ -69,7 +69,7 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
             ),
         );
         assert_eq!(
-            cook_pull_request_refs("https://github.com/example/repo/pull/1895")
+            cook_pull_request_refs("https://github.com/example/repo/pull/1895", false)
                 .map(|refs| (refs.base, refs.head))
                 .expect("canonical PR refs"),
             ("release".to_string(), "feature".to_string())
@@ -82,7 +82,7 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
             0o755,
         )
         .expect("fake gh");
-        let error = cook_pull_request_refs("https://github.com/example/repo/pull/1895")
+        let error = cook_pull_request_refs("https://github.com/example/repo/pull/1895", false)
             .expect_err("merged PR is refused");
         assert_eq!(error.details["pull_request_state"], "MERGED", "{error:?}");
         homeboy_test_support::write_executable(&gh, &pr_script, 0o755).expect("fake gh");
@@ -280,7 +280,7 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
             "#!/bin/sh\necho 'Post \"https://api.github.com/graphql\": net/http: TLS handshake timeout' >&2\nexit 1\n",
         )
         .unwrap();
-        let error = cook_pull_request_refs("https://github.com/example/repo/pull/1895")
+        let error = cook_pull_request_refs("https://github.com/example/repo/pull/1895", false)
             .expect_err("unreachable GitHub fails the lookup");
         assert_ne!(
             error.code.as_str(),
@@ -450,7 +450,7 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
                 r#"{{"base":{{"ref":"release","repo":{{"full_name":"example/repo","default_branch":"release"}}}},"head":{head}}}"#
             );
             std::fs::write(&gh, format!("#!/bin/sh\nprintf '%s' '{pr}'\n")).unwrap();
-            let error = cook_pull_request_refs("https://github.com/example/repo/pull/1895")
+            let error = cook_pull_request_refs("https://github.com/example/repo/pull/1895", false)
                 .expect_err("unusable PR head is refused");
             assert_eq!(error.details["reason"], reason, "{error:?}");
         }

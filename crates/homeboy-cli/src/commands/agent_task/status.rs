@@ -228,6 +228,9 @@ fn status_once(args: StatusArgs) -> CmdResult<Value> {
     let store = homeboy::agents::agent_task_feedback::CookFeedbackStore::from_current_data_root()?;
     value["cook_feedback"] = store.status_value(&cook_id)?;
     super::feedback::attach_steers(&mut value, &cook_id);
+    if let Some(ship) = ship_status(&args, &cook_id) {
+        value["ship"] = ship;
+    }
     // Per-attempt wall time from recorded spans and gate reports (#17893).
     // An unreadable timeline is an absent observation, never a status error.
     if let Ok(attempts) = agent_task_service::cook_attempt_timeline(&cook_id) {
@@ -254,6 +257,17 @@ fn status_once(args: StatusArgs) -> CmdResult<Value> {
         &value
     ));
     Ok((value, code))
+}
+
+fn ship_status(args: &StatusArgs, cook_id: &str) -> Option<Value> {
+    let run_id = if args.exact {
+        args.run_id.clone()
+    } else {
+        agent_task_lifecycle::cook_index(cook_id)
+            .ok()?
+            .latest_run_id
+    };
+    agent_task_service::cook_ship_status(&bounded_exact_record(&run_id).ok()?)
 }
 
 /// Only inspect the selected Lab runner's persisted session, with a short

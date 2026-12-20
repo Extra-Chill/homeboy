@@ -53,6 +53,9 @@ impl AdmissionHost {
                 format!("queued: held by {host} pressure ({observation})")
             }
             (Some("pressure"), None) => format!("queued: held by {host} pressure"),
+            (Some(crate::lab_capacity::GATE_CPU_WEIGHT_REASON), _) => {
+                format!("queued: held by {host} gate CPU reserve")
+            }
             (Some(reason), _) => format!("queued: held by {host} admission ({reason})"),
             (None, _) => format!("queued: held by {host} admission"),
         }

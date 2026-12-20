@@ -234,6 +234,7 @@ fn capacity_renders_controller_behind_with_upgrade_hint() {
         skew: RunnerVersionSkew::compare("0.538.6", "0.542.2"),
         active_slots: Some(2),
         queued_jobs: None,
+        gate_cpu_reserve: None,
         accepts_jobs: true,
         readiness_state: None,
         reasons: Vec::new(),
@@ -282,6 +283,7 @@ fn lab_route_free_slots_follow_the_effective_admission_budget() {
         skew: None,
         active_slots: Some(11),
         queued_jobs: None,
+        gate_cpu_reserve: None,
         accepts_jobs: false,
         readiness_state: Some(
             homeboy::runner::runners::LabRunnerReadinessState::CapacityBlocked
@@ -312,6 +314,7 @@ fn lab_route_free_slots_follow_the_effective_admission_budget() {
         skew: None,
         active_slots: Some(4),
         queued_jobs: None,
+        gate_cpu_reserve: None,
         accepts_jobs: false,
         readiness_state: Some(
             homeboy::runner::runners::LabRunnerReadinessState::CapacityBlocked
@@ -338,6 +341,7 @@ fn lab_route_free_slots_follow_the_effective_admission_budget() {
         skew: None,
         active_slots: Some(10),
         queued_jobs: None,
+        gate_cpu_reserve: None,
         accepts_jobs: true,
         readiness_state: Some("connected_ready".into()),
         reasons: Vec::new(),
@@ -366,6 +370,64 @@ fn lab_route_free_slots_follow_the_effective_admission_budget() {
     assert!(route["next_admission"].is_null());
 }
 
+#[test]
+fn capacity_names_the_gate_cpu_reserve_only_when_no_queued_gate_fits() {
+    for (reserved, constraint, detail, slot_text, clears) in [
+        (
+            29,
+            "gate_cpu_reserve",
+            "gate CPU reserve 29/32; queued gates need 9, 8",
+            "27 unused job slots",
+            "running gates finish and release CPU weight",
+        ),
+        (
+            24,
+            "daemon_admission",
+            "2 queued job(s) not admitted with 27/32 slots free",
+            "27 free slots",
+            "the runner daemon admits its queued jobs",
+        ),
+    ] {
+        let observation = json!({"gate_reserve": {"cpu_weight": {
+            "cpus": 32, "reserved": reserved,
+            "gates": [
+                {"admitted": true, "cpu_weight": 4, "light": false},
+                {"admitted": false, "cpu_weight": 9, "light": false},
+                {"admitted": false, "cpu_weight": 8, "light": false},
+            ],
+            "light_lane": {"active": 0, "slots": 2},
+        }}});
+        let facts = LabAdmissionFacts {
+            skew: None,
+            active_slots: Some(5),
+            queued_jobs: Some(2),
+            gate_cpu_reserve: GateCpuReserve::from_observation(&observation),
+            accepts_jobs: true,
+            readiness_state: Some("connected_ready".into()),
+            reasons: Vec::new(),
+            pressure: Value::Null,
+        };
+        let route = lab_route_value("homeboy-lab", Some(32), None, None, Some(&facts));
+        assert_eq!(route["free_slots"], 27);
+        let hold = &route["next_admission"]["hold"];
+        assert_eq!(hold["constraint"], constraint);
+        assert_eq!(hold["detail"], detail);
+        assert_eq!(hold["clear_condition"], clears);
+        assert_eq!(hold["recheck_seconds"], 30);
+
+        let summary = render_agent_task_summary(
+            AgentTaskSummaryKind::Capacity,
+            &json!({"schema": "homeboy/agent-task-capacity/v1", "routes": [], "lab_routes": [route]}),
+        )
+        .unwrap();
+        assert!(summary.contains(slot_text), "{summary}");
+        assert!(
+            summary.contains(&format!("held by {constraint}: {detail}")),
+            "{summary}"
+        );
+    }
+}
+
 /// #20561: a runner whose own pressure snapshot refuses admission while its
 /// readiness still accepts and slots are free. `capacity` names the load hold
 /// and the queued jobs instead of advertising free slots, and `status` for the
@@ -376,6 +438,7 @@ fn pressure_hold_with_free_slots_names_load_and_queued_jobs_in_capacity_and_stat
         skew: None,
         active_slots: Some(5),
         queued_jobs: Some(9),
+        gate_cpu_reserve: None,
         accepts_jobs: true,
         readiness_state: Some("connected_ready".into()),
         reasons: Vec::new(),
@@ -456,4 +519,36 @@ fn pressure_hold_with_free_slots_names_load_and_queued_jobs_in_capacity_and_stat
         ),
         "{status}"
     );
+}
+
+#[test]
+fn queued_gate_cpu_reserve_is_visible_in_status_and_diagnose() {
+    let now = chrono::Utc::now();
+    let wait = homeboy::agents::agent_task_gate::GateAdmissionWait {
+        waiting_for: homeboy::core::lab_capacity::GATE_CPU_WEIGHT_REASON.into(),
+        next_check_at: now,
+        cpu_weight: Some(8),
+        weight_source: None,
+        runner_id: Some("homeboy-lab".into()),
+        detail: Some("held by homeboy-lab gate CPU reserve".into()),
+        waiting_since: None,
+    };
+    let mut payload = json!({
+        "schema": "homeboy/control-plane-run/v1",
+        "run": "cook-1",
+        "state": "running",
+        "live_phase": {"admission_wait_summary": wait.status_line(now)},
+    });
+    let status = render_agent_task_summary(AgentTaskSummaryKind::Status, &payload).unwrap();
+    payload["schema"] = json!("homeboy/agent-task-diagnose/v1");
+    payload["summary"] = json!("Cook is still in flight");
+    let diagnosis = render_agent_task_summary(AgentTaskSummaryKind::Diagnose, &payload).unwrap();
+    for summary in [status, diagnosis] {
+        assert!(
+            summary.contains(
+                "Gate admission: gate queued on homeboy-lab: held by homeboy-lab gate CPU reserve"
+            ),
+            "{summary}"
+        );
+    }
 }

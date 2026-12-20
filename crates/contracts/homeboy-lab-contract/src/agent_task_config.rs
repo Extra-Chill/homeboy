@@ -248,6 +248,9 @@ pub struct AgentTaskScheduleOptions {
     /// every result for comparison before the controller selects one.
     #[serde(default)]
     pub candidate_completion: AgentTaskCandidateCompletionPolicy,
+    /// Opt in to landing the pull request after Cook publishes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cook_ship: bool,
 }
 
 impl Default for AgentTaskScheduleOptions {
@@ -265,6 +268,7 @@ impl Default for AgentTaskScheduleOptions {
             execution_budget: AgentTaskExecutionBudget::default(),
             rotation: None,
             candidate_completion: AgentTaskCandidateCompletionPolicy::WaitAll,
+            cook_ship: false,
         }
     }
 }

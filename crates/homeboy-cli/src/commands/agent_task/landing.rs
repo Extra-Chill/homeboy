@@ -6,6 +6,8 @@ mod behind;
 mod observations;
 #[path = "landing_repair.rs"]
 mod repair;
+#[path = "landing_work.rs"]
+pub(crate) mod work;
 use behind::BehindLanding;
 use clap::Args;
 use homeboy::agents::agent_task_lifecycle::{CookRunPhase, CookRunState};
@@ -17,6 +19,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
+
+const MAX_RERUNS: usize = 1;
+const MAX_REPAIRS: usize = 2;
+const TIMEOUT_SECONDS: u64 = 3600;
+const POLL_SECONDS: u64 = 30;
 
 #[derive(Args, Debug)]
 pub struct ShipArgs {
@@ -50,20 +57,40 @@ pub struct ShipArgs {
     #[arg(long = "allow-operator-commit")]
     pub allowed_operator_commits: Vec<String>,
     /// Failed-workflow reruns per child when failures are proven flakes.
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = MAX_RERUNS)]
     pub max_reruns: usize,
     /// Base-branch updates per child (default: 1, or the child count with --ordered).
     #[arg(long)]
     pub max_updates: Option<usize>,
     /// Repair requests per child routed back to its Cook before blocking.
-    #[arg(long, default_value_t = 2)]
+    #[arg(long, default_value_t = MAX_REPAIRS)]
     pub max_repairs: usize,
     /// Overall observation bound. Unfinished children get explicit reasons.
-    #[arg(long, default_value_t = 3600)]
+    #[arg(long, default_value_t = TIMEOUT_SECONDS)]
     pub timeout_seconds: u64,
     /// Seconds between observations of unfinished children.
-    #[arg(long, default_value_t = 30)]
+    #[arg(long, default_value_t = POLL_SECONDS)]
     pub poll_seconds: u64,
+}
+
+impl ShipArgs {
+    fn single_publication() -> Self {
+        Self {
+            children: Vec::new(),
+            batch: None,
+            ordered: false,
+            skip_blocked: false,
+            method: "squash".into(),
+            admin: false,
+            required_checks: Vec::new(),
+            allowed_operator_commits: Vec::new(),
+            max_reruns: MAX_RERUNS,
+            max_updates: None,
+            max_repairs: MAX_REPAIRS,
+            timeout_seconds: TIMEOUT_SECONDS,
+            poll_seconds: POLL_SECONDS,
+        }
+    }
 }
 
 fn invalid_child(message: &str) -> Error {
@@ -87,6 +114,7 @@ fn gh_json(args: &[&str]) -> Result<Value> {
 
 struct Child {
     cook: String,
+    ship_intent: Option<String>,
     url: String,
     repo: String,
     run: String,
@@ -118,7 +146,10 @@ impl Child {
             .any(|e| e["action"] == "rebound" && e["detail"]["new_run"] == self.run.as_str())
     }
     fn record(&mut self, action: &str, detail: Value) -> Result<()> {
-        let event = json!({"action": action, "pr": self.url, "detail": detail});
+        let mut event = json!({"action": action, "pr": self.url, "detail": detail});
+        if let Some(intent) = &self.ship_intent {
+            event["ship_intent"] = json!(intent);
+        }
         let store =
             homeboy::agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
         homeboy::agents::agent_task_lifecycle::record_cook_landing_event_in_store(
@@ -228,6 +259,7 @@ pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
             observed,
             timed_out: false,
             cook,
+            ship_intent: None,
             url: url.into(),
             repo,
             run: selection.run_id,
@@ -381,14 +413,16 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
     let sha = pr["headRefOid"]
         .as_str()
         .ok_or_else(|| Error::internal_unexpected("PR has no head SHA"))?;
-    let selected = homeboy::agents::agent_task_service::select_cook_candidate(&child.cook)?;
-    if selected.incomplete || selected.run_id.is_empty() {
-        return child.record(
-            "waiting",
-            json!({"reason": "Cook has no unique completed candidate"}),
-        );
+    if child.ship_intent.is_none() {
+        let selected = homeboy::agents::agent_task_service::select_cook_candidate(&child.cook)?;
+        if selected.incomplete || selected.run_id.is_empty() {
+            return child.record(
+                "waiting",
+                json!({"reason": "Cook has no unique completed candidate"}),
+            );
+        }
+        child.rebind(selected.run_id)?;
     }
-    child.rebind(selected.run_id)?;
     let record = homeboy::agents::agent_task_lifecycle::exact_record(&child.run)?;
     // A repair retry's own SHA exists only in its workspace until it
     // publishes; never ask GitHub about it.
@@ -875,6 +909,7 @@ esac
             for (repairs, bound_at, allowed) in [(1, 0, true), (0, 0, false), (1, 1, false)] {
                 let mut child = Child {
                     cook: "cook".into(),
+                    ship_intent: None,
                     url: "https://github.com/o/r/pull/1".into(),
                     repo: "o/r".into(),
                     run: "old-run".into(),
@@ -919,6 +954,7 @@ esac
     fn deadline_keeps_each_child_in_its_observed_state() {
         let child = |events: Vec<Value>, reason: Option<&str>| Child {
             cook: "cook".into(),
+            ship_intent: None,
             url: "pr".into(),
             repo: "repo".into(),
             run: "run".into(),

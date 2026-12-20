@@ -82,40 +82,62 @@ const PENDING_UNMATERIALIZED_COOK_ADMISSION_QUERY: &str = r#"
     )
 "#;
 
-/// Agent-task rows that can still owe orchestration work, newest first.
-///
-/// The first branch walks the status index for queued and running rows. The
-/// second reads only the continuation stage and the promotion flag of settled
-/// rows inside SQLite, so a daemon sweep never decodes a settled record whose
-/// continuation was consumed or never owed (#20407). `?1` is a JSON array of
-/// the continuation stages to select; `?2` also selects rows with an active
-/// promotion; `?3` selects running rows.
-const AGENT_TASK_ORCHESTRATION_CANDIDATES_QUERY: &str = r#"
+const COOK_CONTINUATION_STATE_SQL: &str =
+    "json_extract(metadata_json, '$.agent_task_run.cook_continuation.work.state')";
+const ACTIVE_PROMOTION_SQL: &str =
+    "json_type(metadata_json, '$.agent_task_run.promotion_progress.active') = 'true'";
+// An external payload at any ancestor may hide work. Keep such rows in the
+// candidate set and let the lifecycle layer resolve them before acting.
+const EXTERNAL_ORCHESTRATION_PAYLOAD_SQL: &str = r#"
+    json_type(metadata_json, '$.metadata_payload') IS NOT NULL
+    OR json_type(metadata_json, '$.agent_task_run.metadata_payload') IS NOT NULL
+    OR json_type(metadata_json, '$.agent_task_run.cook_continuation.metadata_payload') IS NOT NULL
+    OR json_type(metadata_json, '$.agent_task_run.cook_continuation.work.metadata_payload') IS NOT NULL
+    OR json_type(metadata_json, '$.agent_task_run.promotion_progress.metadata_payload') IS NOT NULL
+"#;
+// The old index cannot satisfy INDEXED BY with the typed promotion predicate.
+const ORCHESTRATION_WORK_INDEX: &str = "idx_agent_task_orchestration_work_v2";
+const INDEXED_CONTINUATION_STATES: &[&str] = &["pending", "claimed"];
+
+fn orchestration_work_predicate() -> String {
+    let states = INDEXED_CONTINUATION_STATES.join("', '");
+    format!(
+        "kind = 'agent-task' AND ({COOK_CONTINUATION_STATE_SQL} IN ('{states}') \
+        OR {ACTIVE_PROMOTION_SQL} OR {EXTERNAL_ORCHESTRATION_PAYLOAD_SQL})"
+    )
+}
+
+/// `?1` selects continuation stages, `?2` includes active promotions, and
+/// `?3` includes running rows. The sparse index is a superset of the two
+/// daemon selectors; the parameterized verdict still filters its entries.
+fn agent_task_orchestration_candidates_query(indexed: bool) -> String {
+    let (index, predicate) = if indexed {
+        (
+            format!("INDEXED BY {ORCHESTRATION_WORK_INDEX}"),
+            orchestration_work_predicate(),
+        )
+    } else {
+        (String::new(), "kind = 'agent-task'".to_string())
+    };
+    format!(
+        r#"
     SELECT id, kind, component_id, started_at, finished_at, status, command, cwd,
            homeboy_version, git_sha, rig_id, metadata_json
     FROM (
         SELECT * FROM runs
         WHERE ?3 AND status = 'running' AND kind = 'agent-task'
         UNION
-        SELECT * FROM runs
-        WHERE kind = 'agent-task'
-          AND (json_extract(metadata_json, '$.agent_task_run.cook_continuation.work.state')
-                   IN (SELECT value FROM json_each(?1))
-               OR (?2 AND json_type(metadata_json,
-                       '$.agent_task_run.promotion_progress.active') = 'true')
-               -- A row over the metadata cap may hold any subtree on these
-               -- paths as an external payload; select it and let the caller's
-               -- verdict decide from the resolved record.
-               OR json_type(metadata_json, '$.metadata_payload') IS NOT NULL
-               OR json_type(metadata_json, '$.agent_task_run.metadata_payload') IS NOT NULL
-               OR json_type(metadata_json, '$.agent_task_run.cook_continuation.metadata_payload') IS NOT NULL
-               OR json_type(metadata_json, '$.agent_task_run.cook_continuation.work.metadata_payload') IS NOT NULL
-               OR json_type(metadata_json, '$.agent_task_run.metadata.metadata_payload') IS NOT NULL
-               OR json_type(metadata_json, '$.agent_task_run.promotion_progress.metadata_payload') IS NOT NULL)
+        SELECT * FROM runs {index}
+        WHERE {predicate}
+          AND ({COOK_CONTINUATION_STATE_SQL} IN (SELECT value FROM json_each(?1))
+               OR (?2 AND {ACTIVE_PROMOTION_SQL})
+               OR {EXTERNAL_ORCHESTRATION_PAYLOAD_SQL})
     )
     ORDER BY started_at DESC, id DESC
     LIMIT ?4
-"#;
+"#
+    )
+}
 
 /// Which rows [`ObservationStore::list_agent_task_orchestration_candidates`]
 /// selects. Each field adds rows; none removes any.
@@ -2006,6 +2028,20 @@ impl ObservationStore {
         Ok(self.list_runs_by_retry_of_page(kind, retry_of, limit)?.runs)
     }
 
+    /// Install the optional orchestration index before daemon recovery ticks
+    /// start. Replace the index for the retired metadata layout, if present.
+    pub(crate) fn prepare_orchestration_work_index(path: &Path) -> Result<()> {
+        let connection = schema::open_initialized_connection(path)?;
+        connection
+            .execute_batch(&format!(
+                "DROP INDEX IF EXISTS idx_agent_task_orchestration_work; \
+                 CREATE INDEX IF NOT EXISTS {ORCHESTRATION_WORK_INDEX} \
+                 ON runs (kind, started_at DESC, id DESC) WHERE {}",
+                orchestration_work_predicate()
+            ))
+            .map_err(sqlite_error("initialize agent-task orchestration index"))
+    }
+
     /// Agent-task rows that may still owe orchestration work, newest first,
     /// without decoding settled history. The caller applies its own verdict to
     /// every returned row; this only narrows the rows it has to read.
@@ -2018,9 +2054,23 @@ impl ObservationStore {
             .expect("bounded run query limit");
         let states = serde_json::to_string(select.continuation_states)
             .map_err(|error| crate::Error::internal_json(error.to_string(), None))?;
+        // Read-only callers also work on v32 ledgers that have not been opened
+        // by the daemon yet. Do not take a writer lock on their behalf.
+        let indexed = select
+            .continuation_states
+            .iter()
+            .all(|state| INDEXED_CONTINUATION_STATES.contains(state))
+            && self
+                .connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1)",
+                    [ORCHESTRATION_WORK_INDEX],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(sqlite_error("inspect agent-task orchestration index"))?;
         let mut statement = self
             .connection
-            .prepare_cached(AGENT_TASK_ORCHESTRATION_CANDIDATES_QUERY)
+            .prepare_cached(&agent_task_orchestration_candidates_query(indexed))
             .map_err(sqlite_error("prepare agent-task orchestration candidates"))?;
         let rows = statement
             .query_map(
@@ -2190,12 +2240,22 @@ impl ObservationStore {
         values.push(Some(&cutoffs.default_before));
         default_clause.push_str(&format!("finished_at < ?{})", values.len()));
         clauses.push(default_clause);
+        // Every per-kind clause implies this bound. Give SQLite an explicit
+        // range on (status, finished_at) before it applies the kind policy.
+        let latest_cutoff = cutoffs
+            .per_kind
+            .iter()
+            .map(|(_, before)| before.as_str())
+            .chain(std::iter::once(cutoffs.default_before.as_str()))
+            .max();
+        values.push(latest_cutoff);
+        let latest = values.len();
         values.push(after.map(|key| key.finished_at.as_str()));
         values.push(after.map(|key| key.id.as_str()));
         let time = values.len() - 1;
         let id = values.len();
         let sql = format!(
-            "SELECT finished_at, id, kind FROM runs WHERE {TERMINAL_RUN_STATUS_PREDICATE} AND ({}) \
+            "SELECT finished_at, id, kind FROM runs WHERE {TERMINAL_RUN_STATUS_PREDICATE} AND finished_at < ?{latest} AND ({}) \
              AND (?{time} IS NULL OR (finished_at, id) > (?{time}, ?{id})) \
              ORDER BY finished_at, id LIMIT {}",
             clauses.join(" OR "),
@@ -2948,6 +3008,125 @@ mod tests {
                 serde_json::json!({ "binding": {} });
             store.upsert_imported_run(&run).unwrap();
         }
+    }
+
+    #[test]
+    fn idle_orchestration_queries_do_not_walk_terminal_history() {
+        with_isolated_home(|_| {
+            use rusqlite::StatementStatus;
+
+            let store = ObservationStore::open_initialized().unwrap();
+            record_terminal_history(&store, 0, 100);
+            // An existing v32 store is readable before daemon startup installs
+            // the index; installing it must not change the candidate set.
+            let pending = AgentTaskOrchestrationCandidates {
+                continuation_states: &["pending"],
+                ..Default::default()
+            };
+            let active = AgentTaskOrchestrationCandidates {
+                running: true,
+                continuation_states: &["pending", "claimed"],
+                active_promotion: true,
+            };
+            let ids = |select| {
+                store
+                    .list_agent_task_orchestration_candidates(select, 1000)
+                    .unwrap()
+                    .into_iter()
+                    .map(|run| run.id)
+                    .collect::<Vec<_>>()
+            };
+            assert!(ids(&pending).is_empty());
+            ObservationStore::prepare_orchestration_work_index(&store.path).unwrap();
+
+            let measure = || {
+                let sql = agent_task_orchestration_candidates_query(true);
+                let mut statement = store.connection.prepare(&sql).unwrap();
+                [
+                    ("[\"pending\"]", false),
+                    ("[\"pending\",\"claimed\"]", true),
+                ]
+                .map(|(states, live)| {
+                    assert!(statement
+                        .query(params![states, live, live, 1000])
+                        .unwrap()
+                        .next()
+                        .unwrap()
+                        .is_none());
+                    statement.reset_status(StatementStatus::VmStep)
+                })
+            };
+            let small = measure();
+            store
+                .connection
+                .execute_batch(
+                    "WITH RECURSIVE history(n) AS (
+                     VALUES (100) UNION ALL SELECT n + 1 FROM history WHERE n < 9999
+                 )
+                 INSERT INTO runs(id, kind, started_at, finished_at, status, metadata_json)
+                 SELECT 'history-' || n, 'agent-task', 'old', 'old', 'pass',
+                        '{\"agent_task_run\":{\"state\":\"succeeded\"}}' FROM history;",
+                )
+                .unwrap();
+            assert_eq!(
+                small,
+                measure(),
+                "idle sweeps must not read settled history"
+            );
+
+            let mut run = scoped_run("pending", "caller", "succeeded", None);
+            run.metadata_json["agent_task_run"]["cook_continuation"] =
+                serde_json::json!({"work": {"state": "pending"}});
+            store.upsert_imported_run(&run).unwrap();
+            assert_eq!(ids(&pending), ["pending"]);
+            run.metadata_json["agent_task_run"]["cook_continuation"]["work"]["state"] =
+                serde_json::json!("claimed");
+            store.upsert_imported_run(&run).unwrap();
+            assert!(ids(&pending).is_empty());
+            assert_eq!(ids(&active), ["pending"]);
+            run.metadata_json["agent_task_run"]["cook_continuation"]["work"]["state"] =
+                serde_json::json!("completed");
+            store.upsert_imported_run(&run).unwrap();
+            assert_eq!(measure(), small, "settled continuations leave the index");
+        });
+    }
+
+    #[test]
+    fn orchestration_index_upgrade_selects_typed_active_promotions() {
+        with_isolated_home(|_| {
+            let store = ObservationStore::open_initialized().unwrap();
+            store
+                .connection
+                .execute_batch(
+                    "CREATE INDEX idx_agent_task_orchestration_work ON runs (kind, started_at DESC, id DESC) \
+                     WHERE kind = 'agent-task' AND json_type(metadata_json, \
+                     '$.agent_task_run.metadata.promotion_progress.active') = 'true'",
+                )
+                .unwrap();
+            let mut run = scoped_run("promotion", "caller", "succeeded", None);
+            run.metadata_json["agent_task_run"]["promotion_progress"] =
+                serde_json::json!({"active": true});
+            store.upsert_imported_run(&run).unwrap();
+            let select = AgentTaskOrchestrationCandidates {
+                active_promotion: true,
+                ..Default::default()
+            };
+            let ids = || {
+                store
+                    .list_agent_task_orchestration_candidates(&select, 10)
+                    .unwrap()
+                    .into_iter()
+                    .map(|run| run.id)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(ids(), ["promotion"]);
+            ObservationStore::prepare_orchestration_work_index(&store.path).unwrap();
+            assert_eq!(ids(), ["promotion"]);
+            run.metadata_json["agent_task_run"]["promotion_progress"]["active"] =
+                serde_json::json!(false);
+            store.upsert_imported_run(&run).unwrap();
+            assert!(ids().is_empty());
+        });
     }
 
     /// Statements run on a periodic or supervision hot path (#17760): the

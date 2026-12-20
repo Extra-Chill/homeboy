@@ -217,14 +217,20 @@ fn cook_batch(mut args: AgentTaskFanoutCookBatchArgs, placement: Placement) -> C
     let instance = definition.instance_id(&BTreeMap::new(), args.fanout_id.as_deref());
     let notification_resolution = homeboy::core::notification_route::current_resolution();
     if !args.run_plan {
+        let children = batch_child_count(&definition, children.len());
+        let noun = if children == 1 { "cook" } else { "cooks" };
+        let summary = format!(
+            "Plan only: nothing admitted. Re-run with --run-plan to start {children} {noun}."
+        );
+        eprintln!("{summary}");
         return Ok((
             json!({
                 "schema": COOK_BATCH_SCHEMA,
-                // Planned, not run: the envelope reports `planned` (#13702).
-                "status": "ready",
+                "status": "plan_only",
+                "summary": summary,
                 "mode": "preview",
                 "instance": instance,
-                "children": batch_child_count(&definition, children.len()),
+                "children": children,
                 "max_parallel": cook_step(&definition).max_parallel,
                 "join": cook_step(&definition).join,
                 "bundle_runner": bundle_runner,

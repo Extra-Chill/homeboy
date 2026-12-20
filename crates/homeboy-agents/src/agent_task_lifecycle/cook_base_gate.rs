@@ -1,7 +1,8 @@
 //! Where a Cook is in its pre-agent base gates (#20225).
 //!
-//! Base-gate admission runs every declared gate on the base before the agent
-//! starts, and reports each gate to `cook_progress` as typed evidence: which
+//! Base-gate admission checks the base before the agent starts, skipping gates
+//! that only measure changes since that base. It reports each gate to
+//! `cook_progress` as typed evidence: which
 //! gate, on which runner, the `lab-gate-…` run carrying it and whether that
 //! run is queued in Lab admission or running. [`cook_base_gate`] is the one
 //! reader of that evidence. The control-plane phase, `live_phase`, the
@@ -25,7 +26,7 @@ pub const BASE_GATES_PHASE: &str = "base_gates";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CookBaseGate {
     /// `queued` (waiting for capacity), `preparing`, `running` (command
-    /// spawned), `waiting_for_lock`, `reused`, or `admitting` before any
+    /// spawned), `waiting_for_lock`, `reused`, `skipped`, or `admitting` before any
     /// gate reported.
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,6 +44,9 @@ pub struct CookBaseGate {
     /// The Lab admission reason holding a queued gate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<String>,
+    /// Why admission skipped this gate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// The Cook holding the base-gate lock this one waits on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub holder: Option<Value>,
@@ -92,6 +96,7 @@ impl CookBaseGate {
             lab_run_id: text(&evidence["lab_run_id"]),
             runner_job_id: text(&evidence["runner_job_id"]),
             waiting_for: text(&evidence["waiting_for"]),
+            reason: text(&evidence["reason"]),
             holder: Some(evidence["holder"].clone()).filter(|holder| !holder.is_null()),
             phase_started_at,
         }
@@ -129,11 +134,11 @@ impl CookBaseGate {
             Some(run) => detail.push_str(&format!(", Lab run {run} {}", self.state)),
             None => detail.push_str(&format!(", {}", self.state)),
         }
-        if let Some(reason) = self
-            .waiting_for
-            .as_deref()
-            .filter(|_| self.state == "queued")
-        {
+        if let Some(reason) = match self.state.as_str() {
+            "queued" => self.waiting_for.as_deref(),
+            "skipped" => self.reason.as_deref(),
+            _ => None,
+        } {
             detail.push_str(&format!(" ({reason})"));
         }
         detail

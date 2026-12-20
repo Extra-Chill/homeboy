@@ -265,7 +265,13 @@ pub(super) fn hydrate_gate_rustup(source: &Path, destination: &Path) -> Result<(
                 } else {
                     // Cache-owned installs can be evicted while the gate runs.
                     // Hardlinks retain their bytes without duplicating them.
-                    copy_rust_cache_tree(&resolved, &destination, &resolved, &destination, true)?;
+                    copy_rust_cache_tree(
+                        &resolved,
+                        &destination,
+                        &resolved,
+                        &destination,
+                        CacheTree::Toolchain,
+                    )?;
                 }
             }
         } else if entry
@@ -273,7 +279,7 @@ pub(super) fn hydrate_gate_rustup(source: &Path, destination: &Path) -> Result<(
             .map_err(|error| Error::internal_io(error.to_string(), None))?
             .is_dir()
         {
-            copy_tree_preserving_safe_symlinks(&entry.path(), &target)?;
+            hydrate_cache_tree(&entry.path(), &target, CacheTree::Private)?;
         } else {
             fs::copy(entry.path(), target)
                 .map_err(|error| Error::internal_io(error.to_string(), None))?;
@@ -427,10 +433,95 @@ pub(super) fn run_rust_cache_command(
     Ok(output)
 }
 
-/// Clone controller-owned cache bytes into a gate-owned overlay. Links may only
-/// resolve within the authoritative source tree, and absolute links are rebased
-/// so the gate never retains a path back into controller-owned cache state.
-pub(super) fn copy_tree_preserving_safe_symlinks(source: &Path, destination: &Path) -> Result<()> {
+/// Give Cargo private directories and writable state, sharing only payloads
+/// Cargo treats as immutable. The overlay is not a sandbox for gate programs.
+pub(super) fn hydrate_gate_cargo(source: &Path, destination: &Path) -> Result<()> {
+    hydrate_cache_tree(source, destination, CacheTree::Cargo)
+}
+
+#[derive(Clone, Copy)]
+enum CacheTree {
+    Private,
+    Toolchain,
+    Cargo,
+    RegistrySource,
+}
+
+impl CacheTree {
+    fn descend(self, relative: &Path, path: &Path) -> Self {
+        if !matches!(self, Self::Cargo)
+            || !relative.starts_with("registry/src")
+            || relative.components().count() != 4
+        {
+            return self;
+        }
+        // A partial extraction may be unpacked again in place. Share only
+        // published sources, using Cargo's completed-extraction marker.
+        let marker = path.join(".cargo-ok");
+        if fs::symlink_metadata(&marker).is_ok_and(|metadata| metadata.is_file())
+            && fs::read(&marker)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .is_some_and(|value| value["v"].as_u64() == Some(1))
+        {
+            Self::RegistrySource
+        } else {
+            Self::Private
+        }
+    }
+
+    fn shares(self, relative: &Path, path: &Path) -> bool {
+        match self {
+            Self::Private => false,
+            Self::Toolchain => true,
+            Self::RegistrySource => !relative.ends_with(".cargo-ok"),
+            Self::Cargo => {
+                if relative.starts_with("registry/cache")
+                    && relative.components().count() == 4
+                    && relative.extension().is_some_and(|ext| ext == "crate")
+                {
+                    // Cargo can write directly to an empty download file.
+                    return fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0);
+                }
+                is_git_object(relative)
+            }
+        }
+    }
+}
+
+// Share only immutable objects in bare databases. Refs, pack lists, locks,
+// indexes, and the working trees under git/checkouts remain private.
+fn is_git_object(relative: &Path) -> bool {
+    let Ok(objects) = relative.strip_prefix("git/db") else {
+        return false;
+    };
+    let mut parts = objects.iter();
+    if parts.next().is_none() || parts.next() != Some(std::ffi::OsStr::new("objects")) {
+        return false;
+    }
+    let (Some(dir), Some(file), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let (Some(dir), Some(file)) = (dir.to_str(), file.to_str()) else {
+        return false;
+    };
+    if dir == "pack" {
+        file.strip_prefix("pack-")
+            .and_then(|name| name.rsplit_once('.'))
+            .is_some_and(|(id, ext)| {
+                matches!(id.len(), 40 | 64) && is_hex(id) && matches!(ext, "pack" | "idx")
+            })
+    } else {
+        dir.len() == 2 && matches!(file.len(), 38 | 62) && is_hex(dir) && is_hex(file)
+    }
+}
+
+fn is_hex(value: &str) -> bool {
+    value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Keep symlinks within the source tree and rebase absolute ones to the overlay.
+fn hydrate_cache_tree(source: &Path, destination: &Path, tree: CacheTree) -> Result<()> {
     let metadata = fs::symlink_metadata(source).map_err(|error| {
         Error::internal_io(
             error.to_string(),
@@ -451,15 +542,15 @@ pub(super) fn copy_tree_preserving_safe_symlinks(source: &Path, destination: &Pa
         )
         .with_hint(rust_cache_repair_command())
     })?;
-    copy_rust_cache_tree(source, destination, &source_root, destination, false)
+    copy_rust_cache_tree(&source_root, destination, &source_root, destination, tree)
 }
 
-pub(super) fn copy_rust_cache_tree(
+fn copy_rust_cache_tree(
     source: &Path,
     destination: &Path,
     source_root: &Path,
     destination_root: &Path,
-    hardlink_files: bool,
+    tree: CacheTree,
 ) -> Result<()> {
     fs::create_dir_all(destination).map_err(|error| {
         Error::internal_io(
@@ -482,6 +573,9 @@ pub(super) fn copy_rust_cache_tree(
     for entry in entries {
         let source_path = entry.path();
         let destination_path = destination.join(entry.file_name());
+        let relative = source_path
+            .strip_prefix(source_root)
+            .expect("cache entry is under its source root");
         let file_type = entry.file_type().map_err(|error| {
             Error::internal_io(
                 error.to_string(),
@@ -501,17 +595,20 @@ pub(super) fn copy_rust_cache_tree(
                 &destination_path,
                 source_root,
                 destination_root,
-                hardlink_files,
+                tree.descend(relative, &source_path),
             )?;
         } else if file_type.is_file() {
-            let linked = if hardlink_files {
+            let linked = if tree.shares(relative, &source_path) {
                 match fs::hard_link(&source_path, &destination_path) {
                     Ok(()) => true,
-                    Err(error) if error.raw_os_error() == Some(libc::EXDEV) => false,
+                    Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => false,
                     Err(error) => {
                         return Err(Error::internal_io(
                             error.to_string(),
-                            Some("hardlink Rust toolchain".to_string()),
+                            Some(format!(
+                                "hardlink Rust cache entry {}",
+                                source_path.display()
+                            )),
                         ))
                     }
                 }
@@ -672,7 +769,7 @@ pub(super) const RUST_CACHE_RETAINED_IDENTITIES: usize = 2;
 /// entry in it. An identity without a marker (never finished hydrating) sorts
 /// oldest. An identity is removed only while this
 /// process holds its `hydrate.lock`, so a concurrent hydration is never cut
-/// short; a gate reading a hydrated identity copies it into its own overlay
+/// short; a gate reading a hydrated identity hydrates its own overlay
 /// first, so removing it afterwards is safe. Returns the removed identities.
 pub(super) fn evict_stale_rust_cache_identities(
     root: &Path,

@@ -5300,6 +5300,7 @@ fn cook_baseline_admission_reuses_completed_observation_across_cooks() {
         let program = &fixture.options.gates.verify[0];
         fixture.options.gates.input_sources = vec![AgentTaskGateInputSource {
             require_pass: false,
+            cook_base_diff_only: false,
             label: None,
             visibility: AgentTaskGateVisibility::Visible,
             source_kind: "file".into(),
@@ -5349,6 +5350,104 @@ fn cook_baseline_admission_reuses_completed_observation_across_cooks() {
         let repro = check(&fixture.options, &store, &base);
         assert_eq!(repro, serde_json::json!([]));
         assert_eq!(std::fs::read_to_string(counter).unwrap().lines().count(), 1);
+    });
+}
+
+#[test]
+fn base_gate_admission_skips_only_cook_base_diffs() {
+    use crate::agent_task_gate::lint_scope::COOK_BASE_SHA_PLACEHOLDER;
+    use std::os::unix::fs::PermissionsExt;
+
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let mut fixture = CandidateAdoptionFixture::new("base-gate-scope", 1, 0, true, None);
+        let dir = fixture.source.parent().unwrap();
+        for program in ["composer", "homeboy"] {
+            let path = dir.join(program);
+            std::fs::write(&path, format!("#!/bin/sh\necho ran-{program}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fixture.options.workspace.source_worktree_path = Some(fixture.source.clone());
+        fixture.options.gates.hydrate_dependencies = false;
+        fixture.options.gates.gate_environment.hydrate_dependencies = false;
+        let base = homeboy_test_support::git::output(&fixture.source, &["rev-parse", "HEAD"]);
+        let homeboy = format!("'{}' review lint fixture", dir.join("homeboy").display());
+        let composer = format!("'{}' test", dir.join("composer").display());
+        for (index, (command, marked, skipped)) in [
+            (
+                format!("HOMEBOY_LINT_BASE={COOK_BASE_SHA_PLACEHOLDER} {homeboy} --changed-since {COOK_BASE_SHA_PLACEHOLDER}"),
+                false,
+                true,
+            ),
+            (
+                format!("{homeboy} --changed-since '{base}'"),
+                false,
+                true,
+            ),
+            (
+                format!("( {homeboy}; exit 1 ) # generated diff guard"),
+                true,
+                true,
+            ),
+            (homeboy.clone(), false, false),
+            (
+                format!("{homeboy} --changed-since origin/main"),
+                false,
+                false,
+            ),
+            (
+                format!("{homeboy} --changed-since {COOK_BASE_SHA_PLACEHOLDER} && true"),
+                false,
+                false,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            fixture.options.gates.verify = vec![command.clone(), composer.clone()];
+            fixture.options.gates.input_sources = if marked {
+                let mut source = crate::agent_task_gate::must_pass_source(&command);
+                source.require_pass = false;
+                source.cook_base_diff_only = true;
+                vec![source]
+            } else {
+                Vec::new()
+            };
+            let store = homeboy_core::observation::store::ObservationStore::open_initialized_at(
+                dir.join(format!("baseline-{index}.sqlite")),
+            )
+            .unwrap();
+            let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let events = progress.clone();
+            let evidence = super::super::cook_baseline::admit_base_gates_observed(
+                &fixture.options,
+                &fixture.source,
+                &store,
+                &base,
+                Arc::new(move |event| events.lock().unwrap().push(event)),
+            )
+            .unwrap();
+            assert_eq!(
+                evidence[0]["status"],
+                if skipped { "skipped" } else { "passed" }
+            );
+            assert_eq!(evidence[1]["status"], "passed");
+            assert!(evidence[1]["facts"]["output_tail"].as_str().unwrap().contains("ran-composer"), "{evidence:#}");
+            if skipped {
+                assert_eq!(evidence[0]["reason"], "empty_on_base");
+                assert!(evidence[0].get("facts").is_none());
+                let progress = progress.lock().unwrap();
+                let gate =
+                    crate::agent_task_lifecycle::CookBaseGate::from_evidence(&progress[0], None);
+                assert_eq!(evidence[0]["command"], command);
+                let detail = gate.detail();
+                assert!(detail.starts_with("baseline gate 1/2 `"), "{detail}");
+                assert!(detail.ends_with("`, skipped (empty_on_base)"), "{detail}");
+                assert_eq!(progress.iter().filter(|event| event["gate_index"] == 1).count(), 1);
+            } else {
+                assert!(evidence[0]["facts"]["output_tail"].as_str().unwrap().contains("ran-homeboy"), "{evidence:#}");
+            }
+            assert_eq!(fixture.options.gates.verify, [command, composer.clone()]);
+        }
     });
 }
 

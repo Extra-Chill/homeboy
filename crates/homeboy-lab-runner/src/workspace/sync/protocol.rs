@@ -11,8 +11,6 @@ pub(super) struct PlanRequest {
     pub(super) lab_contract_version: u32,
     pub(super) roots: Vec<RootSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) gate_seed_runner_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) cook_probe: Option<super::cook_cost::CookSourceProbe>,
 }
 
@@ -60,6 +58,8 @@ pub(super) struct PlanResponse {
     pub(super) missing: Vec<String>,
     #[serde(default)]
     pub(super) gate_tree_supported: bool,
+    #[serde(default)]
+    pub(super) gate_head_patch_supported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) cook_probe: Option<super::cook_cost::CookSourceInventory>,
     #[serde(default)]
@@ -159,7 +159,7 @@ pub(super) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 /// Runner-side plan endpoint. Its response is the sole source of admission and
-/// object-cache evidence; only an opt-in gate seed may populate the cache.
+/// object-cache evidence. Explicit source-fetch requests may populate the cache.
 /// It never creates a workspace.
 pub fn materialization_plan(input: &Path) -> Result<serde_json::Value> {
     materialization_plan_controlled(input, &WorkspaceControl::default())
@@ -226,10 +226,11 @@ pub(super) fn materialization_plan_controlled(
     let mut tips = Vec::new();
     for root in request.roots {
         if let Some(gate) = &root.gate_tree {
-            tips.push(match request.gate_seed_runner_id.as_deref() {
-                Some(runner_id) => gate_tree::seed_cache(&root, gate, runner_id, control)?,
-                None => gate_tree::available_commits(&root.object_cache, gate, control),
-            });
+            tips.push(gate_tree::available_commits(
+                &root.object_cache,
+                gate,
+                control,
+            ));
             continue;
         }
         let output = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
@@ -271,6 +272,7 @@ pub(super) fn materialization_plan_controlled(
         tips,
         missing,
         gate_tree_supported: true,
+        gate_head_patch_supported: true,
         cook_probe: None,
         cached_git_install_supported: true,
     })
@@ -372,6 +374,7 @@ pub(super) fn materialization_commit_controlled(
                     false,
                     &root.summary.object_cache,
                     true,
+                    &git.retain,
                 );
                 let output = control.output(
                     Command::new("sh")

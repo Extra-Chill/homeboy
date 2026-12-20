@@ -843,6 +843,21 @@ mod managed_service_plan_tests {
     use super::*;
 
     #[test]
+    fn ship_opt_in_survives_plan_normalization_and_persistence() {
+        let mut plan = AgentTaskPlan::new("ship", Vec::new());
+        assert!(!plan.options.cook_ship);
+        plan.options.cook_ship = true;
+        let persisted = serde_json::to_value(plan.canonicalize()).unwrap();
+        let restored: AgentTaskPlan = serde_json::from_value(persisted).unwrap();
+        assert!(restored.options.cook_ship);
+        assert!(
+            AgentTaskPlan::from_homeboy_plan(restored.homeboy_plan)
+                .options
+                .cook_ship
+        );
+    }
+
+    #[test]
     fn task_only_plans_stay_byte_compatible_and_services_round_trip_with_postprocess() {
         let task_only = AgentTaskPlan::new("task-only", Vec::new());
         assert!(serde_json::to_value(&task_only)

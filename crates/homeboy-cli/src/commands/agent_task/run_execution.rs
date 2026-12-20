@@ -1223,6 +1223,7 @@ pub(crate) fn compile_cook_plan(
         Err(error) => return Err(error),
     };
     plan.options.candidate_completion = args.candidate_completion;
+    plan.options.cook_ship = args.ship;
     record_cook_provision(&mut plan, provision);
     if let Some(identity) = &args.repository_identity {
         plan.metadata["cook_repository_identity"] = identity.clone();

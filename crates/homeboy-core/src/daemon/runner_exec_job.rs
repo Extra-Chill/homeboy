@@ -595,6 +595,14 @@ mod tests {
             assert_eq!(running.status, JobStatus::Running);
             assert_eq!(running.daemon_lease_id.as_deref(), Some("restarted-daemon"));
             assert!(store.active_runner_jobs()[0].re_adoptable);
+            let evidence = store.active_daemon_job_recovery_evidence(Some("restarted-daemon"));
+            assert_eq!(evidence.len(), 1);
+            assert_eq!(evidence[0].job_id, job_id);
+            assert_eq!(
+                evidence[0].disposition,
+                crate::api_jobs::DaemonActiveJobRecoveryDisposition::ProtectedLive,
+            );
+            assert!(evidence[0].disposition.blocks_daemon_replacement());
             assert!(child.try_wait().unwrap().is_none());
             fs::write(release, "").unwrap();
             // The child's real parent is gone with the daemon; reap it as init would.
