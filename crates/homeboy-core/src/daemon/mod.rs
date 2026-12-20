@@ -769,14 +769,9 @@ fn replace_daemon(status: &DaemonStatus) -> Result<()> {
 /// when it owns work or the lifecycle plan refuses mutation.
 pub fn restart_idle_daemon() -> Result<bool> {
     let status = read_status()?;
-    let busy = status.freshness.active_jobs > 0
-        || status
-            .active_job_recovery_evidence
-            .iter()
-            .any(|evidence| evidence.disposition.blocks_daemon_replacement());
     if !status.running
         || status.draining()
-        || busy
+        || status.has_restart_blocking_work()
         || lifecycle_plan::mutation_refusal(&lifecycle_plan::plan_local()).is_some()
     {
         return Ok(false);
@@ -905,6 +900,16 @@ pub struct DaemonStatus {
 }
 
 impl DaemonStatus {
+    /// Replacement uses the ledger's projected verdicts. Retain the aggregate
+    /// count as a conservative fallback when job details are unavailable.
+    fn has_restart_blocking_work(&self) -> bool {
+        self.freshness.active_jobs > 0
+            || self
+                .active_job_recovery_evidence
+                .iter()
+                .any(|job| job.disposition.blocks_daemon_replacement())
+    }
+
     /// The jobs in flight on this daemon. A client running a different build
     /// never replaces a compatible daemon while any remain: the daemon can
     /// keep serving, so a build difference alone is no reason to interrupt
@@ -2146,7 +2151,17 @@ fn orchestration_tick_loop(
     interval: std::time::Duration,
     shutdown: mpsc::Receiver<()>,
 ) {
+    let mut indexed = false;
     loop {
+        if !indexed {
+            observed_daemon_pass("orchestration_index", || {
+                crate::observation::ObservationStore::prepare_orchestration_work_index(
+                    &paths::observation_db()?,
+                )?;
+                indexed = true;
+                Ok(())
+            });
+        }
         isolated_tick(|| {
             observed_daemon_pass("orchestration", || {
                 orchestration::reconcile_stale_active_runs().map(|_| ())
@@ -4415,52 +4430,24 @@ fn controller_job_cancel_response(job: crate::api_jobs::Job) -> serde_json::Valu
 pub(crate) fn recover_controller_jobs(job_store: &JobStore) {
     let _ = job_store.reconcile_controller_completions();
     let _ = job_store.deliver_pending_step_terminals();
-    for (job_id, state) in job_store.active_controller_jobs() {
-        recover_controller_job(job_store, job_id, state);
+    for (job_id, _) in job_store.active_controller_jobs() {
+        recover_controller_job(job_store, job_id);
     }
 }
 
-/// Whether daemon startup recovery resumes this controller job: its driver is
-/// registered, its execution ownership is provable (not unavailable), and it
-/// has a checkpoint or its driver derives one from the admitted request.
-///
-/// This is the one answer to "does a daemon restarted in place on the same
-/// state directory continue this job?", shared by startup recovery and the
-/// active-job view that gates daemon replacement (#20244). A workflow
-/// instance and its step jobs both resume from checkpoints, so neither holds
-/// back a runner binary convergence.
-pub(crate) fn controller_job_resumes_after_restart(
-    state: &crate::api_jobs::ControllerJobState,
-) -> bool {
-    let Ok(driver) = controller_job_driver::driver(&state.job_type, state.version) else {
-        // A missing driver cannot prove that its work stopped.
-        return false;
+fn recover_controller_job(job_store: &JobStore, job_id: Uuid) {
+    use crate::api_jobs::ControllerRestart;
+    let Some(restart) = job_store.controller_restart(job_id) else {
+        return;
     };
-    if matches!(
-        driver.execution_owner(&state.request, state.checkpoint.as_ref()),
-        Err(_)
-            | Ok(Some(
-                controller_job_driver::ControllerJobExecutionOwner::Unavailable
-            ))
-    ) {
-        return false;
-    }
-    state.checkpoint.is_some() || matches!(driver.recovery_checkpoint(&state.request), Ok(Some(_)))
-}
-
-fn recover_controller_job(
-    job_store: &JobStore,
-    job_id: Uuid,
-    state: crate::api_jobs::ControllerJobState,
-) {
     // Work queued during a predecessor's drain is admitted here, through the
     // normal start path, once this lease is not itself draining.
-    if state.pending_admission_reason.is_some() {
+    let ControllerRestart::Resume { derived_checkpoint } = restart else {
         if !intake_draining() {
             let _ = start_controller_job(job_id, job_store);
         }
         return;
-    }
+    };
     // Completion custody fences every recovery entry point, including explicit
     // cancellation recovery, before an already-finished driver can be resumed.
     if job_store
@@ -4476,17 +4463,7 @@ fn recover_controller_job(
     {
         return;
     }
-    if !controller_job_resumes_after_restart(&state) {
-        // Preserve the pre-checkpoint handoff when its domain cannot
-        // establish a safe resume. Status reports the owner ambiguity.
-        return;
-    }
-    if state.checkpoint.is_none() {
-        let Ok(Some(checkpoint)) = controller_job_driver::driver(&state.job_type, state.version)
-            .and_then(|driver| driver.recovery_checkpoint(&state.request))
-        else {
-            return;
-        };
+    if let Some(checkpoint) = derived_checkpoint {
         if job_store
             .record_controller_prepared(job_id, checkpoint)
             .is_err()
@@ -4532,7 +4509,7 @@ pub(crate) fn cancel_controller_job(
     } else if !job.status.is_terminal() {
         // An external launcher can be admitted before /start or checkpoint
         // publication. Cancel that one job through the same driver resume gate.
-        recover_controller_job(job_store, job_id, controller);
+        recover_controller_job(job_store, job_id);
     }
     Ok(job)
 }

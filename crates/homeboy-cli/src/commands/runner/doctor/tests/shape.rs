@@ -22,7 +22,12 @@ fn local_alias_report_has_stable_top_level_shape() {
 #[test]
 fn runner_health_verdict_doctor_renders_one_line_for_compact_and_full_reports() {
     for full in [false, true] {
-        for connected in [true, false] {
+        for (connected, reserved) in [
+            (true, None),
+            (true, Some(29)),
+            (true, Some(24)),
+            (false, None),
+        ] {
             let (mut report, _) = run("local").expect("doctor fixture");
             report.runner_id = "homeboy-lab".to_string();
             report.runner.target_type = "ssh";
@@ -62,7 +67,23 @@ fn runner_health_verdict_doctor_renders_one_line_for_compact_and_full_reports() 
             report.daemon_recovery = status.daemon_freshness;
             let expected = if connected {
                 report.runner.registry.as_mut().unwrap().concurrency_limit = Some(32);
-                "homeboy-lab: healthy (connected, ready, 26/32 free, daemon 0.542.2)"
+                if let Some(reserved) = reserved {
+                    let mut check = checks::ok("lab_capacity", "Capacity".to_string(), None);
+                    check.details.insert(
+                        "observation".to_string(),
+                        serde_json::json!({"observation": {"gate_reserve": {"cpu_weight": {
+                            "cpus": 32, "reserved": reserved,
+                            "gates": [{"admitted": false, "cpu_weight": 8, "light": false}],
+                        }}}})
+                        .to_string(),
+                    );
+                    report.checks.push(check);
+                }
+                if reserved == Some(29) {
+                    "homeboy-lab: healthy (connected, ready, 26/32 slots free, gate CPU 29/32 reserved, daemon 0.542.2)"
+                } else {
+                    "homeboy-lab: healthy (connected, ready, 26/32 free, daemon 0.542.2)"
+                }
             } else {
                 report
                     .checks

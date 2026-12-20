@@ -11,15 +11,16 @@ use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 use super::super::persistence::{
-    apply_event_retention, recovered_terminal_from_result, stale_after_restart_classification,
-    timestamp_ms,
+    apply_event_retention, stale_after_restart_classification, timestamp_ms,
 };
 use super::super::types::{
     DaemonActiveJobRecoveryDisposition, DaemonActiveJobRecoveryEvidence, DaemonLeaseJobDiagnostics,
     Job, JobEvent, JobEventKind, JobStatus,
 };
+use super::restart_disposition::DeadGenerationRecovery;
 use super::JobStore;
 use super::*;
+#[cfg(test)]
 use crate::api_jobs::types::DaemonLinkedDurableRunState;
 use crate::error::{Error, Result};
 
@@ -184,8 +185,7 @@ impl JobStore {
             .iter()
             .filter_map(|stored| {
                 let job = &stored.job;
-                let terminal_evidence =
-                    recovered_terminal_from_result(&stored.events).map(|(status, _)| status);
+                let restart = self.restart_disposition(stored);
                 let linked_durable_run_id = stored_job_durable_run_id(stored);
                 let linked_terminal = linked_durable_run_id.as_deref().and_then(
                     super::super::agent_task_terminal_recovery::recovered_terminal_agent_task_job,
@@ -193,70 +193,15 @@ impl JobStore {
                 let linked_durable_run_state = linked_durable_run_id
                     .as_deref()
                     .and_then(super::super::agent_task_terminal_recovery::linked_durable_run_state);
-                let ownership = stored_job_execution_liveness(stored, &local_child_liveness);
-                // A driver's supervised launcher can outlive one linked attempt.
-                // Only the driver can turn that attempt into the work's outcome.
-                let terminal_evidence = terminal_evidence.or_else(|| {
-                    (!ownership.driver_owned)
-                        .then(|| linked_terminal.as_ref().map(|recovered| recovered.status))
-                        .flatten()
-                });
-                let child_pid = ownership.pid;
-                let queued_for_replacement = job.status == JobStatus::Queued
-                    && (stored.pending_admission_reason.is_some()
-                        || stored
-                            .controller_job
-                            .as_ref()
-                            .is_some_and(|state| state.pending_admission_reason.is_some()));
-                let disposition = if queued_for_replacement {
-                    DaemonActiveJobRecoveryDisposition::QueuedForReplacement
-                } else if terminal_evidence.is_some() {
-                    DaemonActiveJobRecoveryDisposition::TerminalEvidence
-                } else if ownership.driver_supervises_live(stored) {
-                    DaemonActiveJobRecoveryDisposition::DriverRecovery
-                } else if let Some(liveness) = ownership.state {
-                    match liveness {
-                        LocalChildLiveness::Dead
-                            if ownership.driver_owned && child_pid.is_none() =>
-                        {
-                            DaemonActiveJobRecoveryDisposition::DriverRecovery
-                        }
-                        LocalChildLiveness::Dead => DaemonActiveJobRecoveryDisposition::DeadChild,
-                        LocalChildLiveness::IdentityMismatch => {
-                            DaemonActiveJobRecoveryDisposition::ReusedChildPid
-                        }
-                        LocalChildLiveness::Live => {
-                            DaemonActiveJobRecoveryDisposition::ProtectedLive
-                        }
-                        LocalChildLiveness::Unsupported(_) => {
-                            DaemonActiveJobRecoveryDisposition::BlockingAmbiguous
-                        }
-                    }
-                } else if resumable_in_daemon_controller_work(stored) {
-                    // The daemon is this job's only executor and the driver
-                    // published a checkpoint. If that daemon is gone, the
-                    // replacement's controller recovery resumes the driver
-                    // from it, so nothing needs attesting (#15420).
-                    DaemonActiveJobRecoveryDisposition::DriverRecovery
-                } else if current_lease_id
-                    .is_some_and(|lease| job.daemon_lease_id.as_deref() == Some(lease))
-                {
-                    DaemonActiveJobRecoveryDisposition::MissingChildIdentityRecoverable
-                } else if self.owns(stored)
-                    && stored.remote_runner.is_none()
-                    && (stored.controller_job.is_some() || job.status == JobStatus::Running)
-                    // A linked attempt that is still active may be the live
-                    // workload (a detached Cook outlives its daemon); it stays
-                    // protected until that run terminalizes, then reconciles.
-                    && linked_durable_run_state != Some(DaemonLinkedDurableRunState::Active)
-                {
-                    // A dead generation's in-scope job with no recorded child
-                    // identity: startup recovery leaves it untouched, and only
-                    // `daemon recover --attest-absent` terminalizes it.
-                    DaemonActiveJobRecoveryDisposition::NeedsAttestation
-                } else {
-                    DaemonActiveJobRecoveryDisposition::BlockingAmbiguous
-                };
+                let terminal_evidence = restart
+                    .terminal_evidence(linked_terminal.as_ref().map(|recovered| recovered.status));
+                let disposition = restart.active_recovery_evidence(
+                    current_lease_id.is_some()
+                        && job.daemon_lease_id.as_deref() == current_lease_id,
+                    self.owns(stored),
+                    terminal_evidence,
+                    linked_durable_run_state,
+                );
                 // A dead generation's in-scope job awaiting attestation is
                 // this scope's to attest whatever its lease (#17429).
                 if disposition != DaemonActiveJobRecoveryDisposition::NeedsAttestation
@@ -273,7 +218,7 @@ impl JobStore {
                     updated_at_ms: job.updated_at_ms,
                     started_at_ms: job.started_at_ms,
                     terminal_evidence,
-                    child_pid,
+                    child_pid: restart.child_pid(),
                     child_started_at: None,
                     controller_owned: stored.controller_job.is_some(),
                     linked_durable_run_id,
@@ -338,7 +283,7 @@ impl JobStore {
     ) -> Result<DaemonLeaseJobDiagnostics> {
         self.reconcile_dead_generation_jobs_with_local_child_liveness(
             current_lease_id,
-            local_child_liveness,
+            local_child_liveness_with_root,
             recovered_terminal_agent_task_result,
         )
     }
@@ -609,7 +554,7 @@ impl JobStore {
     ) -> Result<DaemonLeaseJobDiagnostics> {
         self.reconcile_dead_generation_jobs_with_local_child_liveness(
             current_lease_id,
-            |child| match child.process.as_ref() {
+            |child, _root| match child.process.as_ref() {
                 Some(process) if pid_is_alive(process.pid) => LocalChildLiveness::Live,
                 Some(_) => LocalChildLiveness::Dead,
                 None => LocalChildLiveness::Unsupported(
@@ -623,7 +568,10 @@ impl JobStore {
     fn reconcile_dead_generation_jobs_with_local_child_liveness(
         &self,
         current_lease_id: &str,
-        inspect_local_child: impl Fn(&LocalChildExecution) -> LocalChildLiveness,
+        inspect_local_child: impl Fn(
+            &LocalChildExecution,
+            Option<ProcessIdentityState>,
+        ) -> LocalChildLiveness,
         terminal_child_result: impl Fn(&StoredJob) -> Option<RecoveredTerminalJob>,
     ) -> Result<DaemonLeaseJobDiagnostics> {
         self.durable_transaction(|inner| {
@@ -639,69 +587,34 @@ impl JobStore {
             .map(|stored| stored.job.id)
             .collect::<Vec<_>>();
         selected.sort();
-        let mut dispositions = Vec::with_capacity(selected.len());
-        let reconciliation_now = timestamp_ms();
-        for job_id in &selected {
-            let stored = inner.jobs.get(job_id).expect("selected job exists");
-            diagnostics.matching_job_ids.push(*job_id);
-            // Driver-owned work resumes, or stays protected, through
-            // `recover_controller_jobs`; generic reconciliation never fails it.
-            if stored.controller_job.is_some() {
-                diagnostics.preserved_controller_job_ids.push(*job_id);
-                continue;
-            }
-            let disposition =
-                if let Some((status, exit_code)) = recovered_terminal_from_result(&stored.events) {
-                    DeadLeaseJobDisposition::RecoveredOuterResult(status, exit_code)
-                } else if stored.remote_runner.is_some() {
-                    if stored.job.status == JobStatus::Queued
-                        || stored
-                            .job
-                            .claim_expires_at_ms
-                            .is_some_and(|expires| expires > reconciliation_now)
-                    {
-                        diagnostics.preserved_remote_job_ids.push(*job_id);
-                        DeadLeaseJobDisposition::PreservedRemote
-                    } else if let Some(recovered) = terminal_child_result(stored) {
-                        DeadLeaseJobDisposition::RecoveredLinkedRun(recovered)
-                    } else {
-                        DeadLeaseJobDisposition::TerminalizeDead
-                    }
-                } else if let Some(liveness) = stored_job_execution_liveness(stored, &inspect_local_child).state {
-                    match liveness {
-                        LocalChildLiveness::Live => {
-                            diagnostics.protected_job_ids.push(*job_id);
-                            DeadLeaseJobDisposition::ProtectedLive
-                        }
-                        LocalChildLiveness::Dead | LocalChildLiveness::IdentityMismatch => {
-                            if let Some(recovered) = terminal_child_result(stored) {
-                                DeadLeaseJobDisposition::RecoveredLinkedRun(recovered)
-                            } else {
-                                DeadLeaseJobDisposition::TerminalizeDead
-                            }
-                        }
-                        LocalChildLiveness::Unsupported(evidence) => {
-                            diagnostics.protected_job_ids.push(*job_id);
-                            DeadLeaseJobDisposition::ProtectedUnsupported(evidence)
-                        }
-                    }
-                } else if stored.job.status == JobStatus::Queued {
-                    DeadLeaseJobDisposition::TerminalizeDead
-                } else {
-                    // Running with no recorded child identity: nothing can
-                    // prove the workload is gone (#15556 chaos case 2).
-                    diagnostics.needs_attestation_job_ids.push(*job_id);
-                    continue;
-                };
-            dispositions.push((*job_id, disposition));
-        }
-
         let now = timestamp_ms();
-        for (job_id, disposition) in dispositions {
+        for job_id in selected {
             let stored = inner.jobs.get_mut(&job_id).expect("selected job exists");
+            let restart = self.restart_disposition_with_child_probe(stored, &inspect_local_child);
+            let recovery = restart.dead_generation_recovery(now);
+            diagnostics.matching_job_ids.push(job_id);
+            match recovery {
+                DeadGenerationRecovery::Terminal => continue,
+                DeadGenerationRecovery::Controller => {
+                    diagnostics.preserved_controller_job_ids.push(job_id);
+                    continue;
+                }
+                DeadGenerationRecovery::Remote => {
+                    diagnostics.preserved_remote_job_ids.push(job_id);
+                    continue;
+                }
+                DeadGenerationRecovery::NeedsAttestation => {
+                    diagnostics.needs_attestation_job_ids.push(job_id);
+                    continue;
+                }
+                DeadGenerationRecovery::ProtectChild => {
+                    diagnostics.protected_job_ids.push(job_id);
+                    continue;
+                }
+                _ => {}
+            }
             let dead_lease_id = stored.job.daemon_lease_id.clone();
-            let stored = inner.jobs.get_mut(&job_id).expect("diagnosed job exists");
-            if let DeadLeaseJobDisposition::RecoveredOuterResult(status, exit_code) = disposition {
+            if let DeadGenerationRecovery::RecordedResult(status, exit_code) = recovery {
                 stored.job.status = status;
                 stored.job.updated_at_ms = now;
                 stored.job.finished_at_ms = Some(now);
@@ -727,7 +640,11 @@ impl JobStore {
                 stored.job.event_count = stored.events.len();
                 continue;
             }
-            if let DeadLeaseJobDisposition::RecoveredLinkedRun(recovered) = disposition {
+            let recovered = match recovery {
+                DeadGenerationRecovery::Fail { recover_linked_result: true } => terminal_child_result(stored),
+                _ => None,
+            };
+            if let Some(recovered) = recovered {
                 stored.job.status = recovered.status;
                 stored.job.updated_at_ms = now;
                 stored.job.finished_at_ms = Some(now);
@@ -763,7 +680,8 @@ impl JobStore {
                 stored.job.event_count = stored.events.len();
                 continue;
             }
-            if let DeadLeaseJobDisposition::ProtectedUnsupported(evidence) = disposition {
+            if let DeadGenerationRecovery::UnverifiableChild(evidence) = recovery {
+                diagnostics.protected_job_ids.push(job_id);
                 let reason = "local_child_identity_unsupported";
                 let duplicate = stored.events.last().is_some_and(|event| {
                     event.data.as_ref().is_some_and(|data| {
@@ -787,12 +705,6 @@ impl JobStore {
                     });
                     stored.job.event_count = stored.events.len();
                 }
-                continue;
-            }
-            if matches!(disposition, DeadLeaseJobDisposition::ProtectedLive) {
-                continue;
-            }
-            if matches!(disposition, DeadLeaseJobDisposition::PreservedRemote) {
                 continue;
             }
             let reason = "daemon lease owner process was not running".to_string();
@@ -882,7 +794,7 @@ impl JobStore {
             .filter(|stored| matches!(stored.job.status, JobStatus::Queued | JobStatus::Running))
             .filter(|stored| self.executes_lease(stored.job.daemon_lease_id.as_deref()))
             .map(|stored| {
-                let re_adoptable = stored.re_adoptable_across_daemon_restart();
+                let re_adoptable = self.restart_disposition(stored).continues_after_restart();
                 stored
                     .remote_runner
                     .as_ref()

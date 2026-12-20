@@ -313,7 +313,11 @@ fn health_verdict(report: &RunnerDoctorOutput) -> String {
             .registry
             .as_ref()
             .and_then(|runner| runner.concurrency_limit);
-        return health::admission_verdict(summary, version, capacity);
+        let gate_cpu_reserve = lab_capacity_observation(report)
+            .as_ref()
+            .and_then(|report| report.get("observation"))
+            .and_then(homeboy::runner::lab_capacity::GateCpuReserve::from_observation);
+        return health::admission_verdict(summary, version, capacity, gate_cpu_reserve.as_ref());
     }
     if report.runner.target_type == "local" {
         health::local_verdict(id)

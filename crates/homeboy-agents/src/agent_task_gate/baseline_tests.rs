@@ -237,12 +237,14 @@ fn gate_process_containment_worker() {
     };
     let dir = PathBuf::from(dir);
     let pid_file = dir.join("descendant.pid");
+    let pid_temp = dir.join("descendant.pid.tmp");
     let _ = run_gate_command_with_timeout(
         &dir,
         1,
         &format!(
-            "sh -c 'trap \"\" TERM; while :; do sleep 1; done' & echo $! > '{}'; wait",
-            pid_file.display()
+            "sh -c 'trap \"\" TERM; while :; do sleep 1; done' & echo $! > '{tmp}' && mv '{tmp}' '{pid}'; wait",
+            tmp = pid_temp.display(),
+            pid = pid_file.display(),
         ),
         AgentTaskGateVisibility::Visible,
         AgentTaskGateRevealPolicy::FullEvidence,
@@ -283,18 +285,18 @@ fn killing_the_gate_controller_reaps_its_background_descendant() {
         .expect("start gate containment worker");
 
     let start_deadline = Instant::now() + Duration::from_secs(10);
-    while !pid_file.exists() {
+    let descendant_pid = loop {
+        if let Ok(contents) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = contents.trim().parse::<libc::pid_t>() {
+                break pid;
+            }
+        }
         assert!(
             Instant::now() < start_deadline,
             "gate containment worker never started its background descendant"
         );
         std::thread::sleep(Duration::from_millis(25));
-    }
-    let descendant_pid = std::fs::read_to_string(&pid_file)
-        .expect("descendant pid")
-        .trim()
-        .parse::<libc::pid_t>()
-        .expect("numeric descendant pid");
+    };
     assert!(
         homeboy_engine_primitives::command::process_is_running(descendant_pid as u32),
         "descendant must still be running for this test to prove anything"
