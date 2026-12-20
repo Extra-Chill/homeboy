@@ -2185,9 +2185,6 @@ pub struct AgentTaskCookArgs {
     /// base without admitting a Cook. Exits nonzero if any gate does not pass.
     #[arg(long, requires = "preview", conflicts_with = "check_gates")]
     pub run_base_gates: bool,
-    /// Print Cook ID and status command.
-    #[arg(long, conflicts_with_all = ["preview", "cook_id"])]
-    pub detach: bool,
     /// One-line statement of what a successful cook must achieve. Recorded as
     /// framing metadata for the provider task and used for review. Without
     /// --prompt, it supplies the one provider task.

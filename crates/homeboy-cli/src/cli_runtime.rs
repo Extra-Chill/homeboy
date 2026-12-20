@@ -73,7 +73,7 @@ impl CookStartupAdmission {
         let crate::commands::agent_task::AgentTaskCommand::Cook(cook) = &agent_task.command else {
             return Ok(None);
         };
-        if cook.preview || cook.detach {
+        if cook.preview {
             return Ok(None);
         }
 
@@ -1517,9 +1517,9 @@ impl CliRuntime {
             return std::process::ExitCode::from(2);
         }
 
-        let pending_cook_receipt =
+        let new_cook_submission =
             match crate::commands::route::allocate_cli_cook_id(&mut cli, &mut normalized) {
-                Ok(receipt) => receipt,
+                Ok(is_new) => is_new,
                 Err(error) => {
                     output_runtime::emit_json_result_for_identity(
                         Err(error),
@@ -1530,16 +1530,9 @@ impl CliRuntime {
                     return std::process::ExitCode::from(2);
                 }
             };
-        let early_detach = matches!(&cli.command, Commands::AgentTask(agent_task)
-            if matches!(&agent_task.command, commands::agent_task::AgentTaskCommand::Cook(cook) if cook.detach));
-        if !early_detach {
-            place_colocated_auto_cook(&mut cli, crate::runner::lab_runner_wait_target);
-        }
-        if let Err(error) = if early_detach {
-            Ok(())
-        } else {
-            place_required_environment(&mut cli)
-        } {
+        let early_detach = new_cook_submission && cli.detach_after_handoff();
+        place_colocated_auto_cook(&mut cli, crate::runner::lab_runner_wait_target);
+        if let Err(error) = place_required_environment(&mut cli) {
             output_runtime::emit_json_result_for_identity(
                 Err(error),
                 output_file.as_deref(),
@@ -1640,11 +1633,9 @@ impl CliRuntime {
         if let Commands::AgentTask(agent_task) = &cli.command {
             if let crate::commands::agent_task::AgentTaskCommand::Cook(cook) = &agent_task.command {
                 cook.export_lab_admission();
-                // Synchronous and `--detach` submission run the one Cook
-                // admission validation before any handoff or lifecycle record,
-                // so a detached child cannot fail a check its parent passed
-                // (#20354). Preview runs the same validation while preparing.
-                let validation = if cook.preview {
+                // New submissions and dry runs both validate in the preview
+                // compiler. Owned children still validate their replay inputs.
+                let validation = if new_cook_submission || cook.preview {
                     Ok(())
                 } else {
                     crate::commands::agent_task::run::validate_cook_admission(
@@ -1677,9 +1668,63 @@ impl CliRuntime {
             return std::process::ExitCode::from(2);
         }
 
+        if new_cook_submission {
+            let input = resource_policy::parsed_command_preflight_input(&cli, &normalized);
+            if !early_detach {
+                if let Some(code) = preflight_hot_command(
+                    &cli,
+                    &normalized,
+                    input.clone(),
+                    output_file.as_deref(),
+                    &command_identity,
+                ) {
+                    return std::process::ExitCode::from(exit_code_to_u8(code));
+                }
+            }
+            let result = (|| {
+                if crate::core::parsed_command_preflight::captured_result().is_none() {
+                    let placement =
+                        resolve_live_parsed_command_preflight(&cli, normalized.clone(), input)?;
+                    crate::core::parsed_command_preflight::capture_result(placement);
+                }
+                let Commands::AgentTask(agent_task) = &cli.command else {
+                    unreachable!()
+                };
+                let commands::agent_task::AgentTaskCommand::Cook(cook) = &agent_task.command else {
+                    unreachable!()
+                };
+                crate::commands::agent_task::run::preview_cook(
+                    *cook.clone(),
+                    Some(&command_provenance),
+                )
+            })();
+            match result {
+                Ok((report, 0)) if report["failure"].is_null() => {}
+                Ok((report, code)) => {
+                    let code = code.max(1);
+                    output_runtime::emit_json_result_for_identity(
+                        Ok(report),
+                        output_file.as_deref(),
+                        code,
+                        &command_identity,
+                    );
+                    return std::process::ExitCode::from(exit_code_to_u8(code));
+                }
+                Err(error) => {
+                    output_runtime::emit_json_result_for_identity(
+                        Err(error),
+                        output_file.as_deref(),
+                        2,
+                        &command_identity,
+                    );
+                    return std::process::ExitCode::from(2);
+                }
+            }
+        }
+
         // Cook identity belongs to the controller's durable state, not to
-        // placement. Refuse duplicates before acquiring a handoff or observing
-        // runner readiness, and carry a derived slice head into any replay.
+        // placement. Refuse duplicates before acquiring a handoff, and carry
+        // a derived slice head into any replay.
         if let Commands::AgentTask(agent_task) = &mut cli.command {
             if let crate::commands::agent_task::AgentTaskCommand::Cook(cook) =
                 &mut agent_task.command
@@ -1711,20 +1756,6 @@ impl CliRuntime {
                         }
                     }
                 }
-            }
-        }
-
-        // The duplicate precheck has passed: announce this submission's ID
-        // before any handoff or runner admission can block.
-        if let Some(cook_id) = pending_cook_receipt.as_deref() {
-            if let Err(error) = crate::commands::route::emit_cli_cook_receipt(cook_id) {
-                output_runtime::emit_json_result_for_identity(
-                    Err(error),
-                    output_file.as_deref(),
-                    2,
-                    &command_identity,
-                );
-                return std::process::ExitCode::from(2);
             }
         }
 
@@ -1765,7 +1796,13 @@ impl CliRuntime {
                 || {
                     crate::core::notification_route::with_current(
                         notification_route.clone(),
-                        || CookStartupAdmission::establish(&cli),
+                        || {
+                            if early_detach {
+                                Ok(None)
+                            } else {
+                                CookStartupAdmission::establish(&cli)
+                            }
+                        },
                     )
                 },
             ) {
@@ -1860,17 +1897,19 @@ impl CliRuntime {
         // and persisted evidence reuse this preflight decision rather than
         // probing the host a second time.
         let managed_runner_placement = resource_policy::is_managed_runner_placement_context();
-        if let Some(exit_code) = preflight_hot_command(
-            &cli,
-            &normalized,
-            preflight_input.clone(),
-            output_file.as_deref(),
-            &command_identity,
-        ) {
-            if managed_runner_placement {
-                resource_policy::clear_managed_runner_placement_context();
+        if !new_cook_submission {
+            if let Some(exit_code) = preflight_hot_command(
+                &cli,
+                &normalized,
+                preflight_input.clone(),
+                output_file.as_deref(),
+                &command_identity,
+            ) {
+                if managed_runner_placement {
+                    resource_policy::clear_managed_runner_placement_context();
+                }
+                return std::process::ExitCode::from(exit_code_to_u8(exit_code));
             }
-            return std::process::ExitCode::from(exit_code_to_u8(exit_code));
         }
         if crate::core::parsed_command_preflight::captured_result().is_none() {
             let result = match resolve_live_parsed_command_preflight(

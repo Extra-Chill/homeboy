@@ -102,8 +102,10 @@ fn admitted_step_keeps_custody_after_launcher_exit_before_child_binding() {
     let store = AgentTaskLifecycleStore::new(context.path_roots());
     let cook_id = "admitted-step-dead-launcher";
     claim_detached_cook_handoff_parent_in_store(&store, cook_id, "launcher").unwrap();
-    record_claimed_detached_cook_step_admission_in_store(&store, cook_id, "launcher", "step-job")
-        .expect("transfer custody before starting step");
+    record_claimed_detached_cook_step_admission_in_store(
+        &store, cook_id, "launcher", "step-job", None,
+    )
+    .expect("transfer custody before starting step");
     let mut owner = Command::new("sleep").arg("60").spawn().unwrap();
     let identity = homeboy_core::process::process_start_identity(owner.id())
         .unwrap()

@@ -51,7 +51,13 @@ fn detached_handoff_authority_table() {
         (Queued, Some(&placeholder), false, Claim("l1"), true),
         (Queued, Some(&expired), false, Claim("l2"), true),
         (Queued, Some(&live), true, Claim("l2"), false),
-        (Queued, Some(&unverified), true, Admit("l1", "job"), true),
+        (
+            Queued,
+            Some(&unverified),
+            true,
+            Admit("l1", "job", None),
+            true,
+        ),
         (
             Queued,
             Some(&unverified),

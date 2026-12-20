@@ -12,7 +12,7 @@
 //! [`agent_task_service::admitted_cook_environment`], so the daemon's own
 //! environment never decides which credentials a Cook gets. The step child
 //! binds itself to the durable handoff with its exact PID and start identity
-//! before it routes anything; the launcher waits for that proof.
+//! before it routes anything; the detached launcher returns after durable submission.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -31,10 +31,7 @@ use crate::core::io::output_file::write_output_file;
 
 const HANDOFF_SCHEMA: &str = "homeboy/agent-task-cook-local-detach-handoff/v1";
 
-/// Bound on how long the launcher waits for the step child to bind itself and
-/// then materialize its first executable attempt before reporting the handoff
-/// as pending. `accepted` is reserved for that later proof, so a zero wait
-/// emits a pending handoff, never an unproven acceptance.
+/// Bound on how long an attached launcher waits for the step child to bind.
 const DEFAULT_HANDOFF_TIMEOUT_MS: u64 = 30_000;
 const HANDOFF_POLL: Duration = Duration::from_millis(100);
 const CHILD_DIAGNOSTIC_LOG_BYTES: u64 = 16 * 1024;
@@ -144,22 +141,30 @@ pub(super) fn bound_supervisor_job_id() -> Option<String> {
         .flatten()
 }
 
-pub(crate) fn emit_cook_receipt(
-    cook_id: &str,
+fn emit_cook_receipt(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
     output_file: Option<&str>,
 ) -> homeboy::core::Result<()> {
+    let cook_id = &record.run_id;
     let status_command = format!("homeboy agent-task status {cook_id}");
-    let receipt = format!(
-        "{}\n",
-        json!({"task_id": cook_id, "status_command": status_command})
-    );
+    let mut receipt =
+        json!({"run_id": cook_id, "state": record.state(), "status_command": status_command});
+    let wait = record
+        .detached_handoff()
+        .and_then(|handoff| handoff.step_wait());
+    if let Some((waiting_for, reason)) = wait {
+        receipt["waiting_for"] = json!(waiting_for);
+        receipt["reason"] = json!(reason);
+    }
+    let receipt = format!("{receipt}\n");
     if let Some(path) = output_file {
         write_output_file(path, &receipt)?;
     }
-    // `--human` reads the same two facts as a line of text, so a launch is
+    // `--human` reads the queued wait as a line of text, so a launch is
     // never silent to an operator shell, TTY or not (#20476).
     let stdout_text = if crate::commands::utils::response::human_output() {
-        format!("Cook {cook_id} submitted; follow it: {status_command}\n")
+        let reason = wait.map_or("", |(_, reason)| reason);
+        format!("Cook {cook_id} queued. {reason} Follow it: {status_command}\n")
     } else {
         receipt
     };
@@ -177,7 +182,7 @@ pub(crate) fn detach_cook_before_admission(
     argv: &[String],
     output_file: Option<&str>,
 ) -> homeboy::core::Result<()> {
-    match intercept_local_detached_cook(cli, argv, output_file, false, None, None)? {
+    match intercept_local_detached_cook(cli, argv, output_file, false, None)? {
         Some(0) => Ok(()),
         _ => Err(Error::internal_unexpected(
             "Cook did not transfer to its controller step",
@@ -248,7 +253,6 @@ pub(super) fn intercept_local_detached_cook(
     output_file: Option<&str>,
     runner_side: bool,
     provider_placement: Option<&str>,
-    provider_runner_id: Option<&str>,
 ) -> homeboy::core::Result<Option<i32>> {
     let launch = || {
         intercept_local_detached_cook_once(
@@ -257,7 +261,6 @@ pub(super) fn intercept_local_detached_cook(
             output_file,
             runner_side,
             provider_placement,
-            provider_runner_id,
         )
     };
     let error = match launch() {
@@ -349,7 +352,6 @@ fn intercept_local_detached_cook_once(
     output_file: Option<&str>,
     runner_side: bool,
     provider_placement: Option<&str>,
-    provider_runner_id: Option<&str>,
 ) -> homeboy::core::Result<Option<i32>> {
     let Commands::AgentTask(crate::commands::agent_task::AgentTaskArgs {
         command: crate::commands::agent_task::AgentTaskCommand::Cook(cook),
@@ -367,6 +369,8 @@ fn intercept_local_detached_cook_once(
         if cook.cook_id.is_none() {
             return Ok(None);
         }
+        #[cfg(feature = "test-support")]
+        homeboy::core::test_support::wait_at_file_gate("HOMEBOY_TEST_COOK_ADMISSION_GATE")?;
         bind_cook_step_child(&job_id, cook)?;
         return Ok(None);
     }
@@ -396,9 +400,27 @@ fn intercept_local_detached_cook_once(
         .run_id
         .clone()
         .unwrap_or_else(super::new_cook_id);
+    let key_guard = match cook
+        .admission_key
+        .as_deref()
+        .filter(|_| cli.detach_after_handoff())
+    {
+        Some(key) => match agent_task_service::acquire_cook_admission_key(key, &cook_id)? {
+            agent_task_service::CookAdmissionKeyClaim::Available(guard) => Some(guard),
+            agent_task_service::CookAdmissionKeyClaim::InFlight(report) => {
+                let report = serde_json::to_value(report)
+                    .map_err(|error| Error::internal_json(error.to_string(), None))?;
+                return Ok(Some(super::super::output_runtime::emit_existing_cook(
+                    report,
+                    output_file,
+                )));
+            }
+        },
+        None => None,
+    };
     // Bind the caller's replay inputs before claiming a run or submitting a
     // notification-capable job. Dropping the stage leaves no admission record.
-    if cook.detach {
+    if cli.detach_after_handoff() {
         super::stage_cook_admission_inputs(
             normalized_args,
             &cook_id,
@@ -476,15 +498,19 @@ fn intercept_local_detached_cook_once(
         &cook_id,
         &admission.launcher_id,
         &job_id,
+        submission.pending_admission.as_deref(),
     )?;
     // A draining daemon persists the step in `pending_resource_admission`; the
     // replacement daemon starts it, and its child binds this handoff (#17707).
-    if cook.detach {
+    if cli.detach_after_handoff() {
+        if let Some(guard) = key_guard {
+            admission.record(guard.claim(&cook_id))?;
+        }
         if submission.pending_admission.is_none() {
             admission.record(controller_client.start(&job_id))?;
         }
         admission.release();
-        emit_cook_receipt(&admitted.run_id, output_file)?;
+        emit_cook_receipt(&admitted, output_file)?;
         return Ok(Some(0));
     }
     if let Some(reason) = submission.pending_admission {
@@ -529,47 +555,6 @@ fn intercept_local_detached_cook_once(
     // The step child owns the handoff now. Later client-side observation
     // failures must not rewrite the authoritative parent.
     admission.release();
-    if cli.detach_after_handoff() {
-        let handoff =
-            await_durable_linked_handoff(&controller_client, &cook_id, &job_id, handoff_timeout())?;
-        if let Some(reason) = detached_handoff_rejection_reason(handoff.state) {
-            return Err(detached_child_pre_admission_error(
-                &job_id,
-                durable_run_id_for_cook(&cook_id, Some(&job_id)).as_deref(),
-                &step_log_path(&job_id),
-                reason,
-            ));
-        }
-        if let Some(run_id) = handoff.run_id.as_deref() {
-            crate::commands::agent_task::run::announce_durable_cook_identity(
-                Some(&cook_id),
-                run_id,
-            );
-            crate::commands::agent_task::run::announce_resolved_execution_placement();
-        }
-        let mut envelope = handoff_envelope(
-            &cook_id,
-            bound_child_pid(&cook_id),
-            &step_log_path(&job_id),
-            &handoff,
-            &job_id,
-            cli.placement,
-            provider_placement.unwrap_or("local"),
-            provider_runner_id,
-        );
-        if let Ok(status) = homeboy::core::daemon::read_status() {
-            envelope["daemon_admission"] = status.admission_report();
-            if status.draining() {
-                eprintln!("{}", status.render_summary());
-            }
-        }
-        let stdout = finalize_handoff_envelope(&envelope, output_file)?;
-        // `--output` owns the serialized acknowledgement until this point. Emit
-        // those exact bytes so both requested destinations carry one contract.
-        print!("{stdout}");
-        return Ok(Some(0));
-    }
-
     // Attachment is observation only. The step owns the Cook, so losing this
     // client cannot cancel provider work.
     follow_step_log(&controller_client, &job_id)
@@ -669,14 +654,6 @@ fn step_log_path(job_id: &str) -> PathBuf {
         .unwrap_or_default()
 }
 
-fn bound_child_pid(cook_id: &str) -> Option<u32> {
-    agent_task_lifecycle::exact_record(cook_id)
-        .ok()?
-        .detached_handoff()?
-        .child_pid()
-}
-
-/// Stream the step's log until the step ends, returning the child's exit code.
 fn follow_step_log(
     client: &homeboy::core::daemon::LocalControllerJobClient,
     job_id: &str,
@@ -775,7 +752,7 @@ fn detached_cook_child_args(
     let owned_args = crate::command_capability::homeboy_owned_args(normalized_args);
     let mut values = owned_args.iter().skip(1);
     while let Some(arg) = values.next() {
-        if matches!(arg.as_str(), "--wait" | "--detach") {
+        if arg == "--wait" || arg.starts_with("--wait=") {
             continue;
         }
         if arg == "--run-id" {
@@ -883,106 +860,12 @@ fn stdin_prompt_index(args: &[String]) -> Option<usize> {
     })
 }
 
-/// What the launcher could prove about the cook before returning.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DetachedCookHandoff {
-    state: DetachedHandoffState,
-    run_id: Option<String>,
-    waited_ms: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DetachedHandoffState {
-    /// The Cook step published its durable cook index; the returned ids are
-    /// addressable now.
-    Accepted,
-    /// The step is alive but has not reached durable submission yet. The
-    /// cook id is still the correct handle — it is pinned on the child's argv.
-    Pending,
-    /// The step ended before publishing durable identity. Its log is the only
-    /// evidence, and this is reported rather than dressed up as a successful
-    /// handoff.
-    ExitedBeforeHandoff,
-}
-
-impl DetachedHandoffState {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Accepted => "accepted",
-            Self::Pending => "pending",
-            Self::ExitedBeforeHandoff => "exited_before_handoff",
-        }
-    }
-}
-
-fn detached_handoff_rejection_reason(state: DetachedHandoffState) -> Option<&'static str> {
-    (state == DetachedHandoffState::ExitedBeforeHandoff)
-        .then_some("detached Cook exited before materializing an executable plan")
-}
-
 fn handoff_timeout() -> Duration {
     let millis = std::env::var(HANDOFF_TIMEOUT_ENV)
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_HANDOFF_TIMEOUT_MS);
     Duration::from_millis(millis)
-}
-
-/// Poll durable state until the Cook step materializes an executable,
-/// supervisor-linked attempt, the step ends, or the bound elapses.
-fn await_durable_linked_handoff(
-    client: &homeboy::core::daemon::LocalControllerJobClient,
-    cook_id: &str,
-    job_id: &str,
-    timeout: Duration,
-) -> homeboy::core::Result<DetachedCookHandoff> {
-    let started = Instant::now();
-    loop {
-        let waited_ms = started.elapsed().as_millis() as u64;
-        if let Some(run_id) = durable_attempt_id(cook_id, Some(job_id)) {
-            return Ok(DetachedCookHandoff {
-                state: DetachedHandoffState::Accepted,
-                run_id: Some(run_id),
-                waited_ms,
-            });
-        }
-        if client.status(job_id)?.status.is_terminal() {
-            let run_id = durable_attempt_id(cook_id, Some(job_id));
-            return Ok(DetachedCookHandoff {
-                state: if run_id.is_some() {
-                    DetachedHandoffState::Accepted
-                } else {
-                    DetachedHandoffState::ExitedBeforeHandoff
-                },
-                run_id,
-                waited_ms,
-            });
-        }
-        if started.elapsed() >= timeout {
-            return Ok(DetachedCookHandoff {
-                state: DetachedHandoffState::Pending,
-                run_id: None,
-                waited_ms,
-            });
-        }
-        std::thread::sleep(HANDOFF_POLL);
-    }
-}
-
-fn durable_attempt_id(cook_id: &str, supervisor_job_id: Option<&str>) -> Option<String> {
-    let run_id = agent_task_lifecycle::cook_index(cook_id)
-        .ok()?
-        .latest_run_id;
-    let record = agent_task_lifecycle::exact_record(&run_id).ok()?;
-    let plan = agent_task_lifecycle::load_plan(&run_id).ok()?;
-    (!run_id.trim().is_empty()
-        && !plan.tasks.is_empty()
-        && supervisor_job_id.is_none_or(|job_id| {
-            record
-                .execution_supervisor()
-                .is_some_and(|supervisor| supervisor.job_id() == job_id)
-        }))
-    .then_some(run_id)
 }
 
 /// Return a child error only when the captured stream proves it is Homeboy's
@@ -1158,52 +1041,6 @@ fn bound_child_diagnostic(value: &mut Value, depth: usize) {
 /// The launcher's only output: a bounded, machine-readable handoff naming the
 /// durable handle and the evidence needed to follow or stop the cook.
 #[allow(clippy::too_many_arguments)]
-fn handoff_envelope(
-    cook_id: &str,
-    pid: Option<u32>,
-    log_path: &Path,
-    handoff: &DetachedCookHandoff,
-    job_id: &str,
-    requested_placement: homeboy::cli_surface::Placement,
-    provider_placement: &str,
-    provider_runner_id: Option<&str>,
-) -> Value {
-    json!({
-        "schema": HANDOFF_SCHEMA,
-        "placement": "local",
-        "effective_placement": "controller_local",
-        "requested_placement": placement_name(requested_placement),
-        "provider_placement": provider_placement,
-        "provider_runner_id": provider_runner_id,
-        "detached": true,
-        "cook_id": cook_id,
-        "run_id": handoff.run_id,
-        "pid": pid,
-        "launcher_log": log_path.display().to_string(),
-        "handoff": {
-            "state": handoff.state.as_str(),
-            "waited_ms": handoff.waited_ms,
-        },
-        // The daemon `step` that runs this cook, inspectable through the job
-        // API as well as through its durable cook record.
-        "controller_job": { "state": "owned", "job_id": job_id },
-        "status_command": format!("homeboy agent-task status {cook_id}"),
-        "watch_command": format!("homeboy agent-task status {cook_id} --watch"),
-        "logs_command": format!("homeboy runs logs {cook_id}"),
-        "cancel_command": format!("homeboy agent-task cancel {cook_id}"),
-        "output_file_owner": "handoff_launcher",
-    })
-}
-
-fn placement_name(placement: homeboy::cli_surface::Placement) -> &'static str {
-    match placement {
-        homeboy::cli_surface::Placement::Auto => "auto",
-        homeboy::cli_surface::Placement::Local => "local",
-        homeboy::cli_surface::Placement::Lab => "lab",
-        homeboy::cli_surface::Placement::LabOrLocal => "lab-or-local",
-    }
-}
-
 #[cfg(test)]
 mod tests {
 
@@ -1273,7 +1110,7 @@ mod tests {
         let (cli, normalized) = cook_cli(&["--placement", "local"]);
 
         assert_eq!(
-            intercept_local_detached_cook(&cli, &normalized, None, true, Some("local"), None)
+            intercept_local_detached_cook(&cli, &normalized, None, true, Some("local"))
                 .expect("runner retains execution ownership"),
             None
         );
@@ -1329,7 +1166,7 @@ mod tests {
         assert!(!is_unsupervised_local_cook(&auto));
         assert!(local_cook_needs_supervision(&auto, Some("local")));
         assert_eq!(
-            intercept_local_detached_cook(&auto, &normalized, None, false, Some("lab"), None,)
+            intercept_local_detached_cook(&auto, &normalized, None, false, Some("lab"))
                 .expect("non-local route falls through"),
             None,
         );
@@ -1498,51 +1335,6 @@ mod tests {
     }
 
     #[test]
-    fn an_accepted_handoff_reports_the_addressable_ids_and_follow_up_commands() {
-        let handoff = DetachedCookHandoff {
-            state: DetachedHandoffState::Accepted,
-            run_id: Some("cook-11476-attempt-1-ab12cd34".to_string()),
-            waited_ms: 240,
-        };
-
-        let envelope = handoff_envelope(
-            "cook-11476",
-            Some(4242),
-            Path::new("/data/artifacts/jobs/3f2b1c00/step.log"),
-            &handoff,
-            "3f2b1c00-0000-4000-8000-000000000001",
-            homeboy::cli_surface::Placement::Local,
-            "local",
-            None,
-        );
-
-        assert_eq!(envelope["schema"], HANDOFF_SCHEMA);
-        assert_eq!(envelope["placement"], "local");
-        assert_eq!(envelope["effective_placement"], "controller_local");
-        assert_eq!(envelope["requested_placement"], "local");
-        assert_eq!(envelope["provider_placement"], "local");
-        assert_eq!(envelope["detached"], true);
-        assert_eq!(envelope["cook_id"], "cook-11476");
-        assert_eq!(envelope["run_id"], "cook-11476-attempt-1-ab12cd34");
-        assert_eq!(envelope["pid"], 4242);
-        assert_eq!(envelope["handoff"]["state"], "accepted");
-        assert_eq!(envelope["output_file_owner"], "handoff_launcher");
-        assert_eq!(
-            envelope["status_command"],
-            "homeboy agent-task status cook-11476"
-        );
-        assert_eq!(
-            envelope["cancel_command"],
-            "homeboy agent-task cancel cook-11476"
-        );
-        assert_eq!(envelope["controller_job"]["state"], "owned");
-        assert_eq!(
-            envelope["controller_job"]["job_id"],
-            "3f2b1c00-0000-4000-8000-000000000001"
-        );
-    }
-
-    #[test]
     fn an_exited_child_preserves_a_bounded_redacted_typed_diagnostic() {
         let directory = tempfile::tempdir().expect("diagnostic directory");
         let log_path = directory.path().join("cook.log");
@@ -1625,39 +1417,6 @@ mod tests {
 
     /// A launcher that dressed an unproven handoff as an accepted one would
     /// reproduce the exact dishonesty this change exists to remove.
-    #[test]
-    fn an_unproven_handoff_is_reported_as_such() {
-        for (state, expected) in [
-            (DetachedHandoffState::Pending, "pending"),
-            (
-                DetachedHandoffState::ExitedBeforeHandoff,
-                "exited_before_handoff",
-            ),
-        ] {
-            let handoff = DetachedCookHandoff {
-                state,
-                run_id: None,
-                waited_ms: 30_000,
-            };
-
-            let envelope = handoff_envelope(
-                "cook-11476",
-                None,
-                Path::new("/tmp/cook.log"),
-                &handoff,
-                "job-unproven",
-                homeboy::cli_surface::Placement::Auto,
-                "lab",
-                Some("runner-a"),
-            );
-
-            assert_eq!(envelope["handoff"]["state"], expected);
-            assert_eq!(envelope["run_id"], Value::Null);
-            assert_eq!(envelope["launcher_log"], "/tmp/cook.log");
-            assert_eq!(envelope["provider_runner_id"], "runner-a");
-        }
-    }
-
     #[test]
     fn output_file_receives_the_exact_stdout_handoff_envelope() {
         let directory = tempfile::tempdir().expect("output directory");
