@@ -113,13 +113,20 @@ pub struct CookRecoveryNextAction {
 }
 
 impl CookRecoveryStep {
-    /// Explicit candidate-bound alternatives to provider repair.
-    pub fn candidate_regate_actions(run_id: &str) -> [String; 2] {
+    /// A policy-allowed gate rerun, if possible, and the external proof alternative.
+    pub fn candidate_regate_actions(run_id: &str) -> (Option<String>, String) {
         let id = homeboy_core::error::posix_quote_arg(run_id);
-        [
-            format!("homeboy agent-task recover {id} --regate --placement local"),
+        let placement = if homeboy_core::placement_policy::local_denial().is_none() {
+            Some("local")
+        } else {
+            homeboy_core::server::list()
+                .is_ok_and(|servers| servers.iter().any(|server| server.runner.is_some()))
+                .then_some("lab")
+        };
+        (
+            placement.map(|p| format!("homeboy agent-task recover {id} --regate --placement {p}")),
             format!("homeboy agent-task recover {id} --regate --promotion @FILE --reason '<TEXT>'"),
-        ]
+        )
     }
 
     /// Every operator action for this step, primary first. Only a dependency
@@ -200,8 +207,11 @@ impl CookRecoveryStep {
                 command(&["recover", run_id]),
             ),
             Self::Repair | Self::Regate => {
-                let [local, external] = Self::candidate_regate_actions(run_id);
-                (format!("re-verify the existing candidate locally (use `--placement lab` if a different runner is ready), or record candidate-bound proof with `{external}`"), local)
+                let (regate, external) = Self::candidate_regate_actions(run_id);
+                match regate {
+                    Some(regate) => (format!("re-verify the existing candidate, or record candidate-bound proof with `{external}`"), regate),
+                    None => ("record candidate-bound proof for the existing candidate".to_string(), external),
+                }
             }
             Self::Retry {
                 replaces_checkpoint: true,
@@ -1118,6 +1128,22 @@ pub struct CookRegateInputs {
 }
 
 impl CookRegateInputs {
+    /// Refuse a forbidden placement before admitting work or replacing a queued gate.
+    pub fn validate_placement(&self) -> Result<()> {
+        if self.placement == Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Local)
+        {
+            if let Some(policy) = homeboy_core::placement_policy::local_denial() {
+                return Err(homeboy_core::placement_policy::local_denied_by_host_error(
+                    &policy,
+                    "regate --placement local refused",
+                    None,
+                    None,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
         !self.changes_gate_policy()
             && self.interrupted_rerun_authorization.is_none()
@@ -1367,6 +1393,7 @@ pub trait CookRecoveryPerformer {
     /// executes fresh gate jobs; it never replays a recorded gate receipt
     /// (#18315).
     fn regate(&self, run_id: &str, inputs: &CookRegateInputs) -> Result<(Value, i32)> {
+        inputs.validate_placement()?;
         let persisted = super::cook_promotion::persisted_promotion_for_attempt(run_id)?;
         if persisted
             .as_ref()
@@ -2308,18 +2335,13 @@ fn refuse_regate_over_live_gate(run_id: &str, cook_id: &str) -> Result<()> {
     );
     // A gate still queued on the Lab started nothing: the operator may move
     // it instead of waiting (#20563).
-    let replace = agent_task_lifecycle::queued_lab_gate(&record).map(|queued| {
-        (
-            queued,
-            format!(
-                "homeboy --placement local agent-task recover {} --regate",
-                homeboy_core::error::posix_quote_arg(cook_id)
-            ),
-        )
+    let replace = agent_task_lifecycle::queued_lab_gate(&record).and_then(|queued| {
+        let (command, _) = CookRecoveryStep::candidate_regate_actions(cook_id);
+        command.map(|command| (queued, command))
     });
     let message = match &replace {
         Some((queued, command)) => format!(
-            "the candidate's gate on attempt `{run_id}` is queued on the Lab (job `{}` waiting for {}); a regate would start a second gate run. Move the queued gate with `{command}` (or `--placement lab`), or watch it with `{watch}`",
+            "the candidate's gate on attempt `{run_id}` is queued on the Lab (job `{}` waiting for {}); a regate would start a second gate run. Move the queued gate with `{command}`, or watch it with `{watch}`",
             queued.runner_job_id, queued.waiting_for
         ),
         None => format!(
@@ -3186,6 +3208,9 @@ fn plan_recovery_step(
         corrected_gates,
         publish,
     } = request;
+    if regate {
+        regate_inputs.validate_placement()?;
+    }
     // Explicit operator inputs change what the step does, so they are never
     // a repeat of the previous recovery's step.
     let explicit_inputs =
@@ -3862,9 +3887,10 @@ fn validate_step_inputs<'a>(
                 let command = baseline_red_regate_command(&plan.cook_id);
                 (command.clone(), baseline_red_next_steps(&plan.cook_id), vec![command])
             } else {
-                let [local, external] = CookRecoveryStep::candidate_regate_actions(&plan.cook_id);
-                let guidance = format!("`{local}` (use `--placement lab` if a different runner is ready), or `{external}`");
-                (local.clone(), guidance, vec![local, external])
+                let (regate, external) = CookRecoveryStep::candidate_regate_actions(&plan.cook_id);
+                let suggestions: Vec<_> = regate.into_iter().chain(std::iter::once(external)).collect();
+                let guidance = suggestions.iter().map(|command| format!("`{command}`")).collect::<Vec<_>>().join(", or ");
+                (suggestions[0].clone(), guidance, suggestions)
             };
             let mut error = Error::validation_invalid_argument(
                 field,
@@ -4449,6 +4475,39 @@ fn resolve_cook_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regate_host_placement_hints_follow_policy() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let next = || {
+                CookRecoveryStep::Regate
+                    .next_action("homeboy", "cook-1")
+                    .command
+            };
+            assert_eq!(
+                next(),
+                "homeboy agent-task recover cook-1 --regate --placement local"
+            );
+
+            let mut config = homeboy_core::defaults::load_config();
+            config.placement.local = homeboy_core::placement_policy::LocalPlacement::Denied;
+            homeboy_core::defaults::save_config(&config).unwrap();
+            assert_eq!(
+                next(),
+                "homeboy agent-task recover cook-1 --regate --promotion @FILE --reason '<TEXT>'"
+            );
+
+            homeboy_core::server::create(
+                r#"{"id":"lab-1","host":"lab.example.test","user":"runner","runner":{}}"#,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                next(),
+                "homeboy agent-task recover cook-1 --regate --placement lab"
+            );
+        });
+    }
 
     /// #20304: a publication re-verification whose gate never executed fails
     /// the publish step with the gate's cause and recovery command, never the

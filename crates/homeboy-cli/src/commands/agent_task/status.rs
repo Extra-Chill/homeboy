@@ -499,13 +499,14 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
         super::candidate_location::attach_candidate_branch_status(&mut value, None);
     }
     attach_promotion_replay(&mut value, &target.run_id, &args.run_id);
-    if value["action_eligibility"]["actions"]
-        .as_array()
-        .is_some_and(|actions| {
-            actions.iter().any(|action| {
-                action["action"] == "placement_update" && action["availability"] == "available"
+    if homeboy::core::placement_policy::local_denial().is_none()
+        && value["action_eligibility"]["actions"]
+            .as_array()
+            .is_some_and(|actions| {
+                actions.iter().any(|action| {
+                    action["action"] == "placement_update" && action["availability"] == "available"
+                })
             })
-        })
     {
         value["action_guidance"] = json!([{
             "action": "placement_update",
