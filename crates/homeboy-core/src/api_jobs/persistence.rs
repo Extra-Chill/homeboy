@@ -16,11 +16,10 @@ pub(super) const DEFAULT_EVENT_RETENTION_LIMIT: usize = 1000;
 /// Keep enough completed jobs for status and log reconciliation without letting
 /// the daemon's append-only store grow with every historical execution.
 pub(super) const DEFAULT_TERMINAL_JOB_RETENTION_LIMIT: usize = 1000;
-/// Bound terminal history independently of active jobs, whose recovery records
-/// must remain durable until they reach a terminal state. Every durable
-/// transaction (including each appended job event) serializes and fsyncs the
-/// whole store, so retained history directly multiplies per-event cost.
-/// Compacted jobs keep exactly-once replay evidence in the tombstone index.
+/// Target for ordinary terminal payloads, in addition to the count target.
+/// The effective budget floors each target at the protected collection-window
+/// footprint. Active jobs and workflow instances do not count toward it.
+/// SQLite writes changed rows only, and compaction preserves replay tombstones.
 pub(super) const DEFAULT_TERMINAL_JOB_RETENTION_BYTES: usize = 1024 * 1024;
 
 /// A compacted key is permanent exactly-once evidence. It intentionally carries
@@ -329,30 +328,55 @@ pub(super) fn compact_terminal_jobs(
         apply_event_retention(&mut stored.events, event_retention_limit);
         stored.job.event_count = stored.events.len();
     }
+    let eligible = |stored: &StoredJob| {
+        now.saturating_sub(
+            stored
+                .job
+                .finished_at_ms
+                .unwrap_or(stored.job.updated_at_ms),
+        ) >= collection_window_ms
+    };
+    let ordinary_terminal = |stored: &StoredJob| {
+        stored.job.status.is_terminal()
+            && stored.controller_job.as_ref().is_none_or(|controller| {
+                controller.job_type != crate::daemon::workflow_job::WORKFLOW_JOB_TYPE
+            })
+    };
+    if !durable
+        .jobs
+        .iter()
+        .any(|stored| ordinary_terminal(stored) && eligible(stored))
+    {
+        return None;
+    }
+    let mut protected_count = unloaded_terminal_jobs;
+    let mut protected_bytes = unloaded_terminal_bytes;
     let mut terminal = durable
         .jobs
         .iter()
-        .filter(|stored| {
-            stored.job.status.is_terminal()
-                && !stored.controller_job.as_ref().is_some_and(|controller| {
-                    controller.job_type == crate::daemon::workflow_job::WORKFLOW_JOB_TYPE
-                })
-        })
-        .map(|stored| {
+        .filter(|stored| ordinary_terminal(stored))
+        .filter_map(|stored| {
             let serialized_len = serde_json::to_vec(stored)
                 .expect("stored daemon job must serialize")
                 .len();
-            (stored, serialized_len)
+            if eligible(stored) {
+                Some((stored, serialized_len))
+            } else {
+                protected_count += 1;
+                protected_bytes += serialized_len;
+                None
+            }
         })
         .collect::<Vec<_>>();
-    // Unloaded history is terminal and inside the collection window, so the
-    // loop below would skip each of those rows; it only counts toward budgets.
-    let original_terminal_count = terminal.len() + unloaded_terminal_jobs;
+    // Protected results are a floor, not an actionable budget overage.
+    let terminal_job_retention_limit = terminal_job_retention_limit.max(protected_count);
+    let terminal_job_retention_bytes = terminal_job_retention_bytes.max(protected_bytes);
+    let original_terminal_count = terminal.len() + protected_count;
     let original_terminal_bytes = terminal
         .iter()
         .map(|(_, serialized_len)| serialized_len)
         .sum::<usize>()
-        + unloaded_terminal_bytes;
+        + protected_bytes;
     if original_terminal_count <= terminal_job_retention_limit
         && original_terminal_bytes <= terminal_job_retention_bytes
     {
@@ -379,15 +403,6 @@ pub(super) fn compact_terminal_jobs(
                 && retained_terminal_bytes <= terminal_job_retention_bytes)
         {
             break;
-        }
-        if now.saturating_sub(
-            stored
-                .job
-                .finished_at_ms
-                .unwrap_or(stored.job.updated_at_ms),
-        ) < collection_window_ms
-        {
-            continue;
         }
         removed_job_ids.insert(stored.job.id);
         retained_terminal_jobs -= 1;
