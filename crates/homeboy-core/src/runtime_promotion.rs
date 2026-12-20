@@ -3218,10 +3218,16 @@ mod tests {
     #[test]
     fn runner_reconnect_ignores_foreign_cook_pins_but_binary_replacement_drains() {
         crate::test_support::with_isolated_home(|_| {
-            let mut foreign_owner = Command::new("sleep")
-                .arg("30")
-                .spawn()
-                .expect("start live foreign pin owner");
+            // Keep the foreign owner alive until we close its pipe, not until
+            // a wall-clock delay expires. Use a shell builtin, independent of PATH.
+            let mut foreign_owner = crate::child_reaper::ReapingChild::from(
+                Command::new("/bin/sh")
+                    .args(["-c", "read -r line || :"])
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("start live foreign pin owner"),
+            );
+            let owner_pipe = foreign_owner.stdin.take().expect("foreign owner pipe");
             let pins = paths::runtime_promotion_dir()
                 .expect("runtime promotion directory")
                 .join(PIN_DIR);
@@ -3246,13 +3252,8 @@ mod tests {
                 "lab",
                 Duration::ZERO,
                 |_| {},
-            );
-            // Reap the fixture even when this regression fails on the old behavior.
-            if reconnect.is_err() {
-                foreign_owner.kill().expect("stop foreign pin owner");
-                foreign_owner.wait().expect("reap foreign pin owner");
-            }
-            let reconnect = reconnect.expect("runner reconnect must not drain live Cook pins");
+            )
+            .expect("runner reconnect must not drain live Cook pins");
             drop(reconnect);
             let error = acquire_waiting_for_target_with_status(
                 "controller upgrade",
@@ -3275,7 +3276,7 @@ mod tests {
                 .expect_err("the writer lease still serializes generation rotations");
             assert_eq!(concurrent.code, ErrorCode::RuntimePromotionContended);
             drop(rotation);
-            foreign_owner.kill().expect("stop foreign pin owner");
+            drop(owner_pipe);
             foreign_owner.wait().expect("reap foreign pin owner");
         });
     }
