@@ -26,6 +26,9 @@ use crate::engine::command::{
 };
 use crate::engine::temp::WorkloadScratch;
 use crate::error::{Error, Result};
+use crate::process::{
+    process_identity_state_with_start_identity, ProcessIdentityState, ProcessStartIdentity,
+};
 
 /// Child stdout lines carrying structured progress, not command output.
 pub const PROGRESS_LINE_PREFIX: &str = "HOMEBOY_RUNNER_PROGRESS ";
@@ -162,13 +165,7 @@ pub fn command(dir: &Path, argv: &[String]) -> Result<Command> {
 pub fn spawn(command: &mut Command) -> io::Result<(Child, RunnerChildIdentity)> {
     let child = command.spawn()?;
     let pid = child.id();
-    let identity = RunnerChildIdentity {
-        pid,
-        process_group_id: Some(pid),
-        starttime_ticks: crate::process::linux_process_starttime_ticks(pid)
-            .ok()
-            .flatten(),
-    };
+    let identity = RunnerChildIdentity::capture(pid, Some(pid));
     Ok((child, identity))
 }
 
@@ -280,7 +277,7 @@ fn recorded_exit_code(dir: &Path) -> Option<i32> {
 
 /// Re-adopt every running runner exec child whose supervising daemon is gone.
 pub(crate) fn recover_runner_exec_jobs(store: &JobStore) {
-    for (job_id, pid, ticks) in store.foreign_runner_exec_children() {
+    for (job_id, pid, identity) in store.foreign_runner_exec_children() {
         let Ok(Some(custody)) = RunnerExecCustody::try_acquire(job_id) else {
             continue;
         };
@@ -289,15 +286,7 @@ pub(crate) fn recover_runner_exec_jobs(store: &JobStore) {
             continue;
         }
         let store = store.clone();
-        std::thread::spawn(move || supervise_adopted(&store, job_id, pid, ticks, custody));
-    }
-}
-
-fn root_is_live(pid: u32, ticks: u64) -> bool {
-    match crate::process::linux_process_starttime_ticks(pid) {
-        Ok(Some(actual)) => actual == ticks,
-        Ok(None) => false,
-        Err(_) => true,
+        std::thread::spawn(move || supervise_adopted(&store, job_id, pid, identity, custody));
     }
 }
 
@@ -306,7 +295,7 @@ fn supervise_adopted(
     store: &JobStore,
     job_id: Uuid,
     pid: u32,
-    ticks: u64,
+    identity: ProcessStartIdentity,
     custody: RunnerExecCustody,
 ) {
     let job = store.handle(job_id);
@@ -315,15 +304,24 @@ fn supervise_adopted(
     let cgroup = crate::job_cgroup::JobCgroup::for_job(&job_id.to_string())
         .ok()
         .flatten();
-    while root_is_live(pid, ticks) {
-        if super::replacement_stop::cancellation_actionable(&job) {
-            let _ = crate::process::terminate_isolated_process_group(pid, CANCEL_GRACE);
-            if root_is_live(pid, ticks) {
-                custody.abandon();
+    let root_state = || process_identity_state_with_start_identity(pid, None, Some(&identity));
+    loop {
+        match root_state() {
+            ProcessIdentityState::Dead | ProcessIdentityState::IdentityMismatch => break,
+            ProcessIdentityState::Live
+                if super::replacement_stop::cancellation_actionable(&job) =>
+            {
+                let _ = crate::process::terminate_isolated_process_group(pid, CANCEL_GRACE);
+                if matches!(
+                    root_state(),
+                    ProcessIdentityState::Live | ProcessIdentityState::Unverifiable
+                ) {
+                    custody.abandon();
+                }
+                return;
             }
-            return;
+            _ => std::thread::sleep(SUPERVISE_POLL),
         }
-        std::thread::sleep(SUPERVISE_POLL);
     }
     if let Some(cgroup) = &cgroup {
         if let Ok(Some(message)) = cgroup.stop_with_evidence() {
@@ -490,7 +488,7 @@ mod redaction_tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use crate::api_jobs::{DaemonScope, JobEventKind, JobStatus, LocalChildStartDiscriminator};
@@ -536,8 +534,8 @@ mod tests {
                 job.id,
                 identity.pid,
                 identity.process_group_id,
-                LocalChildStartDiscriminator::LinuxProcStatStarttimeTicks {
-                    ticks: identity.starttime_ticks.unwrap(),
+                LocalChildStartDiscriminator::ProcessStartIdentity {
+                    identity: identity.start_identity.unwrap(),
                 },
             )
             .unwrap();
@@ -581,15 +579,26 @@ mod tests {
         with_isolated_home(|home| {
             let path = home.path().join("jobs.sqlite");
             let counter = home.path().join("spawns");
+            let release = home.path().join("release");
             let script = format!(
-                "echo spawn >> {}; echo 'out s3cret'; sleep 1; echo err >&2; exit 3",
-                counter.display()
+                "echo spawn >> '{}'; echo 'out s3cret'; \
+                 while [ -d '{}' ] && [ ! -f '{}' ]; do sleep 0.05; done; echo err >&2; exit 3",
+                counter.display(),
+                home.path().display(),
+                release.display()
             );
-            let (job_id, mut child) = spawn_then_lose_daemon(&path, &script);
+            let (job_id, child) = spawn_then_lose_daemon(&path, &script);
+            let mut child = crate::child_reaper::ReapingChild::from(child);
             let store = restarted_daemon(&path);
+            recover_runner_exec_jobs(&store);
+            let running = store.get(job_id).unwrap();
+            assert_eq!(running.status, JobStatus::Running);
+            assert_eq!(running.daemon_lease_id.as_deref(), Some("restarted-daemon"));
+            assert!(store.active_runner_jobs()[0].re_adoptable);
+            assert!(child.try_wait().unwrap().is_none());
+            fs::write(release, "").unwrap();
             // The child's real parent is gone with the daemon; reap it as init would.
             let reaper = std::thread::spawn(move || child.wait());
-            recover_runner_exec_jobs(&store);
             let job = wait_terminal(&store, job_id);
             reaper.join().unwrap().unwrap();
 
@@ -621,6 +630,7 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn cancelling_a_re_adopted_job_stops_its_process_tree() {
         with_isolated_home(|home| {

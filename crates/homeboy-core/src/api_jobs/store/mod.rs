@@ -7,6 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::pending_admission::PendingAdmission;
+use crate::process::{self, ProcessIdentityState, ProcessStartIdentity};
 use fs4::fs_std::FileExt;
 use homeboy_lab_contract::lab::execution_envelope::lab_runner_workload_from_execution_envelope;
 use serde::{Deserialize, Serialize};
@@ -447,14 +448,19 @@ impl StoredJob {
     /// The recorded PID and kernel start identity a restarted daemon re-adopts
     /// this job's child by. A platform without a start discriminator records
     /// none, and such a child cannot be re-adopted.
-    fn recorded_child_start(&self) -> Option<(u32, u64)> {
-        let process = self.local_child.as_ref()?.process.as_ref()?;
-        match process.discriminator {
-            LocalChildStartDiscriminator::LinuxProcStatStarttimeTicks { ticks } => {
-                Some((process.pid, ticks))
-            }
-            LocalChildStartDiscriminator::Unsupported { .. } => None,
-        }
+    fn recorded_child_start(&self) -> Option<(u32, ProcessStartIdentity)> {
+        let child = self.local_child.as_ref()?.process.as_ref()?;
+        Some((child.pid, child.discriminator.start_identity()?))
+    }
+
+    fn can_re_adopt_child(&self) -> bool {
+        self.recorded_child_start().is_some_and(|(pid, identity)| {
+            // An exited child can still be recovered from its durable exit record.
+            matches!(
+                process::process_identity_state_with_start_identity(pid, None, Some(&identity)),
+                ProcessIdentityState::Live | ProcessIdentityState::Dead
+            )
+        })
     }
 
     /// A daemon restarted in place on the same state directory continues this
@@ -465,7 +471,7 @@ impl StoredJob {
         self.controller_job
             .as_ref()
             .is_some_and(crate::daemon::controller_job_resumes_after_restart)
-            || (self.job.status == JobStatus::Running && self.recorded_child_start().is_some())
+            || (self.job.status == JobStatus::Running && self.can_re_adopt_child())
     }
 }
 
@@ -537,8 +543,21 @@ pub(super) struct LocalChildProcessIdentity {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum LocalChildStartDiscriminator {
+    ProcessStartIdentity { identity: ProcessStartIdentity },
     LinuxProcStatStarttimeTicks { ticks: u64 },
     Unsupported { evidence: String },
+}
+
+impl LocalChildStartDiscriminator {
+    fn start_identity(&self) -> Option<ProcessStartIdentity> {
+        match self {
+            Self::ProcessStartIdentity { identity } => Some(identity.clone()),
+            Self::LinuxProcStatStarttimeTicks { ticks } => Some(ProcessStartIdentity::Linux {
+                starttime_ticks: *ticks,
+            }),
+            Self::Unsupported { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -3204,10 +3223,10 @@ impl JobStore {
     }
 
     /// Running local children of this daemon scope recorded under another
-    /// lease of it (an earlier run of this daemon), with their Linux kernel
-    /// start identity (#16681). Another scope's children are never foreign to
-    /// this daemon: they belong to their own daemon, live or down (#16104).
-    pub(crate) fn foreign_runner_exec_children(&self) -> Vec<(Uuid, u32, u64)> {
+    /// lease of it (an earlier run of this daemon), with their kernel start
+    /// identity (#16681). Another scope's children belong to their own daemon,
+    /// live or down (#16104).
+    pub(crate) fn foreign_runner_exec_children(&self) -> Vec<(Uuid, u32, ProcessStartIdentity)> {
         self.inner
             .lock()
             .expect("job store mutex poisoned")
@@ -3219,8 +3238,8 @@ impl JobStore {
                     && stored.job.daemon_lease_id != self.daemon_lease_id
             })
             .filter_map(|stored| {
-                let (pid, ticks) = stored.recorded_child_start()?;
-                Some((stored.job.id, pid, ticks))
+                let (pid, identity) = stored.recorded_child_start()?;
+                Some((stored.job.id, pid, identity))
             })
             .collect()
     }
@@ -3237,6 +3256,11 @@ impl JobStore {
                 .get_mut(&job_id)
                 .filter(|stored| stored.job.status == JobStatus::Running && self.owns(stored))
                 .ok_or_else(|| job_not_found(job_id))?;
+            if !stored.can_re_adopt_child() {
+                return Err(Error::internal_unexpected(
+                    "cannot re-adopt runner exec job without a verifiable child identity",
+                ));
+            }
             stored.job.daemon_lease_id = Some(lease_id);
             Ok(())
         })
@@ -4482,19 +4506,18 @@ pub(super) fn reap_cancelled_local_child(child: Option<&LocalChildProcessIdentit
             child.pid
         )));
     }
-    if let LocalChildStartDiscriminator::LinuxProcStatStarttimeTicks { ticks } =
-        &child.discriminator
-    {
-        match crate::process::linux_process_starttime_ticks(child.pid) {
-            Ok(Some(actual)) if actual != *ticks => {
+    if let Some(expected) = child.discriminator.start_identity() {
+        match process::process_identity_state_with_start_identity(child.pid, None, Some(&expected))
+        {
+            ProcessIdentityState::IdentityMismatch => {
                 return Err(Error::internal_unexpected(format!(
                     "refuse to reap reused local child process group {process_group_id}"
                 )));
             }
-            Ok(_) => {}
-            Err(evidence) => {
+            ProcessIdentityState::Live | ProcessIdentityState::Dead => {}
+            ProcessIdentityState::Unverifiable => {
                 return Err(Error::internal_unexpected(format!(
-                    "inspect local child {}/process group {process_group_id} before cancellation: {evidence}",
+                    "cannot verify local child {}/process group {process_group_id} before cancellation",
                     child.pid
                 )));
             }
@@ -4686,7 +4709,6 @@ fn stored_job_execution_liveness(
     inspect_local_child: &impl Fn(&LocalChildExecution) -> LocalChildLiveness,
 ) -> JobExecutionLiveness {
     use crate::daemon::controller_job_driver::{self, ControllerJobExecutionOwner};
-    use crate::process::ProcessIdentityState;
     let local = || match &stored.local_child {
         Some(child) => JobExecutionLiveness {
             pid: child.process.as_ref().map(|process| process.pid),
@@ -4748,40 +4770,44 @@ fn stored_job_execution_liveness(
 }
 
 fn local_child_liveness(child: &LocalChildExecution) -> LocalChildLiveness {
-    if let Some(process) = &child.process {
-        let root_liveness = match &process.discriminator {
-            LocalChildStartDiscriminator::LinuxProcStatStarttimeTicks { ticks } => {
-                match crate::process::linux_process_starttime_ticks(process.pid) {
-                    Ok(Some(actual)) if actual == *ticks => return LocalChildLiveness::Live,
-                    Ok(Some(_)) => LocalChildLiveness::IdentityMismatch,
-                    Ok(None) => LocalChildLiveness::Dead,
-                    Err(evidence) => return LocalChildLiveness::Unsupported(evidence),
+    if let Some(child) = &child.process {
+        if let Some(expected) = child.discriminator.start_identity() {
+            match process::process_identity_state_with_start_identity(
+                child.pid,
+                None,
+                Some(&expected),
+            ) {
+                ProcessIdentityState::Live => return LocalChildLiveness::Live,
+                ProcessIdentityState::IdentityMismatch => {
+                    return LocalChildLiveness::IdentityMismatch
                 }
-            }
-            LocalChildStartDiscriminator::Unsupported { evidence } => {
-                if homeboy_engine_primitives::command::process_is_running(process.pid) {
+                ProcessIdentityState::Dead => {}
+                ProcessIdentityState::Unverifiable => {
                     return LocalChildLiveness::Unsupported(format!(
-                        "{evidence}; PID {} still exists and Homeboy cannot distinguish PID reuse on this platform",
-                        process.pid
-                    ));
-                } else {
-                    LocalChildLiveness::Dead
+                        "cannot verify recorded start identity for PID {}",
+                        child.pid
+                    ))
                 }
             }
-        };
-        if matches!(
-            root_liveness,
-            LocalChildLiveness::Dead | LocalChildLiveness::IdentityMismatch
-        ) {
-            if let Some(pgid) = process.process_group_id {
-                return match homeboy_engine_primitives::command::process_group_is_running(pgid) {
-                    Ok(true) => LocalChildLiveness::Live,
-                    Ok(false) => root_liveness,
-                    Err(evidence) => LocalChildLiveness::Unsupported(evidence),
-                };
+        } else if let LocalChildStartDiscriminator::Unsupported { evidence } = &child.discriminator
+        {
+            if homeboy_engine_primitives::command::process_is_running(child.pid) {
+                return LocalChildLiveness::Unsupported(format!(
+                    "{evidence}; PID {} still exists and Homeboy cannot distinguish PID reuse on this platform",
+                    child.pid
+                ));
             }
         }
-        return root_liveness;
+        // Only an absent/exited root can fall back to checking for surviving
+        // descendants. A mismatched root may lead an entirely different group.
+        if let Some(pgid) = child.process_group_id {
+            return match homeboy_engine_primitives::command::process_group_is_running(pgid) {
+                Ok(true) => LocalChildLiveness::Live,
+                Ok(false) => LocalChildLiveness::Dead,
+                Err(evidence) => LocalChildLiveness::Unsupported(evidence),
+            };
+        }
+        return LocalChildLiveness::Dead;
     }
     LocalChildLiveness::Unsupported(format!(
         "durable spawn reservation `{}` has no persisted PID; Homeboy will not infer child ownership from ambient processes",
@@ -5190,6 +5216,22 @@ mod local_child_tests {
     }
 
     #[test]
+    fn legacy_linux_child_discriminator_decodes_as_a_start_identity() {
+        let discriminator: LocalChildStartDiscriminator =
+            serde_json::from_value(serde_json::json!({
+                "kind": "linux_proc_stat_starttime_ticks",
+                "ticks": 42,
+            }))
+            .expect("read legacy Linux child discriminator");
+        assert_eq!(
+            discriminator.start_identity(),
+            Some(ProcessStartIdentity::Linux {
+                starttime_ticks: 42
+            })
+        );
+    }
+
+    #[test]
     fn pre_spawn_progress_renews_the_reservation_until_the_worker_goes_silent() {
         // Lab, 2026-11-17: under load each durable progress write took 15-50s,
         // so a live worker crossed the fixed 60s lease before spawning and the
@@ -5374,7 +5416,7 @@ mod local_child_tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn pid_reuse_mismatch_does_not_protect_the_new_process() {
         let store = JobStore::default().with_daemon_lease("dead-lease".to_string());
@@ -5383,20 +5425,32 @@ mod local_child_tests {
             .reserve_local_child_at_with_runner_capacity(job.id, timestamp_ms(), None)
             .map(|_| ())
             .expect("reserve child");
-        let actual = crate::process::linux_process_starttime_ticks(std::process::id())
-            .expect("read current start ticks")
+        let actual = process::process_start_identity(std::process::id())
+            .expect("read current start identity")
             .expect("current process exists");
+        let mut mismatched = actual;
+        match &mut mismatched {
+            ProcessStartIdentity::Linux { starttime_ticks } => *starttime_ticks += 1,
+            ProcessStartIdentity::Macos {
+                start_microseconds, ..
+            } => *start_microseconds ^= 1,
+        }
         store
             .start_with_reserved_child_identity(
                 job.id,
                 std::process::id(),
                 None,
-                LocalChildStartDiscriminator::LinuxProcStatStarttimeTicks {
-                    ticks: actual.saturating_add(1),
+                LocalChildStartDiscriminator::ProcessStartIdentity {
+                    identity: mismatched,
                 },
             )
             .expect("record mismatched identity");
 
+        {
+            let inner = store.inner.lock().unwrap();
+            assert!(!inner.jobs[&job.id].re_adoptable_across_daemon_restart());
+        }
+        assert!(store.adopt_runner_exec_job(job.id).is_err());
         store
             .reconcile_dead_generation_jobs("successor-lease")
             .expect("reconcile PID reuse mismatch");

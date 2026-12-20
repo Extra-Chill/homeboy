@@ -138,7 +138,7 @@ mod linux {
         for (id, (root, _)) in &roots {
             if processes
                 .get(&root.pid)
-                .is_none_or(|process| Some(process.start) != root.starttime_ticks)
+                .is_none_or(|process| Some(process.start) != root.starttime_ticks())
             {
                 continue;
             }
