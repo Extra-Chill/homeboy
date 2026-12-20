@@ -176,6 +176,10 @@ pub fn runner_admission_snapshot(
         if let Some(root) = runner.workspace_root.as_deref() {
             if let Err(error) = workspace::require_runner_workspace_disk_headroom(&runner, root) {
                 snapshot.summary.accepting_jobs = false;
+                snapshot
+                    .summary
+                    .reasons
+                    .push(homeboy_core::lab_capacity::WORKSPACE_DISK_PRESSURE.into());
                 snapshot.summary.next_action = Some(error.message);
             }
         }

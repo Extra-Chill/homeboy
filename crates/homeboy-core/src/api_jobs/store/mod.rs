@@ -3446,7 +3446,18 @@ impl JobStore {
         let reserve = crate::lab_capacity::gate_reserve(&crate::lab_capacity::allowed_cpus());
         let gate_host = crate::lab_capacity::GateHost::observe();
         let live_waiters = self.live_admission_waiters();
-        let (thresholds, class, previous, gate, active, weighted_wait, profile, host, light) = {
+        let (
+            thresholds,
+            class,
+            previous,
+            gate,
+            active,
+            weighted_wait,
+            profile,
+            host,
+            light,
+            workspace,
+        ) = {
             let inner = self.inner.lock().expect("job store mutex poisoned");
             let stored = self.read_stored_job(&inner, job_id, false)?;
             if stored.job.status != JobStatus::Queued {
@@ -3485,6 +3496,16 @@ impl JobStore {
                 admission_host::AdmissionProfile::of(&stored),
                 admission_host::AdmissionHost::of(&stored),
                 Self::is_light_gate(&inner, job_id, &gate_host),
+                stored
+                    .local_runner
+                    .as_ref()
+                    .filter(|runner| {
+                        runner
+                            .command
+                            .windows(2)
+                            .any(|args| args[0] == "agent-task" && args[1] == "gate-execute")
+                    })
+                    .map(|runner| runner.cwd.clone()),
             )
         };
         let mut pressure = crate::runner_pressure::sample(&thresholds);
@@ -3515,6 +3536,13 @@ impl JobStore {
             // Light gates are bounded by their own lane only, never by load
             // the heavy gates make (#20171).
             pressure.admission_reason = weighted_wait.map(str::to_string);
+        }
+        if let Some(workspace) = workspace {
+            if let Some(reason) = crate::lab_capacity::gate_disk_pressure(
+                workspace.as_deref().map(std::path::Path::new),
+            ) {
+                pressure.admission_reason = Some(reason.to_string());
+            }
         }
         let admitted = pressure.admission_reason.is_none();
         // The wait is recorded once when it starts, not on every probe.
@@ -3649,6 +3677,7 @@ impl JobStore {
                                     "pressure"
                                         | "gate_slot"
                                         | crate::lab_capacity::READINESS_SLOT_REASON
+                                        | crate::lab_capacity::WORKSPACE_DISK_PRESSURE
                                 ) || crate::lab_capacity::is_weighted_gate_reason(reason)
                             })
                 })

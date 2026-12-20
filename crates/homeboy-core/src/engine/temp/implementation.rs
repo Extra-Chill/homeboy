@@ -1084,6 +1084,81 @@ pub fn cleanup_runtime_tmp_bounded(
     cleanup_runtime_tmp_bounded_with_remover(options, remove_runtime_tmp_entry)
 }
 
+/// Reap socket-safe invocation temp directories on the daemon's maintenance tick.
+pub(crate) fn reap_invocation_temp_dirs(is_terminal_job: impl Fn(&str) -> bool) {
+    let Ok(root) = crate::engine::invocation::invocation_runtime_root() else {
+        return;
+    };
+    let ttl = std::env::var("HOMEBOY_INVOCATION_TMP_TTL_SECS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(6 * 60 * 60);
+    reap_invocation_temp_dirs_in(&root, Duration::from_secs(ttl), is_terminal_job);
+}
+
+fn reap_invocation_temp_dirs_in(
+    root: &Path,
+    ttl: Duration,
+    is_terminal_job: impl Fn(&str) -> bool,
+) {
+    // The shared root also contains state/artifact directories and symlinks to
+    // the durable data volume. Only consider actual socket-safe temp dirs.
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".t"))
+            .is_some_and(|id| {
+                id.len() == SHORT_INVOCATION_ID_LEN
+                    && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        let owner = read_run_owner(&path).ok();
+        let created = owner
+            .as_ref()
+            .and_then(|owner| {
+                chrono::DateTime::parse_from_rfc3339(&owner.created_at)
+                    .ok()
+                    .map(std::time::SystemTime::from)
+            })
+            .or_else(|| metadata.modified().ok());
+        let expired = created
+            .and_then(|created| now.duration_since(created).ok())
+            .is_some_and(|age| age >= ttl);
+        let terminal = owner
+            .as_ref()
+            .and_then(|owner| owner.run_id.as_deref())
+            .is_some_and(&is_terminal_job);
+        if !(terminal || expired) {
+            continue;
+        }
+        if let Some(owner) = owner {
+            if managed_deletion_protection(&path, &owner, ttl.as_secs()).is_some() {
+                continue;
+            }
+        } else if !matches!(
+            runtime_temp_pin_state(&path),
+            RuntimeTempPinState::Absent | RuntimeTempPinState::Dead
+        ) {
+            continue;
+        }
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
 /// Read the current global cleanup owner without acquiring the cleanup lock.
 /// This is used when capacity admission must explain why reclamation is busy.
 pub fn runtime_temp_cleanup_lock_status() -> Option<serde_json::Value> {
@@ -2391,6 +2466,32 @@ mod tests {
                 None => env::remove_var(paths::HOMEBOY_DATA_DIR_ENV),
             }
         }
+    }
+
+    #[test]
+    fn lab_gate_temp_reaper_removes_terminal_and_expired_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        let terminal = seed_dead_owner_run(root.path(), "0123456789.t", "active");
+        bind_run_dir_owner(&terminal, Some("terminal-job"), None).unwrap();
+        let expired = seed_dead_owner_run(root.path(), "fedcba9876.t", "active");
+        let mut owner = read_run_owner(&expired).unwrap();
+        owner.created_at = (chrono::Utc::now() - chrono::Duration::hours(7)).to_rfc3339();
+        write_run_owner(&expired, &owner).unwrap();
+        let fresh = seed_dead_owner_run(root.path(), "abcdef0123.t", "active");
+        let live = seed_dead_owner_run(root.path(), "1234567890.t", "active");
+        let _pin = pin_runtime_temp_dir(&live).unwrap();
+        let artifact = seed_dead_owner_run(root.path(), "0123456789.a", "active");
+        reap_invocation_temp_dirs_in(root.path(), Duration::from_secs(6 * 3600), |id| {
+            id == "terminal-job"
+        });
+        assert!(!terminal.exists());
+        assert!(!expired.exists());
+        assert!(fresh.exists());
+        assert!(artifact.exists());
+        reap_invocation_temp_dirs_in(root.path(), Duration::ZERO, |_| false);
+        assert!(live.exists());
+        assert!(!fresh.exists());
+        assert!(artifact.exists());
     }
 
     /// Put a completed run directory on disk: owner metadata, no pin, a dead

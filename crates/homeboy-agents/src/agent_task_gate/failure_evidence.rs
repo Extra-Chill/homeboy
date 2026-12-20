@@ -574,6 +574,13 @@ pub(crate) fn gate_materialization_block(receipt: &serde_json::Value) -> bool {
     })
 }
 
+pub(super) fn gate_storage_failure(stdout: &str, stderr: &str) -> bool {
+    stderr.lines().chain(stdout.lines()).any(|line| {
+        test_status_line(line).is_none()
+            && homeboy_core::error::message_reports_storage_exhaustion(line)
+    })
+}
+
 fn environment_error_line<'a>(
     stdout: &'a str,
     stderr: &'a str,

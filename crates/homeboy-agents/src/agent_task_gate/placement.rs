@@ -1468,6 +1468,25 @@ pub(super) fn dispatch(
             // caller runs the gate there (#20563).
             Err(error) if error.details[super::GATE_REPLACED_DETAIL] == true => return Err(error),
             Err(error) => {
+                let storage = error.is_storage_exhausted()
+                    || homeboy_core::error::message_reports_storage_exhaustion(&error.message);
+                if storage
+                    && error.details["accepted_job_unsettled"] != true
+                    && error.details["gate_disposition"] != "cancelled"
+                {
+                    if attempt == 0 && !supervision.is_some_and(|policy| (policy.is_cancelled)()) {
+                        // Submit a fresh job through admission, never a second child of this job.
+                        continue;
+                    }
+                    return Ok(non_execution_report(
+                        request,
+                        &gate_execute_unavailable(
+                            error.with_retryable(true),
+                            "materialization",
+                            None,
+                        ),
+                    ));
+                }
                 let error = gate_execute_unavailable(error, "transport", None);
                 return Ok(non_execution_report(request, &error));
             }
@@ -1498,7 +1517,9 @@ pub(super) fn dispatch(
                 .lab_receipt
                 .as_ref()
                 .is_some_and(|receipt| receipt["retryable"] == true);
-        let retry = failed_setup.map_or(execution_unavailable, |outcome| outcome.is_transient());
+        let retry = failed_setup.map_or(execution_unavailable, |outcome| {
+            outcome.is_transient() || setup_storage_exhausted(outcome)
+        });
         let network = failed_setup.is_some_and(|outcome| outcome.network_failure());
         setup_attempts.extend(result.setup.iter().cloned());
         receipt = Some(result);
@@ -1614,7 +1635,10 @@ fn gate_execute_unavailable(mut error: Error, stage: &str, artifact_ref: Option<
 
 /// Runner-side execution errors need the same retry contract as transport
 /// failures: neither produced a verdict that can reject the candidate.
-fn runner_gate_execution_error(error: Error) -> Error {
+fn runner_gate_execution_error(mut error: Error) -> Error {
+    if error.is_storage_exhausted() {
+        error.retryable = Some(true);
+    }
     gate_execute_unavailable(error, "gate_execute", None)
 }
 
@@ -2024,7 +2048,18 @@ fn is_dependency_setup_timeout(outcome: &AgentTaskGateSetupEvidence) -> bool {
     )
 }
 
+fn setup_storage_exhausted(outcome: &AgentTaskGateSetupEvidence) -> bool {
+    [&outcome.reason, &outcome.stdout, &outcome.stderr]
+        .into_iter()
+        .any(|text| homeboy_core::error::message_reports_storage_exhaustion(text))
+}
+
 fn lab_dependency_setup_error(outcome: &AgentTaskGateSetupEvidence) -> Error {
+    if setup_storage_exhausted(outcome) {
+        let mut error = Error::storage_exhausted("Lab dependency setup ran out of space", None);
+        error.details["stage"] = serde_json::json!("dependency_setup");
+        return error.with_retryable(true);
+    }
     let mut error =
         crate::agent_task_promotion::gate_setup_outcome_failure("lab_gate_setup", outcome);
     error.details["stage"] = serde_json::json!("dependency_setup");
@@ -2151,6 +2186,7 @@ fn execute_with_context_and_resources(
     let run_dir = homeboy_core::engine::run_dir::RunDir::create()?;
     let invocation =
         homeboy_core::engine::invocation::InvocationGuard::acquire(&run_dir, &Default::default())?;
+    invocation.bind_runner_job(context.runner_job_id())?;
     // Dependency setup runs here, in the exact workspace and environment the
     // gate is about to execute in, so a gate that needs installed dependencies
     // finds them (#16262). The controller never hydrates its own checkout for
@@ -2253,6 +2289,15 @@ fn execute_with_context_and_resources(
             report
         })
     };
+    let result = result.and_then(|report| {
+        if report.status == AgentTaskGateStatus::Failed
+            && report.termination == AgentTaskGateTermination::Completed
+            && super::failure_evidence::gate_storage_failure(&report.stdout, &report.stderr)
+        {
+            return Err(Error::storage_exhausted("Lab gate ran out of space", None));
+        }
+        Ok(report)
+    });
     run_dir.finish(
         matches!(&result, Ok(report) if report.status == AgentTaskGateStatus::Succeeded
         || (request.preflight_only && report.status == AgentTaskGateStatus::Skipped)),
@@ -2478,6 +2523,9 @@ fn failed_lab_gate_setup_receipt(
 ) -> Result<LabGateReceipt> {
     setup_error.details["gate_disposition"] = serde_json::json!("unavailable");
     setup_error.details["stage"] = serde_json::json!("dependency_setup");
+    if setup_error.is_storage_exhausted() {
+        setup_error.retryable = Some(true);
+    }
     let mut report = non_execution_report(request, &setup_error);
     report.environment.lab_runner = Some(request.runner_id.clone());
     report.setup = setup.clone();
@@ -4162,6 +4210,22 @@ mod tests {
     }
 
     #[test]
+    fn lab_gate_materialization_enospc_is_not_a_candidate_verdict() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let temp = tempfile::tempdir().unwrap();
+            repository(temp.path());
+            let mut request = request(temp.path());
+            request.argv = ["sh", "-c", "echo 'materialize_runtime_inputs failed: ENOSPC: no space left on device' >&2; exit 1"]
+                .map(String::from).to_vec();
+            let receipt = execute_with_context(request, temp.path(), &lab_context()).unwrap();
+            assert_eq!(receipt.report.status, AgentTaskGateStatus::Unavailable);
+            let disposition = receipt.report.lab_receipt.unwrap();
+            assert_eq!(disposition["error_code"], "storage.exhausted");
+            assert_eq!(disposition["retryable"], true);
+        });
+    }
+
+    #[test]
     fn unverified_wire_context_cannot_execute_a_lab_gate() {
         homeboy_core::test_support::with_isolated_home(|_| {
             let temp = tempfile::tempdir().unwrap();
@@ -4530,12 +4594,14 @@ mod tests {
 
     /// Dependency setup gets one warm retry and never supplies a gate verdict.
     #[test]
-    fn runner_dependency_setup_retries_then_reports_non_execution_or_runs() {
+    fn lab_gate_retries_setup_and_materialization_before_reporting_unavailable() {
         struct FailedSetupTransport {
             previous: Arc<dyn LabGateTransport>,
             calls: Arc<std::sync::atomic::AtomicUsize>,
             clears_on_retry: bool,
             deterministic: bool,
+            storage_error: Option<&'static str>,
+            before_receipt: bool,
         }
         impl LabGateTransport for FailedSetupTransport {
             fn declared_runner(&self, command: &str) -> Result<Option<String>> {
@@ -4552,6 +4618,12 @@ mod tests {
                 }
                 let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let recovered = self.clears_on_retry && call > 0;
+                if let Some(message) = self
+                    .storage_error
+                    .filter(|_| self.before_receipt && !recovered)
+                {
+                    return Err(Error::internal_io(message.to_string(), None));
+                }
                 let mut report = non_execution_report(
                     request,
                     &Error::new(
@@ -4586,18 +4658,26 @@ mod tests {
                         download_auth: Default::default(),
                         install_attempts: 1,
             output_cache: None,
-                        termination: if recovered { homeboy_core::deps::DependencyHydrationTermination::Completed } else if self.deterministic { homeboy_core::deps::DependencyHydrationTermination::ExitFailure } else { homeboy_core::deps::DependencyHydrationTermination::NoProgress },
+                        termination: if recovered { homeboy_core::deps::DependencyHydrationTermination::Completed } else if self.deterministic || self.storage_error.is_some() { homeboy_core::deps::DependencyHydrationTermination::ExitFailure } else { homeboy_core::deps::DependencyHydrationTermination::NoProgress },
                         status: if recovered { homeboy_core::deps::DependencyHydrationStatus::Succeeded } else { homeboy_core::deps::DependencyHydrationStatus::Failed },
                         exit_code: self.deterministic.then_some(3),
                         stdout: String::new(),
-                        stderr: "boom".to_string(),
+                        stderr: self.storage_error.unwrap_or("boom").to_string(),
                         missing_outputs: Vec::new(),
                     }],
                 })
             }
         }
         homeboy_core::test_support::with_isolated_home(|_| {
-            for (clears_on_retry, deterministic) in [(false, false), (true, false), (false, true)] {
+            for (clears_on_retry, deterministic, storage_error, before_receipt) in [
+                (false, false, None, false),
+                (true, false, None, false),
+                (false, true, None, false),
+                (true, false, Some("npm ERR! ENOSPC"), false),
+                (true, false, Some("no space left on device"), true),
+                (false, false, Some("ENOSPC: no space left on device"), false),
+                (false, false, Some("ENOSPC"), true),
+            ] {
                 let previous = active_transport();
                 let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 register_lab_gate_transport(Arc::new(FailedSetupTransport {
@@ -4605,6 +4685,8 @@ mod tests {
                     calls: calls.clone(),
                     clears_on_retry,
                     deterministic,
+                    storage_error,
+                    before_receipt,
                 }));
                 let temp = tempfile::tempdir().unwrap();
                 repository(temp.path());
@@ -4627,7 +4709,14 @@ mod tests {
                 .expect("setup produces a non-execution report, not candidate failure");
                 let expected = if deterministic { 1 } else { 2 };
                 assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), expected);
-                assert_eq!(report.setup.len(), expected);
+                assert_eq!(
+                    report.setup.len(),
+                    if before_receipt {
+                        usize::from(clears_on_retry)
+                    } else {
+                        expected
+                    }
+                );
                 assert_eq!(
                     report.status,
                     if clears_on_retry {
@@ -4638,6 +4727,12 @@ mod tests {
                 );
                 if clears_on_retry {
                     assert_eq!(report.stdout, "gate ran");
+                } else if storage_error.is_some() {
+                    assert!(!report.non_retryable_lab_failure());
+                    assert_eq!(
+                        report.lab_receipt.unwrap()["error_code"],
+                        "storage.exhausted"
+                    );
                 } else {
                     let diagnostic = &report.lab_receipt.as_ref().unwrap()["diagnostic"];
                     assert_eq!(diagnostic["details"]["step_id"], "promotion.gate_setup");

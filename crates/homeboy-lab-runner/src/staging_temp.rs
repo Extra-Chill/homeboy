@@ -10,8 +10,9 @@ thread_local! {
 pub(crate) struct Scope(Option<PathBuf>);
 
 /// Shared staging reserve used by admission and runner doctor.
-pub const MIN_STAGING_FREE_BYTES: u64 = 1024 * 1024 * 1024;
-pub const MIN_STAGING_FREE_RATIO: f64 = 0.01;
+pub use homeboy_core::lab_capacity::{
+    MIN_LAB_FREE_BYTES as MIN_STAGING_FREE_BYTES, MIN_LAB_FREE_RATIO as MIN_STAGING_FREE_RATIO,
+};
 
 impl Scope {
     pub(crate) fn new(workspace_root: &Path) -> Self {

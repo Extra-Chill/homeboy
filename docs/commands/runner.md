@@ -10,6 +10,13 @@ homeboy runner <COMMAND>
 
 ### Exec admission feedback
 
+Lab gates wait under `workspace_disk_pressure` when their workspace or runner
+scratch filesystem is critically low on space. The daemon also reaps inactive
+socket-safe invocation temp directories (normally `/tmp/hb-<uid>/*.t`) when
+the owning job is terminal or the directory reaches its TTL. Set
+`HOMEBOY_INVOCATION_TMP_TTL_SECS` in the daemon environment to override the
+six-hour default.
+
 Foreground `runner exec` sends command stdout and stderr to the matching local streams and returns the command's exit code. An attached Lab job adds one trailing stderr line with the job ID, exit code, duration, and logs command. If the client leaves a job in flight, the handoff instead tells you how to follow it. Use `--json` or `--output <path>` for the structured execution envelope.
 
 Use `runner exec --no-wait <runner> -- <command>` to refuse a queue wait, or `--max-queue-wait 45s` to bound it separately from command execution time. A refusal returns resource exit code 20 with the admission reason and blocker; if already submitted, cancellation is requested and its response is retained in the error. The default remains an unbounded admission wait. Workspace preparation and transport operations retain their own timeouts.
