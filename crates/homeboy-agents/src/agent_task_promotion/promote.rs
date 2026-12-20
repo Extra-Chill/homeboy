@@ -3947,18 +3947,18 @@ mod lab_gate_binding_tests {
     #[test]
     fn one_gate_round_probes_each_runner_identity_once() {
         use crate::agent_task_gate::placement;
-        placement::register_lab_gate_transport(Arc::new(IdentityProbingTransport {
-            previous: placement::active_transport(),
-        }));
-        placement::register_runner_identity_scope(|| {
-            Box::new(ObservedScope(OBSERVED.with(|slot| {
-                let mut slot = slot.borrow_mut();
-                let owner = slot.is_none();
-                slot.get_or_insert_with(Default::default);
-                owner
-            })))
-        });
         with_git_candidate(|repo, store| {
+            placement::register_lab_gate_transport(Arc::new(IdentityProbingTransport {
+                previous: placement::active_transport(),
+            }));
+            placement::register_runner_identity_scope(|| {
+                Box::new(ObservedScope(OBSERVED.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    let owner = slot.is_none();
+                    slot.get_or_insert_with(Default::default);
+                    owner
+                })))
+            });
             let candidate =
                 crate::agent_task_promotion::candidate_fingerprint(&repo.display().to_string())
                     .unwrap();
@@ -4138,12 +4138,12 @@ mod lab_gate_binding_tests {
     #[test]
     fn publication_reverification_records_gate_admission_wait() {
         use crate::agent_task_gate::placement;
-        placement::register_lab_gate_transport(Arc::new(AdmissionWaitingTransport(
-            IdentityProbingTransport {
-                previous: placement::active_transport(),
-            },
-        )));
         with_git_candidate(|repo, store| {
+            placement::register_lab_gate_transport(Arc::new(AdmissionWaitingTransport(
+                IdentityProbingTransport {
+                    previous: placement::active_transport(),
+                },
+            )));
             let fixture =
                 ReverificationFixture::new(repo, ADMISSION_WAIT_RUN, ADMISSION_WAIT_RUNNER);
             fixture.verify(repo, store).unwrap();
@@ -4197,9 +4197,8 @@ mod lab_gate_binding_tests {
     /// is the only way the controller can withdraw a queued Lab job.
     struct HeldInQueueTransport {
         previous: Arc<dyn crate::agent_task_gate::placement::LabGateTransport>,
-        /// Set once the job is held in the queue, so the test stops `recover`
-        /// while it waits there rather than before the gate reaches the Lab.
-        queued: Arc<std::sync::atomic::AtomicBool>,
+        /// Notify the stopper once the first queued heartbeat has been recorded.
+        queued: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
         withdrawn: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -4235,7 +4234,11 @@ mod lab_gate_binding_tests {
                     runner_job_id: Some("job-held".to_string()),
                     ..Default::default()
                 })?;
-                self.queued.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some(queued) = self.queued.lock().unwrap().take() {
+                    queued
+                        .send(())
+                        .expect("stopper is waiting for the queued job");
+                }
                 if (supervision.is_cancelled)() {
                     self.withdrawn
                         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4262,14 +4265,14 @@ mod lab_gate_binding_tests {
     fn publication_reverification_queued_on_the_lab_stops_with_recover() {
         use crate::agent_task_gate::placement;
         use homeboy_core::foreground_wait;
-        let queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let withdrawn = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        placement::register_lab_gate_transport(Arc::new(HeldInQueueTransport {
-            previous: placement::active_transport(),
-            queued: queued.clone(),
-            withdrawn: withdrawn.clone(),
-        }));
         with_git_candidate(|repo, store| {
+            let (queued_tx, queued_rx) = std::sync::mpsc::channel();
+            let withdrawn = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            placement::register_lab_gate_transport(Arc::new(HeldInQueueTransport {
+                previous: placement::active_transport(),
+                queued: std::sync::Mutex::new(Some(queued_tx)),
+                withdrawn: withdrawn.clone(),
+            }));
             let fixture =
                 ReverificationFixture::new(repo, "reverify-held-in-queue", HELD_IN_QUEUE_RUNNER);
             let started = std::time::Instant::now();
@@ -4277,21 +4280,13 @@ mod lab_gate_binding_tests {
                 foreground_wait::ForegroundWaitPolicy::default(),
                 Arc::new(|_: &str| {}),
                 || {
-                    // `recover` outlives its admission bound while the gate is
-                    // queued. Request the stop from outside the gate thread,
-                    // as the bound or a signal arrives. It arrives once the
-                    // job is queued: a stop before the gate reaches the Lab
-                    // has no queued job to withdraw, and a slow host must not
-                    // turn that ordering into a failure.
+                    // Deliver the simulated timeout from outside the gate
+                    // thread, only after the job is queued and can be withdrawn.
                     let scope = foreground_wait::current().expect("recover's scope");
-                    let queued = queued.clone();
                     let stopper = std::thread::spawn(move || {
-                        while !queued.load(std::sync::atomic::Ordering::SeqCst)
-                            && started.elapsed() < HELD_IN_QUEUE_DEADLINE
-                        {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        queued_rx
+                            .recv_timeout(HELD_IN_QUEUE_DEADLINE)
+                            .expect("Lab gate job was registered as queued");
                         scope.request_stop(foreground_wait::WaitStop::AdmissionTimeout {
                             waited: std::time::Duration::from_millis(200),
                             limit: std::time::Duration::from_millis(100),
