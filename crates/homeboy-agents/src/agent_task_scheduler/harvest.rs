@@ -3119,7 +3119,8 @@ mod committed_harvest_tests {
             crate::agent_task_service::CookDeliveryBlockerCode::BaseConflict
         );
         assert_eq!(blocker.paths, vec!["upstream.txt".to_string()]);
-        // The planner reads only the facts its caller hands it.
+        // A recorded replay conflict requires target repair even if the
+        // retained candidate's own gates passed.
         drop(store);
         drop(context);
         for (verified_unpublished, without_blocker) in [
@@ -3143,7 +3144,7 @@ mod committed_harvest_tests {
             inputs.delivery_blocker = Some(&blocker);
             assert_eq!(
                 crate::agent_task_service::cook_recovery_step(&inputs),
-                crate::agent_task_service::CookRecoveryStep::Repair
+                crate::agent_task_service::CookRecoveryStep::RepairTarget
             );
         }
     }
