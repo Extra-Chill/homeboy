@@ -5761,7 +5761,7 @@ fn recorded_terminal_cause_blocker(record: &AgentTaskRunRecord) -> Option<Contro
         RunExecutionState::Failed | RunExecutionState::PartialFailure => {
             runner_job_failure_blocker(record)
         }
-        RunExecutionState::Cancelled => cancellation_blocker(&record.metadata),
+        RunExecutionState::Cancelled => cancellation_blocker(record),
         _ => None,
     }
 }
@@ -5836,7 +5836,8 @@ pub(crate) fn runner_job_failure_blocker(
 }
 
 /// Who cancelled the run and why, including the Cook that superseded it.
-fn cancellation_blocker(metadata: &Value) -> Option<ControlPlaneBlocker> {
+fn cancellation_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {
+    let metadata = &record.metadata;
     let provenance = &metadata["cancellation_provenance"];
     let reason = provenance["reason"]
         .as_str()
@@ -5847,13 +5848,12 @@ fn cancellation_blocker(metadata: &Value) -> Option<ControlPlaneBlocker> {
         Some(actor) => format!("cancelled by {actor}: {}", reason.replace('_', " ")),
         None => format!("cancelled: {}", reason.replace('_', " ")),
     };
-    let superseded = &metadata["superseded_by_active_cook"];
-    if let Some(cook_id) = superseded["cook_id"].as_str() {
-        message.push_str(&format!(" (active Cook `{cook_id}`"));
-        if let Some(worktree) = superseded["worktree"].as_str() {
-            message.push_str(&format!(" owns `{worktree}`"));
-        }
-        message.push(')');
+    let superseded = record.active_cook_workspace_owner();
+    if let Some(owner) = superseded {
+        message.push_str(&format!(
+            " (active Cook `{}` owns `{}`)",
+            owner.cook_id, owner.worktree
+        ));
     }
     Some(ControlPlaneBlocker {
         details: Some(serde_json::json!({
@@ -8316,16 +8316,21 @@ mod tests {
     fn cancelled_run_projects_its_cancellation_provenance() {
         let mut snapshot =
             bare_terminal_snapshot("superseded-attempt", RunExecutionState::Cancelled);
-        snapshot.record.metadata["cancel_reason"] = json!("superseded_by_active_cook");
+
         snapshot.record.metadata["cancellation_provenance"] = json!({
             "actor": "controller",
             "cause": "operator_requested",
             "reason": "superseded_by_active_cook",
         });
-        snapshot.record.metadata["superseded_by_active_cook"] = json!({
-            "cook_id": "cook-2",
-            "worktree": "repo@branch",
-        });
+        snapshot
+            .record
+            .cook_workspace_binding_for_test()
+            .superseded_by_active_cook =
+            Some(crate::agent_task_lifecycle::ActiveCookWorkspaceOwner {
+                cook_id: "cook-2".into(),
+                worktree: "repo@branch".into(),
+                path: "/repo".into(),
+            });
         let blocker = project_snapshot(&snapshot, false).unwrap().blocker.unwrap();
         assert_eq!(
             blocker.code.as_deref(),

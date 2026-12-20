@@ -7,6 +7,7 @@ use super::outcome_normalization::{
 };
 use super::runner_readiness::{executable_file, resolve_executable_candidate};
 use super::*;
+use crate::agent_task::WorkspaceEvidence;
 use crate::agent_task_executor_evidence::{
     classify_structured_runtime_failure, link_latest_executor_evidence,
 };
@@ -1151,11 +1152,8 @@ pub(super) fn run_materialized_provider_command_once(
     if let Some(ref cwd) = cwd {
         // Old persisted Cook plans bind the source workspace. Newly materialized
         // plans replace that with an attempt-specific binding before execution.
-        if let Some(attestation) = request
-            .request
-            .metadata
-            .get("cook_attempt_workspace_identity")
-            .or_else(|| request.request.metadata.get("cook_workspace_identity"))
+        if let Some(attestation) = WorkspaceEvidence::AttemptIdentity.get(&request.request.metadata)
+            .or_else(|| WorkspaceEvidence::Identity.get(&request.request.metadata))
         {
             let identity_match = crate::agent_task_workspace_identity::workspace_attestation_match(
                 attestation_root.as_deref().unwrap_or(&cwd),

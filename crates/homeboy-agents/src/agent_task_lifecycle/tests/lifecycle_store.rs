@@ -3,7 +3,8 @@ use std::sync::{Arc, Barrier};
 
 use super::{succeeded_aggregate, test_plan};
 use crate::agent_task_lifecycle::{
-    AgentTaskLabHandoff, AgentTaskLabHandoffState, AgentTaskLifecycleStore, AgentTaskRunRecord,
+    ActiveCookWorkspaceOwner, AgentTaskLabHandoff, AgentTaskLabHandoffState,
+    AgentTaskLifecycleStore, AgentTaskRunRecord, CallerWorkspace,
 };
 use homeboy_core::run_lifecycle_record::RunLifecycleRecord;
 use serde_json::json;
@@ -488,9 +489,14 @@ fn superseded_cook_outcome_preserves_owner_and_is_not_recoverable() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let store = AgentTaskLifecycleStore::new(context.path_roots());
     let mut cook = record(&store, "superseded", "terminal-outcomes");
-    let owner = json!({"cook_id": "active-cook", "run_id": "active-attempt"});
-    cook.metadata["superseded_by_active_cook"] = owner.clone();
-    // A queued admission has no terminal outcome, even with owner metadata.
+    let owner = ActiveCookWorkspaceOwner {
+        cook_id: "active-cook".into(),
+        worktree: "repo@branch".into(),
+        path: "/repo".into(),
+    };
+    cook.cook_workspace_binding_for_test()
+        .superseded_by_active_cook = Some(owner.clone());
+    // A queued admission has no terminal outcome, even with a sealed owner.
     store.write_record(&cook).unwrap();
     let queued = store.read_record("superseded").unwrap();
     assert!(queued.terminal_outcome().is_none());
@@ -504,6 +510,20 @@ fn superseded_cook_outcome_preserves_owner_and_is_not_recoverable() {
         json!({"kind": "superseded_by_active_cook", "owner": owner})
     );
     assert!(!crate::agent_task_lifecycle::CookRunState::of(&status).recoverable);
+}
+
+#[test]
+fn cook_workspace_execution_rejects_retired_run_evidence() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let mut run = record(&store, "old-workspace", "old-workspace");
+    // Simulate a pre-upgrade row, not a supported workspace writer.
+    run.metadata = json!({"cook_workspace_base_snapshot": {"resolved_base": "obsolete"}});
+    store.write_record(&run).unwrap();
+    let stored = store.read_record(&run.run_id).unwrap();
+    assert!(stored.cook_workspace_binding().is_none());
+    let error = super::super::load_plan_for_execution_in_store(&store, &run.run_id).unwrap_err();
+    assert!(error.message.contains("retired workspace evidence"));
 }
 
 #[test]
@@ -534,20 +554,24 @@ fn active_scope_original_owner_survives_metadata_updates_and_cannot_be_reassigne
     let store = AgentTaskLifecycleStore::new(context.path_roots());
     let mut owned = record(&store, "owned-scope", "original");
     owned.metadata["client_context"] = json!({"caller_context": "source-A"});
-    owned.metadata["caller_workspace"] =
-        json!({"repository": "repo-A", "working_directory": store.roots().data().join("repo-A")});
+    owned.cook_workspace_binding_for_test().caller_workspace = Some(CallerWorkspace {
+        repository: "repo-A".into(),
+        working_directory: store.roots().data().join("repo-A"),
+    });
     store.write_record(&owned).unwrap();
-    owned.metadata = json!({"update": true});
-    store.write_record(&owned).unwrap();
+    store
+        .mutate_record(&owned.run_id, |record| {
+            record.metadata = json!({"update": true});
+            record.cook_workspace_binding_for_test().caller_workspace = None;
+            true
+        })
+        .unwrap();
     let preserved = store.read_record("owned-scope").unwrap();
     assert_eq!(
         preserved.metadata["client_context"]["caller_context"],
         "source-A"
     );
-    assert_eq!(
-        preserved.metadata["caller_workspace"]["repository"],
-        "repo-A"
-    );
+    assert_eq!(preserved.caller_workspace().unwrap().repository, "repo-A");
     owned.metadata["client_context"] = json!({"caller_context": "source-B"});
     assert!(store.write_record(&owned).is_err());
     assert_eq!(

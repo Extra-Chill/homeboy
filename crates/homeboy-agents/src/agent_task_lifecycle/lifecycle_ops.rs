@@ -186,8 +186,7 @@ pub fn record_detached_cook_handoff_parent_in_store(
         ));
     }
 
-    let mut plan = AgentTaskPlan::new(format!("detached-cook-handoff-{cook_id}"), Vec::new());
-    plan.metadata["caller_workspace"] = Value::Null;
+    let plan = AgentTaskPlan::new(format!("detached-cook-handoff-{cook_id}"), Vec::new());
     let mut handoff = DetachedHandoff::new(DetachedAdmission::PreSupervisor);
     record_launcher_custody(&mut handoff);
     let record = submit_plan_with_runtime_admission_in_store_optional::<fn(&str) -> Result<Value>>(
@@ -346,10 +345,7 @@ pub fn prepare_unmaterialized_cook_admission_for_supervisor(
                     {
                         return Ok(false);
                     }
-                    if record.metadata["caller_workspace"].is_null() {
-                        record.metadata["caller_workspace"] =
-                            admission.binding["caller_workspace"].clone();
-                    }
+                    bind_admission_workspace(record, write, &admission.binding)?;
                     handoff.admission = DetachedAdmission::Unmaterialized;
                     handoff.unmaterialized = Some(admission.clone());
                     handoff.deadline = None;
@@ -359,7 +355,7 @@ pub fn prepare_unmaterialized_cook_admission_for_supervisor(
             )?
             .ok_or_else(|| unmaterialized_binding_conflict(&cook_id));
         }
-        submit_unmaterialized_cook_root(&store, &cook_id, admission, serde_json::Map::new(), None)
+        submit_unmaterialized_cook_root(&store, &cook_id, admission, serde_json::Map::new())
     })
 }
 
@@ -413,6 +409,29 @@ fn unmaterialized_binding_conflict(cook_id: &str) -> Error {
     )
 }
 
+fn bind_admission_workspace(
+    record: &mut AgentTaskRunRecord,
+    write: &SealedWrite,
+    request: &Value,
+) -> Result<()> {
+    if record.caller_workspace().is_none() {
+        if let Some(workspace) = crate::caller_context::caller_workspace(request) {
+            let workspace = serde_json::from_value(workspace.clone())
+                .map_err(|error| Error::internal_json(error.to_string(), None))?;
+            let binding = record.cook_workspace_binding_mut(write);
+            binding.caller_workspace = Some(workspace);
+            binding.caller_checkout_pending = false;
+        } else if crate::caller_context::declares_caller_workspace(request)
+            || request["repo"].is_string()
+        {
+            record
+                .cook_workspace_binding_mut(write)
+                .caller_checkout_pending = true;
+        }
+    }
+    Ok(())
+}
+
 /// Submit a fresh detached handoff root that carries its unmaterialized
 /// admission binding in the first durable write.
 fn submit_unmaterialized_cook_root(
@@ -420,10 +439,11 @@ fn submit_unmaterialized_cook_root(
     cook_id: &str,
     admission: UnmaterializedAdmission,
     metadata: serde_json::Map<String, Value>,
-    caller_workspace: Option<Value>,
 ) -> Result<AgentTaskRunRecord> {
     let mut plan = AgentTaskPlan::new(format!("detached-cook-handoff-{cook_id}"), Vec::new());
-    plan.metadata["caller_workspace"] = caller_workspace.unwrap_or(Value::Null);
+    if let Some(workspace) = admission.binding.get("caller_workspace") {
+        crate::caller_context::put_caller_workspace(&mut plan.metadata, workspace.clone());
+    }
     let mut handoff = DetachedHandoff::new(DetachedAdmission::Unmaterialized);
     handoff.unmaterialized = Some(admission);
     submit_plan_with_runtime_admission_in_store_optional(
@@ -501,8 +521,7 @@ pub fn record_abandoned_cook_admission_in_store(
             UnmaterializedAdmissionState::Queued,
             reason,
         );
-        submit_unmaterialized_cook_root(store, &cook_id, admission, serde_json::Map::new(), None)
-            .map(Ok)
+        submit_unmaterialized_cook_root(store, &cook_id, admission, serde_json::Map::new()).map(Ok)
     })?;
     match created {
         Ok(_) => fail_detached_cook_handoff_parent_in_store(store, &cook_id, reason),
@@ -565,13 +584,11 @@ fn record_unmaterialized_cook_admission_locked(
 
     let cook_id = sanitize_run_id(cook_id);
     if lifecycle_store.read_record(&cook_id).is_err() {
-        let caller_workspace = binding.get("caller_workspace").cloned().unwrap_or_default();
         let record = submit_unmaterialized_cook_root(
             lifecycle_store,
             &cook_id,
             unmaterialized_admission(binding, state, state, reason),
             metadata,
-            Some(caller_workspace),
         )?;
         return record_cook_progress_in_store(
             lifecycle_store,
@@ -596,11 +613,7 @@ fn record_unmaterialized_cook_admission_locked(
                 // idempotent duplicate must not erase active execution ownership.
                 return Ok(false);
             }
-            if record.metadata["caller_workspace"].is_null() {
-                if let Some(workspace) = binding_for_write.get("caller_workspace") {
-                    record.metadata["caller_workspace"] = workspace.clone();
-                }
-            }
+            bind_admission_workspace(record, write, &binding_for_write)?;
             // Unlike the short pre-spawn lease, this admission is daemon-owned and
             // remains live until cancellation, exhaustion, or materialization.
             let mut handoff = record
@@ -2331,11 +2344,6 @@ where
     if let Some(identity) = plan.metadata.get("cook_repository_identity") {
         metadata["cook_repository_identity"] = identity.clone();
     }
-    if let Some(workspace) = plan.metadata.get("caller_workspace") {
-        metadata["caller_workspace"] = workspace.clone();
-    } else if plan.metadata["repo"].as_str().is_some() {
-        metadata["caller_workspace"] = Value::Null;
-    }
     let activity_contexts = plan
         .tasks
         .iter()
@@ -2358,8 +2366,8 @@ where
     // materialization metadata.
     if let Some(branch) = plan.tasks.first().and_then(|task| {
         task.workspace.branch.as_deref().or_else(|| {
-            task.metadata
-                .get("logical_workspace_branch")
+            crate::agent_task::WorkspaceEvidence::LogicalBranch
+                .get(&task.metadata)
                 .and_then(Value::as_str)
         })
     }) {
@@ -2604,6 +2612,16 @@ where
             record.resubmit_sealed_state_from(write, existing, keeps_lab_handoff);
         } else {
             record.bind_delivery_repair_base(write, plan.delivery_repair_base.as_ref());
+        }
+        bind_admission_workspace(record, write, &plan.metadata)?;
+        if record
+            .cook_workspace_binding()
+            .and_then(|binding| binding.pinned_base.as_ref())
+            .is_none()
+        {
+            if let Some(base) = &plan.cook_workspace_base {
+                record.cook_workspace_binding_mut(write).pinned_base = Some(base.clone());
+            }
         }
         // A recovery resubmission replays the original attempt; its plan has
         // no authority over the decision the record already holds (#11897).
@@ -2944,7 +2962,11 @@ pub fn load_plan_for_execution_in_store(
     run_id: &str,
 ) -> Result<AgentTaskPlan> {
     let run_id = resolve_run_id_in_store(lifecycle_store, run_id)?;
-    lifecycle_store.read_controller_plan(&run_id)
+    let record = lifecycle_store.read_record_bounded(&run_id)?;
+    super::reject_retired_run_workspace_evidence(&record.metadata, &run_id)?;
+    let plan = lifecycle_store.read_controller_plan(&run_id)?;
+    super::reject_retired_plan_workspace_evidence(&plan.metadata, &run_id)?;
+    Ok(plan)
 }
 
 pub fn mark_running(run_id: &str) -> Result<AgentTaskRunRecord> {
@@ -7028,7 +7050,7 @@ fn substantive_candidate_in_store(
         Some(store) => store.read_record_bounded(run_id).ok()?,
         None => store::read_record_bounded(&sanitize_run_id(run_id)).ok()?,
     };
-    if record.metadata.get("superseded_by_run_id").is_some() {
+    if record.superseded_by_run_id().is_some() {
         return None;
     }
     record.totals.as_ref()?;

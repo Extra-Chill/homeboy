@@ -134,6 +134,8 @@ pub(crate) use lifecycle_store::{snapshot_from_run, AgentTaskRecordPageRecord, S
 pub use lifecycle_transport_proxy::*;
 pub use logs_projection::*;
 pub use private_attachment::*;
+mod cook_workspace_binding;
+pub use cook_workspace_binding::*;
 pub use records::*;
 pub use run_owner::{DaemonJobOwner, ProcessOwner, RunOwnerRole, StoredRunOwner};
 #[cfg(any(test, feature = "test-support"))]

@@ -529,18 +529,18 @@ fn cook_candidate_base_sha(
     if let Some(base) = record.delivery_repair_base() {
         return Some(base.sha.clone());
     }
-    options
-        .identity
-        .initial_plan
-        .metadata
-        .get("cook_workspace_base_snapshot")
-        .filter(|snapshot| {
-            snapshot.get("mode").and_then(Value::as_str) == Some("isolated_attempt_snapshot")
+    record
+        .cook_workspace_binding()
+        .and_then(|binding| binding.base_snapshot.as_ref())
+        .map(|snapshot| snapshot.resolved_base.clone())
+        .or_else(|| {
+            record
+                .cook_workspace_binding()?
+                .pinned_base
+                .as_ref()
+                .map(|base| base.sha.clone())
         })
-        .and_then(|snapshot| snapshot.get("resolved_base"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| options.workspace.task_base_sha.clone())
+        .or_else(|| super::cook_workspace::pinned_cook_base_sha(options))
 }
 
 pub(crate) fn promote_attempt_in_store(
@@ -548,8 +548,9 @@ pub(crate) fn promote_attempt_in_store(
     options: &CookRequest,
     run_id: &str,
 ) -> Result<AgentTaskPromotionReport> {
-    let source = promotion_source_in_store(lifecycle_store, run_id)?;
     let record = lifecycle_store.read_record_bounded(run_id)?;
+    agent_task_lifecycle::reject_retired_run_workspace_evidence(&record.metadata, run_id)?;
+    let source = promotion_source_in_store(lifecycle_store, run_id)?;
     let selected_task_id = selected_candidate_task_id_in_store(lifecycle_store, run_id)?;
     let artifact_id = None;
     let repository_integrity_evidence =
@@ -5336,11 +5337,13 @@ fn provider_route_notes_for_run(
         return Vec::new();
     };
     let mut notes = crate::agent_task_route_notes::provider_route_notes(&record, Some(&plan));
-    if let Some(evidence) = record.metadata.get("superseded_candidate") {
+    if let Some(evidence) = record
+        .cook_workspace_binding()
+        .and_then(|binding| binding.superseded_candidate.as_ref())
+    {
         notes.push(format!(
             "Superseded candidate of {}; preserved in Git stash {}.",
-            evidence["superseded_run_id"].as_str().unwrap_or("unknown"),
-            evidence["stash_oid"].as_str().unwrap_or("unknown"),
+            evidence.superseded_run_id, evidence.stash_oid,
         ));
     }
     notes
@@ -5514,7 +5517,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
         .unwrap_or_else(|| RECIPE_ONLY_LIFECYCLE_STATE.to_string());
     let recovery_legal = record
         .as_ref()
-        .is_some_and(|record| record.metadata.get("superseded_by_run_id").is_none());
+        .is_some_and(|record| record.superseded_by_run_id().is_none());
     let promotion_claim = lifecycle_store
         .operation_claim(record_run_id, &format!("promote:{record_run_id}"))
         .ok()
