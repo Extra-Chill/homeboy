@@ -30,10 +30,27 @@ const PATCH_CAPTURE_EXCLUDES: &[&str] = &[
     ".cache",
 ];
 
+mod git_snapshot;
+
+const PATCH_DIFF_FLAGS: &[&str] = &[
+    "--binary",
+    "--full-index",
+    "--no-renames",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
 pub(super) struct BaselineCapture {
-    _scratch: ScratchDir,
-    path: PathBuf,
+    scratch: ScratchDir,
+    snapshot: BaselineSnapshot,
     excludes: Vec<String>,
+}
+
+enum BaselineSnapshot {
+    Git(git_snapshot::Snapshot),
+    Copy(PathBuf),
 }
 
 struct ScratchDir {
@@ -94,14 +111,23 @@ pub(super) fn capture_baseline_in_root(
         ));
     }
     let scratch = create_scratch_dir_in_root(artifact_root, "baseline")?;
-    let baseline_path = scratch.path.join("baseline");
     let excludes = source_snapshot
         .map(|snapshot| snapshot.sync_excludes.clone())
         .unwrap_or_default();
-    copy_dir_filtered(cwd_path, &baseline_path, cwd_path, &excludes)?;
+    let snapshot = if crate::git::repo_root(cwd_path).is_some() {
+        BaselineSnapshot::Git(git_snapshot::Snapshot::capture(
+            cwd_path,
+            &scratch.path,
+            &excludes,
+        )?)
+    } else {
+        let path = scratch.path.join("baseline");
+        copy_dir_filtered(cwd_path, &path, cwd_path, &excludes)?;
+        BaselineSnapshot::Copy(path)
+    };
     Ok(BaselineCapture {
-        _scratch: scratch,
-        path: baseline_path,
+        scratch,
+        snapshot,
         excludes,
     })
 }
@@ -147,13 +173,7 @@ pub(super) fn capture_patch_report_in_root(
     baseline: &BaselineCapture,
     exit_code: i32,
 ) -> Result<PatchCaptureReport> {
-    let after_scratch = create_scratch_dir_in_root(artifact_root, "after")?;
-    let after_path = after_scratch.path.join("after");
-    let cwd_path = Path::new(cwd);
-    copy_dir_filtered(cwd_path, &after_path, cwd_path, &baseline.excludes)?;
-
-    let patch = normalized_no_index_diff(&baseline.path, &after_path)?;
-    let modified_files = no_index_modified_files(&baseline.path, &after_path)?;
+    let (patch, modified_files) = capture_delta(Path::new(cwd), baseline)?;
     let run_id = format!("runner-exec-{job_id}");
     let artifact_id = format!("runner-fix-patch-{job_id}");
     let patch_artifact_path = if patch.trim().is_empty() {
@@ -208,7 +228,14 @@ fn create_scratch_dir_in_root(artifact_root: &Path, label: &str) -> Result<Scrat
             Some(format!("create scratch directory {}", path.display())),
         )
     })?;
-    Ok(ScratchDir { path })
+    let mut scratch = ScratchDir { path };
+    scratch.path = scratch.path.canonicalize().map_err(|err| {
+        Error::internal_io(
+            err.to_string(),
+            Some(format!("resolve {}", scratch.path.display())),
+        )
+    })?;
+    Ok(scratch)
 }
 
 fn write_patch_artifact_in_root(
@@ -292,11 +319,32 @@ fn persist_patch_run(input: PatchRunInput<'_>) -> Result<()> {
     Ok(())
 }
 
+fn capture_delta(cwd: &Path, baseline: &BaselineCapture) -> Result<(String, Vec<String>)> {
+    let BaselineCapture {
+        scratch,
+        snapshot,
+        excludes,
+    } = baseline;
+    match snapshot {
+        BaselineSnapshot::Git(snapshot) => snapshot.diff(cwd, &scratch.path, excludes),
+        BaselineSnapshot::Copy(path) => {
+            let after = scratch.path.join("after");
+            copy_dir_filtered(cwd, &after, cwd, excludes)?;
+            Ok((
+                normalized_no_index_diff(path, &after)?,
+                no_index_modified_files(path, &after)?,
+            ))
+        }
+    }
+}
+
 fn normalized_no_index_diff(baseline: &Path, after: &Path) -> Result<String> {
     let output = crate::git::run_git_output(
         std::path::Path::new("."),
-        &["diff", "--no-index", "--binary", "--"]
+        &["diff", "--no-index"]
             .into_iter()
+            .chain(PATCH_DIFF_FLAGS.iter().copied())
+            .chain(["--"])
             .map(std::ffi::OsString::from)
             .chain(
                 [baseline]
@@ -327,34 +375,45 @@ fn normalized_no_index_diff(baseline: &Path, after: &Path) -> Result<String> {
 fn no_index_modified_files(baseline: &Path, after: &Path) -> Result<Vec<String>> {
     let output = crate::git::run_git_output(
         std::path::Path::new("."),
-        &["diff", "--no-index", "--name-only", "--"]
-            .into_iter()
-            .map(std::ffi::OsString::from)
-            .chain(
-                [baseline]
-                    .into_iter()
-                    .map(std::ffi::OsString::from)
-                    .chain([after].into_iter().map(std::ffi::OsString::from)),
-            )
-            .collect::<Vec<_>>(),
+        &[
+            "diff",
+            "--no-index",
+            "--no-renames",
+            "--name-status",
+            "-z",
+            "--",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .chain(
+            [baseline]
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .chain([after].into_iter().map(std::ffi::OsString::from)),
+        )
+        .collect::<Vec<_>>(),
         "git",
     )
     .map_err(|err| {
         Error::internal_io(
             err.to_string(),
-            Some("run git diff --name-only".to_string()),
+            Some("run git diff --name-status".to_string()),
         )
     })?;
     let code = output.status.code().unwrap_or(1);
     if code > 1 {
         return Err(Error::internal_unexpected(format!(
-            "git diff --name-only failed: {}",
+            "git diff --name-status failed: {}",
             String::from_utf8_lossy(&output.stderr)
         )));
     }
     let mut files = BTreeSet::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let path = Path::new(line);
+    let names = String::from_utf8_lossy(&output.stdout);
+    // Without renames each record is a status/path pair. Unlike --name-only,
+    // --name-status includes the old path for deletions.
+    let mut fields = names.split_terminator('\0');
+    while let (Some(_status), Some(name)) = (fields.next(), fields.next()) {
+        let path = Path::new(name);
         let relative = path
             .strip_prefix(after)
             .or_else(|_| path.strip_prefix(baseline))
@@ -371,12 +430,27 @@ fn no_index_modified_files(baseline: &Path, after: &Path) -> Result<Vec<String>>
 
 fn normalize_patch_paths(patch: &str, baseline: &Path, after: &Path) -> String {
     let baseline = baseline.to_string_lossy();
+    let baseline = baseline.trim_start_matches('/');
     let after = after.to_string_lossy();
+    let after = after.trim_start_matches('/');
     patch
-        .replace(&format!("a/{baseline}"), "a")
-        .replace(&format!("b/{after}"), "b")
-        .replace(baseline.as_ref(), "a")
-        .replace(after.as_ref(), "b")
+        .split_inclusive('\n')
+        .map(|line| {
+            if line.starts_with("diff --git ")
+                || line.starts_with("--- ")
+                || line.starts_with("+++ ")
+            {
+                // For additions and deletions no-index uses the side that
+                // exists for *both* paths in the diff header.
+                line.replace(&format!("a/{baseline}/"), "a/")
+                    .replace(&format!("a/{after}/"), "a/")
+                    .replace(&format!("b/{baseline}/"), "b/")
+                    .replace(&format!("b/{after}/"), "b/")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect()
 }
 
 fn copy_dir_filtered(source: &Path, target: &Path, root: &Path, excludes: &[String]) -> Result<()> {
@@ -461,8 +535,95 @@ mod tests {
         let baseline =
             capture_baseline(&workspace.path().display().to_string(), None).expect("baseline");
 
-        assert!(baseline.path.join("file.txt").exists());
-        assert!(!baseline.path.join("target").exists());
+        let BaselineSnapshot::Copy(path) = baseline.snapshot else {
+            panic!("non-Git workspace must use copy capture");
+        };
+        assert!(path.join("file.txt").exists());
+        assert!(!path.join("target").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_capture_matches_copy_delta() {
+        use crate::test_support::run_git_command as git;
+        use std::os::unix::fs::PermissionsExt;
+
+        for (case, expected) in [
+            ("edit", vec!["dirty.txt"]),
+            ("add", vec!["new file.txt"]),
+            ("delete", vec!["dirty.txt", "untracked.txt"]),
+            ("mode", vec!["dirty.txt"]),
+            ("binary", vec!["untracked.txt"]),
+            ("excluded", vec![]),
+        ] {
+            let root = tempfile::tempdir().expect("root");
+            git(root.path(), &["init", "--quiet"]);
+            // Capture from a component subdirectory, on an unborn branch with
+            // a staged version that differs from the actual baseline.
+            let cwd = root.path().join("component");
+            fs::create_dir(&cwd).unwrap();
+            fs::write(root.path().join("outside.txt"), "outside baseline\n").unwrap();
+            fs::write(cwd.join("dirty.txt"), "staged\n").unwrap();
+            git(&cwd, &["add", "dirty.txt"]);
+            fs::write(cwd.join("dirty.txt"), "dirty baseline\n").unwrap();
+            fs::write(cwd.join("untracked.txt"), "untracked baseline\n").unwrap();
+            fs::write(cwd.join(".gitignore"), "ignored.txt\n").unwrap();
+            fs::create_dir_all(cwd.join("nested/vendor")).unwrap();
+            fs::create_dir_all(cwd.join("custom-cache")).unwrap();
+            let index = root.path().join(".git/index");
+            let index_before = fs::read(&index).unwrap();
+            let mut source =
+                crate::source_snapshot::existing_remote("lab", "/runner/workspace", None);
+            source.sync_excludes = vec!["custom-*".into()];
+
+            let artifacts = tempfile::tempdir().unwrap();
+            let baseline =
+                capture_baseline_in_root(artifacts.path(), cwd.to_str().unwrap(), Some(&source))
+                    .unwrap();
+            assert!(matches!(baseline.snapshot, BaselineSnapshot::Git(_)));
+            assert!(!baseline.scratch.path.join("baseline").exists());
+
+            let copy_scratch = create_scratch_dir_in_root(artifacts.path(), "copy").unwrap();
+            let copy_path = copy_scratch.path.join("before");
+            let mut copy_excludes = source.sync_excludes.clone();
+            copy_excludes.push("ignored.txt".into());
+            copy_dir_filtered(&cwd, &copy_path, &cwd, &copy_excludes).unwrap();
+            let copy = BaselineCapture {
+                scratch: copy_scratch,
+                snapshot: BaselineSnapshot::Copy(copy_path),
+                excludes: copy_excludes,
+            };
+
+            match case {
+                "edit" => fs::write(cwd.join("dirty.txt"), "edited\n").unwrap(),
+                "add" => fs::write(cwd.join("new file.txt"), "added\n").unwrap(),
+                "delete" => {
+                    fs::remove_file(cwd.join("dirty.txt")).unwrap();
+                    fs::remove_file(cwd.join("untracked.txt")).unwrap();
+                }
+                "mode" => {
+                    fs::set_permissions(cwd.join("dirty.txt"), fs::Permissions::from_mode(0o755))
+                        .unwrap()
+                }
+                "binary" => fs::write(cwd.join("untracked.txt"), b"\0binary\0").unwrap(),
+                "excluded" => {
+                    for path in [
+                        "ignored.txt",
+                        "nested/vendor/new.txt",
+                        "custom-cache/new.txt",
+                    ] {
+                        fs::write(cwd.join(path), "excluded\n").unwrap();
+                    }
+                }
+                _ => unreachable!(),
+            }
+            fs::write(root.path().join("outside.txt"), "outside edit\n").unwrap();
+            let (patch, paths) = capture_delta(&cwd, &baseline).unwrap();
+            let copy_delta = capture_delta(&cwd, &copy).unwrap();
+            assert_eq!(paths, expected, "{case}");
+            assert_eq!((patch, paths), copy_delta, "{case}");
+            assert_eq!(fs::read(&index).unwrap(), index_before, "{case}");
+        }
     }
 
     #[test]
