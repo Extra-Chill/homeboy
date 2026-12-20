@@ -2146,7 +2146,17 @@ fn orchestration_tick_loop(
     interval: std::time::Duration,
     shutdown: mpsc::Receiver<()>,
 ) {
+    let mut indexed = false;
     loop {
+        if !indexed {
+            observed_daemon_pass("orchestration_index", || {
+                crate::observation::ObservationStore::prepare_orchestration_work_index(
+                    &paths::observation_db()?,
+                )?;
+                indexed = true;
+                Ok(())
+            });
+        }
         isolated_tick(|| {
             observed_daemon_pass("orchestration", || {
                 orchestration::reconcile_stale_active_runs().map(|_| ())
