@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.558.6] - 2026-12-20
+
+### Fixed
+- wait for gate scratch space and retry storage failures
+- recover candidates after Lab gate transport failures
+- honor host placement policy during regate recovery
+- isolate hygiene, runtime promotion, and release fixtures
+
 ## [0.558.5] - 2026-12-20
 
 ### Changed
