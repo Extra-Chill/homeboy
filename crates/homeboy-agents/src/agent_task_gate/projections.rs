@@ -277,6 +277,7 @@ pub(super) fn gate_result_evidence(report: &AgentTaskGateReport) -> serde_json::
         "test_result": report.test_result,
         "test_execution_outcome": test_evidence.outcome,
         "test_counts": test_evidence.counts,
+        "cook_test_delta": report.cook_test_delta,
         "cargo_selection": report.cargo_selection,
         "environment": report.environment,
     })

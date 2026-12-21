@@ -1577,6 +1577,7 @@ pub(crate) fn finalize_with_three_reverified_gates(
                 command: format!("cargo {}", gate.evidence["command"][1].as_str().unwrap()),
                 label: Some(gate.name.clone()),
                 status: "succeeded".to_string(),
+                cook_test_delta: None,
                 test_execution_outcome: None,
                 candidate_commit: "reverified-sha".to_string(),
                 candidate_tree: "reverified-tree".to_string(),
