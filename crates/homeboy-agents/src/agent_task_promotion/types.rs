@@ -87,9 +87,7 @@ pub struct AgentTaskPromotionGateOutcome {
 }
 
 impl AgentTaskPromotionReport {
-    /// Whether the report can cross the finalization boundary. Every gate must
-    /// pass on the candidate; a gate the base also fails is baseline-red
-    /// evidence, not verification (#19943).
+    /// Whether all declared gates passed on the candidate.
     pub fn finalization_eligible(&self) -> bool {
         !self.deterministic_gates.is_empty() && self.finalization_blocking_gates().next().is_none()
     }
@@ -125,24 +123,6 @@ impl AgentTaskPromotionReport {
                             == crate::agent_task_gate::AgentTaskGateTermination::Completed
                         && gate.lab_transport_non_execution())
             })
-    }
-
-    /// Inherited failures that still block finalization (#19943).
-    pub fn baseline_red_gates(&self) -> impl Iterator<Item = &AgentTaskGateReport> {
-        self.finalization_blocking_gates().filter(|gate| {
-            gate.status == AgentTaskGateStatus::AcceptedInheritedFailure
-                && matches_baseline_failure(gate)
-        })
-    }
-
-    /// Whether the only gates keeping this applied candidate from publishing
-    /// also fail on the immutable base. Re-running the same declared gates can
-    /// only reproduce that verdict (#20291): delivery, status and recovery all
-    /// read this one answer.
-    pub fn blocked_only_by_baseline_red(&self) -> bool {
-        let mut blocking = self.finalization_blocking_gates().peekable();
-        blocking.peek().is_some()
-            && blocking.all(|gate| self.baseline_red_gates().any(|red| std::ptr::eq(red, gate)))
     }
 
     pub fn gate_outcome(&self) -> AgentTaskPromotionGateOutcome {
@@ -229,18 +209,6 @@ impl AgentTaskPromotionReport {
             applied
                 && gate.visibility == HomeboyGateVisibility::Visible
                 && gate_finalization_eligible(gate)
-                && self.gate_candidate_identity_matches(gate)
-        })
-    }
-
-    /// Visible gates on the published candidate that failed and reproduced the
-    /// same failure on the recorded base (#19642).
-    pub(crate) fn visible_inherited_failure_candidate_gates(
-        &self,
-    ) -> impl Iterator<Item = &AgentTaskGateReport> {
-        self.deterministic_gates.iter().filter(move |gate| {
-            gate.visibility == HomeboyGateVisibility::Visible
-                && gate.status == AgentTaskGateStatus::AcceptedInheritedFailure
                 && self.gate_candidate_identity_matches(gate)
         })
     }
@@ -456,31 +424,6 @@ fn promotion_report_schema() -> String {
     AGENT_TASK_PROMOTION_REPORT_SCHEMA.to_string()
 }
 
-fn matches_baseline_failure(gate: &AgentTaskGateReport) -> bool {
-    gate.baseline_comparison.as_ref().is_some_and(|comparison| {
-        comparison.result == crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed
-            && comparison.matches_candidate_failure
-    })
-}
-
-/// Only a green gate or an inherited failure with a complete structured test
-/// digest can verify the candidate. Opaque inherited failures remain red.
 fn gate_finalization_eligible(gate: &AgentTaskGateReport) -> bool {
-    (gate.status == AgentTaskGateStatus::Succeeded && gate.exit_code == 0)
-        || (gate.status == AgentTaskGateStatus::AcceptedInheritedFailure
-            && gate.exit_code != 0
-            && gate.termination == crate::agent_task_gate::AgentTaskGateTermination::Completed
-            && gate.workspace_mutation.is_none()
-            && !gate.environment_unavailable()
-            && gate.complete_structured_test_failures()
-            && matches_baseline_failure(gate)
-            && gate.baseline_comparison.as_ref().is_some_and(|comparison| {
-                comparison
-                    .failure_attribution
-                    .as_ref()
-                    .is_some_and(|attribution| {
-                        attribution.new_failures.is_empty()
-                            && !attribution.inherited_failures.is_empty()
-                    })
-            }))
+    gate.status == AgentTaskGateStatus::Succeeded && gate.exit_code == 0
 }

@@ -60,7 +60,7 @@ pub(super) fn apply_component_default_verify_gates(
     let component_cwd = component_gate_cwd(component)?;
     for gate in component_default_gates(&component.default_verify_gates, &component_cwd) {
         args.gates
-            .push_controller_verify(gate, "component-default", None, false);
+            .push_controller_verify(gate, "component-default", None);
     }
     homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
         args.gates
@@ -340,8 +340,7 @@ pub(super) fn apply_component_test_gate_for_siblings(
         "homeboy-injected"
     };
     let label = changed_component_gate_label("tests", uncovered.iter().map(|c| c.id.as_str()));
-    args.gates
-        .push_controller_verify(gate, source, Some(label), true);
+    args.gates.push_controller_verify(gate, source, Some(label));
     Ok(())
 }
 
@@ -361,7 +360,7 @@ fn apply_single_component_test_gate(
     }
     for gate in gates {
         args.gates
-            .push_controller_verify(gate, "extension-inferred", None, false);
+            .push_controller_verify(gate, "extension-inferred", None);
     }
     Ok(())
 }

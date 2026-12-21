@@ -509,32 +509,6 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
     }
 }
 
-/// A gate that also fails on base does not verify the candidate (#19943), so
-/// an accepted inherited gate result never crosses the finalization boundary.
-#[test]
-fn refuses_accepted_inherited_gate_at_finalization() {
-    let mut backend = MockBackend {
-        changed_files: vec!["src/lib.rs".to_string()],
-        ..Default::default()
-    };
-    let mut options = options();
-
-    let mut inherited = options.normalized_gate_results[0].clone();
-    inherited.id = "baseline-check".to_string();
-    inherited.name = "cargo test baseline_check".to_string();
-    inherited.status = HomeboyGateStatus::AcceptedInheritedFailure;
-    options.normalized_gate_results.push(inherited);
-
-    let error = finalize_pr_with_backend(options, &mut backend)
-        .expect_err("baseline-red gate does not publish");
-    assert!(
-        error.message.contains("cargo test baseline_check"),
-        "{}",
-        error.message
-    );
-    assert!(!backend.created && !backend.committed && !backend.pushed);
-}
-
 #[test]
 fn published_body_warns_only_for_added_evidence_notes() {
     let evidence = "Observed the expected behavior in the focused fixture.";
@@ -2396,66 +2370,6 @@ fn durable_finalization_rejects_red_gates_when_latest_producer_failed() {
 }
 
 #[test]
-fn durable_finalization_recovers_served_model_and_refuses_inherited_gate() {
-    // A gate the base also fails does not verify the candidate (#19943).
-    for (inherited_gate, served_model, refusal) in [
-        (false, Some("gpt-6.1-sol"), None),
-        (true, Some("gpt-6.1-sol"), Some("gates are not green")),
-        (false, None, None),
-    ] {
-        let mut gate_proof = successful_gate_proof();
-        gate_proof.promotion.changed_files = vec!["src/lib.rs".to_string()];
-        if inherited_gate {
-            let mut inherited =
-                serde_json::to_value(&gate_proof.promotion.deterministic_gates[0]).unwrap();
-            inherited["id"] = json!("inherited");
-            inherited["status"] = json!("accepted_inherited_failure");
-            inherited["exit_code"] = json!(1);
-            inherited["failure_evidence"] = json!({
-                "classification": "candidate_code", "summary": "baseline failure",
-                "command": "cargo test", "exit_code": 1, "agent_feedback": "inherited"
-            });
-            inherited["baseline_comparison"] = json!({
-                "base_ref": "main", "exit_code": 1, "failure_fingerprint": "same",
-                "matches_candidate_failure": true, "result": "baseline_red"
-            });
-            gate_proof
-                .promotion
-                .deterministic_gates
-                .push(serde_json::from_value(inherited).unwrap());
-            let mut normalized = gate_proof.promotion.gate_results[0].clone();
-            normalized.id = "inherited".to_string();
-            normalized.status = HomeboyGateStatus::AcceptedInheritedFailure;
-            gate_proof.promotion.gate_results.push(normalized);
-        }
-        let mut lifecycle = successful_lifecycle("");
-        lifecycle.lifecycle.execution.state = RunExecutionState::CandidateRecoverable;
-        lifecycle.provider_runtime[0].state = ProviderRuntimeState::Failed;
-        lifecycle.provider_runtime[0].metadata =
-            json!({ "served_models": served_model.into_iter().collect::<Vec<_>>() });
-        let mut backend = MockBackend {
-            changed_files: vec!["src/lib.rs".to_string()],
-            lifecycle: Some(lifecycle),
-            gate_proof: Some(gate_proof),
-            ..Default::default()
-        };
-        let mut finalization_options = options();
-        finalization_options.manual_finalization = false;
-        finalization_options.changed_files = vec!["src/lib.rs".to_string()];
-        let result = finalize_pr_with_backend(finalization_options, &mut backend);
-        if let Some(reason) = refusal {
-            let error = result.expect_err("unsafe recovery refused");
-            assert!(error.message.contains(reason), "{}", error.message);
-            assert!(!backend.committed && !backend.pushed && !backend.created);
-        } else {
-            let report = result.expect("green gates with served model publish");
-            assert_eq!(report.review_dossier.ai_assistance.model, "GPT-5.5");
-            assert!(backend.created);
-        }
-    }
-}
-
-#[test]
 fn durable_finalization_rejects_model_less_terminal_record_without_mutation() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let plan = AgentTaskPlan::new(
@@ -2972,7 +2886,6 @@ pub(super) fn options() -> AgentTaskPrFinalizationOptions {
             verified_commands: Vec::new(),
             cook_run: None,
             failed_gates: Vec::new(),
-            inherited_failures: Vec::new(),
             self_review: None,
             changed_public_contracts: Vec::new(),
             public_contract_evidence: None,

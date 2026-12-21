@@ -13,7 +13,6 @@ fn gating_record(store: &AgentTaskLifecycleStore, run_id: &str) -> AgentTaskRunR
         PromotionGatePosition {
             ordinal: Some(2),
             total: 3,
-            base_replay: true,
         },
     )
     .expect("gate start");
@@ -41,7 +40,7 @@ fn progress_at(record: &AgentTaskRunRecord) -> chrono::DateTime<chrono::Utc> {
 }
 
 #[test]
-fn live_phase_names_the_running_gate_its_position_and_base_replay() {
+fn live_phase_names_the_running_gate_its_position() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let store = AgentTaskLifecycleStore::new(context.path_roots());
     let record = gating_record(&store, "cook-live-gate");
@@ -52,10 +51,8 @@ fn live_phase_names_the_running_gate_its_position_and_base_replay() {
     assert_eq!(live.phase, "gating");
     assert_eq!(live.gate.as_deref(), Some("npm test"));
     assert_eq!((live.gate_ordinal, live.gate_total), (Some(2), Some(3)));
-    assert!(live.base_replay);
     assert!(
-        live.summary
-            .starts_with("gating: gate 2/3 npm test, base replay ("),
+        live.summary.starts_with("gating: gate 2/3 npm test ("),
         "{}",
         live.summary
     );
@@ -319,7 +316,6 @@ fn replaced_gate_runner_job_records_one_gate_restart_status_shows() {
         PromotionGatePosition {
             ordinal: Some(2),
             total: 3,
-            base_replay: true,
         },
     )
     .expect("gate restart");

@@ -5076,23 +5076,8 @@ impl CandidateAdoptionFixture {
         executor: SharedAgentTaskExecutor,
         backend: &mut CaptureBackend,
     ) -> Result<AgentTaskRunResult<AgentTaskCookReport>> {
-        self.adopt_run_with_inherited_failure_acceptance(
-            &self.run_id,
-            dispatcher,
-            executor,
-            backend,
-        )
-    }
-
-    fn adopt_run_with_inherited_failure_acceptance(
-        &self,
-        run_id: &str,
-        dispatcher: impl FnOnce(&Value) -> Result<Option<Arc<dyn AgentTaskCookAttemptDispatcher>>>,
-        executor: SharedAgentTaskExecutor,
-        backend: &mut CaptureBackend,
-    ) -> Result<AgentTaskRunResult<AgentTaskCookReport>> {
         adopt_cook_candidate(
-            run_id,
+            &self.run_id,
             &self.candidate,
             AgentTaskCandidateAdoptionOptions {
                 ai_model: Some("openai/gpt-5.6-terra".to_string()),
@@ -5106,505 +5091,6 @@ impl CandidateAdoptionFixture {
     }
 }
 
-#[test]
-fn baseline_notification_names_the_third_verify_command_and_its_first_error() {
-    homeboy_core::test_support::with_isolated_home(|home| {
-        let (_remote, _source, root, destination) = behind_explicit_cwd_destination();
-        let _capacity =
-            homeboy_core::observation::disk_budget::test_seam::ample_disk_capacity_for_test(
-                root.path(),
-            );
-        let counter = home.path().join("baseline-counter");
-        let base = homeboy_core::git::head_sha(&destination).unwrap();
-        let third =
-            r#"sh -c 'echo run >> "$BASELINE_COUNTER"; echo "$BASELINE_ERRORS" >&2; exit 1'"#;
-        let command = format!("echo first-step\necho second-step\n{third}");
-        let dispatches = Arc::new(AtomicUsize::new(0));
-        let lifecycle = test_lifecycle_store();
-        let recipes = CookRecipeStore::for_lifecycle_store(&lifecycle);
-        for id in ["workflow-base-a", "workflow-base-b"] {
-            let mut options = batch_cook_options(
-                id,
-                Arc::new(BatchAttemptDispatcher {
-                    barrier: Arc::new(Barrier::new(1)),
-                    entered: dispatches.clone(),
-                    fail: true,
-                }),
-            );
-            options.workspace.to_worktree = destination.display().to_string();
-            options.workspace.source_worktree_path = Some(destination.clone());
-            options.identity.initial_plan.tasks[0].workspace.root =
-                Some(destination.display().to_string());
-            options.identity.initial_plan.tasks[0].metadata =
-                serde_json::json!({"worktree_provision": {"kind": "explicit_cwd"}});
-            options.gates.verify = vec![command.clone()];
-            options.gates.gate_environment.variables.extend([
-                ("BASELINE_COUNTER".into(), counter.display().to_string()),
-                (
-                    "BASELINE_ERRORS".into(),
-                    "Error: fixture-red\nError: cleanup failed".into(),
-                ),
-            ]);
-            options.gates.hydrate_dependencies = false;
-            options.gates.gate_environment.hydrate_dependencies = false;
-            let result = super::super::CookService::run(
-                options,
-                super::super::CookRuntime::production(
-                    Arc::new(UnusedExecutor),
-                    &recipes,
-                    &lifecycle,
-                )
-                .as_workflow_step(Some("wf-shared-baseline".into())),
-            )
-            .unwrap();
-            assert_eq!(
-                result.value.status,
-                CookStatus::BaselineRed,
-                "{:#?}",
-                result.value
-            );
-            let payload = crate::agent_task_notify::terminal_payload(&result.value, None, 1);
-            let body = payload.render_body();
-            assert!(
-                body.contains(&format!("Stop reason: baseline_red: {third}")),
-                "{body}"
-            );
-            assert!(body.contains("Error: Error: fixture-red"), "{body}");
-            assert!(!body.contains("cleanup failed"), "{body}");
-            assert!(!serde_json::to_string(&payload)
-                .unwrap()
-                .contains("first-step"));
-            let reason = result.value.stop_reason.as_deref().unwrap();
-            assert!(
-                reason.starts_with(&format!("baseline red: {third} on {base}")),
-                "{reason}"
-            );
-            let attempt = lifecycle
-                .read_record(result.value.latest_run_id.as_deref().unwrap())
-                .unwrap();
-            let log = attempt.metadata["cook_gate_baseline"][0]["log_artifact_ref"]
-                .as_str()
-                .unwrap();
-            let (_, artifact_id) = homeboy_core::artifact_ref::parse_artifact_uri(log).unwrap();
-            let artifact = lifecycle
-                .open_observation_readonly()
-                .unwrap()
-                .get_artifact(&artifact_id)
-                .unwrap()
-                .unwrap();
-            assert!(std::fs::read_to_string(artifact.path)
-                .unwrap()
-                .contains("fixture-red"));
-        }
-        assert_eq!(dispatches.load(Ordering::SeqCst), 0);
-        assert_eq!(std::fs::read_to_string(counter).unwrap(), "run\n");
-    });
-}
-
-#[test]
-fn declared_base_must_pass_failure_does_not_block_dispatch_but_ordinary_failure_does() {
-    use crate::agent_task_gate::must_pass_source;
-
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let (_remote, _source, root, destination) = behind_explicit_cwd_destination();
-        let _capacity =
-            homeboy_core::observation::disk_budget::test_seam::ample_disk_capacity_for_test(
-                root.path(),
-            );
-        let dispatches = Arc::new(AtomicUsize::new(0));
-        let lifecycle = test_lifecycle_store();
-        let recipes = CookRecipeStore::for_lifecycle_store(&lifecycle);
-        let acceptance = "echo acceptance-red >&2; exit 1";
-        let ordinary = "echo ordinary-red >&2; exit 1";
-        for (id, include_ordinary) in [("mixed-opaque", true), ("must-pass-only", false)] {
-            let mut options = batch_cook_options(
-                id,
-                Arc::new(BatchAttemptDispatcher {
-                    barrier: Arc::new(Barrier::new(1)),
-                    entered: dispatches.clone(),
-                    fail: true,
-                }),
-            );
-            options.workspace.to_worktree = destination.display().to_string();
-            options.workspace.source_worktree_path = Some(destination.clone());
-            options.identity.initial_plan.tasks[0].workspace.root =
-                Some(destination.display().to_string());
-            options.identity.initial_plan.tasks[0].metadata =
-                serde_json::json!({"worktree_provision": {"kind": "explicit_cwd"}});
-            options.gates.verify = vec![acceptance.into()];
-            options.gates.input_sources = vec![must_pass_source(acceptance)];
-            if include_ordinary {
-                options.gates.verify.push(ordinary.into());
-            }
-            options.gates.hydrate_dependencies = false;
-            options.gates.gate_environment.hydrate_dependencies = false;
-            let run_id = options.identity.initial_run_id.clone();
-            let result = super::super::CookService::run(
-                options,
-                super::super::CookRuntime::production(
-                    Arc::new(UnusedExecutor),
-                    &recipes,
-                    &lifecycle,
-                )
-                .as_workflow_step(Some("wf-mixed-gate-policy".into())),
-            )
-            .unwrap();
-            assert_eq!(
-                result.value.status == CookStatus::BaselineRed,
-                include_ordinary
-            );
-            assert_eq!(
-                dispatches.load(Ordering::SeqCst),
-                usize::from(!include_ordinary)
-            );
-            let record = lifecycle.read_record(&run_id).unwrap();
-            let gates = &record.metadata["cook_gate_baseline"];
-            assert_eq!(gates[0]["status"], "baseline_red");
-            assert_eq!(gates[0]["baseline_policy"], "require-pass");
-            if include_ordinary {
-                assert_eq!(gates[1]["status"], "baseline_red");
-                assert!(result.value.stop_reason.unwrap().contains(ordinary));
-            }
-        }
-    });
-}
-
-#[test]
-fn cook_baseline_admission_reuses_completed_observation_across_cooks() {
-    use crate::agent_task_gate::{
-        AgentTaskGateInputSource, AgentTaskGateRevealPolicy, AgentTaskGateVisibility,
-    };
-    use sha2::{Digest, Sha256};
-
-    let check =
-        |options: &CookRequest, store: &homeboy_core::observation::ObservationStore, base: &str| {
-            crate::agent_task_gate::preflight_reuse::with_workflow_instance(
-                Some("wf-observation-reuse".into()),
-                || super::super::cook_baseline::admit_base_gates(options, store, base).unwrap(),
-            )
-        };
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let mut fixture = CandidateAdoptionFixture::new("baseline-admission", 1, 0, true, None);
-        let counter = fixture.source.parent().unwrap().join("baseline-counter");
-        fixture.options.workspace.source_worktree_path = Some(fixture.source.clone());
-        fixture.options.gates.hydrate_dependencies = false;
-        fixture.options.gates.gate_environment.hydrate_dependencies = false;
-        fixture.options.gates.verify = vec![format!(
-            "echo run >> '{}'; printf 'test A ... FAILED\\n'; exit 1",
-            counter.display()
-        )];
-        let program = &fixture.options.gates.verify[0];
-        fixture.options.gates.input_sources = vec![AgentTaskGateInputSource {
-            require_pass: false,
-            cook_base_diff_only: false,
-            label: None,
-            visibility: AgentTaskGateVisibility::Visible,
-            source_kind: "file".into(),
-            path: Some("cook-a/inputs/1-verify.txt".into()),
-            sha256: format!("sha256:{:x}", Sha256::digest(program.as_bytes())),
-            size_bytes: program.len() as u64,
-            redaction_policy: AgentTaskGateRevealPolicy::FullEvidence,
-        }];
-        let base = homeboy_test_support::git::output(&fixture.source, &["rev-parse", "HEAD"]);
-        let store = homeboy_core::observation::store::ObservationStore::open_initialized_at(
-            fixture.source.parent().unwrap().join("baseline.sqlite"),
-        )
-        .unwrap();
-        let first = check(&fixture.options, &store, &base);
-        assert_eq!(first[0]["status"], "baseline_red");
-        assert!(first[0]["facts"]["failure_records"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|record| record.as_str().unwrap().contains("A")));
-        let mut second_cook = fixture.options.clone();
-        second_cook.identity.cook_id = "baseline-admission-b".into();
-        second_cook.identity.initial_run_id = "baseline-admission-b-attempt-1".into();
-        second_cook.gates.input_sources[0].path = Some("cook-b/inputs/1-verify.txt".into());
-
-        // Make taking an admission lock impossible. The second Cook must hit
-        // the complete admission record, not just reuse individual gate results
-        // after preparing a base checkout.
-        let lock_root = super::super::cook_baseline::baseline_lock_root(&store).unwrap();
-        std::fs::remove_dir_all(&lock_root).unwrap();
-        std::fs::write(&lock_root, []).unwrap();
-        let second = check(&second_cook, &store, &base);
-        assert_eq!(first, second);
-        std::fs::remove_file(&lock_root).unwrap();
-
-        // Admission policy changes must not execute an unchanged gate again.
-        fixture.options.gates.baseline_policy = crate::agent_task_gate::BaselinePolicy::Strict;
-        let strict = check(&fixture.options, &store, &base);
-        assert_eq!(first, strict);
-        assert_eq!(
-            std::fs::read_to_string(&counter).unwrap().lines().count(),
-            1
-        );
-        // A repro gate already ran on this base before dispatch; admission
-        // does not run it a second time.
-        fixture.options.gates.repro = fixture.options.gates.verify.clone();
-        let repro = check(&fixture.options, &store, &base);
-        assert_eq!(repro, serde_json::json!([]));
-        assert_eq!(std::fs::read_to_string(counter).unwrap().lines().count(), 1);
-    });
-}
-
-#[test]
-fn base_gate_admission_skips_only_cook_base_diffs() {
-    use crate::agent_task_gate::lint_scope::COOK_BASE_SHA_PLACEHOLDER;
-    use std::os::unix::fs::PermissionsExt;
-
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let mut fixture = CandidateAdoptionFixture::new("base-gate-scope", 1, 0, true, None);
-        let dir = fixture.source.parent().unwrap();
-        for program in ["composer", "homeboy"] {
-            let path = dir.join(program);
-            std::fs::write(&path, format!("#!/bin/sh\necho ran-{program}\n")).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        fixture.options.workspace.source_worktree_path = Some(fixture.source.clone());
-        fixture.options.gates.hydrate_dependencies = false;
-        fixture.options.gates.gate_environment.hydrate_dependencies = false;
-        let base = homeboy_test_support::git::output(&fixture.source, &["rev-parse", "HEAD"]);
-        let homeboy = format!("'{}' review lint fixture", dir.join("homeboy").display());
-        let composer = format!("'{}' test", dir.join("composer").display());
-        for (index, (command, marked, skipped)) in [
-            (
-                format!("HOMEBOY_LINT_BASE={COOK_BASE_SHA_PLACEHOLDER} {homeboy} --changed-since {COOK_BASE_SHA_PLACEHOLDER}"),
-                false,
-                true,
-            ),
-            (
-                format!("{homeboy} --changed-since '{base}'"),
-                false,
-                true,
-            ),
-            (
-                format!("( {homeboy}; exit 1 ) # generated diff guard"),
-                true,
-                true,
-            ),
-            (homeboy.clone(), false, false),
-            (
-                format!("{homeboy} --changed-since origin/main"),
-                false,
-                false,
-            ),
-            (
-                format!("{homeboy} --changed-since {COOK_BASE_SHA_PLACEHOLDER} && true"),
-                false,
-                false,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            fixture.options.gates.verify = vec![command.clone(), composer.clone()];
-            fixture.options.gates.input_sources = if marked {
-                let mut source = crate::agent_task_gate::must_pass_source(&command);
-                source.require_pass = false;
-                source.cook_base_diff_only = true;
-                vec![source]
-            } else {
-                Vec::new()
-            };
-            let store = homeboy_core::observation::store::ObservationStore::open_initialized_at(
-                dir.join(format!("baseline-{index}.sqlite")),
-            )
-            .unwrap();
-            let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let events = progress.clone();
-            let evidence = super::super::cook_baseline::admit_base_gates_observed(
-                &fixture.options,
-                &fixture.source,
-                &store,
-                &base,
-                Arc::new(move |event| events.lock().unwrap().push(event)),
-            )
-            .unwrap();
-            assert_eq!(
-                evidence[0]["status"],
-                if skipped { "skipped" } else { "passed" }
-            );
-            assert_eq!(evidence[1]["status"], "passed");
-            assert!(evidence[1]["facts"]["output_tail"].as_str().unwrap().contains("ran-composer"), "{evidence:#}");
-            if skipped {
-                assert_eq!(evidence[0]["reason"], "empty_on_base");
-                assert!(evidence[0].get("facts").is_none());
-                let progress = progress.lock().unwrap();
-                let gate =
-                    crate::agent_task_lifecycle::CookBaseGate::from_evidence(&progress[0], None);
-                assert_eq!(evidence[0]["command"], command);
-                let detail = gate.detail();
-                assert!(detail.starts_with("baseline gate 1/2 `"), "{detail}");
-                assert!(detail.ends_with("`, skipped (empty_on_base)"), "{detail}");
-                assert_eq!(progress.iter().filter(|event| event["gate_index"] == 1).count(), 1);
-            } else {
-                assert!(evidence[0]["facts"]["output_tail"].as_str().unwrap().contains("ran-homeboy"), "{evidence:#}");
-            }
-            assert_eq!(fixture.options.gates.verify, [command, composer.clone()]);
-        }
-    });
-}
-
-/// Admission's base run of a gate answers the candidate comparison of that
-/// gate: a candidate failure the recorded red base explains is neither re-run
-/// nor replayed on the base (#19672).
-#[test]
-fn candidate_failure_resolves_from_the_admission_baseline_without_retry_or_replay() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let mut fixture = CandidateAdoptionFixture::new("baseline-reuse", 1, 0, true, None);
-        let counter = fixture.source.parent().unwrap().join("baseline-counter");
-        fixture.options.workspace.source_worktree_path = Some(fixture.source.clone());
-        fixture.options.gates.hydrate_dependencies = false;
-        fixture.options.gates.gate_environment.hydrate_dependencies = false;
-        let command = format!(
-            "echo run >> '{}'; printf 'test A ... FAILED\\n'; exit 1",
-            counter.display()
-        );
-        fixture.options.gates.verify = vec![command.clone()];
-        let base = homeboy_test_support::git::output(&fixture.source, &["rev-parse", "HEAD"]);
-        let store = homeboy_core::observation::store::ObservationStore::open_initialized_at(
-            fixture.source.parent().unwrap().join("baseline.sqlite"),
-        )
-        .unwrap();
-        let runs = || std::fs::read_to_string(&counter).unwrap().lines().count();
-        let admission =
-            super::super::cook_baseline::admit_base_gates(&fixture.options, &store, &base).unwrap();
-        assert_eq!(admission[0]["status"], "baseline_red");
-        assert_eq!(runs(), 1);
-
-        let declared = fixture.options.gates.clone();
-        let explains = {
-            let database = store.database_path().to_path_buf();
-            let (base, declared) = (base.clone(), declared.clone());
-            Box::new(move |gate: &crate::agent_task_gate::AgentTaskGateReport| {
-                let store =
-                    homeboy_core::observation::store::ObservationStore::open_initialized_at(
-                        &database,
-                    )
-                    .unwrap();
-                super::super::recorded_base_explains_failure(&store, gate, &base, &declared)
-            })
-        };
-        let gate = crate::agent_task_gate::with_recorded_base_failure(explains, || {
-            crate::agent_task_gate::run_gate_command_with_supervision(
-                &fixture.source,
-                1,
-                &command,
-                crate::agent_task_gate::AgentTaskGateVisibility::Visible,
-                crate::agent_task_gate::AgentTaskGateRevealPolicy::FullEvidence,
-                None,
-                None,
-                &fixture.options.gates.gate_environment,
-                &[],
-            )
-        })
-        .unwrap();
-        assert_eq!(
-            gate.status,
-            crate::agent_task_gate::AgentTaskGateStatus::Failed
-        );
-        assert_eq!(runs(), 2, "an explained candidate failure is not re-run");
-
-        let mut gates = vec![gate];
-        super::super::compare_gate_failures(
-            &store,
-            &mut gates,
-            1,
-            &declared,
-            &fixture.source,
-            &base,
-            std::time::Duration::from_secs(30),
-            None,
-            |_, _| Ok(()),
-        )
-        .unwrap();
-        assert_eq!(runs(), 2, "the recorded base is not replayed");
-        assert_eq!(
-            gates[0].status,
-            crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure,
-            "{:#?}",
-            gates[0]
-        );
-        let comparison = gates[0].baseline_comparison.as_ref().unwrap();
-        assert_eq!(
-            comparison.result,
-            crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed
-        );
-        assert!(comparison
-            .diagnostic
-            .as_deref()
-            .unwrap()
-            .contains("reused recorded baseline"));
-    });
-}
-
-/// A command gate that fails on the immutable base does not verify the
-/// candidate (#19943): base-red + candidate-red stops the Cook unpublished at
-/// `baseline_red`, naming the gate and its base failure, under the default
-/// `new-failures-only` policy.
-#[test]
-fn adoption_stops_unpublished_when_a_command_gate_also_fails_on_base() {
-    use crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed;
-    for (case, command, base_output) in [
-        ("inherited", "printf inherited >&2; exit 1", "inherited"),
-        ("opaque_red", "cat lib.rs >&2; exit 1", "base"),
-    ] {
-        homeboy_core::test_support::with_isolated_home(|_| {
-            let mut fixture = CandidateAdoptionFixture::new(case, 1, 0, false, None);
-            fixture.options.gates.verify = vec![command.to_string()];
-            assert_eq!(
-                fixture.options.gates.baseline_policy,
-                crate::agent_task_gate::BaselinePolicy::NewFailuresOnly
-            );
-            persist_initial_recipe(&fixture.options).unwrap();
-            let mut backend = CaptureBackend::default();
-            let result = fixture
-                .adopt(|_| Ok(None), Arc::new(UnusedExecutor), &mut backend)
-                .unwrap();
-            assert_eq!(result.exit_code, 1, "{case}: {:#?}", result.value);
-            assert_eq!(result.value.status.as_str(), "baseline_red", "{case}");
-            assert!(
-                !backend.committed && !backend.pushed && !backend.created,
-                "{case}"
-            );
-            assert!(result.value.finalization.is_none(), "{case}");
-            let reason = result.value.stop_reason.as_deref().unwrap_or_default();
-            assert!(
-                reason.starts_with("gate_baseline_red: gate `"),
-                "{case}: {reason}"
-            );
-            assert!(reason.contains(command), "{case}: {reason}");
-            assert!(
-                reason.contains("(exit 1, base output: `"),
-                "{case}: {reason}"
-            );
-            assert!(reason.contains(base_output), "{case}: {reason}");
-            assert!(reason.contains("--regate"), "{case}: {reason}");
-            let gate = &result.value.attempts[0]
-                .promotion
-                .as_ref()
-                .unwrap()
-                .deterministic_gates[0];
-            assert_eq!(
-                gate.baseline_comparison.as_ref().unwrap().result,
-                BaselineRed,
-                "{case}"
-            );
-            let replay = fixture
-                .adopt(|_| Ok(None), Arc::new(UnusedExecutor), &mut backend)
-                .unwrap();
-            assert_eq!(
-                replay.value.status.as_str(),
-                "baseline_red",
-                "{case}: durable replay"
-            );
-            assert!(!backend.created, "{case}: durable replay");
-        });
-    }
-}
-
 /// #20317: a component already carries lint findings in a file the candidate
 /// touches. The operator declared a plain `homeboy review lint <component>`
 /// gate, which Cook resolves to the Cook-base differential form. A candidate
@@ -5615,7 +5101,6 @@ fn adoption_stops_unpublished_when_a_command_gate_also_fails_on_base() {
 #[cfg(unix)]
 #[test]
 fn plain_lint_gate_scoped_to_cook_base_matches_ci_on_lint_debt() {
-    use crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed;
     let plain = "homeboy review lint fixture";
     let scoped = crate::agent_task_gate::lint_scope::cook_scoped_lint_gate(plain)
         .expect("plain lint gate resolves to the Cook-base form");
@@ -5633,7 +5118,7 @@ fn plain_lint_gate_scoped_to_cook_base_matches_ci_on_lint_debt() {
             "FINDING new();\n",
             "durable_failure",
         ),
-        ("lint-debt-full", plain, "clean();\n", "baseline_red"),
+        ("lint-debt-full", plain, "clean();\n", "durable_failure"),
     ] {
         homeboy_core::test_support::with_isolated_home(|home| {
             // A stand-in `homeboy review lint`: a line containing FINDING is a
@@ -5653,6 +5138,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 if [ -z "$since" ]; then
+  git show HEAD:legacy.php >> '{log}'
   found=$(git grep -c FINDING | wc -l)
   [ "$found" -eq 0 ] || {{ git grep -n FINDING; exit 1; }}
   exit 0
@@ -5744,13 +5230,24 @@ done
                     since.lines().next() == Some(base.as_str()),
                     "{case}: {since}"
                 );
+            } else {
+                // This gate fails on both trees, but only the candidate is run.
+                let runs = std::fs::read_to_string(&since_log).unwrap();
+                let lines: Vec<_> = runs.lines().collect();
+                assert!(!lines.is_empty());
+                assert!(
+                    lines
+                        .chunks_exact(2)
+                        .all(|run| run == ["FINDING old();", "clean();"])
+                        && lines.len() % 2 == 0,
+                    "every gate execution must use the candidate: {runs}"
+                );
             }
             let gate = &result.value.attempts[0]
                 .promotion
                 .as_ref()
                 .unwrap()
                 .deterministic_gates[0];
-            let comparison = gate.baseline_comparison.as_ref().map(|c| c.result);
             match case {
                 "lint-debt-clean" => assert_eq!(
                     gate.status,
@@ -5764,104 +5261,14 @@ done
                         "{gate:#?}"
                     );
                     assert!(gate.stdout.contains("legacy.php: new lint finding"));
-                    assert_eq!(
-                        comparison,
-                        Some(crate::agent_task_gate::AgentTaskGateDifferentialResult::CandidateRegression),
-                        "{gate:#?}"
-                    );
                 }
-                _ => assert_eq!(comparison, Some(BaselineRed), "{gate:#?}"),
+                _ => assert_eq!(
+                    gate.status,
+                    crate::agent_task_gate::AgentTaskGateStatus::Failed
+                ),
             }
         });
     }
-}
-
-#[test]
-fn adoption_replays_candidate_and_baseline_gates_from_the_repository_root() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let mut fixture =
-            CandidateAdoptionFixture::new("cook-13091-component-cwd", 1, 0, true, None);
-        let component = fixture.source.join("component");
-        std::fs::create_dir(&component).expect("create component workspace");
-        std::fs::write(component.join("marker"), "unchanged\n").expect("write component baseline");
-        homeboy_test_support::git::output(&fixture.source, &["add", "component/marker"]);
-        homeboy_test_support::git::output(&fixture.source, &["commit", "-m", "component baseline"]);
-        let component_base =
-            homeboy_test_support::git::output(&fixture.source, &["rev-parse", "HEAD"]);
-        std::fs::write(fixture.source.join("candidate.txt"), "candidate\n")
-            .expect("write unrelated candidate change");
-        homeboy_test_support::git::output(&fixture.source, &["add", "candidate.txt"]);
-        homeboy_test_support::git::output(
-            &fixture.source,
-            &["commit", "-m", "component candidate"],
-        );
-        fixture.candidate =
-            homeboy_test_support::git::output(&fixture.source, &["rev-parse", "HEAD"]);
-        fixture.options.workspace.task_base_sha = Some(component_base.clone());
-        std::fs::write(
-            &fixture.provider,
-            format!(
-                "#!/bin/sh\ncat >/dev/null\ngit -C {target} fetch origin {candidate}\ngit -C {target} reset --hard --quiet FETCH_HEAD\nprintf '{{\"schema\":\"homeboy/agent-task-promotion-apply-response/v1\",\"workspace_path\":\"{target}\",\"command_evidence\":[]}}'\n",
-                target = fixture.target.display(),
-                candidate = fixture.candidate,
-            ),
-        )
-        .expect("update promotion provider");
-        fixture.options.identity.initial_plan.metadata["gate_workspace"] = serde_json::json!({
-            "component_cwd": "component"
-        });
-        fixture.options.workspace.source_worktree_path =
-            Some(fixture.source.join("component").join(".."));
-        fixture.options.gates.verify = vec!["cat component/marker >&2; exit 1".to_string()];
-        let mut recipe = super::super::load_recipe(&fixture.cook_id).expect("load fixture recipe");
-        let attempt = recipe
-            .attempts
-            .iter_mut()
-            .find(|attempt| attempt.run_id == fixture.run_id)
-            .expect("fixture recipe attempt");
-        attempt.plan = fixture.options.identity.initial_plan.clone();
-        recipe.gate_policy =
-            serde_json::to_value(&fixture.options.gates).expect("serialize component gate policy");
-        recipe.finalization["source_worktree_path"] =
-            serde_json::to_value(&fixture.options.workspace.source_worktree_path)
-                .expect("serialize non-normalized source workspace");
-        recipe.finalization["task_base_sha"] = serde_json::json!(component_base);
-        let recipe_path = homeboy_core::paths::homeboy_data()
-            .expect("Homeboy data path")
-            .join("agent-task-cooks")
-            .join(&fixture.cook_id)
-            .join("recipe.json");
-        std::fs::write(
-            &recipe_path,
-            serde_json::to_vec(&recipe).expect("serialize fixture recipe"),
-        )
-        .expect("persist component workspace recipe");
-
-        let mut backend = CaptureBackend::default();
-        let result = fixture
-            .adopt_run_with_inherited_failure_acceptance(
-                &fixture.run_id,
-                |_| Ok(None),
-                Arc::new(UnusedExecutor),
-                &mut backend,
-            )
-            .expect("component gate comparison completes");
-
-        let gate = &result.value.attempts[0]
-            .promotion
-            .as_ref()
-            .expect("adoption promotion")
-            .deterministic_gates[0];
-        assert_eq!(gate.stderr.trim(), "unchanged");
-        assert_eq!(
-            gate.baseline_comparison
-                .as_ref()
-                .expect("baseline comparison")
-                .result,
-            crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed,
-            "candidate and baseline both execute in the repository root"
-        );
-    });
 }
 
 #[cfg(unix)]
@@ -5912,161 +5319,6 @@ fn adoption_rejects_component_workspace_escapes_before_execution() {
             assert!(!gate_started.exists(), "{case}: gate must not execute");
         });
     }
-}
-
-#[cfg(unix)]
-#[test]
-fn adoption_does_not_enter_a_baseline_component_symlink() {
-    use std::os::unix::fs::symlink;
-
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let mut fixture =
-            CandidateAdoptionFixture::new("cook-13091-baseline-symlink", 1, 0, true, None);
-        let external = fixture.source.parent().unwrap().join("external");
-        std::fs::create_dir(&external).expect("create external workspace");
-        let component = fixture.source.join("component");
-        symlink(&external, &component).expect("create baseline component symlink");
-        homeboy_test_support::git::output(&fixture.source, &["add", "component"]);
-        homeboy_test_support::git::output(
-            &fixture.source,
-            &["commit", "-m", "baseline component symlink"],
-        );
-        let baseline = homeboy_test_support::git::output(&fixture.source, &["rev-parse", "HEAD"]);
-        std::fs::remove_file(&component).expect("remove baseline symlink");
-        std::fs::create_dir(&component).expect("create candidate component");
-        std::fs::write(component.join("marker"), "candidate\n").expect("write candidate component");
-        homeboy_test_support::git::output(&fixture.source, &["add", "-A"]);
-        homeboy_test_support::git::output(
-            &fixture.source,
-            &["commit", "-m", "candidate component"],
-        );
-        fixture.candidate =
-            homeboy_test_support::git::output(&fixture.source, &["rev-parse", "HEAD"]);
-        fixture.options.workspace.task_base_sha = Some(baseline.clone());
-        std::fs::write(
-            &fixture.provider,
-            format!(
-                "#!/bin/sh\ncat >/dev/null\ngit -C {target} fetch origin {candidate}\ngit -C {target} reset --hard --quiet FETCH_HEAD\nprintf '{{\"schema\":\"homeboy/agent-task-promotion-apply-response/v1\",\"workspace_path\":\"{target}\",\"command_evidence\":[]}}'\n",
-                target = fixture.target.display(),
-                candidate = fixture.candidate,
-            ),
-        )
-        .expect("update promotion provider");
-        fixture.options.identity.initial_plan.metadata["gate_workspace"] = serde_json::json!({
-            "component_cwd": "component"
-        });
-        fixture.options.gates.verify = vec![
-            "git rev-parse --show-prefix | grep -qx '' || exit 2; echo repo-root >&2; exit 1"
-                .to_string(),
-        ];
-        let mut recipe = super::super::load_recipe(&fixture.cook_id).expect("load fixture recipe");
-        let attempt = recipe
-            .attempts
-            .iter_mut()
-            .find(|attempt| attempt.run_id == fixture.run_id)
-            .expect("fixture recipe attempt");
-        attempt.plan = fixture.options.identity.initial_plan.clone();
-        recipe.gate_policy =
-            serde_json::to_value(&fixture.options.gates).expect("serialize baseline gate policy");
-        recipe.finalization["task_base_sha"] = serde_json::json!(baseline);
-        let recipe_path = homeboy_core::paths::homeboy_data()
-            .expect("Homeboy data path")
-            .join("agent-task-cooks")
-            .join(&fixture.cook_id)
-            .join("recipe.json");
-        std::fs::write(
-            &recipe_path,
-            serde_json::to_vec(&recipe).expect("serialize fixture recipe"),
-        )
-        .expect("persist baseline symlink recipe");
-
-        let mut backend = CaptureBackend::default();
-        let result = fixture
-            .adopt_run_with_inherited_failure_acceptance(
-                &fixture.run_id,
-                |_| Ok(None),
-                Arc::new(UnusedExecutor),
-                &mut backend,
-            )
-            .expect("gate replay does not enter the package symlink");
-        let gate = &result.value.attempts[0]
-            .promotion
-            .as_ref()
-            .unwrap()
-            .deterministic_gates[0];
-        assert_eq!(gate.stderr.trim(), "repo-root");
-        assert_eq!(
-            gate.baseline_comparison.as_ref().unwrap().result,
-            crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed,
-        );
-    });
-}
-
-#[test]
-fn adoption_blocks_inherited_failure_when_candidate_package_artifact_differs_from_base() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let mut fixture = CandidateAdoptionFixture::new("cook-11978-artifact", 1, 0, true, None);
-        let artifact = fixture.source.join("fixtures/input.bin");
-        std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
-        std::fs::write(&artifact, b"candidate package input").unwrap();
-        homeboy_test_support::git::output(&fixture.source, &["add", "fixtures/input.bin"]);
-        homeboy_test_support::git::output(
-            &fixture.source,
-            &["commit", "-m", "candidate package input"],
-        );
-        fixture.candidate =
-            homeboy_test_support::git::output(&fixture.source, &["rev-parse", "HEAD"]);
-        std::fs::write(
-            &fixture.provider,
-            format!(
-                "#!/bin/sh\ncat >/dev/null\ngit -C {target} fetch origin {candidate}\ngit -C {target} reset --hard --quiet FETCH_HEAD\nprintf '{{\"schema\":\"homeboy/agent-task-promotion-apply-response/v1\",\"workspace_path\":\"{target}\",\"command_evidence\":[]}}'\n",
-                target = fixture.target.display(),
-                candidate = fixture.candidate,
-            ),
-        )
-        .unwrap();
-        fixture.options.gates.verify = vec!["printf inherited >&2; exit 1".to_string()];
-        fixture.options.gates.gate_package_artifacts = vec![
-            crate::agent_task_gate::AgentTaskGatePackageArtifactRequirement {
-                id: "candidate-input".to_string(),
-                environment: crate::agent_task_gate::AgentTaskGateArtifactEnvironmentMapping {
-                    name: "CANDIDATE_INPUT".to_string(),
-                    source: None,
-                    default: Some("fixtures".to_string()),
-                },
-                required_paths: vec![
-                    crate::agent_task_gate::AgentTaskGateArtifactPathRequirement {
-                        path: "fixtures/input.bin".to_string(),
-                        sha256: None,
-                    },
-                ],
-                remediation: serde_json::json!({"action": "restore_candidate_input"}),
-            },
-        ];
-        persist_initial_recipe(&fixture.options).expect("persist package-artifact recipe");
-        let mut backend = CaptureBackend::default();
-
-        let result = fixture
-            .adopt_run_with_inherited_failure_acceptance(
-                &fixture.run_id,
-                |_| Ok(None),
-                Arc::new(UnusedExecutor),
-                &mut backend,
-            )
-            .expect("package drift produces a blocking report");
-
-        assert_eq!(result.exit_code, 1, "{:#?}", result.value);
-        assert_eq!(result.value.status.as_str(), "gate_failed");
-        let promotion = result.value.attempts[0].promotion.as_ref().unwrap();
-        assert_eq!(
-            promotion.deterministic_gates[0]
-                .baseline_comparison
-                .as_ref()
-                .unwrap()
-                .result,
-            crate::agent_task_gate::AgentTaskGateDifferentialResult::Inconclusive
-        );
-    });
 }
 
 #[test]
@@ -6137,66 +5389,6 @@ fn cook_persists_controller_admission_timeout_before_provider_execution() {
         assert_eq!(
             retry.metadata["retry_origin"]["pre_execution_failure"]["phase"],
             "controller_admission"
-        );
-    });
-}
-
-#[test]
-fn red_base_gate_stops_cook_before_native_workspace_or_provider_starts() {
-    homeboy_core::test_support::with_isolated_home(|home| {
-        let source = home.path().join("Developer/fixture");
-        std::fs::create_dir_all(&source).unwrap();
-        for args in [
-            vec!["init", "--quiet", "-b", "main"],
-            vec!["config", "user.email", "test@example.com"],
-            vec!["config", "user.name", "Homeboy Test"],
-        ] {
-            homeboy_test_support::git::run(&source, &args);
-        }
-        std::fs::write(source.join("homeboy.json"), r#"{"id":"fixture"}"#).unwrap();
-        homeboy_test_support::git::run(&source, &["add", "."]);
-        homeboy_test_support::git::run(&source, &["commit", "--quiet", "-m", "base"]);
-        let base = homeboy_core::git::head_sha(&source).unwrap();
-        let dispatches = Arc::new(AtomicUsize::new(0));
-        let lifecycle = test_lifecycle_store();
-        let recipes = CookRecipeStore::for_lifecycle_store(&lifecycle);
-        let mut options = batch_cook_options(
-            "red-base-before-workspace",
-            Arc::new(BatchAttemptDispatcher {
-                barrier: Arc::new(Barrier::new(1)),
-                entered: dispatches.clone(),
-                fail: true,
-            }),
-        );
-        let handle = options.workspace.to_worktree.clone();
-        options.identity.initial_plan.metadata["cook_provision"] = serde_json::json!({
-            "action": "lookup_pending", "kind": "native", "handle": handle,
-            "provision_intent": { "repo": source, "base": "main", "head": "red-base-before-workspace" },
-            "lifecycle_intent": { "purpose": "agent_task_cook", "cleanup_policy": "remove_on_success" },
-        });
-        let command = "printf 'fixture is red\\nmore detail\\n' >&2; exit 1";
-        options.gates.verify = vec![command.into()];
-        options.gates.hydrate_dependencies = false;
-        options.gates.gate_environment.hydrate_dependencies = false;
-        let result = super::super::CookService::run(
-            options,
-            super::super::CookRuntime::production(Arc::new(UnusedExecutor), &recipes, &lifecycle),
-        )
-        .unwrap();
-        // No native worktree and no provider work exist before the base check.
-        assert!(!source.parent().unwrap().join(&handle).exists());
-        assert!(homeboy_core::worktree::resolve_if_present(&handle)
-            .unwrap()
-            .is_none());
-        assert_eq!(dispatches.load(Ordering::SeqCst), 0);
-        let record = lifecycle
-            .read_record(result.value.latest_run_id.as_deref().unwrap())
-            .unwrap();
-        assert_eq!(record.provider_executions_consumed(), 0);
-        assert_eq!(result.value.status, CookStatus::BaselineRed);
-        assert_eq!(
-            result.value.stop_reason.as_deref(),
-            Some(format!("baseline red: {command} on {base} (exit 1): fixture is red").as_str())
         );
     });
 }
@@ -8465,8 +7657,8 @@ fn recover_published_cook_from_feedback(reaped: bool) {
         let record = test_lifecycle_store().read_record(successor).unwrap();
         assert_eq!(
             code, 0,
-            "controller failure: {:#?}; base gates: {:#?}",
-            record.metadata["cook_controller_failure"], record.metadata["cook_gate_baseline"]
+            "controller failure: {:#?}",
+            record.metadata["cook_controller_failure"]
         );
         let delivery = delivery_of(successor);
         assert_eq!(delivery.gates.len(), 1);
@@ -12235,120 +11427,6 @@ fn verified_empty_attempt_dispatches_the_next_rotation_route() {
 }
 
 #[test]
-fn canonical_completion_accepts_green_but_not_baseline_red_gate_evidence() {
-    let mut green = promotion("canonical-green");
-    green.candidate.as_mut().unwrap().tree_sha = "canonical-sha".to_string();
-    assert!(canonical_finalization_eligible(&green, true));
-
-    let mut inherited = green.clone();
-    inherited.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
-    inherited.deterministic_gates[0].status =
-        crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure;
-    inherited.deterministic_gates[0].exit_code = 1;
-    inherited.deterministic_gates[0].failure_evidence =
-        Some(crate::agent_task_gate::AgentTaskGateFailureEvidence {
-            classification:
-                crate::agent_task_gate::AgentTaskGateFailureClassification::CandidateCode,
-            summary: "inherited candidate failure".to_string(),
-            command: "cargo test --locked agent_task_promotion --lib".to_string(),
-            exit_code: 1,
-            stdout_tail: String::new(),
-            stderr_tail: String::new(),
-            failed_tests: Vec::new(),
-            agent_feedback: String::new(),
-            diagnostics: Vec::new(),
-        });
-    inherited.deterministic_gates[0].baseline_comparison =
-        Some(crate::agent_task_gate::AgentTaskGateBaselineComparison {
-            base_ref: "main".to_string(),
-            exit_code: 1,
-            failure_fingerprint: "inherited".to_string(),
-            matches_candidate_failure: true,
-            result: crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed,
-            diagnostic: None,
-            failure_attribution: None,
-        });
-    // A gate the base also fails does not verify the candidate (#19943).
-    use crate::agent_task_gate::{AgentTaskGateFailureClassification, AgentTaskGateStatus};
-    for (name, status, classification, baseline_matches, publishable) in [
-        (
-            "inherited",
-            AgentTaskGateStatus::AcceptedInheritedFailure,
-            AgentTaskGateFailureClassification::CandidateCode,
-            true,
-            false,
-        ),
-        (
-            "candidate-only",
-            AgentTaskGateStatus::Failed,
-            AgentTaskGateFailureClassification::CandidateCode,
-            false,
-            false,
-        ),
-        (
-            "unavailable",
-            AgentTaskGateStatus::Unavailable,
-            AgentTaskGateFailureClassification::CandidateCode,
-            true,
-            false,
-        ),
-        (
-            "unproven",
-            AgentTaskGateStatus::AcceptedInheritedFailure,
-            AgentTaskGateFailureClassification::CandidateCode,
-            false,
-            false,
-        ),
-        (
-            "invalid-gate",
-            AgentTaskGateStatus::AcceptedInheritedFailure,
-            AgentTaskGateFailureClassification::GateDeclaration,
-            true,
-            false,
-        ),
-    ] {
-        let mut report = inherited.clone();
-        let gate = &mut report.deterministic_gates[0];
-        gate.status = status;
-        gate.failure_evidence.as_mut().unwrap().classification = classification;
-        gate.baseline_comparison
-            .as_mut()
-            .unwrap()
-            .matches_candidate_failure = baseline_matches;
-        report
-            .deterministic_gates
-            .push(green.deterministic_gates[0].clone());
-        {
-            assert_eq!(report.finalization_eligible(), publishable, "{name}");
-            assert_eq!(
-                canonical_finalization_eligible(&report, true),
-                publishable,
-                "{name}"
-            );
-        }
-        let outcome = report.gate_outcome();
-        assert_eq!(
-            outcome.status == AgentTaskPromotionStatus::Applied,
-            publishable,
-            "{name}"
-        );
-        if name == "inherited" {
-            assert_eq!(
-                outcome.gate_results[0].status,
-                homeboy_core::gate::HomeboyGateStatus::AcceptedInheritedFailure
-            );
-            assert_eq!(outcome.gate_results[0].id, report.deterministic_gates[0].id);
-            report.normalize_gate_outcome();
-            assert!(!report.finalization_eligible());
-            assert_eq!(
-                report.deterministic_gates[0].command,
-                inherited.deterministic_gates[0].command
-            );
-        }
-    }
-}
-
-#[test]
 fn cook_observation_agrees_across_real_stores_without_mutation() {
     homeboy_core::test_support::with_isolated_home(|_| {
         use homeboy_control_plane_contract::MissionId;
@@ -12791,9 +11869,6 @@ mod self_review;
 #[path = "cook_tests/verify_ci.rs"]
 mod verify_ci;
 
-#[path = "cook_tests/lazy_baseline.rs"]
-mod lazy_baseline;
-
 #[path = "cook_tests/external_resolution.rs"]
 mod external_resolution;
 
@@ -13030,248 +12105,6 @@ fn gate_feedback_refused_successor_leaves_cook_regateable() {
                 .unwrap()
                 .provider_executions_consumed(),
             0
-        );
-    });
-}
-
-fn record_baseline_red_promotion(
-    store: &AgentTaskLifecycleStore,
-    run_id: &str,
-) -> AgentTaskPromotionReport {
-    let mut promotion = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
-    let base = promotion.verified_base.as_ref().unwrap().sha.clone();
-    let gate = &mut promotion.deterministic_gates[0];
-    gate.status = crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure;
-    gate.baseline_comparison = Some(crate::agent_task_gate::AgentTaskGateBaselineComparison {
-        base_ref: base,
-        exit_code: 101,
-        failure_fingerprint: "zero-tests".into(),
-        matches_candidate_failure: true,
-        result: crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed,
-        diagnostic: None,
-        failure_attribution: None,
-    });
-    promotion.normalize_gate_outcome();
-    assert!(promotion.blocked_only_by_baseline_red());
-    store
-        .record_promotion(run_id, serde_json::to_value(&promotion).unwrap())
-        .unwrap();
-    promotion
-}
-
-#[test]
-fn baseline_red_feedback_starts_a_new_attempt_and_fails_if_not_delivered() {
-    use crate::agent_task_feedback::{CookFeedbackStore, FeedbackState};
-    use crate::agent_task_service::{
-        cook_feedback_work::advance_feedback, submit_cook_feedback, CookFeedbackSubmission,
-        CookRecoveryStep, WorkJobStep,
-    };
-
-    with_corrected_gate_failure(false, |options, _| {
-        let cook_id = &options.identity.cook_id;
-        let source = &options.identity.initial_run_id;
-        let lifecycle = test_lifecycle_store();
-        let recipes = CookRecipeStore::for_lifecycle_store(&lifecycle);
-        let mut recipe = recipes.load_recipe(cook_id).unwrap();
-        recipe.retry_budget["max_attempts"] = serde_json::json!(2);
-        recipes.persist_recipe(&recipe).unwrap();
-        record_baseline_red_promotion(&lifecycle, source);
-        assert!(lifecycle.read_run_state(source).unwrap().is_terminal());
-        assert!(matches!(
-            crate::agent_task_service::plan_cook_recovery(cook_id)
-                .unwrap()
-                .step,
-            CookRecoveryStep::BaselineRed { .. }
-        ));
-
-        let receipt = submit_cook_feedback(CookFeedbackSubmission {
-            cook_id: cook_id.clone(),
-            candidate: None,
-            author: "reviewer".into(),
-            source: "review".into(),
-            text: "Address the review".into(),
-            idempotency_key: None,
-        })
-        .unwrap();
-        let intent_id = receipt["recovery"]["intent_id"].as_str().unwrap();
-        let observation = lifecycle.open_observation_initialized().unwrap();
-        observation
-            .acknowledge_work_intent(intent_id, &serde_json::json!({"job_id": "feedback-job"}))
-            .unwrap();
-        let WorkJobStep::Continue {
-            checkpoint,
-            progress,
-            ..
-        } = advance_feedback(published_review_feedback::feedback_work(&receipt)).unwrap()
-        else {
-            panic!("reserving an attempt must not complete the feedback job");
-        };
-        let successor = progress["run_id"].as_str().unwrap();
-        assert_ne!(successor, source);
-        assert_eq!(
-            lifecycle.read_cook_index(cook_id).unwrap().latest_run_id,
-            successor
-        );
-        let recipe = load_recipe(cook_id).unwrap();
-        assert_eq!(
-            recipe.attempts.last().unwrap().plan.tasks[0].inputs["cook_loop"]["operator_feedback"],
-            true
-        );
-
-        // The successor terminates before the provider receives the finding.
-        agent_task_lifecycle::rewrite_record_for_test(successor, |record| {
-            record.set_state_for_test(RunExecutionState::Failed);
-        })
-        .unwrap();
-        let Err(error) = advance_feedback(checkpoint) else {
-            panic!("undelivered feedback must fail the continuation job");
-        };
-        let feedback = CookFeedbackStore::new(lifecycle.data_root())
-            .list(cook_id)
-            .unwrap();
-        assert_eq!(feedback[0].state, FeedbackState::Stale);
-        assert_eq!(
-            feedback[0].stale_reason.as_deref(),
-            Some(error.message.as_str())
-        );
-        let last_error: String = rusqlite::Connection::open(observation.database_path())
-            .unwrap()
-            .query_row(
-                "SELECT last_error FROM control_plane_work_intents WHERE id = ?1",
-                [intent_id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(last_error, error.message);
-    });
-}
-
-/// #20291: a candidate blocked only by a gate that fails the same way on the
-/// immutable base reports `gate_baseline_red` on every read surface, names
-/// the replacement-gate regate as its next step, and refuses a bare
-/// `recover` (or a bare `--regate`) instead of re-running the same red gates.
-/// Replacement gates that pass publish; `--regate --reason` still forces a
-/// re-run.
-#[test]
-fn baseline_red_candidate_refuses_bare_recover_and_publishes_with_replacement_gates() {
-    use crate::agent_task_service::{
-        recover_cook, CookRecoveryRequest, CookRecoveryStep, CookRegateInputs,
-    };
-    with_corrected_gate_failure(false, |options, _| {
-        let cook = &options.identity.cook_id;
-        let run = &options.identity.initial_run_id;
-        let store = test_lifecycle_store();
-        let promotion = record_baseline_red_promotion(&store, run);
-
-        // Every read surface names `gate_baseline_red` and the regate with
-        // replacement gates, never a bare `recover`.
-        let regate = format!("homeboy agent-task recover {cook} --regate --verify '<COMMAND>'");
-        let plan = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
-        let CookRecoveryStep::BaselineRed { reason } = &plan.step else {
-            panic!("{plan:#?}");
-        };
-        assert!(reason.starts_with("gate_baseline_red: gate `"), "{reason}");
-        assert!(reason.contains("--regate --verify '<COMMAND>'"), "{reason}");
-        assert!(reason.contains("--regate --reason '<TEXT>'"), "{reason}");
-        let context =
-            crate::agent_task_service::cook_failure_context(cook, Some(run), &plan.status).unwrap();
-        assert_eq!(context.reason_code, "gate_baseline_red");
-        assert!(context.diagnostic.as_ref().unwrap()["message"]
-            .as_str()
-            .unwrap()
-            .starts_with("gate_baseline_red: "));
-        let next = context
-            .next_actions
-            .iter()
-            .find(|action| !matches!(action.action.as_str(), "status" | "diagnose"))
-            .unwrap();
-        assert!(
-            next.command.contains("--regate --verify '<COMMAND>'"),
-            "{next:?}"
-        );
-        let resource = crate::agent_task_service::control_plane_run(cook).unwrap();
-        let blocker = resource.blocker.as_ref().unwrap();
-        assert_eq!(blocker.code.as_deref(), Some("gate_baseline_red"));
-        assert!(
-            blocker.reason.as_deref().unwrap().contains(&regate),
-            "{blocker:?}"
-        );
-        let recovery = resource.recovery.as_ref().unwrap();
-        assert_eq!(recovery.command, regate);
-
-        // A bare `recover` and a bare `--regate` refuse and admit nothing.
-        let (refused, exit) =
-            recover_cook(cook, Default::default(), &ReplacementOnlyRecoveryPerformer).unwrap();
-        assert_eq!(exit, 1, "{refused:#?}");
-        assert!(refused.admission.is_none());
-        let failure = refused.failure.as_ref().unwrap();
-        assert_eq!(failure["code"], "agent_task.recover_gate_baseline_red");
-        assert_eq!(failure["message"].as_str(), Some(reason.as_str()));
-        assert_eq!(failure["details"]["next_command"], regate.as_str());
-        let error = recover_cook(
-            cook,
-            CookRecoveryRequest {
-                regate: true,
-                ..Default::default()
-            },
-            &ReplacementOnlyRecoveryPerformer,
-        )
-        .unwrap_err();
-        assert!(error.message.contains("gate_baseline_red: "), "{error:?}");
-        assert_eq!(error.details["next_command"], regate.as_str());
-        assert_eq!(
-            persisted_promotion_for_attempt(run).unwrap().unwrap(),
-            promotion,
-            "a refused recovery runs no gate"
-        );
-
-        // `--regate --reason` still forces a re-run of the declared gates.
-        let (forced, _) = recover_cook(
-            cook,
-            CookRecoveryRequest {
-                regate: true,
-                regate_inputs: CookRegateInputs {
-                    interrupted_rerun_authorization: Some("runner repaired".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            &ReplacementOnlyRecoveryPerformer,
-        )
-        .unwrap();
-        assert_eq!(forced.step, CookRecoveryStep::Regate, "{forced:#?}");
-
-        // Replacement gates that pass on the base-red candidate publish it.
-        store
-            .record_promotion(run, serde_json::to_value(&promotion).unwrap())
-            .unwrap();
-        assert!(matches!(
-            crate::agent_task_service::plan_cook_recovery(cook)
-                .unwrap()
-                .step,
-            CookRecoveryStep::BaselineRed { .. }
-        ));
-        let (published, exit) = recover_cook(
-            cook,
-            CookRecoveryRequest {
-                regate: true,
-                regate_inputs: CookRegateInputs {
-                    gates: Some(VerifyGateOptions {
-                        verify: vec!["test \"$(cat tracked.txt)\" = promoted".to_string()],
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            &ReplacementOnlyRecoveryPerformer,
-        )
-        .unwrap();
-        assert_eq!(exit, 0, "{published:#?}");
-        assert!(published.failure.is_none(), "{published:#?}");
-        assert_eq!(
-            published.result.as_ref().unwrap()["published_run"],
-            run.as_str()
         );
     });
 }
@@ -17329,34 +16162,6 @@ fn every_publish_entry_makes_the_same_candidate_proof_decision() {
             .unwrap();
 
         let green = promotion_with_existing_path(run_id, target.path());
-        let mut inherited = green.clone();
-        inherited.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
-        let gate = &mut inherited.deterministic_gates[0];
-        gate.status = crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure;
-        gate.exit_code = 1;
-        gate.failure_evidence = Some(crate::agent_task_gate::AgentTaskGateFailureEvidence {
-            classification:
-                crate::agent_task_gate::AgentTaskGateFailureClassification::CandidateCode,
-            summary: "inherited candidate failure".to_string(),
-            command: "cargo test".to_string(),
-            exit_code: 1,
-            stdout_tail: String::new(),
-            stderr_tail: String::new(),
-            failed_tests: Vec::new(),
-            agent_feedback: String::new(),
-            diagnostics: Vec::new(),
-        });
-        gate.baseline_comparison = Some(crate::agent_task_gate::AgentTaskGateBaselineComparison {
-            base_ref: "main".to_string(),
-            exit_code: 1,
-            failure_fingerprint: "inherited".to_string(),
-            matches_candidate_failure: true,
-            result: crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed,
-            diagnostic: None,
-            failure_attribution: None,
-        });
-        inherited.normalize_gate_outcome();
-        assert!(!inherited.finalization_eligible());
         let mut failed = green.clone();
         failed.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
         failed.deterministic_gates[0].status = crate::agent_task_gate::AgentTaskGateStatus::Failed;
@@ -17369,7 +16174,7 @@ fn every_publish_entry_makes_the_same_candidate_proof_decision() {
             Err(error) if error.message.contains(REFUSAL) => Some(error.message),
             Err(error) => panic!("unexpected non-proof refusal: {error:?}"),
         };
-        for (name, candidate) in [("failed", &failed), ("inherited", &inherited)] {
+        for (name, candidate) in [("failed", &failed)] {
             agent_task_lifecycle::record_promotion(
                 run_id,
                 serde_json::to_value(candidate).unwrap(),
@@ -17446,16 +16251,10 @@ fn every_publish_entry_makes_the_same_candidate_proof_decision() {
                 );
             }
             assert!(
-                decisions[0]
-                    .1
-                    .as_deref()
-                    .is_some_and(|message| if name == "inherited" {
-                        message.contains("--regate --verify '<COMMAND>'")
-                            && message.contains("--regate --reason '<TEXT>'")
-                    } else {
-                        message.contains("--regate --placement local")
-                            && message.contains("--regate --promotion @FILE")
-                    }),
+                decisions[0].1.as_deref().is_some_and(|message| {
+                    message.contains("--regate --placement local")
+                        && message.contains("--regate --promotion @FILE")
+                }),
                 "{name}: {decisions:?}"
             );
         }
@@ -20084,6 +18883,21 @@ fn repro_cook_fixture(
     options.identity.initial_plan.tasks[0].workspace.root = Some(path.display().to_string());
     options.gates.repro = vec![repro.to_string()];
     (repository, options, dispatches)
+}
+
+#[test]
+fn cook_dispatches_provider_without_running_ordinary_gates_on_base() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let (_repository, mut options, dispatches) =
+            repro_cook_fixture("cook-no-base-verification", "exit 1");
+        options.gates.repro.clear();
+        options.gates.verify = vec!["test -f FIXED".into()];
+
+        let report = run_cook(CookContext::new(options, Arc::new(UnusedExecutor)))
+            .expect("Cook admits a provider without executing the verification gate");
+
+        assert_eq!(dispatches.load(Ordering::SeqCst), 1, "{report:#?}");
+    });
 }
 
 /// #17653: a repro that already passes on the base does not reproduce the

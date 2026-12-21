@@ -301,8 +301,7 @@ pub struct RecoverArgs {
     pub admission_timeout: Option<std::time::Duration>,
     /// Re-run deterministic gates on the newest candidate's existing SHA,
     /// without a provider attempt. Each regate executes fresh gate jobs. With
-    /// verification flags (including `--verify-require-pass` and
-    /// `--verify-require-pass-file`), those gates replace the recorded gates
+    /// verification flags, those gates replace the recorded gates
     /// for this regate whether the candidate's original gates failed, deferred
     /// or timed out; supplying them is the operator authorization recorded
     /// in the candidate's gate evidence.

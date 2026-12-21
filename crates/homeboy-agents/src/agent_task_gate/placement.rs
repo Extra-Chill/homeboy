@@ -1700,9 +1700,7 @@ pub(super) fn rebuild_terminal_step(report: &mut AgentTaskGateReport) {
         report.id.clone(),
         "agent_task.gate",
         match report.status {
-            AgentTaskGateStatus::Succeeded | AgentTaskGateStatus::AcceptedInheritedFailure => {
-                PlanStepStatus::Success
-            }
+            AgentTaskGateStatus::Succeeded => PlanStepStatus::Success,
             AgentTaskGateStatus::Failed => PlanStepStatus::Failed,
             AgentTaskGateStatus::Skipped
             | AgentTaskGateStatus::Deferred

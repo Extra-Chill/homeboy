@@ -101,23 +101,6 @@ pub struct AgentTaskReviewVerifiedCommand {
     pub ignored: Option<u64>,
 }
 
-/// A visible gate on the published candidate that failed with the same
-/// failure the recorded base reproduces (`accepted_inherited_failure`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgentTaskReviewInheritedFailure {
-    pub command: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub elapsed_ms: Option<u128>,
-    /// The base commit the failure reproduced on.
-    pub base_sha: String,
-    /// Failing test identities shared with the base, in recorded order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub failing_tests: Vec<String>,
-    pub evidence_ref: String,
-}
-
 /// A deterministic gate that failed on the published candidate: the reviewer
 /// command (or the gate id when the gate is private) and its output tail.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -181,9 +164,6 @@ pub struct AgentTaskReviewDossier {
     /// Orchestrator-owned failed deterministic gates with their output tails.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_gates: Vec<AgentTaskReviewFailedGate>,
-    /// Gates that failed on the candidate and reproduced on the base (#19642).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub inherited_failures: Vec<AgentTaskReviewInheritedFailure>,
     /// Opt-in Cook self-review of the published candidate (#19588): reviewer,
     /// verdict, candidate SHA and findings, open ones included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -822,41 +802,6 @@ pub(crate) fn verified_commands_from_promotion(
                 passed: counts.map(|counts| counts.passed),
                 failed: counts.map(|counts| counts.failed),
                 ignored: counts.and_then(|counts| counts.ignored),
-            })
-        })
-        .collect()
-}
-
-/// Every visible candidate gate that ended `accepted_inherited_failure`, with
-/// the failing tests it shares with the base.
-pub(crate) fn inherited_failures_from_promotion(
-    promotion: &crate::agent_task_promotion::AgentTaskPromotionReport,
-) -> Vec<AgentTaskReviewInheritedFailure> {
-    promotion
-        .visible_inherited_failure_candidate_gates()
-        .filter_map(|gate| {
-            let command = gate.invocation().ok()?.reviewer_command();
-            let comparison = gate.baseline_comparison.as_ref();
-            let attributed = comparison
-                .and_then(|comparison| comparison.failure_attribution.as_ref())
-                .map(|attribution| attribution.inherited_failures.clone())
-                .filter(|tests| !tests.is_empty());
-            let failing_tests = attributed.unwrap_or_else(|| {
-                gate.failure_evidence
-                    .iter()
-                    .flat_map(|evidence| evidence.failed_tests.iter())
-                    .map(|test| test.id.clone())
-                    .collect()
-            });
-            Some(AgentTaskReviewInheritedFailure {
-                command,
-                label: gate.label.clone(),
-                elapsed_ms: gate.verdict.as_ref().map(|verdict| verdict.elapsed_ms),
-                base_sha: comparison
-                    .map(|comparison| comparison.base_ref.clone())
-                    .unwrap_or_default(),
-                failing_tests,
-                evidence_ref: gate.id.clone(),
             })
         })
         .collect()
@@ -1703,12 +1648,6 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
             )
         })
         .collect::<Vec<_>>();
-    gate_lines.extend(
-        dossier
-            .inherited_failures
-            .iter()
-            .map(|failure| render_inherited_failure(dossier, failure)),
-    );
     gate_lines.extend(dossier.failed_gates.iter().map(|gate| {
         let tail = gate
             .output_tail
@@ -1773,22 +1712,6 @@ fn candidate_verdict(dossier: &AgentTaskReviewDossier) -> String {
         let verb = if failed.len() == 1 { "fails" } else { "fail" };
         return format!("Failed{on_candidate}: {} {verb}.", commands(failed));
     }
-    if !dossier.inherited_failures.is_empty() {
-        let inherited = dossier
-            .inherited_failures
-            .iter()
-            .map(|failure| gate_name(failure.label.as_deref(), &failure.command))
-            .collect::<Vec<_>>();
-        let verb = if inherited.len() == 1 {
-            "fails"
-        } else {
-            "fail"
-        };
-        return format!(
-            "Passed{on_candidate}; {} {verb} identically on base.",
-            commands(inherited)
-        );
-    }
     if dossier.verified_commands.is_empty() {
         return String::new();
     }
@@ -1828,50 +1751,6 @@ fn passed_gate_verdict(
         Some(Passed | Unknown) | None => "passed",
     }
     .to_string()
-}
-
-const INHERITED_FAILURE_TEST_LIMIT: usize = 10;
-
-/// One Verification entry for a gate whose failure the base reproduces: the
-/// gate, the base, and the shared failing tests (capped).
-fn render_inherited_failure(
-    dossier: &AgentTaskReviewDossier,
-    failure: &AgentTaskReviewInheritedFailure,
-) -> String {
-    let base_sha = reviewer_commit(&failure.base_sha);
-    let base = match dossier
-        .verified_base
-        .as_ref()
-        .filter(|base| !failure.base_sha.is_empty() && base.sha == failure.base_sha)
-    {
-        Some(base) => format!("`{}`@`{base_sha}`", code(&base.branch)),
-        None if base_sha.is_empty() => "the recorded base".to_string(),
-        None => format!("`{base_sha}`"),
-    };
-    let summary = match failure.failing_tests.len() {
-        0 => format!("the same failure reproduces on base {base}"),
-        1 => format!("1 test also fails on base {base}"),
-        count => format!("{count} tests also fail on base {base}"),
-    };
-    let mut lines = vec![format!(
-        "- {}: inherited, {}; {summary}.",
-        gate_name(failure.label.as_deref(), &failure.command),
-        gate_duration(failure.elapsed_ms)
-    )];
-    lines.extend(
-        failure
-            .failing_tests
-            .iter()
-            .take(INHERITED_FAILURE_TEST_LIMIT)
-            .map(|test| format!("  - `{}`", code(test))),
-    );
-    if failure.failing_tests.len() > INHERITED_FAILURE_TEST_LIMIT {
-        lines.push(format!(
-            "  - …and {} more",
-            failure.failing_tests.len() - INHERITED_FAILURE_TEST_LIMIT
-        ));
-    }
-    lines.join("\n")
 }
 
 fn render_cook_run(dossier: &AgentTaskReviewDossier) -> Option<String> {
@@ -3047,7 +2926,6 @@ mod tests {
             verified_commands: Vec::new(),
             cook_run: None,
             failed_gates: Vec::new(),
-            inherited_failures: Vec::new(),
             changed_public_contracts: Vec::new(),
             public_contract_evidence: None,
             verified_base: None,
@@ -3546,72 +3424,6 @@ mod tests {
     }
 
     #[test]
-    fn accepted_inherited_failure_gate_renders_under_verification_with_tests_and_base() {
-        // #19642: a gate that failed and reproduced on the base is listed
-        // beside the passing gate, naming the shared failing tests and base.
-        let base_sha = "6229120662bb1f753d8e8657c391d4875a31273f";
-        let mut proof = promotion("cargo test connection", "candidate-tree");
-        let inherited: crate::agent_task_gate::AgentTaskGateReport =
-            serde_json::from_value(serde_json::json!({
-                "id": "gate-review-test",
-                "visibility": "visible",
-                "reveal_policy": "full_evidence",
-                "status": "accepted_inherited_failure",
-                "command": ["sh", "-c", "homeboy review test homeboy"],
-                "exit_code": 101,
-                "candidate_checkout": {
-                    "schema": "homeboy/agent-task-gate-candidate-checkout/v2",
-                    "commit": "candidate-commit",
-                    "tree": "candidate-tree"
-                },
-                "baseline_comparison": {
-                    "base_ref": base_sha,
-                    "exit_code": 101,
-                    "failure_fingerprint": "fp",
-                    "matches_candidate_failure": true,
-                    "result": "baseline_red",
-                    "failure_attribution": {
-                        "classification": "gate_already_red_on_baseline",
-                        "inherited_failures": [
-                            "status_purity::status_leaves_every_lifecycle_state_byte_identical",
-                            "cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding"
-                        ]
-                    }
-                }
-            }))
-            .expect("inherited gate fixture");
-        proof.deterministic_gates.push(inherited);
-
-        let mut value = dossier();
-        value.verified_commands = verified_commands_from_promotion(&proof);
-        value.inherited_failures = inherited_failures_from_promotion(&proof);
-        value.verified_base = Some(AgentTaskReviewVerifiedBase {
-            branch: "main".into(),
-            sha: base_sha.into(),
-            publication_sha: None,
-            behind_by: None,
-            base_move: None,
-        });
-        let body = render_review_dossier(&value, &default_profile());
-        let verification = body
-            .split("## Verification")
-            .nth(1)
-            .unwrap_or_else(|| panic!("no Verification section in {body}"));
-        for expected in [
-            "Passed on `candidate-commit`; `homeboy review test homeboy` fails identically on base. Base `main`@`6229120662bb` (publication state not recorded).",
-            "- `cargo test connection`: passed (175/177), duration not recorded;",
-            "- `homeboy review test homeboy`: inherited, duration not recorded; 2 tests also fail on base `main`@`6229120662bb`.",
-            "  - `status_purity::status_leaves_every_lifecycle_state_byte_identical`",
-            "  - `cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding`",
-        ] {
-            assert!(
-                verification.contains(expected),
-                "missing `{expected}` in {body}"
-            );
-        }
-    }
-
-    #[test]
     fn different_candidate_fingerprint_is_excluded_from_review_verification() {
         let form = valid_form();
         let mut promotion = promotion("cargo test connection", "candidate-tree");
@@ -4057,8 +3869,6 @@ mod tests {
 
         let file_program = "tests=$(git diff --name-only main -- tests)\nfor test in $tests; do sh \"$test\"; done\n";
         let source = |program: &str, kind: &str, path: Option<&str>| AgentTaskGateInputSource {
-            require_pass: false,
-            cook_base_diff_only: false,
             visibility: AgentTaskGateVisibility::Visible,
             source_kind: kind.into(),
             path: path.map(str::to_string),
@@ -4121,8 +3931,6 @@ mod tests {
         let mut options = VerifyGateOptions {
             verify: vec![declared.clone()],
             input_sources: vec![AgentTaskGateInputSource {
-                require_pass: false,
-                cook_base_diff_only: false,
                 visibility: AgentTaskGateVisibility::Visible,
                 source_kind: "homeboy-injected".into(),
                 path: None,
@@ -4213,8 +4021,6 @@ mod tests {
         for (path, program, expected_line) in cases {
             let sources: Vec<AgentTaskGateInputSource> = path
                 .map(|path| AgentTaskGateInputSource {
-                    require_pass: false,
-                    cook_base_diff_only: false,
                     label: None,
                     visibility: AgentTaskGateVisibility::Visible,
                     source_kind: "file".into(),
@@ -4278,103 +4084,6 @@ mod tests {
             assert!(!without_output.contains("#cook-gate-output-1"));
             assert!(without_output.contains("[retained gate metadata](#cook-run)"));
         }
-    }
-
-    /// #19678: the rendered gate section for passed, inherited-failure and
-    /// failed gates — one verdict, then one line per gate.
-    #[test]
-    fn gate_section_snapshot_for_passed_inherited_and_failed_gates() {
-        let passed = AgentTaskReviewVerifiedCommand {
-            label: None,
-            elapsed_ms: Some(1200),
-            command: "cargo test -p widget".into(),
-            status: "succeeded".into(),
-            test_execution_outcome: Some(
-                homeboy_engine_primitives::test_execution::TestExecutionOutcome::Passed,
-            ),
-            candidate_commit: "565192a0000000000000000000000000000000000".into(),
-            candidate_tree: "645eaae2998d0612cd2f08c977a31b49c06fec7d".into(),
-            evidence_ref: "https://github.com/Extra-Chill/homeboy/actions/runs/1".into(),
-            output: String::new(),
-            total: Some(4),
-            passed: Some(4),
-            failed: Some(0),
-            ignored: Some(0),
-        };
-        let unconfirmed = AgentTaskReviewVerifiedCommand {
-            command: "bash -c 'set -e\ncargo fmt --all --check\n'".into(),
-            test_execution_outcome: None,
-            elapsed_ms: Some(300),
-            total: None,
-            passed: None,
-            failed: None,
-            ignored: None,
-            ..passed.clone()
-        };
-        let inherited = AgentTaskReviewInheritedFailure {
-            label: None,
-            command: "npm test".into(),
-            elapsed_ms: Some(4500),
-            base_sha: "6229120662bb1f753d8e8657c391d4875a31273f".into(),
-            failing_tests: vec!["suite::flaky".into()],
-            evidence_ref: "gate-3".into(),
-        };
-        let failed = AgentTaskReviewFailedGate {
-            label: None,
-            command: "cargo clippy".into(),
-            elapsed_ms: Some(800),
-            output_tail: "error: unused variable".into(),
-        };
-        let section = |value: &AgentTaskReviewDossier| {
-            let body = render_review_dossier(value, &default_profile());
-            let verification = body
-                .split("## Verification\n")
-                .nth(1)
-                .unwrap_or_else(|| panic!("no Verification section in {body}"));
-            let end = verification.find("\n\n<a id=\"cook-run\"").unwrap();
-            verification[..end].to_string()
-        };
-        let mut value = dossier();
-        value.verified_base = Some(AgentTaskReviewVerifiedBase {
-            branch: "main".into(),
-            sha: inherited.base_sha.clone(),
-            publication_sha: Some(inherited.base_sha.clone()),
-            behind_by: None,
-            base_move: None,
-        });
-        value.verified_commands = vec![passed, unconfirmed];
-
-        assert_eq!(
-            section(&value),
-            "All gates passed on `565192a00000`. Base `main`@`6229120662bb` unchanged.\n\n\
-             - `cargo test -p widget`: passed (4/4), 1200 ms; [retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/1).\n\
-             - `cargo fmt --all --check`: passed, 300 ms; [retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/1).\n\
-             - CI: pending"
-        );
-
-        value.inherited_failures = vec![inherited];
-        assert_eq!(
-            section(&value),
-            "Passed on `565192a00000`; `npm test` fails identically on base. Base `main`@`6229120662bb` unchanged.\n\n\
-             - `cargo test -p widget`: passed (4/4), 1200 ms; [retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/1).\n\
-             - `cargo fmt --all --check`: passed, 300 ms; [retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/1).\n\
-             - `npm test`: inherited, 4500 ms; 1 test also fails on base `main`@`6229120662bb`.\n  \
-             - `suite::flaky`\n\
-             - CI: pending"
-        );
-
-        value.failed_gates = vec![failed];
-        assert_eq!(
-            section(&value),
-            "Failed on `565192a00000`: `cargo clippy` fails. Base `main`@`6229120662bb` unchanged.\n\n\
-             - `cargo test -p widget`: passed (4/4), 1200 ms; [retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/1).\n\
-             - `cargo fmt --all --check`: passed, 300 ms; [retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/1).\n\
-             - `npm test`: inherited, 4500 ms; 1 test also fails on base `main`@`6229120662bb`.\n  \
-             - `suite::flaky`\n\
-             - `cargo clippy`: failed, 800 ms.\n\n      \
-             error: unused variable\n\
-             - CI: pending"
-        );
     }
 
     #[test]
