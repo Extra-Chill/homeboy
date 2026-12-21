@@ -31,6 +31,8 @@ impl PathUsage {
 #[derive(Default)]
 pub struct PathUsageOptions<'a> {
     pub skip_symlinks: bool,
+    /// Exclude the root directory's own mtime, but still measure its contents.
+    pub ignore_root_mtime: bool,
     pub dedupe_hard_links: bool,
     pub visit_budget: Option<usize>,
     pub deadline: Option<Instant>,
@@ -108,7 +110,11 @@ pub(super) fn walk_paths(
         let _ = &mut seen as &mut HashSet<(u64, u64)>;
         let usage = &mut result.usage;
         result.inodes = result.inodes.saturating_add(1);
-        if let Ok(modified) = metadata.modified() {
+        if let Some(modified) = metadata
+            .modified()
+            .ok()
+            .filter(|_| !(options.ignore_root_mtime && is_root))
+        {
             usage.newest_modified = Some(
                 usage
                     .newest_modified
@@ -225,6 +231,27 @@ mod tests {
         .unwrap();
         assert_eq!(expired.visited, 0);
         assert_eq!(expired.pending.len(), 1);
+    }
+
+    #[test]
+    fn ignoring_root_mtime_still_counts_the_root_inode() {
+        let root = tempfile::tempdir().unwrap();
+        let payload = fs::File::create(root.path().join("payload")).unwrap();
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        payload
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+
+        let measured = measure_path(
+            root.path(),
+            PathUsageOptions {
+                ignore_root_mtime: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(measured.usage.newest_modified, Some(modified));
+        assert_eq!(measured.inodes, 2);
     }
 
     #[test]
