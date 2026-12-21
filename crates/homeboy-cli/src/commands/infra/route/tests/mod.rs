@@ -136,6 +136,7 @@ fn superseded_terminal_cook_intent_for_one_attempt_does_not_collide_with_its_fen
                             stage: stage.clone(),
                             retries: 0,
                             generation,
+                            verified_rearms: 0,
                         }),
                         scheduler: None,
                     },
@@ -217,6 +218,7 @@ fn agent_task_failed_terminal_job_persists_diagnosable_cause_even_after_completi
                     stage: agent_task_lifecycle::CookContinuationStage::Completed,
                     retries: 0,
                     generation: 0,
+                    verified_rearms: 0,
                 }),
                 scheduler: None,
             }));

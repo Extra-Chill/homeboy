@@ -6481,6 +6481,16 @@ pub(crate) fn head_ahead_of_base(worktree: &std::path::Path, base: &str) -> Opti
     Some(head)
 }
 
+/// Whether `record` holds an applied candidate whose recorded gates passed and
+/// that has no publication receipt. Its continuation publishes from that
+/// recorded verification instead of re-running gates (#20960).
+pub(crate) fn verified_unpublished_candidate(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> bool {
+    let delivery = super::CookDelivery::from_run_metadata(&record.metadata);
+    delivered_candidate_facts(Some(record), delivery.as_ref()).verified_unpublished
+}
+
 fn delivered_candidate_facts(
     record: Option<&agent_task_lifecycle::AgentTaskRunRecord>,
     delivery: Option<&super::CookDelivery>,
