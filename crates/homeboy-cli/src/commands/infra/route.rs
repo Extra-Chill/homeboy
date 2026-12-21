@@ -2505,6 +2505,12 @@ fn spawn_terminal_cook_worker(
         .arg(&request_json)
         .arg("--outcome")
         .arg(&outcome_path)
+        // The caller's temp root belongs to the caller and is reclaimed when
+        // it ends; the detached worker outlives it and allocates its own
+        // (#20937).
+        .env_remove("TMPDIR")
+        .env_remove("TMP")
+        .env_remove("TEMP")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err));
@@ -2555,6 +2561,15 @@ pub(crate) fn run_terminal_cook_worker(
 ) -> homeboy::core::Result<(serde_json::Value, i32)> {
     use crate::agents::agent_task_service::WorkJobStep;
 
+    // Own the temp root this worker and its children use, pinned to this
+    // process, so no other process's exit can reclaim it mid-pass (#20937).
+    let temp_root = homeboy::core::engine::temp::RuntimeTempOwner::allocate(
+        "terminal-continuation",
+        "terminal-continuation-worker",
+    )?;
+    for (name, value) in temp_root.child_env_vars() {
+        std::env::set_var(name, value);
+    }
     let request = parse_terminal_cook_job(&serde_json::from_str(request).map_err(|error| {
         Error::validation_invalid_argument(
             "terminal_cook_continuation",

@@ -3333,6 +3333,54 @@ fn timed_out_gate_retains_start_of_log() {
 }
 
 #[test]
+fn gate_log_survives_reclaimed_inherited_temp_root() {
+    with_isolated_home(|_| {
+        let lifecycle = AgentTaskLifecycleStore::from_environment().expect("lifecycle store");
+        lifecycle
+            .submit_plan_with_runtime_admission(&test_plan(), "orphaned-tmp-run", |_| Ok(json!({})))
+            .expect("submitted");
+        // A detached worker inherited the step's temp root as TMPDIR; the step
+        // then ended and released that root while the worker kept running.
+        let inherited =
+            homeboy_core::engine::temp::WorkloadScratch::allocate("allocating-step", "step")
+                .expect("inherited temp root");
+        let inherited_path = inherited.path().to_path_buf();
+        let _tmpdir = homeboy_core::test_support::EnvVarGuard::set("TMPDIR", &inherited_path);
+        drop(inherited);
+        assert!(!inherited_path.exists(), "allocator released its root");
+
+        let run = lifecycle
+            .record_promotion(
+                "orphaned-tmp-run",
+                json!({"deterministic_gates": [{
+                    "id": "verify",
+                    "status": "passed",
+                    "exit_code": 0,
+                    "stdout": "gate passed\n",
+                    "stderr": "",
+                }]}),
+            )
+            .expect("gate log recorded without the inherited temp root");
+        let log_ref = run.metadata["cook_delivery"]["artifacts"]["promotion"]
+            ["deterministic_gates"][0]["log_artifact_ref"]
+            .as_str()
+            .expect("retained log reference");
+        let (_, id) =
+            homeboy_core::artifact_ref::parse_artifact_uri(log_ref).expect("artifact URI");
+        let artifact = lifecycle
+            .open_observation_initialized()
+            .expect("observation store")
+            .get_artifact(&id)
+            .expect("artifact lookup")
+            .expect("log artifact");
+        assert_eq!(
+            std::fs::read_to_string(artifact.path).expect("retained gate log"),
+            "gate passed\n"
+        );
+    });
+}
+
+#[test]
 fn record_promotion_persists_latest_event_on_run_metadata() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_store =
