@@ -38,6 +38,24 @@ pub(crate) fn is_cook_state_read(command: &Commands) -> bool {
     is_bounded_agent_task_metadata_read(command)
 }
 
+/// ID-based commands can consult the configured Lab store if the controller
+/// does not own the ID. Discovery (including list and batch status) and the
+/// continuation preflight stay local.
+pub(crate) fn is_cook_id_route(command: &Commands) -> bool {
+    match command {
+        Commands::Runs(args) => args.logs_run_id().is_some(),
+        Commands::AgentTask(args) => match &args.command {
+            agent_task::AgentTaskCommand::Status(args) => {
+                args.batch.is_none() && !args.all && args.more_run_ids.is_empty()
+            }
+            agent_task::AgentTaskCommand::Diagnose(_) => true,
+            agent_task::AgentTaskCommand::Recover(args) => !args.preflight,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Translate the static parsed command tree into the parser-independent
 /// preflight contract. This is intentionally an adapter: command-family
 /// predicates remain above core, while capability-provided parsers can produce
@@ -70,6 +88,7 @@ pub(crate) fn parsed_command_preflight_input(
     let controller_execution = if is_controller_owned_fanout_coordination(&cli.command)
         || is_plan_only_command(&cli.command)
         || (is_bounded_agent_task_metadata_read(&cli.command)
+            && !is_cook_id_route(&cli.command)
             && (!matches!(
                 &cli.command,
                 Commands::AgentTask(agent_task::AgentTaskArgs {

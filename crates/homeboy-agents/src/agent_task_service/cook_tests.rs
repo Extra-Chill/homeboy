@@ -21146,9 +21146,15 @@ fn cook_recovery_repairs_a_legacy_target_move_conflict_on_the_recorded_tip_if_of
 
 #[derive(Clone, Copy)]
 enum TargetMoveFixture {
+    DestinationAdvanced,
     Retained,
     LegacyLive,
     LegacyOffline,
+}
+
+#[test]
+fn recover_pins_a_clean_advanced_destination() {
+    recover_recorded_target_move_conflict(TargetMoveFixture::DestinationAdvanced);
 }
 
 fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
@@ -21157,7 +21163,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
     use crate::agent_task_service::CookRecoveryStep;
 
     const REMAINING: &str = "Six remaining files need migration.";
-    struct RepairExecutor(String, Arc<AtomicUsize>);
+    struct RepairExecutor(String, Arc<AtomicUsize>, bool);
     impl AgentTaskExecutorAdapter for RepairExecutor {
         fn execute(
             &self,
@@ -21169,7 +21175,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
                 homeboy_test_support::git::output(root, &["rev-parse", "HEAD"]),
                 self.0
             );
-            assert!(request.instructions.contains("conflict.txt"));
+            assert!(!self.2 || request.instructions.contains("conflict.txt"));
             assert!(request.instructions.contains(&self.0));
             std::fs::write(
                 std::path::Path::new(root).join("conflict.txt"),
@@ -21282,6 +21288,30 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
                 format!("homeboy agent-task recover {run_id}")
             );
             assert!(!performer.pushed.get());
+        } else if matches!(fixture, TargetMoveFixture::DestinationAdvanced) {
+            let git_destination =
+                |args: &[&str]| homeboy_test_support::git::output(&destination, args);
+            git_destination(&["reset", "--hard", &tip]);
+            let mut error =
+                Error::invalid_argument("promotion.candidate.base_sha", "base mismatch");
+            error.details["expected"] = serde_json::json!(options.workspace.task_base_sha);
+            error.details["actual"] = serde_json::json!(tip);
+            error.details["destination"] = serde_json::json!(destination);
+            std::fs::write(destination.join("dirty.txt"), "keep me").unwrap();
+            super::super::cook_attempt_workspace::record_moved_destination(
+                &store, &options, run_id, &error,
+            )
+            .unwrap();
+            assert!(super::super::cook_recovery::recorded_delivery_blocker(
+                &store.read_record(run_id).unwrap()
+            )
+            .is_none());
+            std::fs::remove_file(destination.join("dirty.txt")).unwrap();
+            super::super::cook_attempt_workspace::record_moved_destination(
+                &store, &options, run_id, &error,
+            )
+            .unwrap();
+            assert_eq!(git_destination(&["rev-parse", "HEAD"]), tip);
         } else {
             let error = TargetMove::Conflict {
                 tip: tip.clone(),
@@ -21315,7 +21345,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
                 run_git(&["remote", "set-url", "origin", "./unreachable-origin"]);
                 tip
             }
-            TargetMoveFixture::Retained => tip,
+            TargetMoveFixture::Retained | TargetMoveFixture::DestinationAdvanced => tip,
         };
         let (report, code) = super::super::recover_cook(
             run_id,
@@ -21330,10 +21360,18 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
             .unwrap();
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].candidate_sha, candidate);
-        assert!(findings[0].text.contains("conflict.txt"));
+        assert!(
+            matches!(fixture, TargetMoveFixture::DestinationAdvanced)
+                || findings[0].text.contains("conflict.txt")
+        );
+        let branch = if matches!(fixture, TargetMoveFixture::DestinationAdvanced) {
+            "cook"
+        } else {
+            "main"
+        };
         assert!(findings[0]
             .text
-            .contains(&format!("Target `main` at {tip}")));
+            .contains(&format!("Target `{branch}` at {tip}")));
 
         let recipe = super::super::load_recipe(cook_id).unwrap();
         let successor = &recipe.attempts[1];
@@ -21347,7 +21385,14 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
             .delivery_repair_base()
             .expect("reserved repair base");
         assert_eq!(pin.sha, tip);
-        assert_eq!(pin.branch, "main");
+        assert_eq!(
+            pin.branch,
+            if matches!(fixture, TargetMoveFixture::DestinationAdvanced) {
+                "cook"
+            } else {
+                "main"
+            }
+        );
         assert_eq!(successor.plan.delivery_repair_base.as_ref(), Some(pin));
         if matches!(fixture, TargetMoveFixture::LegacyOffline) {
             // The successor pin has already been reserved; bring origin back
@@ -21362,7 +21407,11 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
         let executed = Arc::new(AtomicUsize::new(0));
         let exit = execute_reserved_retry_fixture(
             &successor.run_id,
-            Arc::new(RepairExecutor(tip.clone(), Arc::clone(&executed))),
+            Arc::new(RepairExecutor(
+                tip.clone(),
+                Arc::clone(&executed),
+                !matches!(fixture, TargetMoveFixture::DestinationAdvanced),
+            )),
         );
         assert_eq!(
             exit,

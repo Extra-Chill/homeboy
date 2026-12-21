@@ -945,6 +945,11 @@ fn promote_candidate(
         super::candidate_bundle::validate_destination(&path, commit, feedback).map_err(
             |mut error| {
                 error.details["promotion_pre_apply_refusal"] = json!(true);
+                if error.details["field"] == "promotion.candidate.base_sha"
+                    && error.details["actual"].is_string()
+                {
+                    error.details["destination"] = json!(path);
+                }
                 let paths =
                     run_git_trimmed(&path, &["status", "--porcelain", "--untracked-files=all"])
                         .unwrap_or_default();

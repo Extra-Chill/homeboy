@@ -628,6 +628,7 @@ fn generic_route_policy_snapshot(
         command_supports_lab: command.is_some(),
         automatic_authorized: command.as_ref().is_some_and(|command| {
             cli.runner.is_some()
+                || resource_policy::is_cook_id_route(&cli.command)
                 || crate::core::lab_routing::authorizes_policy_lab_runner(
                     command,
                     cli.placement,
@@ -1690,6 +1691,24 @@ impl CliRuntime {
                         &mut normalized,
                     ) {
                         Ok(None) => {}
+                        Ok(Some(existing)) if cook.detach => {
+                            let result = crate::commands::route::emit_detached_existing_cook(
+                                &existing,
+                                output_file.as_deref(),
+                            );
+                            return match result {
+                                Ok(()) => std::process::ExitCode::SUCCESS,
+                                Err(error) => {
+                                    output_runtime::emit_json_result_for_identity(
+                                        Err(error),
+                                        output_file.as_deref(),
+                                        2,
+                                        &command_identity,
+                                    );
+                                    std::process::ExitCode::from(2)
+                                }
+                            };
+                        }
                         Ok(Some(existing)) => {
                             let code = output_runtime::emit_existing_cook(
                                 existing,
@@ -3561,11 +3580,17 @@ fn parsed_command_runner_evidence(
         return (None, None);
     }
     if matches!(input.lab_route, LabRouteIntent::ReadPolling) {
-        // Reads follow durable record ownership, not current capacity. Only an
-        // explicit Lab route needs a configured identity; ordinary polling is
-        // answered from the controller mirror without consulting any runner.
+        // The controller mirror wins regardless of where the Cook executed.
+        // On a miss, consult the configured runner without probing capacity.
+        let cook_lookup = resource_policy::is_cook_id_route(&cli.command);
+        if cook_lookup
+            && crate::commands::route::controller_owns_agent_task_lifecycle_command(cli)
+                .unwrap_or(true)
+        {
+            return (None, None);
+        }
         let selected = cli.runner.clone().or_else(|| {
-            matches!(input.placement, PlacementIntent::Lab)
+            (cook_lookup || matches!(input.placement, PlacementIntent::Lab))
                 .then(|| lab_wait_target().ok().flatten())
                 .flatten()
         });
@@ -4465,6 +4490,7 @@ mod tests {
     #[test]
     fn read_polling_and_local_placement_never_refresh_runner_readiness() {
         let _lock = env_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let _home = crate::core::test_support::HomeGuard::new();
         use crate::core::parsed_command_preflight::{
             resolve_parsed_command_preflight, ParsedCommandPolicySnapshot,
             ResourceAdmissionEvidence,
@@ -4556,16 +4582,17 @@ mod tests {
                 },
             )
             .expect("read routing needs no workload admission evidence");
-            let explicit_lab = cli.placement != crate::cli_surface::Placement::Local
-                && (cli.runner.is_some() || cli.placement == crate::cli_surface::Placement::Lab);
+            let falls_back = cli.placement != crate::cli_surface::Placement::Local
+                && resource_policy::is_cook_id_route(&cli.command);
             assert_eq!(
                 result.selected_runner_id.as_deref(),
-                explicit_lab.then_some("lab-a"),
+                falls_back.then_some("lab-a"),
                 "{args:?}"
             );
-            assert!(
-                result.generic_route_runner_id.is_none(),
-                "controller owns polling"
+            assert_eq!(
+                result.generic_route_runner_id.as_deref(),
+                falls_back.then_some("lab-a"),
+                "{args:?}"
             );
         }
     }
