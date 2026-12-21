@@ -772,7 +772,7 @@ pub(super) fn discovery_identity(record: &AgentTaskRunRecord) -> DiscoveryIdenti
         .or_else(|| first_task.and_then(|task| task.workspace.slug.clone()));
     let plan_workspace = first_task
         .and_then(|task| task.workspace.root.clone())
-        .or_else(|| metadata_string(&record.metadata, "remote_workspace"));
+        .or_else(|| record.remote_workspace().map(str::to_owned));
     let plan_task_url = first_task
         .and_then(|task| task.workspace.task_url.clone())
         .or_else(|| first_task.and_then(task_source_url));
@@ -1135,7 +1135,7 @@ pub(super) fn run_source(record: &AgentTaskRunRecord) -> String {
     if let Some(runner_id) = record.runner_id() {
         return format!("runner:{runner_id}");
     }
-    if record.metadata.get("remote_run_id").is_some() || record.runner_job_id().is_some() {
+    if record.remote_run_id().is_some() || record.runner_job_id().is_some() {
         return "remote".to_string();
     }
     "local".to_string()
@@ -1210,8 +1210,8 @@ fn discovery_run(
     // controller-scoped until a runner-local record is independently discovered.
     let runner_id = record.runner_id().map(str::to_string);
     let runner_job_id = record.runner_job_id().map(str::to_string);
-    let homeboy_prefix = if metadata_string(&record.metadata, "lifecycle_store_owner").as_deref()
-        == Some("controller")
+    let homeboy_prefix = if record.lab_handoff().is_some()
+        || crate::agent_task_lifecycle::is_transport_proxy(&record)
     {
         "homeboy --placement local".to_string()
     } else {
@@ -1226,6 +1226,7 @@ fn discovery_run(
 
     // The root owns its state; task counts still come from the current attempt.
     let task_source = discovery_task_source(&record);
+    let remote_run_id = record.remote_run_id().map(str::to_owned);
     AgentTaskDiscoveryRun {
         run_id: run_id.clone(),
         branch: metadata_string(&record.metadata, "branch")
@@ -1240,7 +1241,7 @@ fn discovery_run(
         updated_at: record.updated_at,
         runner_id,
         runner_job_id,
-        remote_run_id: metadata_string(&record.metadata, "remote_run_id"),
+        remote_run_id,
         stale,
         stale_reason,
         retryable: metadata_bool(&record.metadata, agent_task_lifecycle::METADATA_KEY_RETRYABLE)

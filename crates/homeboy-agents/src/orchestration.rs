@@ -3978,8 +3978,8 @@ fn cancel_result_for_record(
                     Some(job.recovery_action.as_str()),
                 )
             } else if record
-                .metadata
-                .pointer("/runner_submission_intent/last_lookup_error")
+                .cancellation()
+                .and_then(|c| c.runner_submission.as_ref())
                 .is_some()
             {
                 (
@@ -5151,9 +5151,7 @@ fn location(record: &AgentTaskRunRecord) -> Option<ControlPlaneLocation> {
     }
     let runner_id = record.runner_id().map(str::to_string);
     let transport = record
-        .metadata
-        .get("remote_run_id")
-        .and_then(|value| value.as_str())
+        .remote_run_id()
         .filter(|value| !value.trim().is_empty())
         .map(str::to_string);
     if runner_id.is_none() && transport.is_none() {

@@ -1126,9 +1126,9 @@ fn cook_continue_reports_runner_capacity_without_offering_a_duplicate_dispatch()
         homeboy::agents::agent_task_lifecycle::rewrite_record_for_test(
             "cook-queue-attempt-1",
             |record| {
+                record.set_runner_binding_for_test(Some("fixture-lab"), None);
+                record.set_runner_status_for_test(homeboy_core::api_jobs::JobStatus::Queued);
                 record.metadata = serde_json::json!({
-                    "runner_id": "fixture-lab",
-                    "runner_job_status": "queued",
                     "runner_queue": { "state": "waiting_for_capacity" },
                 });
             },
@@ -1219,9 +1219,9 @@ fn cook_continue_reports_active_runner_work_with_a_watch_command() {
         homeboy::agents::agent_task_lifecycle::rewrite_record_for_test(
             "cook-active-attempt-1",
             |record| {
+                record.set_runner_binding_for_test(Some("fixture-lab"), None);
+                record.set_runner_status_for_test(homeboy_core::api_jobs::JobStatus::Running);
                 record.metadata = serde_json::json!({
-                    "runner_id": "fixture-lab",
-                    "runner_job_status": "running",
                     "provider_run_ids": ["fixture-provider-run-1"],
                     "phase": "provider_execution",
                 });

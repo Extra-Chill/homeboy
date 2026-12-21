@@ -830,7 +830,10 @@ mod tests {
             assert_eq!(output.run_id, run.id);
             assert_eq!(output.artifact.kind, "runner-report");
             assert_eq!(
-                output.artifact.metadata_json["runner_id"],
+                {
+                    const RUNNER_ID_FIELD: &str = "runner_id";
+                    &output.artifact.metadata_json[RUNNER_ID_FIELD]
+                },
                 "issue-6403-local"
             );
             assert_eq!(

@@ -2878,10 +2878,7 @@ fn discovery_active_reads_runner_backed_record_without_reconciliation() {
         agent_task_lifecycle::rewrite_record_for_test("run-runner-stale", |record| {
             agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
             record.tasks[0].set_state_for_test(ControlPlaneState::Running);
-            record.metadata = serde_json::json!({
-                "runner_id": "homeboy-lab",
-                "runner_job_id": "job-123",
-            });
+            record.set_runner_binding_for_test(Some("homeboy-lab"), Some("job-123"));
         })
         .expect("running runner-backed record stored");
 
@@ -2914,11 +2911,8 @@ fn discovery_active_classifies_liveness_and_source() {
         agent_task_lifecycle::rewrite_record_for_test("run-live-stale", |record| {
             agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
             record.tasks[0].set_state_for_test(ControlPlaneState::Running);
-            record.metadata = serde_json::json!({
-                "runner_id": "homeboy-lab",
-                "runner_job_id": "job-xyz",
-                "runner_liveness": "disconnected",
-            });
+            record.set_runner_binding_for_test(Some("homeboy-lab"), Some("job-xyz"));
+            record.runner_observation_mut().disconnected = true;
         })
         .expect("stale runner-backed record stored");
 
@@ -3499,8 +3493,7 @@ fn upgrade_admission_dedupes_linked_parent_and_attempt_recovery_commands() {
                     record.submitted_at = "2000-01-01T00:00:00+00:00".to_string();
                     record.updated_at = None;
                     record.metadata["cook_id"] = serde_json::json!(cook_id);
-                    record.metadata["runner_id"] = serde_json::json!("lab");
-                    record.metadata["runner_job_id"] = serde_json::json!("stale-job");
+                    record.set_runner_binding_for_test(Some("lab"), Some("stale-job"));
                 }
             })
             .expect("live linked record");
@@ -3677,8 +3670,7 @@ fn upgrade_admission_repairs_ownerless_queued_runner_record_after_zero_live_reco
         agent_task_lifecycle::submit_plan(&discovery_plan(), Some(&run_id)).expect("submitted");
         agent_task_lifecycle::rewrite_record_for_test(&run_id, |record| {
             record.metadata["cook_id"] = serde_json::json!(cook_id);
-            record.metadata["runner_id"] = serde_json::json!("homeboy-lab");
-            record.metadata["runner_job_id"] = serde_json::json!("stale-zero-live-job");
+            record.set_runner_binding_for_test(Some("homeboy-lab"), Some("stale-zero-live-job"));
             record.release_run_owner(
                 &crate::agent_task_lifecycle::SealedWrite::for_test(),
                 crate::agent_task_lifecycle::RunOwnerRole::Runner,
@@ -3753,8 +3745,10 @@ fn control_plane_reconciliation_completes_its_effect_across_runner_terminal_proj
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.submitted_at = "2000-01-01T00:00:00+00:00".to_string();
             record.updated_at = Some("2000-01-01T00:00:00+00:00".to_string());
-            record.metadata["runner_id"] = serde_json::json!("homeboy-lab");
-            record.metadata["runner_job_id"] = serde_json::json!(execution_context.runner_job_id());
+            record.set_runner_binding_for_test(
+                Some("homeboy-lab"),
+                Some(execution_context.runner_job_id()),
+            );
             record.metadata["runner_execution_context"] = execution_context
                 .evidence_record()
                 .expect("execution context evidence");
@@ -4059,8 +4053,7 @@ fn upgrade_admission_keeps_ownerless_queued_runner_record_on_runner_plane_withou
         ));
         agent_task_lifecycle::submit_plan(&discovery_plan(), Some(run_id)).expect("submitted");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["runner_id"] = serde_json::json!("homeboy-lab");
-            record.metadata["runner_job_id"] = serde_json::json!("unverified-job");
+            record.set_runner_binding_for_test(Some("homeboy-lab"), Some("unverified-job"));
             record.release_run_owner(
                 &crate::agent_task_lifecycle::SealedWrite::for_test(),
                 crate::agent_task_lifecycle::RunOwnerRole::Runner,
@@ -4093,22 +4086,19 @@ fn idle_runner_evidence_does_not_reclaim_live_or_ambiguous_queued_records() {
         for run_id in ["queued-without-job", "queued-planned", "queued-supervised"] {
             agent_task_lifecycle::submit_plan(&discovery_plan(), Some(run_id)).expect("submitted");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.metadata["runner_id"] = serde_json::json!("homeboy-lab");
-                record.metadata["runner_job_id"] = serde_json::json!("stale-job");
+                record.set_runner_binding_for_test(Some("homeboy-lab"), Some("stale-job"));
                 match run_id {
                     "queued-without-job" => {
-                        record
-                            .metadata
-                            .as_object_mut()
-                            .expect("metadata")
-                            .remove("runner_job_id");
+                        record.set_runner_binding_for_test(Some("homeboy-lab"), None);
                     }
                     "queued-planned" => {
-                        record.metadata["runner_execution_record"] = serde_json::json!({
-                            "status": "planned",
-                            "agent_task_run_id": run_id,
-                            "runner_id": "homeboy-lab",
-                        });
+                        record.set_runner_execution_for_test(
+                            homeboy_core::runner_execution_envelope::RunnerExecutionRecord::planned(
+                                run_id,
+                                "homeboy-lab",
+                                "daemon",
+                            ),
+                        );
                     }
                     "queued-supervised" => {
                         record.metadata["cook_id"] = serde_json::json!("supervised-cook");
@@ -4848,8 +4838,7 @@ fn upgrade_admission_ignores_a_stranded_runner_attempt_only_when_its_cook_is_ter
                 record.submitted_at = "2000-01-01T00:00:00+00:00".to_string();
                 record.updated_at = None;
                 record.metadata["cook_id"] = serde_json::json!(cook_id);
-                record.metadata["runner_id"] = serde_json::json!("lab");
-                record.metadata["runner_job_id"] = serde_json::json!("old-job");
+                record.set_runner_binding_for_test(Some("lab"), Some("old-job"));
             })
             .expect("stranded attempt stored");
 
@@ -4892,8 +4881,7 @@ fn controller_upgrade_admission_uses_liveness_and_active_record_health() {
         agent_task_lifecycle::rewrite_record_for_test("unverified-runner", |record| {
             record.submitted_at = "2000-01-01T00:00:00+00:00".to_string();
             record.updated_at = None;
-            record.metadata["runner_id"] = serde_json::json!("lab");
-            record.metadata["runner_job_id"] = serde_json::json!("old-job");
+            record.set_runner_binding_for_test(Some("lab"), Some("old-job"));
         })
         .expect("record unverified runner");
 

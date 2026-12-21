@@ -657,9 +657,10 @@ mod runner_enrichment_tests {
     }
 
     fn dead_owned_run(id: &str, runner_backed: bool) -> RunRecord {
-        let mut metadata = serde_json::json!({ "homeboy_run_owner": { "pid": u32::MAX } });
+        let mut metadata = serde_json::json!({ (homeboy_core::observation::RUN_OWNER_METADATA_KEY): { "pid": u32::MAX } });
         if runner_backed {
-            metadata["runner_job_id"] = serde_json::json!("job-1");
+            const RUNNER_JOB_ID_FIELD: &str = "runner_job_id";
+            metadata[RUNNER_JOB_ID_FIELD] = serde_json::json!("job-1");
         }
         RunRecord {
             id: id.to_string(),

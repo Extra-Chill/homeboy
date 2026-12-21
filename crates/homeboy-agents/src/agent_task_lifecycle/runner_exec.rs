@@ -34,12 +34,16 @@ pub fn record_runner_job_identity_in_store(
     runner_job_id: &str,
 ) -> Result<AgentTaskRunRecord> {
     Ok(lifecycle_store
-        .mutate_record(&sanitize_run_id(run_id), |record| {
-            let metadata = record.ensure_metadata_object();
-            metadata.insert("runner_id".to_string(), json!(runner_id));
-            metadata.insert("runner_job_id".to_string(), json!(runner_job_id));
-            RecordMutation::RenewWorkspace
-        })?
+        .advance_when(
+            &sanitize_run_id(run_id),
+            AgentTaskAdvance::BindRunnerExecution,
+            |record, write| {
+                if !CookRunState::accepted_lab_handoff(record) {
+                    record.set_runner_binding(write, Some(runner_id), Some(runner_job_id));
+                }
+                true
+            },
+        )?
         .expect("runner identity annotation"))
 }
 
@@ -83,6 +87,11 @@ pub(crate) fn accepted_lab_runner_job_identity_from_record(
 /// an ad hoc `runner exec --run-id` durable run from an agent-task lifecycle
 /// record so ownership collisions are detectable (#8447).
 pub const RUNNER_EXEC_RUN_KIND: &str = "runner_exec";
+
+pub(crate) const RUNNER_ID_FIELD: &str = "runner_id";
+pub(crate) const RUNNER_JOB_ID_FIELD: &str = "runner_job_id";
+pub(crate) const RUNNER_JOB_STATUS_FIELD: &str = "runner_job_status";
+pub(crate) const REMOTE_WORKSPACE_FIELD: &str = "remote_workspace";
 
 const RUNNER_EXEC_OBSERVATION_KIND: &str = "runner_execution";
 const COMMAND_RESULT_SCHEMA: &str = "homeboy/command-result/v3";
@@ -171,14 +180,14 @@ fn ensure_runner_exec_observation_run(
     run.cwd = Some(remote_workspace.to_string());
     let metadata = run.metadata_json.as_object_mut().expect("metadata object");
     metadata.insert("kind".to_string(), json!(RUNNER_EXEC_RUN_KIND));
-    metadata.insert("runner_id".to_string(), json!(runner_id));
-    metadata.insert("remote_workspace".to_string(), json!(remote_workspace));
+    metadata.insert(RUNNER_ID_FIELD.to_string(), json!(runner_id));
+    metadata.insert(REMOTE_WORKSPACE_FIELD.to_string(), json!(remote_workspace));
     metadata.insert(
         "remote_command".to_string(),
         json!(redact_argv(remote_command)),
     );
     if let Some(runner_job_id) = runner_job_id {
-        metadata.insert("runner_job_id".to_string(), json!(runner_job_id));
+        metadata.insert(RUNNER_JOB_ID_FIELD.to_string(), json!(runner_job_id));
     }
     // The controller that creates or binds this run is the process polling its
     // daemon job. Startup recovery treats a live owner as in flight and only
@@ -310,7 +319,11 @@ pub fn runner_exec_run_is_terminal(run_id: &str, runner_id: &str) -> Result<Opti
         return Ok(None);
     };
     if run.metadata_json.get("kind").and_then(Value::as_str) != Some(RUNNER_EXEC_RUN_KIND)
-        || run.metadata_json.get("runner_id").and_then(Value::as_str) != Some(runner_id)
+        || run
+            .metadata_json
+            .get(RUNNER_ID_FIELD)
+            .and_then(Value::as_str)
+            != Some(runner_id)
     {
         return Ok(None);
     }
@@ -399,7 +412,7 @@ pub fn finish_runner_exec_pre_handoff_failure(
     };
     if run.metadata_json.get("kind").and_then(Value::as_str) != Some(RUNNER_EXEC_RUN_KIND)
         || RunStatus::from_label(&run.status).is_some_and(RunStatus::is_terminal)
-        || run.metadata_json.get("runner_job_id").is_some()
+        || run.metadata_json.get(RUNNER_JOB_ID_FIELD).is_some()
         || handoff_accepted
     {
         return Ok(false);
@@ -408,7 +421,7 @@ pub fn finish_runner_exec_pre_handoff_failure(
         .as_str()
         .unwrap_or(phase)
         .to_string();
-    let runner_id = run.metadata_json["runner_id"]
+    let runner_id = run.metadata_json[RUNNER_ID_FIELD]
         .as_str()
         .unwrap_or("unknown")
         .to_string();
@@ -947,8 +960,11 @@ pub fn project_terminal_runner_exec_result_in_store(
             serde_json::to_value(descendants).expect("descendant refs serialize"),
         );
     }
-    metadata.insert("runner_job_id".to_string(), json!(snapshot.job.id));
-    metadata.insert("runner_job_status".to_string(), json!(snapshot.job.status));
+    metadata.insert(RUNNER_JOB_ID_FIELD.to_string(), json!(snapshot.job.id));
+    metadata.insert(
+        RUNNER_JOB_STATUS_FIELD.to_string(),
+        json!(snapshot.job.status),
+    );
     if let Some(sample) = super::lifecycle_runner_projection::lab_host_telemetry(snapshot) {
         metadata.insert(
             homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY.to_string(),
@@ -1163,7 +1179,7 @@ pub fn finish_runner_exec_direct_in_store(
     {
         return Ok(false);
     }
-    let runner_id = run.metadata_json["runner_id"]
+    let runner_id = run.metadata_json[RUNNER_ID_FIELD]
         .as_str()
         .unwrap_or("unknown")
         .to_string();
@@ -1213,13 +1229,13 @@ fn validate_runner_exec_snapshot_binding(
 ) -> Result<String> {
     let runner_id = run
         .metadata_json
-        .get("runner_id")
+        .get(RUNNER_ID_FIELD)
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
     let runner_job_id = run
         .metadata_json
-        .get("runner_job_id")
+        .get(RUNNER_JOB_ID_FIELD)
         .and_then(Value::as_str)
         .unwrap_or_default();
     let snapshot_runner_id = snapshot
@@ -1260,60 +1276,35 @@ pub fn record_lab_offload_submission_intent_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
     runner_id: &str,
-    remote_workspace: &str,
-    remote_command: &[String],
-    secret_env_names: &[String],
 ) -> Result<AgentTaskRunRecord> {
     let run_id = sanitize_run_id(run_id);
     let _lock = LabHandoffLock::lock_in_store(lifecycle_store, &run_id)?;
     let mut record = lifecycle_store.read_record(&run_id)?;
     let submission_key = format!("agent-task:v1:{runner_id}:{run_id}");
-    let keyed_handoff = record.lab_handoff().cloned().map(|mut handoff| {
-        handoff.submission_key = Some(submission_key.clone());
-        handoff.payload_fingerprint = None;
-        handoff
+    let mut handoff = record.lab_handoff().cloned().unwrap_or_else(|| {
+        let now = chrono::Utc::now();
+        AgentTaskLabHandoff::pending(
+            runner_id,
+            now.to_rfc3339(),
+            (now + chrono::Duration::minutes(15)).to_rfc3339(),
+        )
     });
-    let annotate = |record: &mut AgentTaskRunRecord| {
-        let metadata = record.ensure_metadata_object();
-        metadata.insert(
-            "runner_submission_intent".to_string(),
-            json!({
-                "state": "preparing",
-                "submission_key": submission_key,
-                "runner_id": runner_id,
-                "canonical_workload": {
-                    "run_id": run_id,
-                    "remote_workspace": remote_workspace,
-                    "remote_command": remote_command,
-                },
-                "secret_env_names": secret_env_names,
-            }),
-        );
-        metadata.insert("phase".to_string(), json!("waiting_for_runner_capacity"));
-        metadata.insert(
-            "phase_activity".to_string(),
-            json!("durable runner submission intent recorded; waiting for runner capacity"),
-        );
-        true
-    };
-    if record.lab_handoff() == keyed_handoff.as_ref() {
-        record = lifecycle_store
-            .mutate_record(&run_id, |record| {
-                annotate(record);
-                RecordMutation::RenewWorkspace
-            })?
-            .expect("submission intent annotation");
-    } else {
-        annotate(&mut record);
-        lifecycle_store.advance_record(
-            &mut record,
-            AgentTaskAdvance::PendLabHandoff,
-            |record, write| {
-                record.set_lab_handoff(write, keyed_handoff);
-                Ok(())
-            },
-        )?;
-    }
+    handoff.submission_key = Some(submission_key);
+    handoff.payload_fingerprint = None;
+    let metadata = record.ensure_metadata_object();
+    metadata.insert("phase".to_string(), json!("waiting_for_runner_capacity"));
+    metadata.insert(
+        "phase_activity".to_string(),
+        json!("durable runner submission intent recorded; waiting for runner capacity"),
+    );
+    lifecycle_store.advance_record(
+        &mut record,
+        AgentTaskAdvance::PendLabHandoff,
+        |record, write| {
+            record.set_lab_handoff(write, Some(handoff));
+            Ok(())
+        },
+    )?;
     Ok(record)
 }
 

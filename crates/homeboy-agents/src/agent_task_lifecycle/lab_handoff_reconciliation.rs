@@ -59,11 +59,7 @@ pub(crate) fn recover_reserved_lab_runner_job_in_store(
     .flatten() else {
         return Ok(false);
     };
-    let remote_workspace = record
-        .metadata
-        .get("remote_workspace")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let remote_workspace = record.remote_workspace().unwrap_or_default();
     let remote_command = record
         .metadata
         .get("remote_command")
@@ -177,17 +173,13 @@ pub(crate) fn expire_unaccepted_lab_handoff_in_store(
             "reason": EXPIRED_LAB_HANDOFF_REASON,
         }),
     );
-    metadata.insert(
-        "runner_execution_record".to_string(),
-        serde_json::to_value(
-            homeboy_core::runner_execution_envelope::RunnerExecutionRecord::terminal(
-                &record_run_id,
-                runner_id,
-                "daemon",
-                1,
-            ),
-        )
-        .unwrap_or(Value::Null),
+    record.runner_observation_mut().execution = Some(
+        homeboy_core::runner_execution_envelope::RunnerExecutionRecord::terminal(
+            &record_run_id,
+            runner_id,
+            "daemon",
+            1,
+        ),
     );
     // Fenced at the revision the cancellation committed, so nothing written
     // after it is replaced by this annotation (#15718).
@@ -389,7 +381,8 @@ pub(crate) fn reconcile_live_gate_job_in_store(
             .into_iter()
             .find(|artifact| {
                 artifact.kind == "admitted-lab-gate-receipt"
-                    && artifact.metadata_json["runner_job_id"].as_str() == Some(job_id)
+                    && artifact.metadata_json[super::runner_exec::RUNNER_JOB_ID_FIELD].as_str()
+                        == Some(job_id)
             });
         if receipt.is_some()
             || homeboy_core::foreground_wait::stop_requested().is_some()
@@ -579,28 +572,23 @@ pub(crate) fn apply_runner_job_terminal_state(
         .zip(record.runner_job_id())
         .map(|(runner_id, runner_job_id)| (runner_id.to_string(), runner_job_id.to_string()));
     record.observe_runner_job_events(events);
-    let metadata = record.ensure_metadata_object();
-    metadata.insert("runner_job_status".to_string(), json!(status));
+    record.runner_observation_mut().status = Some(status);
     if let Some((runner_id, runner_job_id)) = runner_identity {
-        metadata.insert(
-            "runner_execution_record".to_string(),
-            serde_json::to_value(
-                homeboy_core::runner_execution_envelope::RunnerExecutionRecord::terminal(
-                    &runner_job_id,
-                    &runner_id,
-                    "daemon",
-                    if status == homeboy_core::api_jobs::JobStatus::Succeeded {
-                        0
-                    } else {
-                        1
-                    },
-                )
-                .with_job_id(&runner_job_id),
+        record.runner_observation_mut().execution = Some(
+            homeboy_core::runner_execution_envelope::RunnerExecutionRecord::terminal(
+                &runner_job_id,
+                &runner_id,
+                "daemon",
+                if status == homeboy_core::api_jobs::JobStatus::Succeeded {
+                    0
+                } else {
+                    1
+                },
             )
-            .unwrap_or(Value::Null),
+            .with_job_id(&runner_job_id),
         );
     }
-    metadata.insert(
+    record.ensure_metadata_object().insert(
         "retryable".to_string(),
         json!(run_state != RunExecutionState::Succeeded),
     );
@@ -619,25 +607,20 @@ pub(crate) fn record_runner_job_terminal_metadata(
         .zip(record.runner_job_id())
         .map(|(runner_id, runner_job_id)| (runner_id.to_string(), runner_job_id.to_string()));
     record.record_runner_job_terminal(terminal, observed);
-    let metadata = record.ensure_metadata_object();
-    metadata.insert("runner_job_status".to_string(), json!(status));
+    record.runner_observation_mut().status = Some(status);
     if let Some((runner_id, runner_job_id)) = runner_identity {
-        metadata.insert(
-            "runner_execution_record".to_string(),
-            serde_json::to_value(
-                homeboy_core::runner_execution_envelope::RunnerExecutionRecord::terminal(
-                    &runner_job_id,
-                    &runner_id,
-                    "daemon",
-                    if status == homeboy_core::api_jobs::JobStatus::Succeeded {
-                        0
-                    } else {
-                        1
-                    },
-                )
-                .with_job_id(&runner_job_id),
+        record.runner_observation_mut().execution = Some(
+            homeboy_core::runner_execution_envelope::RunnerExecutionRecord::terminal(
+                &runner_job_id,
+                &runner_id,
+                "daemon",
+                if status == homeboy_core::api_jobs::JobStatus::Succeeded {
+                    0
+                } else {
+                    1
+                },
             )
-            .unwrap_or(Value::Null),
+            .with_job_id(&runner_job_id),
         );
     }
 }

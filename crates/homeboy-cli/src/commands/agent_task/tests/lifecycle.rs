@@ -1254,7 +1254,7 @@ fn lab_preacceptance_io_is_structured_in_diagnose_and_durable_evidence() {
         let plan = test_plan();
         agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submit plan");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["runner_id"] = serde_json::json!("homeboy-lab");
+            record.set_runner_binding_for_test(Some("homeboy-lab"), None);
         })
         .expect("persist selected runner");
         let long_path_root = tempfile::tempdir().expect("long evidence path root");
@@ -5355,15 +5355,18 @@ fn diagnose_projects_missing_runner_pid_without_an_aggregate_and_keeps_replay_re
         agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("persist attempt");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.set_state_for_test(RunExecutionState::Cancelled);
-            record.metadata["runner_id"] = json!("homeboy-lab");
+            record.set_runner_binding_for_test(Some("homeboy-lab"), None);
             record.set_cancellation_for_test(agent_task_lifecycle::RunCancellation {
                 reason: Some("missing_runner_pid".into()),
                 ..Default::default()
             });
-            record.metadata["runner_execution_record"] = json!({
-                "status": "planned",
-                "runner_id": "homeboy-lab"
-            });
+            record.set_runner_execution_for_test(
+                homeboy_core::runner_execution_envelope::RunnerExecutionRecord::planned(
+                    run_id,
+                    "homeboy-lab",
+                    "daemon",
+                ),
+            );
         })
         .expect("persist missing runner PID cancellation");
 
@@ -5404,8 +5407,7 @@ fn diagnose_reads_runner_owned_terminal_record_without_contacting_runner() {
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("persist attempt");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.set_state_for_test(RunExecutionState::Cancelled);
-            record.metadata["runner_id"] = json!("homeboy-lab");
-            record.metadata["runner_job_id"] = json!("job-12506");
+            record.set_runner_binding_for_test(Some("homeboy-lab"), Some("job-12506"));
         })
         .expect("persist runner-owned cancellation");
 
@@ -5465,9 +5467,8 @@ fn queued_diagnosis_and_recovery_agree_on_driver_ownership() {
                 record.submitted_at = "2020-01-01T00:00:00Z".into();
                 record.metadata["cook_id"] = json!(cook_id);
                 if lab {
-                    record.metadata["runner_id"] = json!("homeboy-lab");
-                    record.metadata["runner_execution_record"] =
-                        json!({"status": "planned", "runner_id": "homeboy-lab"});
+                    record.set_runner_binding_for_test(Some("homeboy-lab"), None);
+                    record.set_runner_execution_for_test(homeboy_core::runner_execution_envelope::RunnerExecutionRecord::planned(run_id, "homeboy-lab", "daemon"));
                     record.metadata["lab_admission_wait"] = json!({"started_at": "2026-11-10T00:00:00Z", "blocker": "runner at capacity"});
                     record.metadata["cook_progress"] = json!({"phase": "provider_start"});
                 } else {
@@ -5548,7 +5549,7 @@ fn running_cook_status_shows_execution_step_runner_wait() {
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.set_state_for_test(RunExecutionState::Running);
             record.metadata["cook_id"] = json!(cook_id);
-            record.metadata["runner_id"] = json!("homeboy-lab");
+            record.set_runner_binding_for_test(Some("homeboy-lab"), None);
             record.metadata["execution_scheduling"] = json!({"current_intent_id": intent_id});
         })
         .unwrap();
@@ -5617,7 +5618,7 @@ fn diagnose_keeps_running_runner_ownership_as_observation_not_root_cause() {
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.set_state_for_test(RunExecutionState::Running);
             record.updated_at = Some(chrono::Utc::now().to_rfc3339());
-            record.metadata["runner_id"] = json!("homeboy-lab");
+            record.set_runner_binding_for_test(Some("homeboy-lab"), None);
             record.metadata["cook_progress"] = json!({ "phase": "provider_start" });
             record.metadata["phase"] = json!("provider_execution");
             record.provider_activity = Some(
@@ -5691,7 +5692,7 @@ fn status_reports_the_running_gate_phase_instead_of_a_stale_provider_start() {
             record.set_state_for_test(RunExecutionState::Running);
             record.submitted_at = at(20);
             record.updated_at = Some(at(15));
-            record.metadata["runner_id"] = json!("homeboy-lab");
+            record.set_runner_binding_for_test(Some("homeboy-lab"), None);
             record.metadata["cook_progress"] = json!({
                 "phase": "provider_start",
                 "phase_started_at": at(15),
@@ -5824,8 +5825,7 @@ fn diagnose_keeps_a_successful_terminal_runner_record_healthy() {
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("persist attempt");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.set_state_for_test(RunExecutionState::Succeeded);
-            record.metadata["runner_id"] = json!("homeboy-lab");
-            record.metadata["runner_job_id"] = json!("job-success");
+            record.set_runner_binding_for_test(Some("homeboy-lab"), Some("job-success"));
         })
         .expect("persist successful runner record");
 
@@ -7070,8 +7070,7 @@ fn diagnose_summary_is_explicit_when_no_root_cause_is_found() {
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("persist attempt");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.set_state_for_test(RunExecutionState::Succeeded);
-            record.metadata["runner_id"] = json!("homeboy-lab");
-            record.metadata["runner_job_id"] = json!("job-success");
+            record.set_runner_binding_for_test(Some("homeboy-lab"), Some("job-success"));
         })
         .expect("persist successful runner record");
 
@@ -8481,8 +8480,7 @@ fn ordinary_resume_keeps_aggregate_output_shape() {
         // execution. A bare local terminal record has no runner evidence and
         // is correctly ineligible for resume.
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["runner_id"] = json!("homeboy-lab");
-            record.metadata["runner_job_id"] = json!("homeboy-lab-job-1");
+            record.set_runner_binding_for_test(Some("homeboy-lab"), Some("homeboy-lab-job-1"));
         })
         .expect("attach runner evidence to the terminal record");
 
@@ -9124,8 +9122,7 @@ fn real_failed_gate_is_visible_in_diagnose_and_failure_only_evidence() {
         // recorded command above must never be re-executed by diagnosis.
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.set_state_for_test(RunExecutionState::Failed);
-            record.metadata["runner_id"] = json!("unreachable-runner");
-            record.metadata["runner_job_id"] = json!("recorded-job");
+            record.set_runner_binding_for_test(Some("unreachable-runner"), Some("recorded-job"));
         })
         .unwrap();
         let start = std::time::Instant::now();

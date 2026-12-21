@@ -311,7 +311,7 @@ pub(super) fn pre_artifact_interruption_phase(
 /// Whether the runner job finished successfully and returned its remote
 /// command's terminal result with a zero exit code.
 pub fn runner_reported_success(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
-    record.metadata["runner_job_status"] == "succeeded"
+    record.runner_job_status() == Some(homeboy_core::api_jobs::JobStatus::Succeeded)
         && record
             .runner_job_terminal()
             .is_some_and(|terminal| terminal.result_exit_succeeded())

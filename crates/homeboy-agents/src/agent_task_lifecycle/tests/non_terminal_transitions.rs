@@ -29,6 +29,29 @@ fn command() -> Vec<String> {
     ]
 }
 
+#[test]
+fn metadata_only_transport_proxy_cannot_fall_through_to_local_execution() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let mut record = crate::agent_task_lifecycle::AgentTaskRunRecord::new_queued(
+        RUN_ID,
+        "plan",
+        store.controller_plan_path(RUN_ID).display().to_string(),
+        "2026-01-01T00:00:00Z",
+    );
+    record.metadata = serde_json::json!({
+        "kind": "lab_offload_controller_proxy",
+        "runner_id": RUNNER_ID,
+        "runner_job_id": RUNNER_JOB_ID,
+    });
+    store.write_record(&record).expect("persist legacy proxy");
+
+    let error = recover_transport_proxy_in_store(&store, RUN_ID)
+        .expect_err("metadata does not grant runner authority or permit local execution");
+    assert!(error.to_string().contains("homeboy agent-task recover"));
+    assert_eq!(store.read_record(RUN_ID).unwrap().runner_job_id(), None);
+}
+
 /// The runner daemon accepts the handoff while transport-proxy recovery is
 /// asking the provider about the runner: another controller process binds the
 /// acceptance in exactly that window.

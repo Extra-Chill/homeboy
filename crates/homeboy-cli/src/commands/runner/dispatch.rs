@@ -1077,11 +1077,11 @@ mod tests {
                 "{heartbeat}"
             );
             assert_eq!(
-                run.metadata_json["homeboy_run_owner"],
-                admission_metadata["homeboy_run_owner"]
+                run.metadata_json[homeboy_core::observation::RUN_OWNER_METADATA_KEY],
+                admission_metadata[homeboy_core::observation::RUN_OWNER_METADATA_KEY]
             );
             assert_eq!(
-                run.metadata_json["homeboy_run_owner"]["pid"],
+                run.metadata_json[homeboy_core::observation::RUN_OWNER_METADATA_KEY]["pid"],
                 std::process::id()
             );
             drop(progress);

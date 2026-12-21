@@ -327,24 +327,15 @@ fn detached_handoff_persists_redacted_submission_intent_before_broker_ack() {
             &test_lifecycle_store(),
             "intent-before-post",
             "homeboy-lab",
-            "/runner/workspace/repo",
-            &command,
-            &["RUNNER_SECRET_TOKEN".to_string()],
         )
         .expect("persist intent");
 
         let pending = reconcile_status("intent-before-post").expect("preparing intent status");
+        assert!(pending.runner_submission_open());
         assert_eq!(
-            pending.metadata["runner_submission_intent"]["state"],
-            "preparing"
+            pending.lab_handoff().unwrap().submission_key.as_deref(),
+            Some("agent-task:v1:homeboy-lab:intent-before-post")
         );
-        assert_eq!(
-            pending.metadata["runner_submission_intent"]["submission_key"],
-            "agent-task:v1:homeboy-lab:intent-before-post"
-        );
-        assert!(pending.metadata["runner_submission_intent"]
-            .get("replay_envelope_request")
-            .is_none());
         assert!(pending
             .lab_handoff()
             .and_then(|handoff| handoff.payload_fingerprint.as_deref())
@@ -362,13 +353,7 @@ fn detached_handoff_persists_redacted_submission_intent_before_broker_ack() {
             remote_command: &command,
         })
         .expect("ack binds intent");
-        assert_eq!(
-            accepted.metadata["runner_submission_intent"]["state"],
-            "accepted"
-        );
-        assert!(accepted.metadata["runner_submission_intent"]
-            .get("runner_job_id")
-            .is_none());
+        assert!(!accepted.runner_submission_open());
         assert_eq!(accepted.runner_job_id(), Some("job-replayed"));
     });
 }
@@ -664,7 +649,7 @@ fn detached_cook_preacceptance_failure_terminalizes_attempt_proxy() {
         .iter()
         .any(|hint| hint
             == "Retry: homeboy agent-task retry cook-7970-attempt-1-staging-failure --run"));
-    assert!(record.metadata.get("runner_job_id").is_none());
+    assert!(record.runner_job_id().is_none());
 }
 
 #[test]
@@ -740,7 +725,8 @@ fn failed_lab_preacceptance_reconstructs_only_authenticated_zero_execution_recov
     assert!(candidate_adoption_recovery_outcome(&provider_handle, &plan.tasks[0]).is_none());
 
     let mut runner_job = record.clone();
-    runner_job.metadata["runner_job_id"] = json!("job-actual-provider");
+    let runner = runner_job.runner_id().unwrap_or("homeboy-lab").to_owned();
+    runner_job.set_runner_binding_for_test(Some(&runner), Some("job-actual-provider"));
     assert!(candidate_adoption_recovery_outcome(&runner_job, &plan.tasks[0]).is_none());
 
     let mut changed_recovery = record;
@@ -847,7 +833,7 @@ fn controller_proxy_records_pre_execution_phase_progress() {
         materializing.metadata["provider_rotation"]["entries"][0]["model"],
         "openai/gpt-5.6-terra"
     );
-    assert!(materializing.metadata.get("runner_job_id").is_none());
+    assert!(materializing.runner_job_id().is_none());
 
     let hydrating = record_lab_offload_phase_with_submission_in_store(
         &lifecycle_store,
@@ -865,7 +851,7 @@ fn controller_proxy_records_pre_execution_phase_progress() {
     .expect("hydration phase persisted");
     assert_eq!(hydrating.metadata["phase"], "hydrating");
     assert_eq!(
-        hydrating.metadata["remote_workspace"],
+        hydrating.remote_workspace().unwrap_or_default(),
         "/runner/workspace/repo"
     );
 
@@ -1122,10 +1108,10 @@ fn transport_only_reconciliation_stays_pending_until_foreground_projection_or_in
         .expect("transport-only terminal result");
     assert_eq!(record.state(), RunExecutionState::Running);
     assert_eq!(record.metadata["phase"], "awaiting_runner_synchronization");
-    assert_eq!(
-        record.metadata["runner_result_synchronization"]["state"],
-        "pending"
-    );
+    assert!(matches!(
+        record.runner_synchronization(),
+        Some(RunnerSynchronization::Pending)
+    ));
     assert!(artifacts_in_store(&lifecycle_store, &record.run_id)
         .expect("transport-only artifacts")
         .artifacts
@@ -1147,10 +1133,10 @@ fn transport_only_reconciliation_stays_pending_until_foreground_projection_or_in
     .expect("foreground terminal projection")
     .record;
     assert_eq!(projected.state(), RunExecutionState::Succeeded);
-    assert_eq!(
-        projected.metadata["runner_result_synchronization"]["state"],
-        "projected"
-    );
+    assert!(matches!(
+        projected.runner_synchronization(),
+        Some(RunnerSynchronization::Projected { .. })
+    ));
     record = projected;
 
     let mut aggregate = succeeded_aggregate(&test_plan());
@@ -1264,18 +1250,21 @@ fn foreground_terminal_daemon_projection_finishes_success_and_failure_runs_once(
         assert_eq!(projected.lifecycle.execution.state, expected_run.into());
         assert!(projected.lifecycle.execution.finished_at.is_some());
         assert_eq!(
-            projected.metadata["runner_job_status"],
+            projected
+                .runner_job_status()
+                .map(|status| status.as_str())
+                .unwrap_or_default(),
             json!(daemon_status)
         );
         assert_eq!(
-            projected.metadata["runner_execution_record"]["status"],
+            projected.runner_execution_status().unwrap_or_default(),
             expected_execution_status
         );
         assert!(projected.state().is_terminal());
-        assert_eq!(
-            projected.metadata["runner_result_synchronization"]["state"],
-            "projected"
-        );
+        assert!(matches!(
+            projected.runner_synchronization(),
+            Some(RunnerSynchronization::Projected { .. })
+        ));
     }
 }
 
@@ -1575,7 +1564,7 @@ fn status_recovers_evicted_terminal_runner_job_from_durable_observation_once() {
         snapshot.events[0].data.as_mut().expect("event data")["identity"]["persisted_run_id"] =
             json!(run_id);
         rewrite_record_for_test(run_id, |record| {
-            record.metadata["runner_job_status"] = json!(snapshot.job.status);
+            record.set_runner_status_for_test(snapshot.job.status);
             record.observe_runner_job_events(&snapshot.events);
         })
         .expect("persist terminal daemon observation before controller restart");
@@ -1637,7 +1626,7 @@ fn lifecycle_runner_projection_compacts_remote_result_after_crash_recovery() {
         result.kind = JobEventKind::Result;
         result.data = Some(json!({"stdout": stdout, "exit_code": 0, "status": "succeeded"}));
         rewrite_record_for_test(run_id, |record| {
-            record.metadata["runner_job_status"] = json!(snapshot.job.status);
+            record.set_runner_status_for_test(snapshot.job.status);
             record.observe_runner_job_events(std::slice::from_ref(&result));
         })
         .expect("persist terminal result before aggregate projection");
@@ -1754,11 +1743,17 @@ fn verified_pre_provider_runner_cancellation_terminalizes_and_replays_idempotent
 
     assert_eq!(record.state(), RunExecutionState::Cancelled);
     assert_eq!(record.tasks[0].state(), ControlPlaneState::Cancelled);
-    assert_eq!(record.metadata["runner_job_status"], "cancelled");
     assert_eq!(
-        record.metadata["runner_result_synchronization"]["state"],
-        "projected"
+        record
+            .runner_job_status()
+            .map(|status| status.as_str())
+            .unwrap_or_default(),
+        "cancelled"
     );
+    assert!(matches!(
+        record.runner_synchronization(),
+        Some(RunnerSynchronization::Projected { .. })
+    ));
     assert!(record.state().is_terminal());
     assert_eq!(
         record
@@ -1942,10 +1937,10 @@ fn unproven_pre_provider_cancellation_stays_pending_without_an_inner_aggregate()
         reconcile_runner_job_snapshot_in_store(&lifecycle_store, &mut record, &snapshot)
             .expect("ambiguous terminal transport stays pending");
         assert_eq!(record.state(), RunExecutionState::Running, "{run_id}");
-        assert_eq!(
-            record.metadata["runner_result_synchronization"]["state"], "pending",
-            "{run_id}"
-        );
+        assert!(matches!(
+            record.runner_synchronization(),
+            Some(RunnerSynchronization::Pending)
+        ));
         assert!(lifecycle_store.read_aggregate(&record.run_id).is_err());
     }
 }
@@ -2020,11 +2015,19 @@ fn typed_pre_provider_failure_outranks_stale_runner_status_and_terminalizes_once
             Some(homeboy_core::cook_status::CookStatus::PreExecutionFailure)
         );
         assert_eq!(record.provider_executions_consumed(), 0);
-        assert_eq!(record.metadata["runner_job_status"], "failed");
         assert_eq!(
-            record.metadata["runner_result_synchronization"]["source"],
-            "typed_runner_job_error"
+            record
+                .runner_job_status()
+                .map(|status| status.as_str())
+                .unwrap_or_default(),
+            "failed"
         );
+        assert!(matches!(
+            record.runner_synchronization(),
+            Some(RunnerSynchronization::Projected {
+                error_sequence: Some(_)
+            })
+        ));
         assert_eq!(
             record.metadata["managed_recovery"]["command"],
             format!("homeboy agent-task retry {run_id} --run")
@@ -2089,10 +2092,10 @@ fn typed_runner_failure_preserves_existing_provider_progress() {
         "provider-already-started"
     );
     assert_eq!(record.metadata["candidate_preserved"], true);
-    assert_eq!(
-        record.metadata["runner_result_synchronization"]["state"],
-        "candidate_preserved"
-    );
+    assert!(matches!(
+        record.runner_synchronization(),
+        Some(RunnerSynchronization::CandidatePreserved { .. })
+    ));
     assert_ne!(record.metadata["phase"], "lab_runner_job_pre_provider");
     assert!(lifecycle_store.read_aggregate(run_id).is_err());
 
@@ -2105,8 +2108,8 @@ fn typed_runner_failure_preserves_existing_provider_progress() {
     );
     assert_eq!(record.metadata["candidate_preserved"], true);
     assert_eq!(
-        record.metadata["runner_result_synchronization"]["event_sequence"],
-        7
+        record.runner_synchronization(),
+        Some(RunnerSynchronization::CandidatePreserved { error_sequence: 7 })
     );
     assert!(lifecycle_store.read_aggregate(run_id).is_err());
 }
@@ -2127,7 +2130,7 @@ fn restart_recovers_persisted_typed_runner_failure_before_live_reconciliation() 
         let snapshot =
             typed_pre_provider_runner_failure_snapshot(homeboy_core::api_jobs::JobStatus::Queued);
         rewrite_record_for_test(run_id, |record| {
-            record.metadata["runner_job_status"] = json!(snapshot.job.status);
+            record.set_runner_status_for_test(snapshot.job.status);
             record.observe_runner_job_events(&snapshot.events);
             record.metadata["phase"] = json!("provider_start");
         })
@@ -2482,7 +2485,7 @@ fn finished_lab_cook_attempt_fits_metadata_budget() {
             "stderr": "",
         }));
         rewrite_record_for_test(run_id, |record| {
-            record.metadata["runner_job_status"] = json!("succeeded");
+            record.set_runner_status_for_test(homeboy_core::api_jobs::JobStatus::Succeeded);
             record.observe_runner_job_events(&snapshot.events);
         })
         .expect("persist historical daemon events");
@@ -2783,7 +2786,7 @@ fn terminal_transport_recovery_accepts_a_verified_older_controller_pin() {
             "stderr": "",
         }));
         rewrite_record_for_test(run_id, |record| {
-            record.metadata["runner_job_status"] = json!("succeeded");
+            record.set_runner_status_for_test(homeboy_core::api_jobs::JobStatus::Succeeded);
             record.observe_runner_job_events(&snapshot.events);
         })
         .expect("persist older controller daemon events");
@@ -2841,7 +2844,7 @@ fn controller_proxy_becomes_terminal_when_handoff_fails_before_child_creation() 
     .expect("terminal status")
     .record;
     assert_eq!(record.state(), RunExecutionState::Failed);
-    assert_eq!(record.metadata["runner_id"], "homeboy-lab");
+    assert_eq!(record.runner_id().unwrap_or_default(), "homeboy-lab");
     assert_eq!(
         record.metadata["pre_execution_failure"]["phase"],
         "lab_handoff"
@@ -3175,8 +3178,7 @@ fn timed_out_recoverable_lab_candidate_hydrates_a_pathless_patch_idempotently() 
         // Match the pre-#8562 persisted shape: terminal and claimed complete,
         // but without a controller projection or record-level runner identity.
         let mut legacy = store::read_record("detached-run").expect("legacy record");
-        legacy.ensure_metadata_object().remove("runner_id");
-        legacy.ensure_metadata_object().remove("runner_job_id");
+        legacy.set_runner_binding_for_test(None, None);
         legacy.ensure_metadata_object().insert(
             "artifact_projection".to_string(),
             json!({ "status": "complete" }),
@@ -3197,7 +3199,7 @@ fn timed_out_recoverable_lab_candidate_hydrates_a_pathless_patch_idempotently() 
 
         let record = reconcile_status("detached-run").expect("status");
         assert_eq!(record.state(), RunExecutionState::CandidateRecoverable);
-        assert_eq!(record.metadata["runner_id"], "local");
+        assert_eq!(record.runner_id().unwrap_or_default(), "local");
         assert_eq!(record.metadata["artifact_projection"]["status"], "complete");
         assert_eq!(
             terminal_artifact_projection_readiness_in_store(
@@ -3798,7 +3800,7 @@ fn aggregate_only_remote_dispatch_failure_preserves_lab_outcome_details() {
         assert_eq!(loaded.tasks[0].backend, "fixture.agent-task-executor");
         assert_eq!(loaded.provider_handles.len(), 1);
         assert_eq!(loaded.provider_handles[0].provider_run_id, "provider-run-1");
-        assert_eq!(loaded.metadata["remote_run_id"], "remote-run");
+        assert_eq!(loaded.remote_run_id().unwrap_or_default(), "remote-run");
         assert_eq!(loaded.metadata["remote_plan_path"], "remote-plan");
         assert!(
             log.events.iter().any(|event| event.data["message"].as_str()
@@ -4000,8 +4002,7 @@ fn runner_cancellation_is_stored_and_every_read_agrees_without_writing() {
     // The runner's job is gone; no read may need it.
     store
         .mutate_record(run_id, |record| {
-            record.metadata["runner_id"] = json!("missing-runner");
-            record.metadata["runner_job_id"] = json!("pruned-job");
+            record.set_runner_binding_for_test(Some("missing-runner"), Some("pruned-job"));
             true
         })
         .unwrap();
@@ -4736,7 +4737,11 @@ fn interrupted_local_owner_leaves_remotely_owned_attempts_running() {
             submit_plan(&test_plan(), Some(run_id)).expect("submitted");
             mark_running(run_id).expect("running");
             rewrite_record_for_test(run_id, |record| {
-                record.metadata[key] = json!("remote-owner");
+                if key == "runner_job_id" {
+                    record.set_runner_binding_for_test(Some("homeboy-lab"), Some("remote-owner"));
+                } else {
+                    record.metadata[key] = json!("remote-owner");
+                }
             })
             .expect("remote owner fixture");
             let before = store.read_record(run_id).expect("record");
