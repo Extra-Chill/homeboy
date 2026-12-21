@@ -3181,7 +3181,7 @@ mod lab_gate_binding_tests {
             options.gates.include_repro_in_candidate_gates();
             let round = run_promotion_gates(&options, repo, None, Some(&candidate), store)
                 .expect("run the candidate repro");
-            let mut promotion: AgentTaskPromotionReport = serde_json::from_value(json!({
+            let promotion: AgentTaskPromotionReport = serde_json::from_value(json!({
                 "schema": "homeboy/agent-task-promotion-report/v1",
                 "status": round.status,
                 "source": {"kind": "aggregate", "task_id": "task"},

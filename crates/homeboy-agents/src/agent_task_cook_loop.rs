@@ -2924,7 +2924,7 @@ mod tests {
     }
 
     fn failed_gate() -> AgentTaskGateReport {
-        let mut gate = AgentTaskGateReport::new(
+        let gate = AgentTaskGateReport::new(
             "gate-1",
             vec![
                 "sh".to_string(),
@@ -2992,7 +2992,7 @@ mod tests {
     }
 
     fn private_failed_gate(reveal_policy: AgentTaskGateRevealPolicy) -> AgentTaskGateReport {
-        let mut gate = AgentTaskGateReport::new(
+        let gate = AgentTaskGateReport::new(
             "gate-1",
             vec![
                 "sh".to_string(),
