@@ -74,6 +74,7 @@ fn start_direct_daemon_job(
         None,
         None,
         false,
+        None,
     )
     .expect("zero-wait direct daemon handoff");
     output.job_id.expect("accepted job id")
@@ -189,6 +190,7 @@ fn watch_follow_reproduces_the_daemon_event_log_and_reports_promotion_once() {
             None,
             None,
             false,
+            None,
         )
         .expect("watched direct-daemon handoff");
         releaser.join().expect("releaser thread");
@@ -351,6 +353,7 @@ fn attached_hydration_keeps_heartbeating_while_watch_is_stalled() {
             None,
             None,
             false,
+            None,
         );
         daemon.join().unwrap();
         assert_eq!(result.unwrap().0.job.unwrap().status, JobStatus::Succeeded);
@@ -429,6 +432,7 @@ fn attached_exec_cancelled_by_the_daemon_exits_non_zero_with_the_reason() {
             None,
             None,
             false,
+            None,
         )
         .expect("attached exec reports the daemon cancellation");
         daemon.join().unwrap();

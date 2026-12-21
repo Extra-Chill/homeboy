@@ -207,10 +207,15 @@ pub struct StepJobRequest {
     pub key: String,
     /// Absolute path of the executable.
     pub program: String,
-    /// Spawns without a Lab capacity slot: an orchestrator waiting on its own
-    /// child steps (which need that capacity), or a declared light step.
+    /// An orchestrator waiting on its own children must not reserve capacity
+    /// that those children need.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waits_for_children: bool,
+    /// A light workload bypasses the slot queue, but still needs a CPU grant.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub light: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u64>,
     /// Where the step's heavy work runs. Daemon admission reads it to pick
     /// the resource whose pressure admits the step (#20206).
     #[serde(default, skip_serializing_if = "StepPlacement::is_local")]
@@ -263,6 +268,8 @@ impl StepJobRequest {
             key: key.into(),
             program: launchable_step_program(&program.into()),
             waits_for_children: false,
+            light: false,
+            cpus: None,
             execution_placement: StepPlacement::Local,
             args,
             cwd: cwd.into(),
@@ -327,6 +334,9 @@ impl StepJobRequest {
                 "step requests require schema `{STEP_JOB_REQUEST_SCHEMA}`"
             )));
         }
+        if self.cpus == Some(0) {
+            return Err(invalid("cpus must be a positive whole number"));
+        }
         if self.terminal_consumer.trim().is_empty() {
             return Err(invalid("step requests require a terminal consumer"));
         }
@@ -389,6 +399,8 @@ impl StepJobRequest {
             "key": self.key,
             "program": self.program,
             "waits_for_children": self.waits_for_children,
+            "light": self.light,
+            "cpus": self.cpus,
             "args": crate::redaction::redact_argv(&self.args),
             "cwd": self.cwd,
             "env": {
@@ -697,6 +709,14 @@ pub fn recorded_step_exit_code(job_id: &str) -> Option<i32> {
         .and_then(|code| i32::try_from(code).ok())
 }
 
+/// Read live counters or the final sample without taking cgroup ownership.
+pub(super) fn step_cpu_grant(
+    job_id: &str,
+) -> Option<homeboy_engine_primitives::resource_usage::CpuGrant> {
+    crate::job_cgroup::live_cpu_grant(uuid::Uuid::parse_str(job_id).ok()?)
+        .or_else(|| recorded_step_usage(job_id, 0)?.cpu_grant)
+}
+
 /// The step's usage block: its job cgroup's counters when it ran in one,
 /// otherwise its process tree's CPU totals reaped by the wrapper at finish
 /// (`times`), marked `estimated`.
@@ -723,13 +743,13 @@ pub fn recorded_step_usage(
         return None;
     }
     let (user, system) = value["cpu"].as_str()?.split_once(' ')?;
-    Some(
-        homeboy_engine_primitives::resource_usage::ResourceUsage::from_process_tree(
-            shell_times_usec(user)?,
-            shell_times_usec(system)?,
-            wall_ms,
-        ),
-    )
+    let mut usage = homeboy_engine_primitives::resource_usage::ResourceUsage::from_process_tree(
+        shell_times_usec(user)?,
+        shell_times_usec(system)?,
+        wall_ms,
+    );
+    usage.cpu_grant = Some(Default::default());
+    Some(usage)
 }
 
 /// A POSIX `times` duration (`1m2.345s`, `0m0.004000s`) in microseconds.
@@ -886,6 +906,7 @@ impl ControllerJobDriver for StepJobDriver {
             "builds": progress.get("builds").cloned().unwrap_or(Value::Null),
             "exit_code": progress.get("exit_code").cloned().unwrap_or(Value::Null),
             "waiting_for": progress.get("waiting_for").cloned().unwrap_or(Value::Null),
+            "cpu_grant": progress.get("cpu_grant").cloned().unwrap_or(Value::Null),
             "queue_position": progress.get("queue_position").cloned().unwrap_or(Value::Null),
             "waiters_ahead": progress.get("waiters_ahead").cloned().unwrap_or(Value::Null),
             "priority": progress.get("priority").cloned().unwrap_or(Value::Null),
@@ -1110,7 +1131,7 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
             .map(Duration::from_secs),
         job_id: Some(job_id.as_str()),
     };
-    let capacity_permit = if !checkpoint.request.waits_for_children {
+    let capacity_permit = if !checkpoint.request.waits_for_children && !checkpoint.request.light {
         let mut last_standing = None;
         let mut queue_wait = None;
         let permit = crate::lab_capacity::acquire_step(limit, claim, |standing, capacity| {
@@ -1176,12 +1197,41 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
     };
     // With a delegated cgroup subtree the step runs in its own
     // `jobs/<job-id>/` cgroup; dropping it kills and removes the cgroup.
-    let cgroup = JobCgroup::create_unlimited(&job_id).map_err(|error| {
+    let cgroup_error = |error: std::io::Error| {
         Error::internal_io(
             error.to_string(),
             Some("create step job cgroup".to_string()),
         )
-    })?;
+    };
+    let mut waiting_for_cpu = false;
+    let cgroup = loop {
+        use crate::job_cgroup::CpuAdmission;
+        if job.is_cancelled() {
+            return Ok(checkpoint.result());
+        }
+        let admission = if request.waits_for_children {
+            CpuAdmission::Unavailable
+        } else {
+            crate::job_cgroup::try_admit_cpu(&job_id, request.cpus).map_err(cgroup_error)?
+        };
+        match admission {
+            CpuAdmission::Unavailable => {
+                break JobCgroup::create_unlimited(&job_id).map_err(cgroup_error)?
+            }
+            CpuAdmission::Granted(group) => break Some(group),
+            CpuAdmission::Waiting => {
+                if !waiting_for_cpu {
+                    job.progress(json!({"waiting_for": "cpu_capacity"}))?;
+                    waiting_for_cpu = true;
+                }
+                std::thread::sleep(SUPERVISE_POLL);
+            }
+        }
+    };
+    let cpu_grant = cgroup
+        .as_ref()
+        .map(JobCgroup::cpu_grant)
+        .unwrap_or_default();
 
     let scratch = WorkloadScratch::allocate(&job_id, STEP_SCRATCH_PURPOSE)?;
     checkpoint.scratch_path = Some(scratch.path().to_path_buf());
@@ -1212,9 +1262,17 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
     if let Some(cgroup) = &cgroup {
         cgroup.join_before_exec(&mut command);
     }
-    if let Some(cpus) = capacity_permit.as_ref().and_then(|permit| {
-        crate::lab_capacity::cpu_slice(&crate::lab_capacity::allowed_cpus(), limit, permit.slot())
-    }) {
+    if let Some(cpus) = capacity_permit
+        .as_ref()
+        .filter(|_| !cpu_grant.enforced)
+        .and_then(|permit| {
+            crate::lab_capacity::cpu_slice(
+                &crate::lab_capacity::allowed_cpus(),
+                limit,
+                permit.slot(),
+            )
+        })
+    {
         crate::lab_capacity::pin_command(&mut command, &cpus);
         job.progress(json!({
             "phase": "cpu_affinity",
@@ -1265,7 +1323,9 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
         error.details["step_child"] = to_value(&child)?;
         return Err(error);
     }
-    if let Err(error) = job.progress(checkpoint.progress()) {
+    let mut progress = checkpoint.progress();
+    progress["cpu_grant"] = json!(cpu_grant);
+    if let Err(error) = job.progress(progress) {
         scratch.into_lease();
         return Err(error);
     }
@@ -1298,10 +1358,16 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
     }
     child_wait.complete(checkpoint.exit_code != Some(0));
     // Descendants the child left behind end with their step.
+    let cpu_grant = cgroup
+        .as_ref()
+        .map(JobCgroup::cpu_grant)
+        .unwrap_or_default();
     stop_finished_cgroup(&job_id, cgroup.as_ref());
     checkpoint.phase = StepPhase::Exited;
     job.checkpoint(to_value(&checkpoint)?)?;
-    job.progress(checkpoint.progress())?;
+    let mut progress = checkpoint.progress();
+    progress["cpu_grant"] = json!(cpu_grant);
+    job.progress(progress)?;
     finish(&job_id, checkpoint)
 }
 
@@ -1975,6 +2041,8 @@ const STEP_JOB_REQUEST_FIELDS: &[&str] = &[
     "key",
     "program",
     "waits_for_children",
+    "light",
+    "cpus",
     "execution_placement",
     "args",
     "cwd",
@@ -2511,6 +2579,7 @@ mod tests {
                 },
                 not_before_ms: None,
                 uncapped,
+                cpus: None,
             };
             let request = super::super::workflow_job::step_request(&workflow, &submission).unwrap();
             let permit = crate::lab_capacity::acquire_step(

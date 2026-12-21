@@ -1496,6 +1496,7 @@ pub fn step_request(
         super::step_job::STEP_RECEIPT_CONSUMER.to_string()
     };
     let mut step = StepJobRequest::new(submission.key.clone(), program, args, cwd, env, consumer);
+    step.cpus = submission.cpus;
     step.root_durable_run_id = Some(request.instance.clone());
     step.capture_streams = matches!(submission.kind, SubmissionKind::Exec { .. });
     step.capture_stderr = !step.capture_streams;
@@ -1503,8 +1504,8 @@ pub fn step_request(
         step = step
             .without_capacity_slot()
             .with_linked_durable_run_id(run_id);
-    } else if submission.uncapped {
-        step = step.without_capacity_slot();
+    } else {
+        step.light = submission.uncapped;
     }
     if let Some(not_before_ms) = submission.not_before_ms {
         let at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(not_before_ms as i64)
@@ -1594,12 +1595,16 @@ pub fn projection(state: &InstanceState, store: Option<&JobStore>) -> Value {
     let timings = store
         .map(|store| store.controller_job_timings(&keys))
         .unwrap_or_default();
-    let job_of = |key: &str| -> Value {
-        timings
+    let job_of =
+        |key: &str| -> Value {
+            timings
             .get(key)
-            .map(|job| json!({"job_id": job["job_id"], "status": job["status"]}))
+            .map(|job| {
+                let cpu_grant = job["job_id"].as_str().and_then(super::step_job::step_cpu_grant);
+                json!({"job_id": job["job_id"], "status": job["status"], "cpu_grant": cpu_grant})
+            })
             .unwrap_or(Value::Null)
-    };
+        };
     let mut view = json!({
         "instance": state.instance,
         "status": state.status.as_str(),

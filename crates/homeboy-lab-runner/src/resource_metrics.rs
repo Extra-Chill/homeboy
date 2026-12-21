@@ -70,19 +70,24 @@ pub fn initialize_job_cgroups() -> std::result::Result<PathBuf, String> {
 fn create_job_cgroup(
     output_dir: Option<&Path>,
     limits: Option<&RunnerResourceGuardLimits>,
+    admitted: Option<Arc<JobCgroup>>,
 ) -> Result<Option<Arc<JobCgroup>>> {
     let job_id = output_dir.and_then(Path::file_name).and_then(OsStr::to_str);
     let (process_count_limit, concurrency) = limits.map_or((0, 1), |limits| {
         (limits.process_count_limit, limits.concurrency)
     });
-    JobCgroup::create(job_id, process_count_limit, concurrency)
-        .map(|job| job.map(Arc::new))
-        .map_err(|error| {
-            Error::internal_io(
-                error.to_string(),
-                Some("create runner job cgroup".to_string()),
-            )
-        })
+    let group = if let Some(job) = admitted {
+        job.configure_runner(process_count_limit, concurrency)
+            .map(|()| Some(job))
+    } else {
+        JobCgroup::create(job_id, process_count_limit, concurrency).map(|job| job.map(Arc::new))
+    };
+    group.map_err(|error| {
+        Error::internal_io(
+            error.to_string(),
+            Some("create runner job cgroup".to_string()),
+        )
+    })
 }
 
 /// Stop the job at once: `cgroup.kill` reaches every member, including
@@ -183,8 +188,9 @@ pub(crate) fn measured_command_output_until_cancelled_with_progress(
     stdout_line_observer: Option<StdoutLineObserver>,
     child_started: Option<homeboy_core::daemon::runner_exec_driver::ExecChildStarted>,
     concurrency_limit: Option<usize>,
-    output_dir: Option<&Path>,
+    containment: (Option<&Path>, Option<Arc<JobCgroup>>),
 ) -> Result<MeasuredOutput> {
+    let (output_dir, admitted) = containment;
     if require_child_identity_acknowledgement {
         require_process_tree_isolation()?;
         if progress_sink.is_none() {
@@ -206,10 +212,11 @@ pub(crate) fn measured_command_output_until_cancelled_with_progress(
             stdout_line_observer,
             child_started,
             concurrency_limit,
+            admitted,
         );
     }
     let guard_limits = resolved_resource_guard_limits(concurrency_limit);
-    let job_cgroup = create_job_cgroup(None, guard_limits.as_ref())?;
+    let job_cgroup = create_job_cgroup(None, guard_limits.as_ref(), admitted)?;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let started = Instant::now();
     let mut owner = (|| {
@@ -293,6 +300,7 @@ fn durable_command_output_until_cancelled(
     stdout_line_observer: Option<StdoutLineObserver>,
     child_started: Option<homeboy_core::daemon::runner_exec_driver::ExecChildStarted>,
     concurrency_limit: Option<usize>,
+    admitted: Option<Arc<JobCgroup>>,
 ) -> Result<MeasuredOutput> {
     let wait_error = |error: std::io::Error| {
         Error::internal_io(
@@ -301,7 +309,7 @@ fn durable_command_output_until_cancelled(
         )
     };
     let guard_limits = resolved_resource_guard_limits(concurrency_limit);
-    let job_cgroup = create_job_cgroup(Some(dir), guard_limits.as_ref())?;
+    let job_cgroup = create_job_cgroup(Some(dir), guard_limits.as_ref(), admitted)?;
     if let Some(job) = &job_cgroup {
         job.join_before_exec(command);
     }
@@ -962,6 +970,7 @@ fn job_usage(
             state.cpu_system_ms.saturating_mul(1000),
             duration_ms,
         );
+        usage.cpu_grant = Some(Default::default());
         usage.memory_peak_bytes = Some(state.peak_rss_bytes);
         usage.peak_rss_bytes = usage.memory_peak_bytes;
         usage.peak_process_count = peak_process_count(state);
@@ -1170,7 +1179,8 @@ fn sample_job_cgroup(
         .max(snapshot.process_count.saturating_sub(1));
     state.cpu_user_ms = state.cpu_user_ms.max(snapshot.cpu_user_ms);
     state.cpu_system_ms = state.cpu_system_ms.max(snapshot.cpu_system_ms);
-    if let Some(usage) = counters.usage(0) {
+    if let Some(mut usage) = counters.usage(0) {
+        usage.cpu_grant = Some(job.cpu_grant_from(&counters));
         state.job_usage = Some(usage);
     }
     if !snapshot.top_processes.is_empty() {
@@ -1742,7 +1752,7 @@ mod tests {
                 Err(Error::internal_unexpected("persist child identity"))
             })),
             None,
-            None,
+            (None, None),
         )
         .expect_err("callback failure returns");
 
@@ -1817,7 +1827,7 @@ mod tests {
                 Ok(())
             })),
             None,
-            None,
+            (None, None),
         )
         .expect("runner cancel completes");
         assert!(!output.output.status.success());
@@ -1870,7 +1880,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            (None, None),
         )
         .expect("command completes");
 
@@ -1895,7 +1905,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            (None, None),
         )
         .expect_err("unsupported platforms must fail before spawning a child");
 
@@ -1939,7 +1949,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            (None, None),
         )
         .expect_err("initial identity persistence failure must fail execution");
 

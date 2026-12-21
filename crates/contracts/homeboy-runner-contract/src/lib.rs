@@ -181,6 +181,8 @@ pub struct RunnerExecutionEnvelope {
 pub struct RunnerExecutionDispatch {
     pub runner_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     pub operation: String,
     pub command: Vec<String>,

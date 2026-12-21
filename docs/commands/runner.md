@@ -1202,6 +1202,8 @@ at execution time.
 
 ### Long-running detached workloads
 
+On Linux runners with cgroup v2 CPU delegation, daemon-backed jobs without `--cpus` have equal `cpu.weight` (100), no `cpu.max` hard cap, and no CPU reservation. They share CPU under contention and can use idle capacity. `runner exec --cpus <N>` requests a whole-CPU grant: `cpu.max` caps the job at N CPUs, and the job queues on `cpu_capacity` if its grant would exceed the remaining capacity. Job status reports `cpu_grant.mode` (`weight` or `max`), the CPU count for a grant, and the `cpu.stat` throttling counters. Without CPU delegation, execution keeps the existing limits and CPU control is reported as unenforced.
+
 Daemon `runner exec` is attached by default: SIGINT/SIGTERM requests cancellation, and a client that dies without cleanup has its job cancelled once the client heartbeat lease expires (16 minutes plus the daemon maintenance interval). The lease outlasts the 15-minute daemon transport outage the controller rides out, so a quiet long command whose controller is alive survives a stalled tunnel. When the runner does cancel an attached job, `runner exec` exits non-zero and its stderr names the cancellation reason. Identical live executions (runner, cwd, argv) are refused with the existing job ID; `--allow-concurrent` explicitly permits them. `runner doctor` reports expired attached owners with a cancel command. Older daemons do not enforce these new ownership and duplicate policies.
 
 For a long one-off script, use `--detach`. It returns the job ID immediately; read output with `runner job logs` and stop the job with `runner job cancel`:
