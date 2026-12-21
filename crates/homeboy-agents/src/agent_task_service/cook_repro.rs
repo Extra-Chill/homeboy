@@ -91,7 +91,6 @@ pub(crate) fn run_repro_on_base(
         environment.admitted_component_id =
             super::cook::cook_repository_identity_component_id(&options.identity.initial_plan);
     }
-    let component_id = environment.admitted_component_id.clone();
     let bound_repro: Vec<_> = gates
         .repro
         .iter()
@@ -101,10 +100,9 @@ pub(crate) fn run_repro_on_base(
         gates.declared_supervision(),
         || {
             with_detached_base_checkout(&repository_root, base_sha, |base_workspace| {
-                hydrate_repro_workspace(
+                hydrate_base_workspace(
                     base_workspace,
                     &environment,
-                    component_id.as_deref(),
                     &bound_repro,
                     gates.gate_timeout(),
                 )?;
@@ -277,10 +275,9 @@ pub(crate) fn candidate_repro_verdict(
 /// does: the checkout root plus every descendant root a gate names, such as
 /// `cd php-transformer && composer test` (#16109), under the gates' own
 /// environment. A failed install cannot establish a repro.
-fn hydrate_repro_workspace(
+pub(super) fn hydrate_base_workspace(
     workspace: &std::path::Path,
     environment: &crate::agent_task_gate::AgentTaskGateEnvironmentPolicy,
-    component_id: Option<&str>,
     gate_commands: &[String],
     timeout: std::time::Duration,
 ) -> Result<()> {
@@ -295,14 +292,12 @@ fn hydrate_repro_workspace(
         environment: hydration.environment(),
         ..Default::default()
     };
-    let mut environment = environment.clone();
-    environment.admitted_component_id = component_id.map(str::to_owned);
     let setup = crate::agent_task_gate::hydrate_gate_dependencies(
         workspace,
         environment.hydrate_dependencies,
-        "repro_base_workspace",
+        "base_gate_workspace",
         &policy,
-        &environment,
+        environment,
         gate_commands,
     );
     let failed = setup.as_ref().ok().and_then(|setup| {
@@ -322,7 +317,7 @@ fn hydrate_repro_workspace(
                 failed.reason,
                 failed.stderr.trim()
             ),
-            Some("hydrate Cook repro base dependencies".to_string()),
+            Some("hydrate Cook base dependencies".to_string()),
         )),
         None => Ok(()),
     }
@@ -330,9 +325,9 @@ fn hydrate_repro_workspace(
 
 /// Materialize the immutable `base_sha` as a detached checkout next to the
 /// repository and run `run` in the detached repository root. `run`
-/// hydrates the dependencies its gates need ([`hydrate_repro_workspace`]).
+/// hydrates the dependencies its gates need ([`hydrate_base_workspace`]).
 /// The checkout is removed before this returns.
-fn with_detached_base_checkout<T>(
+pub(super) fn with_detached_base_checkout<T>(
     repository_root: &std::path::Path,
     base_sha: &str,
     run: impl FnOnce(&std::path::Path) -> Result<T>,

@@ -82,6 +82,8 @@ pub struct AgentTaskReviewVerifiedCommand {
     pub label: Option<String>,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cook_test_delta: Option<crate::agent_task_gate::test_delta::CookTestDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_execution_outcome:
         Option<homeboy_engine_primitives::test_execution::TestExecutionOutcome>,
     pub candidate_commit: String,
@@ -793,6 +795,7 @@ pub(crate) fn verified_commands_from_promotion(
                 command,
                 label: gate.label.clone(),
                 status: "succeeded".to_string(),
+                cook_test_delta: gate.cook_test_delta.clone(),
                 test_execution_outcome: test_evidence.outcome,
                 candidate_commit: candidate.commit.clone(),
                 candidate_tree: candidate.tree.clone(),
@@ -1618,6 +1621,9 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
                 _ => String::new(),
             };
             let verdict = match command.status.as_str() {
+                "succeeded" | "passed" if command.cook_test_delta.is_some() => {
+                    "passed (no new test failures)".to_string()
+                }
                 "succeeded" | "passed" => passed_gate_verdict(command.test_execution_outcome),
                 other => prose(other),
             };
@@ -1641,8 +1647,18 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
             } else {
                 "[retained gate metadata](#cook-run)".to_string()
             };
+            let delta = command.cook_test_delta.as_ref().map_or_else(String::new, |delta| {
+                [("pre_existing", &delta.pre_existing), ("flaky", &delta.flaky)]
+                    .into_iter()
+                    .filter(|(_, ids)| !ids.is_empty())
+                    .map(|(label, ids)| {
+                        let names = published_gate_output(&ids.join(", "), "");
+                        format!("\n  - `{label}`: {}", prose(&names))
+                    })
+                    .collect::<String>()
+            });
             format!(
-                "- {}: {verdict}{counts}, {}; {evidence}.",
+                "- {}: {verdict}{counts}, {}; {evidence}.{delta}",
                 gate_name(command.label.as_deref(), &command.command),
                 gate_duration(command.elapsed_ms)
             )
@@ -3685,6 +3701,7 @@ mod tests {
             elapsed_ms: Some(1234),
             command: gate_command.into(),
             status: "succeeded".into(),
+            cook_test_delta: None,
             test_execution_outcome: Some(
                 homeboy_engine_primitives::test_execution::TestExecutionOutcome::Passed,
             ),
@@ -4055,6 +4072,7 @@ mod tests {
                 elapsed_ms: Some(1200),
                 command: program.into(),
                 status: "succeeded".into(),
+                cook_test_delta: verified[0].cook_test_delta.clone(),
                 test_execution_outcome: verified[0].test_execution_outcome,
                 candidate_commit: "565192a0000000000000000000000000000000000".into(),
                 candidate_tree: "645eaae2998d0612cd2f08c977a31b49c06fec7d".into(),
