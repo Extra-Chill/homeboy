@@ -137,13 +137,35 @@ fn discard_owned_synthetic_run(store: &ObservationStore, run: &MirroredJobRun) {
 /// original artifact metadata or paths.
 pub fn controller_artifact_metadata(runs: &[RunRecord]) -> Result<Vec<JobArtifactMetadata>> {
     let store = ObservationStore::open_initialized()?;
-    let artifacts = runs.iter().try_fold(Vec::new(), |mut artifacts, run| {
-        artifacts.extend(store.list_artifacts(&run.id)?);
-        Ok::<_, Error>(artifacts)
-    })?;
-    artifacts
-        .into_iter()
-        .map(|artifact| {
+    controller_artifact_metadata_with(&store, runs, |path| {
+        Ok(super::download::download_remote_artifact_with_intent(
+            path,
+            None,
+            RunnerDownloadIntent::InternalFetch,
+        )?
+        .output_path)
+    })
+}
+
+pub(super) fn controller_artifact_metadata_with(
+    store: &ObservationStore,
+    runs: &[RunRecord],
+    mut download: impl FnMut(&str) -> Result<std::path::PathBuf>,
+) -> Result<Vec<JobArtifactMetadata>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut artifacts = Vec::new();
+    for run in runs {
+        for artifact in store.list_artifacts(&run.id)? {
+            let artifact = if artifact.artifact_type == "remote_file"
+                && artifact.metadata_json.get("agent_task").is_some()
+            {
+                terminal_agent_task_artifact_mirror(store, artifact, &mut download)?
+            } else {
+                artifact
+            };
+            if !seen.insert(artifact.id.clone()) {
+                continue;
+            }
             validate_controller_artifact_bytes(&artifact)?;
             let mut metadata = json!({
                 "controller_run_id": artifact.run_id,
@@ -167,7 +189,7 @@ pub fn controller_artifact_metadata(runs: &[RunRecord]) -> Result<Vec<JobArtifac
             if !unreachable_aliases.is_empty() {
                 metadata["unreachable_aliases"] = json!(unreachable_aliases);
             }
-            Ok(JobArtifactMetadata {
+            artifacts.push(JobArtifactMetadata {
                 id: artifact.id,
                 name: None,
                 path: Some(artifact.path),
@@ -183,9 +205,102 @@ pub fn controller_artifact_metadata(runs: &[RunRecord]) -> Result<Vec<JobArtifac
                     .and_then(|size| u64::try_from(size).ok()),
                 sha256: artifact.sha256,
                 metadata: Some(metadata),
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    Ok(artifacts)
+}
+
+/// Lifecycle projection retains the source reference even after owning the
+/// bytes. Resolve that alias to the same stable copy used by lifecycle recovery.
+fn terminal_agent_task_artifact_mirror(
+    store: &ObservationStore,
+    artifact: ArtifactRecord,
+    download: impl FnOnce(&str) -> Result<std::path::PathBuf>,
+) -> Result<ArtifactRecord> {
+    let source = super::tokens::RemoteArtifactToken::parse(&artifact.path)?;
+    let lineage = &artifact.metadata_json["agent_task"];
+    let task_id = lineage["task_id"].as_str().filter(|id| !id.is_empty());
+    let logical_id = lineage["logical_artifact_id"]
+        .as_str()
+        .filter(|id| !id.is_empty());
+    let canonical_source = task_id.zip(logical_id).is_some_and(|(task, logical)| {
+        homeboy_agents::agent_task_lifecycle::canonical_runner_artifact_ref(
+            &source.runner_id,
+            &artifact.run_id,
+            task,
+            logical,
+        ) == artifact.path
+    });
+    let sha256 = artifact.sha256.as_deref().filter(|hash| !hash.is_empty());
+    let size = artifact.size_bytes.filter(|size| *size >= 0);
+    if source.run_id != artifact.run_id
+        || source.artifact_id != artifact.id
+        || !canonical_source
+        || sha256.is_none()
+        || size.is_none()
+    {
+        return Err(Error::validation_invalid_argument(
+            "artifact.provenance",
+            "terminal agent-task artifact reference lacks matching identity or integrity metadata",
+            Some(artifact.id),
+            None,
+        ));
+    }
+    let mirror_id =
+        homeboy_agents::agent_task_lifecycle::controller_projection_artifact_id(&artifact.id);
+    if let Some(mirror) = store.get_artifact(&mirror_id)? {
+        let mirror_lineage = &mirror.metadata_json["agent_task"];
+        if mirror.run_id == artifact.run_id
+            && mirror.kind == artifact.kind
+            && mirror.artifact_type == "file"
+            && mirror.sha256.as_deref() == sha256
+            && mirror.size_bytes == size
+            && mirror_lineage["task_id"].as_str() == task_id
+            && mirror_lineage["logical_artifact_id"].as_str() == logical_id
+            && matches!(
+                mirror_lineage["projection"].as_str(),
+                Some("runner_mirrored" | "controller_finalized")
+            )
+        {
+            return Ok(mirror);
+        }
+        return Err(Error::validation_invalid_argument(
+            "artifact.provenance",
+            "terminal agent-task artifact conflicts with its controller mirror",
+            Some(artifact.id),
+            None,
+        ));
+    }
+
+    let path = download(&artifact.path).map_err(|source_error| {
+        Error::new(
+            ErrorCode::RunnerLabTransportFailure,
+            format!(
+                "could not retrieve terminal agent-task artifact '{}': {}",
+                artifact.id, source_error.message
+            ),
+            json!({
+                "stage": "terminal_projection",
+                "gate_disposition": "unavailable",
+                "runner_id": source.runner_id,
+                "run_id": artifact.run_id,
+                "artifact_id": artifact.id,
+            }),
+        )
+        .with_retryable(true)
+    })?;
+    let mut metadata = artifact.metadata_json;
+    metadata["agent_task"]["projection"] = json!("runner_mirrored");
+    store.record_verified_artifact_with_id(
+        &artifact.run_id,
+        &artifact.kind,
+        path,
+        &mirror_id,
+        size,
+        sha256,
+        metadata,
+    )
 }
 
 fn validate_controller_artifact_bytes(artifact: &ArtifactRecord) -> Result<()> {

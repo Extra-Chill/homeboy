@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.560.1] - 2026-12-21
+
+### Fixed
+- let queued jobs survive refresh restarts
+- mirror agent-task artifact refs before terminal registration
+
 ## [0.560.0] - 2026-12-21
 
 ### Added

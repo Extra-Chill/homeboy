@@ -22,10 +22,8 @@ pub(super) enum DeadGenerationRecovery<'a> {
     NeedsAttestation,
 }
 
-/// One ledger verdict, with separate projections for supervision, startup
-/// reconciliation and replacement policy. Surviving a restart is not the same
-/// as authorizing one: e.g. a live runner child remains protected during drain
-/// even though startup can re-adopt it.
+/// One ledger verdict, with projections for supervision, startup recovery and
+/// daemon replacement.
 pub(super) struct RestartDisposition {
     active: bool,
     controller_owned: bool,
@@ -33,7 +31,6 @@ pub(super) struct RestartDisposition {
     controller_pending_admission: bool,
     pub(super) child_adoption: Option<(u32, ProcessStartIdentity)>,
     ownership: JobExecutionLiveness,
-    has_local_child: bool,
     queued: bool,
     queued_for_replacement: bool,
     remote_claim: Option<Option<u64>>,
@@ -41,8 +38,20 @@ pub(super) struct RestartDisposition {
 }
 
 impl RestartDisposition {
-    pub(super) fn continues_after_restart(&self) -> bool {
-        self.controller_resume.is_some() || self.child_adoption.is_some()
+    /// The handoff verdict shared by refresh and drain. A pending reason alone
+    /// is not enough: startup needs a controller admission or a replayable
+    /// exec request, and neither may have already started or been claimed.
+    pub(super) fn replacement_handoff(&self) -> Option<DaemonActiveJobRecoveryDisposition> {
+        use DaemonActiveJobRecoveryDisposition as Evidence;
+        if self.queued_for_replacement {
+            Some(Evidence::QueuedForReplacement)
+        } else if self.child_adoption.is_some() {
+            Some(Evidence::ChildAdoption)
+        } else if self.controller_resume.is_some() {
+            Some(Evidence::DriverRecovery)
+        } else {
+            None
+        }
     }
 
     pub(super) fn child_pid(&self) -> Option<u32> {
@@ -69,28 +78,26 @@ impl RestartDisposition {
         linked_state: Option<DaemonLinkedDurableRunState>,
     ) -> DaemonActiveJobRecoveryDisposition {
         use DaemonActiveJobRecoveryDisposition as Evidence;
-        if self.queued_for_replacement {
-            return Evidence::QueuedForReplacement;
-        }
         if terminal_evidence.is_some() {
             return Evidence::TerminalEvidence;
         }
+        if let Some(handoff) = self.replacement_handoff() {
+            return handoff;
+        }
         match &self.ownership.state {
-            Some(LocalChildLiveness::Live)
-                if self.ownership.driver_supervises_live(self.has_local_child) =>
-            {
-                Evidence::DriverRecovery
-            }
             Some(LocalChildLiveness::Dead)
-                if self.ownership.driver_owned && self.ownership.pid.is_none() =>
+                if self.ownership.driver_owned
+                    && self.ownership.pid.is_none()
+                    && !current_lease
+                    && in_scope
+                    && linked_state != Some(DaemonLinkedDurableRunState::Active) =>
             {
-                Evidence::DriverRecovery
+                Evidence::NeedsAttestation
             }
             Some(LocalChildLiveness::Dead) => Evidence::DeadChild,
             Some(LocalChildLiveness::IdentityMismatch) => Evidence::ReusedChildPid,
             Some(LocalChildLiveness::Live) => Evidence::ProtectedLive,
             Some(LocalChildLiveness::Unsupported(_)) => Evidence::BlockingAmbiguous,
-            None if self.controller_resume.is_some() => Evidence::DriverRecovery,
             None if current_lease => Evidence::MissingChildIdentityRecoverable,
             None if in_scope
                 && self.remote_claim.is_none()
@@ -184,8 +191,18 @@ impl JobStore {
                     Some(ProcessIdentityState::Live | ProcessIdentityState::Dead)
                 )
         });
-        let controller_pending_admission = active
-            && controller_state.is_some_and(|state| state.pending_admission_reason.is_some());
+        let controller_pending_admission = queued
+            && stored.job.started_at_ms.is_none()
+            && stored.job.claim_id.is_none()
+            && stored.local_child.is_none()
+            && stored.remote_runner.is_none()
+            && driver.is_some()
+            && controller_state.is_some_and(|state| {
+                state.pending_admission_reason.is_some()
+                    && state.execution_claim_id.is_none()
+                    && !state.cancellation_requested
+                    && state.checkpoint.is_none()
+            });
         RestartDisposition {
             active,
             controller_owned: controller_state.is_some(),
@@ -193,10 +210,11 @@ impl JobStore {
             controller_pending_admission,
             child_adoption,
             ownership: execution_liveness(stored, owner, &|child| inspect_child(child, root)),
-            has_local_child: stored.local_child.is_some(),
             queued,
-            queued_for_replacement: queued
-                && (stored.pending_admission_reason.is_some() || controller_pending_admission),
+            queued_for_replacement: controller_pending_admission
+                || (stored.pending_admission_reason.is_some()
+                    && super::super::remote_runner::unreserved_direct_execution_runner_id(stored)
+                        .is_some()),
             remote_claim: stored
                 .remote_runner
                 .as_ref()

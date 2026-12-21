@@ -247,6 +247,76 @@ fn active_runner_jobs_report_unprojected_daemon_jobs_as_daemon_sourced() {
     assert_eq!(active[0].source, "daemon");
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn active_runner_jobs_report_only_recoverable_restart_handoffs() {
+    let store = JobStore::default().with_daemon_lease("old-daemon".to_string());
+    let queued_exec = store
+        .create_or_reuse_active_local_runner_job(LocalRunnerJobRequest {
+            operation: "runner.exec".to_string(),
+            source_snapshot: None,
+            metadata: Some(json!({
+                "pending_execution_envelope": remote_runner_request("homeboy-lab", None)
+                    .execution_envelope(),
+            })),
+            path_materialization_plan: None,
+            local_runner: Some(direct_local_runner("homeboy-lab")),
+            admission_idempotency_key: None,
+        })
+        .0;
+    let queued_without_request = store.create("runner.exec");
+    for job in [&queued_exec, &queued_without_request] {
+        store
+            .set_direct_pending_admission(job.id, Some("pressure".to_string()))
+            .unwrap();
+    }
+
+    let live_child = store.create("runner.exec");
+    let pid = std::process::id();
+    let identity = crate::process::process_start_identity(pid)
+        .unwrap()
+        .unwrap();
+    store
+        .reserve_local_child_at_with_runner_capacity(live_child.id, timestamp_ms(), None)
+        .unwrap();
+    store
+        .start_with_reserved_child_identity(
+            live_child.id,
+            pid,
+            None,
+            LocalChildStartDiscriminator::ProcessStartIdentity { identity },
+        )
+        .unwrap();
+    let running_without_recovery = store.create("runner.exec");
+    store.start(running_without_recovery.id).unwrap();
+
+    let summaries = store.active_runner_jobs();
+    let evidence = store.active_daemon_job_recovery_evidence(Some("old-daemon"));
+    for (job, restart_safe) in [
+        (queued_exec.id, true),
+        (live_child.id, true),
+        (running_without_recovery.id, false),
+        (queued_without_request.id, false),
+    ] {
+        let summary = summaries
+            .iter()
+            .find(|item| item.job_id == job.to_string())
+            .unwrap();
+        let recovery = evidence.iter().find(|item| item.job_id == job).unwrap();
+        assert_eq!(summary.re_adoptable, restart_safe, "{summary:?}");
+        assert_eq!(
+            !recovery.disposition.blocks_daemon_replacement(),
+            restart_safe,
+            "{recovery:?}"
+        );
+    }
+    store.reconcile_dead_generation_jobs("new-daemon").unwrap();
+    assert_eq!(
+        store.get(queued_without_request.id).unwrap().status,
+        JobStatus::Failed
+    );
+}
+
 #[test]
 fn daemon_exec_projection_survives_event_retention_and_separates_run_identity() {
     let store = JobStore::default();
