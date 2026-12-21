@@ -25,6 +25,7 @@ const CACHE_STAGING_PREFIX: &str = ".homeboy-cache-staging-";
 const SEED_MARKER_FILE: &str = ".homeboy-seeded-at-ms";
 const EXPLICIT_TARGET_FILE: &str = ".homeboy-explicit-cargo-target.json";
 const CALLER_OWNED_EXPLICIT_TARGET: &str = "caller-owned explicit Cargo target";
+const MTIME_FALLBACK: &str = "mtime_fallback";
 const CARGO_TARGET_LEASE_WAIT: Duration = Duration::from_secs(30);
 const CARGO_TARGET_LEASE_POLL: Duration = Duration::from_millis(25);
 static ISOLATED_TARGET_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -74,6 +75,16 @@ pub struct CargoTargetStore {
     pub size_bytes: u64,
     pub last_used_unix_ms: u64,
     pub reasons: Vec<String>,
+}
+
+impl CargoTargetStore {
+    fn uses_mtime_fallback(&self) -> bool {
+        self.reasons.iter().any(|reason| reason == MTIME_FALLBACK)
+    }
+
+    fn age_expired(&self) -> bool {
+        self.reasons.iter().any(|reason| reason == "age_expired")
+    }
 }
 
 /// Lifecycle state stays under Homeboy's managed root, so an explicit caller
@@ -1077,10 +1088,11 @@ fn cleanup_shared_cargo_targets_with_reserve_deficit(
         .unwrap_or(0);
     let mut retained_by_reason = BTreeMap::new();
     let mut candidates = Vec::new();
-    // Caller-owned explicit targets remain visible in inventory, but do not
-    // consume the managed-store budget because Homeboy cannot reclaim them.
+    // Caller-owned paths and stores subject to the mtime idle floor do not
+    // participate in the lifecycle-backed size budget.
     let mut remaining: u64 = stores
         .iter()
+        .filter(|store| !store.uses_mtime_fallback())
         .filter(|store| {
             !store
                 .reasons
@@ -1125,22 +1137,26 @@ fn cleanup_shared_cargo_targets_with_reserve_deficit(
                 .or_default() += 1;
             continue;
         }
+        let mtime_fallback = store.uses_mtime_fallback();
         let capacity_eligible = reserve_deficit_bytes > 0;
-        // An orphaned explicit registration holds no caller-owned bytes: its
-        // recorded target is gone, so the lifecycle record itself is always
-        // reclaimable.
-        let eligible =
-            store.reasons.iter().any(|reason| {
-                reason == "age_expired" || reason == "orphaned_explicit_registration"
-            }) || remaining > options.max_bytes
-                || capacity_eligible;
+        // Without a lifecycle timestamp, age is a hard safety floor, even
+        // under size or reserve pressure. An orphaned explicit registration
+        // is always eligible because it holds no caller-owned bytes.
+        let eligible = store.age_expired()
+            || store
+                .reasons
+                .iter()
+                .any(|reason| reason == "orphaned_explicit_registration")
+            || (!mtime_fallback && (remaining > options.max_bytes || capacity_eligible));
         if !eligible {
             *retained_by_reason
                 .entry("within age and size budget".to_string())
                 .or_default() += 1;
             continue;
         }
-        remaining = remaining.saturating_sub(store.size_bytes);
+        if !mtime_fallback {
+            remaining = remaining.saturating_sub(store.size_bytes);
+        }
         reserve_deficit_bytes = reserve_deficit_bytes.saturating_sub(store.size_bytes);
         let mut candidate = store.clone();
         if capacity_eligible {
@@ -1154,7 +1170,8 @@ fn cleanup_shared_cargo_targets_with_reserve_deficit(
     if options.apply {
         for store in &candidates {
             let path = Path::new(&store.path);
-            match remove_store_if_unleased(path, options.now, options.lease_ttl)? {
+            let idle_floor = store.uses_mtime_fallback().then_some(options.older_than);
+            match remove_store_if_unleased(path, options.now, options.lease_ttl, idle_floor)? {
                 RemoveOutcome::Removed => {
                     applied_count += 1;
                     reclaimed_bytes += store.size_bytes;
@@ -1162,6 +1179,11 @@ fn cleanup_shared_cargo_targets_with_reserve_deficit(
                 RemoveOutcome::Protected => {
                     *retained_by_reason
                         .entry("lease acquired during cleanup".to_string())
+                        .or_default() += 1
+                }
+                RemoveOutcome::NoLongerIdle => {
+                    *retained_by_reason
+                        .entry("store changed during cleanup".to_string())
                         .or_default() += 1
                 }
                 RemoveOutcome::Missing => {}
@@ -1312,8 +1334,13 @@ fn admit_shared_cargo_target_with_capacity(
     )?;
     let mut reclaimable: Vec<_> = stores
         .iter()
-        .filter(|store| !is_caller_owned_explicit_target(store))
-        .filter(|store| !store.reasons.iter().any(|reason| reason == "active_lease"))
+        .filter(|store| {
+            !store
+                .reasons
+                .iter()
+                .any(|reason| reason.starts_with("skipped:") || reason == "active_lease")
+        })
+        .filter(|store| !store.uses_mtime_fallback() || store.age_expired())
         .collect();
     reclaimable.sort_by_key(|store| std::cmp::Reverse(store.size_bytes));
     let reclaimable_bytes: u64 = reclaimable.iter().map(|store| store.size_bytes).sum();
@@ -1437,6 +1464,7 @@ fn filesystem_capacity(path: &Path) -> Result<FilesystemCapacity> {
 enum RemoveOutcome {
     Removed,
     Protected,
+    NoLongerIdle,
     Missing,
 }
 
@@ -1444,24 +1472,90 @@ fn remove_store_if_unleased(
     path: &Path,
     now: SystemTime,
     lease_ttl: Duration,
+    idle_floor: Option<Duration>,
 ) -> Result<RemoveOutcome> {
-    let lock = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path.join(LOCK_FILE))
-    {
-        Ok(lock) => lock,
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => metadata,
+        Ok(_) => return Ok(RemoveOutcome::Protected),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(RemoveOutcome::Missing);
         }
+        Err(error) => return Err(io_error(error, "stat shared Cargo target for cleanup")),
+    };
+    let lock_path = path.join(LOCK_FILE);
+    let mut open = OpenOptions::new();
+    open.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut root_mtime = None;
+    let lock = match open.open(&lock_path) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let Some(idle_floor) = idle_floor else {
+                return Ok(RemoveOutcome::Missing);
+            };
+            let Ok(modified) = metadata.modified() else {
+                return Ok(RemoveOutcome::NoLongerIdle);
+            };
+            if now.duration_since(modified).unwrap_or_default() < idle_floor {
+                return Ok(RemoveOutcome::NoLongerIdle);
+            }
+            // Creating the lock updates the root mtime. Remember the old
+            // value so our own write does not make an idle store look busy.
+            match open.create_new(true).open(&lock_path) {
+                Ok(lock) => {
+                    root_mtime = Some(modified);
+                    lock
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Ok(RemoveOutcome::Protected);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(RemoveOutcome::Missing);
+                }
+                Err(error) => {
+                    return Err(io_error(
+                        error,
+                        "create shared Cargo target lock for cleanup",
+                    ));
+                }
+            }
+        }
         Err(error) => return Err(io_error(error, "open shared Cargo target lock for cleanup")),
     };
+    if !lock.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Ok(RemoveOutcome::Protected);
+    }
     match lock.try_lock_exclusive() {
         Ok(true) => {}
         Ok(false) | Err(_) => return Ok(RemoveOutcome::Protected),
     }
     if lease_is_fresh(path, now, lease_ttl)? {
         return Ok(RemoveOutcome::Protected);
+    }
+    if let Some(idle_floor) = idle_floor {
+        if !sidecar_absent(path, LAST_USED_FILE)
+            || !sidecar_absent(path, EXPLICIT_TARGET_FILE)
+            || path.parent().is_some_and(|root| {
+                overlaps_registered_target(path, &canonical_explicit_targets(root))
+            })
+        {
+            return Ok(RemoveOutcome::NoLongerIdle);
+        }
+        let usage = store_usage(path, root_mtime.is_none())?;
+        if usage
+            .newest_modified
+            .max(root_mtime)
+            .is_none_or(|mtime| now.duration_since(mtime).unwrap_or_default() < idle_floor)
+        {
+            return Ok(RemoveOutcome::NoLongerIdle);
+        }
+        if super::cargo_target_lock_is_held(path) {
+            return Ok(RemoveOutcome::Protected);
+        }
     }
     match fs::remove_dir_all(path) {
         Ok(()) => Ok(RemoveOutcome::Removed),
@@ -1509,8 +1603,9 @@ fn retain_recent_shared_cargo_targets(root: &Path, current: &[&Path]) {
 /// lock. A base store is also in use while any run-private store derived from
 /// it (owner `<base owner>:run:...`) is active, because that run promotes into
 /// it on release. Caller-owned explicit registrations are retained unless they
-/// hold strayed Cargo output, which is Homeboy-owned; stores without lifecycle
-/// metadata are retained too, and cleanup reports both as skipped or managed.
+/// hold strayed Cargo output, which is Homeboy-owned. The count-based eviction
+/// only handles lifecycle-backed stores; shared-store cleanup applies the age
+/// floor to stores without lifecycle timestamps.
 /// Returns the removed store paths.
 fn evict_stale_shared_cargo_targets(
     root: &Path,
@@ -1566,7 +1661,7 @@ fn evict_stale_shared_cargo_targets(
             continue;
         }
         if matches!(
-            remove_store_if_unleased(&path, now, lease_ttl),
+            remove_store_if_unleased(&path, now, lease_ttl, None),
             Ok(RemoveOutcome::Removed)
         ) {
             removed.push(path);
@@ -1585,6 +1680,7 @@ fn inventory(
         return Ok(Vec::new());
     }
     let mut stores = Vec::new();
+    let mut registered_targets = None;
     for entry in
         fs::read_dir(root).map_err(|error| io_error(error, "read shared Cargo target root"))?
     {
@@ -1658,21 +1754,52 @@ fn inventory(
                 continue;
             }
         }
-        let Some(last_used_unix_ms) = last_used(&path) else {
-            stores.push(skipped_store(&path, "missing Homeboy lifecycle metadata"));
-            continue;
-        };
+        let last_used = last_used(&path);
+        let mtime_fallback = last_used.is_none();
+        if mtime_fallback {
+            if !sidecar_absent(&path, LAST_USED_FILE) {
+                stores.push(skipped_store(
+                    &path,
+                    "invalid shared Cargo target last-used record",
+                ));
+                continue;
+            }
+            let registered =
+                registered_targets.get_or_insert_with(|| canonical_explicit_targets(root));
+            if overlaps_registered_target(&path, registered) {
+                stores.push(skipped_store(&path, CALLER_OWNED_EXPLICIT_TARGET));
+                continue;
+            }
+        }
+        let usage = store_usage(&path, true)?;
+        let last_used_unix_ms = last_used
+            .or_else(|| {
+                usage.newest_modified.map(|modified| {
+                    modified
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64
+                })
+            })
+            .unwrap_or_default();
         let mut reasons = Vec::new();
-        if is_expired(last_used_unix_ms, now, older_than) {
+        if mtime_fallback {
+            reasons.push(MTIME_FALLBACK.to_string());
+        }
+        if (!mtime_fallback || usage.newest_modified.is_some())
+            && is_expired(last_used_unix_ms, now, older_than)
+        {
             reasons.push("age_expired".to_string());
         }
-        if store_is_active(&path, now, lease_ttl)? {
+        if store_is_active(&path, now, lease_ttl)?
+            || (mtime_fallback && super::cargo_target_lock_is_held(&path))
+        {
             reasons.push("active_lease".to_string());
         }
         stores.push(CargoTargetStore {
             path: path.to_string_lossy().to_string(),
             owner: read_owner(&path),
-            size_bytes: path_size(&path)?,
+            size_bytes: usage.logical_bytes,
             last_used_unix_ms,
             reasons,
         });
@@ -1707,6 +1834,22 @@ pub(super) fn registered_explicit_cargo_targets(root: &Path) -> Vec<PathBuf> {
         .filter_map(|entry| explicit_target_record(&entry.path()).ok().flatten())
         .map(|record| PathBuf::from(record.path))
         .collect()
+}
+
+fn canonical_explicit_targets(root: &Path) -> Vec<PathBuf> {
+    registered_explicit_cargo_targets(root)
+        .iter()
+        .filter_map(|target| target.canonicalize().ok())
+        .collect()
+}
+
+fn overlaps_registered_target(path: &Path, registered: &[PathBuf]) -> bool {
+    !registered.is_empty()
+        && path.canonicalize().map_or(true, |path| {
+            registered
+                .iter()
+                .any(|target| target.starts_with(&path) || path.starts_with(target))
+        })
 }
 
 fn explicit_target_record(
@@ -1849,7 +1992,11 @@ fn order_stores(left: &CargoTargetStore, right: &CargoTargetStore) -> std::cmp::
         .then_with(|| left.path.cmp(&right.path))
 }
 fn path_size(path: &Path) -> Result<u64> {
-    use crate::cleanup::path_usage::{measure_path, PathUsageOptions};
+    store_usage(path, true).map(|usage| usage.logical_bytes)
+}
+
+fn store_usage(path: &Path, include_root_mtime: bool) -> Result<super::path_usage::PathUsage> {
+    use super::path_usage::{measure_path, PathUsageOptions};
 
     let include =
         |entry: &Path| entry == path || !entry.file_name().is_some_and(is_lifecycle_sidecar);
@@ -1857,10 +2004,11 @@ fn path_size(path: &Path) -> Result<u64> {
         path,
         PathUsageOptions {
             entry_filter: Some(&include),
+            ignore_root_mtime: !include_root_mtime,
             ..Default::default()
         },
     )
-    .map(|result| result.usage.logical_bytes)
+    .map(|result| result.usage)
 }
 fn cargo_lease_io_error(
     target: &Path,
@@ -1938,8 +2086,8 @@ mod tests {
         write_last_used(&path, now.checked_sub(age).unwrap()).unwrap();
         path
     }
-    fn unmanaged_store(root: &Path, now: SystemTime, hash_len: usize) -> PathBuf {
-        let path = root.join(format!("homeboy-{}", "a".repeat(hash_len)));
+    fn unmanaged_store(root: &Path, now: SystemTime, name: &str) -> PathBuf {
+        let path = root.join(name);
         fs::create_dir(&path).unwrap();
         let artifact = path.join("artifact");
         fs::write(&artifact, b"payload").unwrap();
@@ -3073,49 +3221,99 @@ mod tests {
     }
 
     #[test]
-    fn legacy_and_symlink_entries_are_reported_without_inspection_or_removal() {
+    fn cleanup_only_reclaims_idle_metadata_less_shared_targets() {
         let root = TempDir::new().unwrap();
-        fs::create_dir(root.path().join("legacy")).unwrap();
+        let now = SystemTime::now();
+        let idle = unmanaged_store(root.path(), now, "component-b706ed1ffed4");
+        let locked = unmanaged_store(root.path(), now, "locked");
+        let lock = OpenOptions::new()
+            .write(true)
+            .read(true)
+            .create_new(true)
+            .open(locked.join(LOCK_FILE))
+            .unwrap();
+        FileExt::lock_shared(&lock).unwrap();
+        set_modified(&locked, now - Duration::from_secs(61));
+        let leased = unmanaged_store(root.path(), now, "leased");
+        fs::write(leased.join(LEASE_FILE), "lease").unwrap();
+        set_modified(&leased, now - Duration::from_secs(61));
+        let recent = unmanaged_store(root.path(), now, "recent");
+        set_modified(&recent.join("artifact"), now);
         #[cfg(unix)]
-        std::os::unix::fs::symlink("legacy", root.path().join("linked")).unwrap();
-        let output =
-            cleanup_shared_cargo_targets(options(root.path(), true, SystemTime::now())).unwrap();
-        assert_eq!(output.applied_count, 0);
-        assert_eq!(
-            output.retained_by_reason["missing Homeboy lifecycle metadata"],
-            1
-        );
+        let cargo_locked = {
+            let target = unmanaged_store(root.path(), now, "cargo-locked");
+            let lock_path = target.join(".cargo-lock");
+            let lock = File::create(&lock_path).unwrap();
+            FileExt::lock_exclusive(&lock).unwrap();
+            for path in [&target, &lock_path] {
+                set_modified(path, now - Duration::from_secs(61));
+            }
+            (target, lock)
+        };
         #[cfg(unix)]
-        assert_eq!(output.retained_by_reason["direct-child symlink"], 1);
-    }
+        std::os::unix::fs::symlink("locked", root.path().join("linked")).unwrap();
 
-    #[test]
-    fn cache_names_and_stale_files_do_not_grant_cleanup_authority() {
-        let root = TempDir::new().unwrap();
-        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
-        let historical = unmanaged_store(root.path(), now, 12);
-        let current = unmanaged_store(root.path(), now, 64);
-        // An owner file alone is not lifecycle metadata.
-        let partially_managed = unmanaged_store(root.path(), now, 13);
-        fs::write(partially_managed.join(OWNER_FILE), "owner").unwrap();
         for apply in [false, true] {
             let mut opts = options(root.path(), apply, now);
             opts.max_bytes = 0;
-            let output = cleanup_shared_cargo_targets(opts).unwrap();
-            assert_eq!(output.candidate_count, 0);
-            assert_eq!(output.applied_count, 0);
+            let output =
+                super::cleanup_shared_cargo_targets_with_reserve_deficit(opts, Some(100)).unwrap();
+            assert_eq!(output.candidate_count, 1);
+            assert_eq!(output.candidates[0].path, idle.to_string_lossy());
+            assert_eq!(output.candidates[0].size_bytes, 7);
+            assert_eq!(output.applied_count, usize::from(apply));
             assert_eq!(
-                output.retained_by_reason["missing Homeboy lifecycle metadata"],
-                3
+                output.retained_by_reason["active lease"],
+                if cfg!(unix) { 3 } else { 2 }
             );
-            assert!(partially_managed.join("artifact").exists());
-            for path in [&historical, &current] {
-                assert_eq!(fs::read(path.join("artifact")).unwrap(), b"payload");
-                for sidecar in [LOCK_FILE, LAST_USED_FILE, LEASE_FILE, OWNER_FILE] {
-                    assert!(!path.join(sidecar).exists());
-                }
+            assert_eq!(output.retained_by_reason["within age and size budget"], 1);
+            #[cfg(unix)]
+            {
+                assert_eq!(output.retained_by_reason["direct-child symlink"], 1);
+                assert!(cargo_locked.0.is_dir());
             }
+            assert_eq!(idle.exists(), !apply);
+            assert!(!idle.join(LOCK_FILE).exists());
+            assert!(locked.is_dir() && leased.is_dir() && recent.is_dir());
         }
+    }
+
+    #[test]
+    fn explicit_target_inside_shared_root_stays_caller_owned() {
+        let root = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let target = unmanaged_store(root.path(), now, "caller-target");
+        let explicit = acquire_explicit_cargo_target_in(
+            root.path(),
+            "caller",
+            root.path(),
+            target.to_str().unwrap(),
+            now,
+        )
+        .unwrap();
+        let output = cleanup_shared_cargo_targets(options(root.path(), true, now)).unwrap();
+        assert_eq!(output.candidate_count, 0);
+        assert!(explicit.target_dir().join("artifact").is_file());
+    }
+
+    #[test]
+    fn mtime_candidate_is_revalidated_before_removal() {
+        let root = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let target = unmanaged_store(root.path(), now, "legacy");
+        let opts = options(root.path(), false, now);
+        assert_eq!(
+            cleanup_shared_cargo_targets(opts.clone())
+                .unwrap()
+                .candidate_count,
+            1
+        );
+        set_modified(&target.join("artifact"), now);
+        assert!(matches!(
+            remove_store_if_unleased(&target, now, opts.lease_ttl, Some(opts.older_than)).unwrap(),
+            RemoveOutcome::NoLongerIdle
+        ));
+        assert!(target.join("artifact").is_file());
     }
 
     #[test]
