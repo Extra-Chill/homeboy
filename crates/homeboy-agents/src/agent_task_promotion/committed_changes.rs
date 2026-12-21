@@ -37,6 +37,7 @@ pub(crate) fn adopted_commit(
         return Ok(None);
     }
     let candidate = resolve_candidate(worktree_path, options.candidate_ref.as_deref())?;
+    let mut fast_forward = false;
     if options.candidate_ref.is_some() {
         let recovered = recover_candidate_destination(
             worktree_path,
@@ -45,7 +46,13 @@ pub(crate) fn adopted_commit(
             options.dry_run,
         )?;
         if !recovered {
-            ensure_clean_source(worktree_path)?;
+            ensure_clean_source(worktree_path, &candidate)?;
+            fast_forward = fast_forward_clean_base(
+                worktree_path,
+                &candidate,
+                options.task_base_sha.as_deref(),
+                options.dry_run,
+            )?;
         }
     }
     if options.candidate_ref.is_some() {
@@ -56,12 +63,13 @@ pub(crate) fn adopted_commit(
         )?;
         if candidate != head.trim()
             && !(options.dry_run
-                && recover_candidate_destination(
-                    worktree_path,
-                    &candidate,
-                    options.task_base_sha.as_deref(),
-                    true,
-                )?)
+                && (fast_forward
+                    || recover_candidate_destination(
+                        worktree_path,
+                        &candidate,
+                        options.task_base_sha.as_deref(),
+                        true,
+                    )?))
         {
             return Err(Error::validation_invalid_argument(
                 "candidate_ref",
@@ -388,18 +396,69 @@ pub(crate) fn recover_candidate_destination(
     Ok(true)
 }
 
-fn ensure_clean_source(cwd: &Path) -> Result<()> {
-    let status =
-        homeboy_core::git::run_git(cwd, &["status", "--porcelain"], "inspect candidate commits")?;
-    if status.trim().is_empty() {
+/// An unpublished Cook's destination is restored to its base (#20458) while the
+/// candidate ref keeps the work. Adopting that candidate fast-forwards the clean
+/// checkout from exactly its recorded base; any other HEAD is left alone. Git
+/// refuses rather than overwrite an ignored file. Returns whether it applies.
+fn fast_forward_clean_base(
+    cwd: &Path,
+    candidate: &str,
+    base: Option<&str>,
+    dry_run: bool,
+) -> Result<bool> {
+    let Some(base) = base else { return Ok(false) };
+    let head = resolve_candidate_revision(cwd, "HEAD")?;
+    if head == candidate
+        || head != resolve_candidate_revision(cwd, base)?
+        || !is_ancestor(cwd, &head, candidate)?
+    {
+        return Ok(false);
+    }
+    if !dry_run {
+        homeboy_core::git::run_git(
+            cwd,
+            &["merge", "--ff-only", "--no-overwrite-ignore", candidate],
+            "fast-forward the clean base onto the candidate",
+        )?;
+    }
+    Ok(true)
+}
+
+/// A dirty source that recovery could not adopt is refused with the paths
+/// whose bytes differ from the candidate tree, so the operator sees exactly
+/// what stands between the checkout and the candidate. When the bytes already
+/// match, the refusal names the dirty paths instead.
+fn ensure_clean_source(cwd: &Path, candidate: &str) -> Result<()> {
+    let status = git_lines(cwd, &["status", "--porcelain", "--untracked-files=all"])?;
+    if status.is_empty() {
         return Ok(());
     }
-    Err(Error::validation_invalid_argument(
+    let observed = crate::agent_task_candidate_tree::workspace_tree(cwd)?;
+    let differing = git_lines(
+        cwd,
+        &[
+            "diff",
+            "--name-only",
+            &format!("{candidate}^{{tree}}"),
+            &observed,
+        ],
+    )?;
+    let (description, paths) = if differing.is_empty() {
+        ("dirty paths", status)
+    } else {
+        ("paths that differ from the candidate tree", differing)
+    };
+    let mut error = Error::validation_invalid_argument(
         "source_worktree",
-        "candidate source worktree is dirty; refusing to derive an ambiguous commit candidate",
+        format!(
+            "candidate source worktree is dirty; refusing to derive an ambiguous commit candidate; {description}: {}",
+            paths.join(", ")
+        ),
         Some(cwd.display().to_string()),
         None,
-    ))
+    );
+    error.details["paths"] = json!(paths);
+    Err(error)
 }
 
 pub(crate) fn resolve_candidate_revision(cwd: &Path, requested: &str) -> Result<String> {
