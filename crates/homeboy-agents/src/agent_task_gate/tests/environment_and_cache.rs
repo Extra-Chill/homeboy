@@ -1603,6 +1603,80 @@ fn rust_gate_cache_hydrates_once_coordinates_waiters_and_separates_identities() 
 
 #[cfg(unix)]
 #[test]
+fn rust_gate_overlay_links_cargo_payloads_but_isolates_writes() {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = tempfile::tempdir().expect("same filesystem for cache and overlay");
+    let cache = root.path().join("cache");
+    let overlay = root.path().join("overlay");
+    let shared = [
+        ("registry/cache/test/example-1.0.0.crate", "archive"),
+        ("registry/src/test/example-1.0.0/src/lib.rs", "source"),
+        (
+            "git/db/example/objects/pack/pack-0000000000000000000000000000000000000000.pack",
+            "packed objects",
+        ),
+        (
+            "git/db/example/objects/ab/cdef0000000000000000000000000000000000",
+            "loose object",
+        ),
+    ];
+    let private = [
+        (".package-cache", ""),
+        (".global-cache", "usage database"),
+        ("registry/index/test/.cache/ex/am/example", "index entry"),
+        ("registry/src/test/example-1.0.0/.cargo-ok", r#"{"v":1}"#),
+        (
+            "registry/src/test/partial-1.0.0/src/lib.rs",
+            "partial source",
+        ),
+        ("registry/cache/test/partial-1.0.0.crate", ""),
+        ("git/db/example/refs/heads/main", "ref"),
+        ("git/db/example/objects/pack/multi-pack-index", "pack list"),
+        ("git/checkouts/example/rev/src/lib.rs", "checkout source"),
+    ];
+    for (path, contents) in shared.into_iter().chain(private) {
+        let file = cache.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, contents).unwrap();
+    }
+
+    hydrate_gate_cargo(&cache, &overlay).expect("hydrate Cargo overlay");
+    for (path, _) in shared {
+        let source = fs::metadata(cache.join(path)).unwrap();
+        let hydrated = fs::metadata(overlay.join(path)).unwrap();
+        assert_eq!(
+            (source.dev(), source.ino()),
+            (hydrated.dev(), hydrated.ino()),
+            "{path}"
+        );
+    }
+    for (path, original) in private {
+        let source = fs::metadata(cache.join(path)).unwrap();
+        let hydrated = fs::metadata(overlay.join(path)).unwrap();
+        assert_ne!(
+            (source.dev(), source.ino()),
+            (hydrated.dev(), hydrated.ino()),
+            "{path}"
+        );
+        fs::write(overlay.join(path), "gate update").unwrap();
+        assert_eq!(
+            fs::read_to_string(cache.join(path)).unwrap(),
+            original,
+            "{path}"
+        );
+    }
+
+    // Removing/replacing a payload (e.g. Cargo GC or a fresh download) only
+    // changes the overlay directory entry, not the cache file.
+    let (archive, original) = shared[0];
+    fs::remove_file(overlay.join(archive)).unwrap();
+    fs::write(overlay.join(archive), "replacement").unwrap();
+    assert_eq!(fs::read_to_string(cache.join(archive)).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
 fn rust_gate_overlay_shares_installed_toolchain_and_cleans_up() {
     use std::os::unix::fs::{symlink, MetadataExt};
 
@@ -1669,7 +1743,7 @@ fn rust_gate_cache_preserves_safe_symlinks_and_rejects_unsafe_content() {
 
     symlink("rustup", source.path().join("bin/cargo")).expect("normal cargo proxy");
     symlink(&rustup, source.path().join("absolute-rustup")).expect("absolute safe link");
-    copy_tree_preserving_safe_symlinks(source.path(), overlay.path()).expect("copy cache");
+    hydrate_gate_cargo(source.path(), overlay.path()).expect("hydrate cache");
     assert_eq!(
         fs::read_link(overlay.path().join("bin/cargo")).expect("relative cargo link"),
         PathBuf::from("rustup")
@@ -1687,7 +1761,7 @@ fn rust_gate_cache_preserves_safe_symlinks_and_rejects_unsafe_content() {
     );
 
     let reused_overlay = tempfile::tempdir().expect("reused overlay");
-    copy_tree_preserving_safe_symlinks(source.path(), reused_overlay.path()).expect("reuse cache");
+    hydrate_gate_cargo(source.path(), reused_overlay.path()).expect("reuse cache");
     assert_eq!(
         fs::read_link(reused_overlay.path().join("bin/cargo")).expect("reused cargo link"),
         PathBuf::from("rustup")
@@ -1703,7 +1777,7 @@ fn rust_gate_cache_preserves_safe_symlinks_and_rejects_unsafe_content() {
         if name == "cycle-a" {
             symlink("cycle-a", malicious.path().join("cycle-b")).expect("cycle link");
         }
-        let error = copy_tree_preserving_safe_symlinks(
+        let error = hydrate_gate_cargo(
             malicious.path(),
             tempfile::tempdir().expect("malicious overlay").path(),
         )

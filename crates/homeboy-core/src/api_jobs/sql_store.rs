@@ -141,7 +141,7 @@ pub(crate) fn store_generation_at_path(path: &Path) -> Result<Option<i64>> {
 
 /// Open the SQL store for writing, creating its state row the first time.
 pub(super) fn open_sql_store(path: &Path) -> Result<Connection> {
-    let connection = open_ledger(path)?;
+    let mut connection = open_ledger(path)?;
     let initialized = store_state_exists(&connection)
         .map_err(|error| store_error(path, "inspect daemon job store", error))?;
     if !initialized {
@@ -156,6 +156,24 @@ pub(super) fn open_sql_store(path: &Path) -> Result<Connection> {
     connection
         .execute_batch(include_str!("job_retention.sql"))
         .map_err(|error| store_error(path, "initialize daemon maintenance indexes", error))?;
+    // Install and backfill atomically so a peer writer cannot leave the totals
+    // out of sync between the initial count and trigger creation.
+    let totals_exist: bool = connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'daemon_terminal_totals')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| store_error(path, "inspect terminal totals", error))?;
+    if !totals_exist {
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| store_error(path, "begin terminal totals backfill", error))?;
+        tx.execute_batch(include_str!("terminal_totals.sql"))
+            .map_err(|error| store_error(path, "initialize terminal totals", error))?;
+        tx.commit()
+            .map_err(|error| store_error(path, "commit terminal totals backfill", error))?;
+    }
     Ok(connection)
 }
 
@@ -175,66 +193,52 @@ pub(super) fn load_sql_store_for_prune(
     load_sql_store_view(connection, path, false)
 }
 
-/// One terminal row as a retention pass sees it, read without parsing the
-/// job body in Rust.
-pub(super) struct TerminalHistoryRow {
-    pub(super) job_id: Uuid,
-    pub(super) workflow: bool,
-    /// A workflow instance whose payload retention already replaced.
-    pub(super) expired: bool,
-    pub(super) finished_at_ms: u64,
-    /// The same estimate `retention_due` measures: job body plus event bodies.
-    pub(super) bytes: usize,
+pub(super) fn terminal_totals(connection: &Connection, path: &Path) -> Result<(usize, usize)> {
+    connection
+        .prepare_cached(TERMINAL_RETENTION_BUDGET_QUERY)
+        .and_then(|mut stmt| stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?))))
+        .map_err(|error| store_error(path, "read terminal totals", error))
 }
 
-pub(super) fn terminal_history_rows(
+/// Read only the terminal rows that can change; protected history is represented
+/// by its share of the materialized totals, not by job or event bodies.
+pub(super) fn collectible_history(
     connection: &Connection,
     path: &Path,
-) -> Result<Vec<TerminalHistoryRow>> {
-    let mut statement = connection
-        .prepare_cached(
-            "SELECT j.job_id,
-                    COALESCE(json_extract(j.body, '$.controller_job.job_type'), '') = ?1,
-                    json_extract(j.body, '$.controller_job.request.expired_at_ms') IS NOT NULL,
-                    COALESCE(json_extract(j.body, '$.job.finished_at_ms'), json_extract(j.body, '$.job.updated_at_ms'), 0),
-                    length(j.body) + COALESCE((SELECT SUM(length(e.body)) FROM daemon_job_events e WHERE e.job_id = j.job_id), 0)
-             FROM daemon_jobs j
-             WHERE j.active = 0",
+    collection_deadline: u64,
+    workflow_deadline: u64,
+) -> Result<Vec<(Uuid, Option<usize>)>> {
+    let sql = "SELECT j.job_id, octet_length(j.body) + COALESCE((
+                   SELECT SUM(octet_length(e.body)) FROM daemon_job_events e WHERE e.job_id = j.job_id
+               ), 0)
+               FROM daemon_jobs j INDEXED BY daemon_jobs_collectible
+               WHERE j.active = 0 AND json_extract(j.body, '$.controller_job.job_type') IS NOT 'workflow'
+               AND COALESCE(json_extract(j.body, '$.job.finished_at_ms'), json_extract(j.body, '$.job.updated_at_ms')) <= ?1
+               UNION ALL
+               SELECT job_id, NULL FROM daemon_jobs INDEXED BY daemon_jobs_workflow_expiry
+               WHERE active = 0 AND json_extract(body, '$.controller_job.job_type') = 'workflow'
+                 AND json_extract(body, '$.controller_job.request.expired_at_ms') IS NULL
+                 AND COALESCE(json_extract(body, '$.job.finished_at_ms'), json_extract(body, '$.job.updated_at_ms')) <= ?2";
+    let read_error = |error| store_error(path, "read collectible terminal history", error);
+    let mut stmt = connection.prepare_cached(sql).map_err(read_error)?;
+    let rows = stmt
+        .query_map(
+            params![collection_deadline as i64, workflow_deadline as i64],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<usize>>(1)?)),
         )
-        .map_err(|error| store_error(path, "read terminal history", error))?;
-    let rows = statement
-        .query_map([crate::daemon::workflow_job::WORKFLOW_JOB_TYPE], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, bool>(1)?,
-                row.get::<_, bool>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-            ))
-        })
-        .map_err(|error| store_error(path, "read terminal history", error))?;
-    let mut history = Vec::new();
-    for row in rows {
-        let (job_id, workflow, expired, finished_at_ms, bytes) =
-            row.map_err(|error| store_error(path, "read terminal history row", error))?;
-        let job_id = Uuid::parse_str(&job_id).map_err(|error| {
-            Error::internal_unexpected(format!("daemon job id `{job_id}` is not a UUID: {error}"))
+        .map_err(read_error)?;
+    rows.map(|row| {
+        let (id, bytes) = row.map_err(read_error)?;
+        let id = Uuid::parse_str(&id).map_err(|error| {
+            Error::internal_unexpected(format!("daemon job id `{id}` is not a UUID: {error}"))
         })?;
-        history.push(TerminalHistoryRow {
-            job_id,
-            workflow,
-            expired,
-            finished_at_ms: finished_at_ms.max(0) as u64,
-            bytes: bytes.max(0) as usize,
-        });
-    }
-    Ok(history)
+        Ok((id, bytes))
+    })
+    .collect()
 }
 
-const TERMINAL_RETENTION_BUDGET_QUERY: &str = "SELECT COUNT(*),
-    COALESCE(SUM(length(j.body) + COALESCE((SELECT SUM(length(e.body)) FROM daemon_job_events e WHERE e.job_id = j.job_id), 0)), 0)
-    FROM daemon_jobs j INDEXED BY daemon_jobs_collectible
-    WHERE j.active = 0 AND json_extract(j.body, '$.controller_job.job_type') IS NOT 'workflow'";
+const TERMINAL_RETENTION_BUDGET_QUERY: &str =
+    "SELECT jobs, bytes FROM daemon_terminal_totals WHERE id = 1";
 
 const COLLECTION_WINDOW_QUERY: &str = "SELECT EXISTS (SELECT 1 FROM daemon_jobs INDEXED BY daemon_jobs_collectible
     WHERE active = 0 AND json_extract(body, '$.controller_job.job_type') IS NOT 'workflow'
@@ -251,9 +255,8 @@ const WORKFLOW_EXPIRY_QUERY: &str = "SELECT EXISTS (SELECT 1 FROM daemon_jobs IN
 /// - Workflow instances are exempt from both budgets and are due only when
 ///   one has passed its retention deadline without an expiry marker.
 ///
-/// The SQL byte estimate leaves out the JSON separators between events, so it
-/// never exceeds compaction's own measure. Once compaction is within budget,
-/// this stays false.
+/// The durable byte total measures stored JSON payloads, excluding the array
+/// separators between events. It is a cheap estimate for the compaction check.
 pub(super) fn retention_due(
     connection: &Connection,
     path: &Path,
@@ -288,17 +291,14 @@ pub(super) fn retention_due(
                 <= deadline
         })
     {
-        let (mut count, mut size): (usize, usize) = connection
-            .prepare_cached(TERMINAL_RETENTION_BUDGET_QUERY)
-            .and_then(|mut budget| budget.query_row([], |row| Ok((row.get(0)?, row.get(1)?))))
-            .map_err(|error| store_error(path, "measure terminal retention", error))?;
+        let (mut count, mut size) = terminal_totals(connection, path)?;
         for stored in ordinary_terminal() {
             count += 1;
             size += serde_json::to_vec(stored)
                 .map_err(|error| serialize_error(error, "terminal retention"))?
                 .len();
         }
-        if count > limit || size > bytes {
+        if count > 1 && (count > limit || size > bytes) {
             return Ok(true);
         }
     }
@@ -375,6 +375,47 @@ fn retention_poll_skips_ineligible_terminal_history() {
         )
         .unwrap();
     assert!(retention_due(&connection, &path, 1, 1, 86_400_000, &Default::default()).unwrap());
+}
+
+#[cfg(test)]
+#[test]
+fn terminal_retention_totals_backfill_and_follow_peer_transactions() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("retention.sqlite");
+    let mut peer = open_ledger(&path).unwrap();
+    peer.execute_batch(
+        "INSERT INTO daemon_jobs VALUES ('terminal', 'succeeded', 0, 0, 0, '{}');
+         INSERT INTO daemon_jobs VALUES ('live', 'running', 1, 0, 0, '{}');
+         INSERT INTO daemon_jobs VALUES ('workflow', 'succeeded', 0, 0, 0,
+             '{\"controller_job\":{\"job_type\":\"workflow\"}}');
+         INSERT INTO daemon_job_events VALUES ('terminal', 1, '\"é\"');
+         INSERT INTO daemon_job_events VALUES ('live', 2, '{}');
+         INSERT INTO daemon_job_events VALUES ('workflow', 3, '{}');",
+    )
+    .unwrap();
+    let connection = open_sql_store(&path).unwrap();
+    let totals = || terminal_totals(&connection, &path).unwrap();
+    assert_eq!(totals(), (1, 6));
+
+    let finish_and_replace =
+        "UPDATE daemon_jobs SET active = 0, status = 'succeeded' WHERE job_id = 'live';
+         INSERT INTO daemon_job_events VALUES ('terminal', 1, '{}')
+         ON CONFLICT(job_id, sequence) DO UPDATE SET body = excluded.body;";
+    let transaction = peer.transaction().unwrap();
+    transaction.execute_batch(finish_and_replace).unwrap();
+    assert_eq!(totals(), (1, 6), "uncommitted changes are not visible");
+    transaction.rollback().unwrap();
+    assert_eq!(totals(), (1, 6));
+    peer.execute_batch(finish_and_replace).unwrap();
+    assert_eq!(totals(), (2, 8));
+    peer.execute_batch(
+        "DELETE FROM daemon_job_events WHERE job_id = 'terminal';
+         DELETE FROM daemon_jobs WHERE job_id = 'terminal';
+         DELETE FROM daemon_jobs WHERE job_id = 'live';
+         DELETE FROM daemon_job_events WHERE job_id = 'live';",
+    )
+    .unwrap();
+    assert_eq!(totals(), (0, 0));
 }
 
 fn load_sql_store_view(
@@ -623,8 +664,9 @@ fn write_changes(
                     .map_err(|error| serialize_error(error, "daemon job event"))?;
                 transaction
                     .prepare_cached(
-                        "INSERT OR REPLACE INTO daemon_job_events (job_id, sequence, body)
-                         VALUES (?1, ?2, ?3)",
+                        "INSERT INTO daemon_job_events (job_id, sequence, body)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(job_id, sequence) DO UPDATE SET body = excluded.body",
                     )
                     .and_then(|mut statement| {
                         statement.execute(params![id_text, event.sequence as i64, event_body])
@@ -655,15 +697,16 @@ fn write_changes(
         }
         changed = true;
         let id_text = id.to_string();
+        // The job-delete trigger accounts for all its retained events once.
+        transaction
+            .execute("DELETE FROM daemon_jobs WHERE job_id = ?1", [&id_text])
+            .map_err(sql("delete daemon job"))?;
         transaction
             .execute(
                 "DELETE FROM daemon_job_events WHERE job_id = ?1",
                 [&id_text],
             )
             .map_err(sql("delete daemon job events"))?;
-        transaction
-            .execute("DELETE FROM daemon_jobs WHERE job_id = ?1", [&id_text])
-            .map_err(sql("delete daemon job"))?;
     }
 
     let mut live_submissions: Vec<(&'static str, &String, String, Uuid)> = Vec::new();

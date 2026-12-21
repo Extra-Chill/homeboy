@@ -13,7 +13,7 @@ def git(*args):
 def resolve_base(base, head, event):
     if not base:
         raise ValueError('components: changed requires a PR base or push before SHA; use all for dispatch/schedule')
-    if event in ('pull_request', 'pull_request_target'):
+    if event in ('pull_request', 'pull_request_target', 'merge_group'):
         # The detector checkout uses fetch-depth: 0, including base ancestry.
         # Fail detection rather than silently comparing against a moving base tip.
         return git('merge-base', base, head)

@@ -2664,6 +2664,7 @@ pub(crate) fn register_execution_orchestration() {
     ));
     static REGISTERED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     REGISTERED.get_or_init(|| {
+        crate::commands::agent_task::landing::work::register();
         crate::agents::agent_task_service::register_terminal_cook_scheduler(Arc::new(
             schedule_terminal_cook_continuation,
         ));

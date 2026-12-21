@@ -539,15 +539,17 @@ fn gate_tree_seeds_pushed_commits_and_falls_back_for_an_unavailable_origin() {
 
         // Use the actual Git SSH transport and refspecs without opening any
         // connections. The SSH fixture either serves the bare repo or fails.
-        let ssh = home.path().join("seed-ssh");
+        let bin = home.path().join("seed-bin");
+        fs::create_dir(&bin).unwrap();
+        let ssh = bin.join("ssh");
         let trace = home.path().join("seed-trace");
         fs::write(
             &ssh,
             concat!(
                 "#!/bin/sh\n",
-                "test \"$GIT_TERMINAL_PROMPT\" = 0 || exit 1\n",
-                "printf '%s\\n' \"$1\" >> \"$SEED_TRACE\"\n",
-                "test \"$1\" != git@unavailable.example || exit 1\n",
+                "test \"$GIT_TERMINAL_PROMPT\" = 0 && test \"$2\" = BatchMode=yes || exit 1\n",
+                "printf '%s\\n' \"$3\" >> \"$SEED_TRACE\"\n",
+                "if [ \"$3\" = git@unavailable.example ]; then echo 'Connection refused' >&2; exit 1; fi\n",
                 "exec git upload-pack \"$SEED_UPSTREAM\"\n",
             ),
         )
@@ -555,9 +557,10 @@ fn gate_tree_seeds_pushed_commits_and_falls_back_for_an_unavailable_origin() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
         // with_isolated_home runs this test in its own process.
+        let path = std::env::var_os("PATH").unwrap();
         std::env::set_var(
-            "GIT_SSH_COMMAND",
-            homeboy_core::error::posix_quote_arg(ssh.to_str().unwrap()),
+            "PATH",
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap(),
         );
         std::env::set_var("GIT_SSH_VARIANT", "simple");
         std::env::set_var("SEED_TRACE", &trace);
@@ -615,7 +618,7 @@ fn gate_tree_seeds_pushed_commits_and_falls_back_for_an_unavailable_origin() {
         assert_eq!(
             homeboy_core::git::run_git_trimmed(
                 &warm_cache,
-                &["rev-parse", "refs/homeboy/gate-seed"]
+                &["rev-parse", &format!("refs/homeboy/{base}")]
             )
             .unwrap(),
             base
@@ -627,6 +630,8 @@ fn gate_tree_seeds_pushed_commits_and_falls_back_for_an_unavailable_origin() {
             Some("controller_bundle")
         );
         assert_eq!(private.bundle_bytes, full.bundle_bytes);
+        assert_eq!(full.fallback_reason.as_deref(), Some("origin_unreachable"));
+        assert!(private.fallback_reason.is_none());
         git(&["push", upstream.to_str().unwrap(), "HEAD:refs/heads/main"]);
         let patch_only = run("git@seed.example:another-cache.git");
         let reused = run(origin);
@@ -634,7 +639,7 @@ fn gate_tree_seeds_pushed_commits_and_falls_back_for_an_unavailable_origin() {
 
         assert_eq!(
             thin.actual_materialization_mode.as_deref(),
-            Some("runner_fetch")
+            Some("runner_origin_fetch")
         );
         assert_eq!(
             thin.controller_git_bundle.as_ref().unwrap().prerequisites,
@@ -654,13 +659,13 @@ fn gate_tree_seeds_pushed_commits_and_falls_back_for_an_unavailable_origin() {
         assert!(full.bundle_bytes.unwrap() > thin.bundle_bytes.unwrap());
         assert_eq!(
             patch_only.actual_materialization_mode.as_deref(),
-            Some("runner_fetch")
+            Some("runner_origin_fetch")
         );
         assert_eq!(patch_only.bundle_bytes, Some(0));
         assert!(patch_only.controller_git_bundle.is_none());
         assert_eq!(
             reused.actual_materialization_mode.as_deref(),
-            Some("gate_cached_base")
+            Some("runner_object_cache")
         );
         assert_eq!(reused.bundle_bytes, Some(0));
 

@@ -37,6 +37,7 @@ pub(super) enum WorkspaceMaterializationOperation {
         head: String,
         changed_since_base: Option<String>,
     },
+    #[cfg(test)]
     SyncGitCheckout {
         remote_url: String,
         head: String,
@@ -178,9 +179,17 @@ impl WorkspaceMaterializationOperation {
                 ref_limit,
                 required,
             } => {
+                // A thin bundle may carry only a side pin, with no HEAD
+                // advertisement when the cache already contains HEAD.
+                let import = if *required {
+                    format!("git -C \"$cache\" bundle unbundle \"$bundle\" >/dev/null && git -C \"$cache\" update-ref {reference} {head}",
+                        reference = posix_quote_arg(&format!("refs/homeboy/{head}")),
+                        head = posix_quote_arg(head))
+                } else {
+                    format!("git -C \"$cache\" -c gc.auto=0 fetch -q --no-tags --no-write-fetch-head \"$bundle\" {}", posix_quote_arg(&format!("+HEAD:refs/homeboy/{head}")))
+                };
                 let update = format!(
-                    "mkdir -p \"$(dirname \"$cache\")\" && {{ [ -f \"$cache/HEAD\" ] || git init -q --bare \"$cache\"; }} && git -C \"$cache\" -c gc.auto=0 fetch -q --no-tags --no-write-fetch-head \"$bundle\" {refspec} && {{ git -C \"$cache\" for-each-ref --sort=-committerdate --format='%(refname)' refs/homeboy/ | tail -n +{first_evicted} | while IFS= read -r ref; do git -C \"$cache\" update-ref -d \"$ref\"; done; }}",
-                    refspec = posix_quote_arg(&format!("+HEAD:refs/homeboy/{head}")),
+                    "mkdir -p \"$(dirname \"$cache\")\" && {{ [ -f \"$cache/HEAD\" ] || git init -q --bare \"$cache\"; }} && {import} && {{ git -C \"$cache\" for-each-ref --sort=-committerdate --format='%(refname)' refs/homeboy/ | tail -n +{first_evicted} | while IFS= read -r ref; do git -C \"$cache\" update-ref -d \"$ref\"; done; }}",
                     first_evicted = ref_limit + 1,
                 );
                 if *required {
@@ -225,6 +234,7 @@ impl WorkspaceMaterializationOperation {
                 head,
                 changed_since_base.as_deref(),
             ),
+            #[cfg(test)]
             Self::SyncGitCheckout {
                 remote_url,
                 head,
@@ -306,6 +316,7 @@ pub(super) fn dirty_git_workspace_guard(dest: &str, allow_dirty: bool) -> String
     }
 }
 
+#[cfg(test)]
 fn sync_git_checkout_command(
     remote_url: &str,
     head: &str,
@@ -361,6 +372,7 @@ fn sync_git_checkout_command(
     )
 }
 
+#[cfg(test)]
 fn fresh_exact_git_checkout_command(
     remote_url: &str,
     head: &str,

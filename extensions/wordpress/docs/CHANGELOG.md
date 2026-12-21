@@ -2,6 +2,16 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.3.5] - 2026-12-20
+
+### Changed
+- Internal improvements
+
+## [4.3.4] - 2026-12-20
+
+### Changed
+- plan dependency setup without running providers
+
 ## [4.3.3] - 2026-12-17
 
 ### Changed

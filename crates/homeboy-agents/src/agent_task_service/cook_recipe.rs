@@ -1991,6 +1991,7 @@ pub(crate) fn cook_declaration_in_store(
     Some(agent_task_lifecycle::CookDeclaration {
         gates: declared_gate_count(&recipe.gate_policy),
         publication_requested: recipe.finalization["no_finalize"] != true,
+        ship: recipe.attempts.first()?.plan.options.ship,
     })
 }
 

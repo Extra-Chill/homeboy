@@ -2224,6 +2224,9 @@ pub struct AgentTaskCookArgs {
     /// a later `agent-task review`/finalize.
     #[arg(long = "no-finalize")]
     pub no_finalize: bool,
+    /// Land the pull request after successful publication and green CI.
+    #[arg(long, conflicts_with = "no_finalize")]
+    pub ship: bool,
     /// Open a draft even with a verified repro (unverified Cook PRs are drafts).
     /// Existing pull requests keep their draft or ready state.
     #[arg(long = "draft-pr", conflicts_with = "no_finalize")]

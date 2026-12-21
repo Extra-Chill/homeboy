@@ -94,6 +94,15 @@ fn validate_runner_git_materialization_with_policy(
     Ok(())
 }
 
+pub(super) fn controller_routes_source(runner: &crate::Runner, remote_url: &str) -> bool {
+    use homeboy_core::server::RunnerSourceTransport;
+    runner.policy.source_transport == Some(RunnerSourceTransport::Controller)
+        || runner.policy.controller_routed_hosts.iter().any(|host| {
+            !host.trim().is_empty() && remote_matches_host(remote_url, &host.to_ascii_lowercase())
+        })
+        || requires_controller_routed_workspace_sync(remote_url)
+}
+
 pub(super) fn requires_controller_routed_workspace_sync(remote_url: &str) -> bool {
     let policy = SourceMaterializationPolicy::from_env();
     requires_controller_routed_workspace_sync_with_policy(remote_url, &policy)

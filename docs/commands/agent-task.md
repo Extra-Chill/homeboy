@@ -355,10 +355,12 @@ Choosing between the commands that act on an existing run:
 | `status <cook-id\|run-id> --summary` | Print one line from the local durable store, without runner probes. Use a full ID; Cook IDs follow the latest recorded attempt. |
 | `reconcile <run-id>\|--all [--dry-run\|--apply]` | Preview one durable run/group or the active fleet; mutate only with `--apply`. |
 | `artifacts <run-id>` | List artifacts and evidence refs recorded for a completed run. |
-| `cancel <run-id>` | Mark a queued or stale-running durable run as cancelled. Retains the writing process's PID and redacted argv in `metadata.cancellation_actor`, visible through status and independent of daemon job retention. |
+| `cancel <run-id>` | Mark a queued or stale-running durable run as cancelled. Retains the writing process's PID and redacted argv in `cancellation.actor`, visible through status and independent of daemon job retention. |
 | `retry <run-id>` | Submit a fresh durable run from an existing run's plan. A stopped Cook is recovered with `recover <cook-or-attempt-id>`, which owns the Cook's next-attempt provider-route overrides; `retry <cook-id> --run` performs the Cook's recovery step through `recover`. Any other retry of a Cook ID, or of a superseded attempt ID, resolves to the Cook's latest durable attempt and names it; a non-retryable latest attempt is refused with its state. |
 | `prompts save\|list\|show\|remove` | Manage markdown prompts in Homeboy-owned storage. |
 | `history --task-url <url> [--limit N] [--cursor C]` | Attempt history as data: every Cook and attempt for the task URL, newest first, read from the durable run store (`homeboy/agent-task-history/v1`). Without `--task-url` the error points to `list --active`. |
+
+Cancellation requests and evidence are stored under `cancellation` on the run record. Legacy metadata is not used to resume an in-flight cancellation; use `homeboy agent-task recover` to recover the affected run.
 | `list [--active] [--repo R] [--task-url U] [--limit N] [--json]` | One row per Cook, newest first. Without `--active`, finished Cooks are included. |
 
 On a terminal, or with `--human`, `agent-task status <id>` prints `id state phase placement elapsed pr-url` (`-` when a value is unavailable). A capacity-blocked Cook adds a `waiting:` line with the admission reason, queue position, ETA, and holder when observed. When stdout is piped, status prints the compact JSON envelope instead: `data.state`, `data.phase`, `data.reason`, `data.blocker`, and `data.wait_reason` (the reason the `waiting:` line prints, or `null`). Use `--json` for the full structured report, or `--output` to save a structured report to a file.
@@ -469,10 +471,13 @@ Machine-readable `cook`, `recover`, and `recover --candidate-ref` responses defa
 
 `agent-task fanout cook-batch` is shorthand for one `homeboy/workflow/v1`
 instance (see [`homeboy workflow`](workflow.md)). It compiles the batch into three
-steps and admits that workflow on the local daemon. Neither `--preview` nor
-`--run-plan` runs gate preflight or any Lab readiness check: `--run-plan`
-persists the instance and prints its id first, so a caller timeout never loses
-the submission.
+steps. Without `--run-plan` (including with `--preview`), it admits nothing.
+The JSON envelope reports `status: "plan_only"` and `admitted: false` and the
+CLI prints the same plan-only summary to stderr, even when stdout is piped.
+The preview still exits zero when compilation succeeds. Pass `--run-plan`
+to admit the workflow on the local daemon. Neither mode runs gate preflight
+or a Lab readiness check in the submission command: `--run-plan` persists the
+instance and prints its id first, so a caller timeout never loses the submission.
 
 - **`preflight`** runs `homeboy agent-task batch-preflight`: the gate preflight
   a single Cook runs at admission, once for the batch and on the children's Lab
@@ -691,13 +696,15 @@ extension-inferred gates, and Homeboy-injected gates such as the lint baseline.
 Private entries show their source but omit the command and file path.
 
 Preview also shows dependency setup in `resolved.dependency_setup.steps` and in
-`--human` output. Each step names its stage (for example, `hydration` or
-`promotion.gate_setup`), provider, argv, and repository-relative working
+`--human` output. Setup is listed once per package manager and install root
+across the gates, with its provider, argv, and repository-relative working
 directory (`.` means the repository root). Steps disabled by
-`--skip-deps-hydration` are marked skipped. The list comes from the available
-checkout; a later candidate can change it, and cache hits or reusable outputs
-can avoid installs. Preview does not run the listed setup commands. If there is
-no source checkout to inspect, it reports setup planning as deferred.
+`--skip-deps-hydration` are marked skipped. Preview reads declarations from the
+available checkout and does not invoke dependency-provider scripts. Scripted
+extensions opt in to this projection with `deps.preview_installs`. If there is
+no source checkout to inspect, setup planning is deferred. A real Cook hydrates
+on the selected runner and reuses lockfile-keyed outputs when the provider
+can safely cache them; the candidate may declare different dependencies.
 
 ### Gate command validation
 
@@ -848,6 +855,14 @@ on the runner's runtime data volume and releases it when the gate ends.
 `--isolate-gate-home` and `--isolate-gate-xdg` put the isolated roots inside that
 lease. If gates bind Unix sockets under `TMPDIR`, configure a short on-disk
 `HOMEBOY_RUNTIME_TMPDIR` so the full socket path fits the platform limit.
+
+When Rust dependency caching is enabled, each gate gets its own Cargo home.
+Completed registry archives and extracted sources, and immutable Git database
+objects, are hardlinked on the same filesystem and copied across filesystems.
+Cargo's locks, registry index, Git refs and checkouts, and other writable state
+stay private. Gate scripts should treat shared dependency files as read-only:
+replacing or removing an overlay entry is local to the gate, but writing in
+place to a hardlinked file changes the shared inode.
 
 ### File-backed verification gates
 

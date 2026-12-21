@@ -649,6 +649,8 @@ struct RetainedStorageReport {
     /// `false` when a source inventory reached its bounded page before every
     /// record could be accounted for. Aggregates then describe only this page.
     totals_complete: bool,
+    /// Controller scratch rows excluded from byte totals, but included in counts.
+    controller_scratch_unknown_size_count: usize,
     source_continuations: Vec<String>,
     safe_next_commands: Vec<String>,
     sqlite: RetainedStorageSqlite,
@@ -908,7 +910,9 @@ fn retained_storage_report(
     }
 
     retained_storage_progress("controller_scratch");
+    let mut controller_scratch_unknown_size_count = 0;
     for resource in homeboy::agents::controller_scratch::retained_storage_inventory()? {
+        controller_scratch_unknown_size_count += usize::from(resource.size_bytes.is_none());
         records.push(RetainedStorageRecord {
             category: "controller_scratch".to_string(),
             reason: resource.reason,
@@ -920,11 +924,12 @@ fn retained_storage_report(
                 .map(age_bucket)
                 .unwrap_or_else(|| "unknown".to_string()),
             age_seconds: resource.age_seconds,
-            size_bytes: resource.size_bytes,
+            size_bytes: resource.size_bytes.unwrap_or(0),
             reference: format!("{} (task {})", resource.path, resource.task_id),
         });
     }
     for recovery in homeboy::agents::controller_scratch::recovery_retained_storage_inventory()? {
+        controller_scratch_unknown_size_count += usize::from(recovery.size_bytes.is_none());
         records.push(RetainedStorageRecord {
             category: "controller_scratch_recovery".to_string(),
             reason: recovery.state.reason().to_string(),
@@ -933,7 +938,7 @@ fn retained_storage_report(
             liveness: recovery.state.liveness().to_string(),
             age: age_bucket(recovery.age_seconds),
             age_seconds: Some(recovery.age_seconds),
-            size_bytes: recovery.size_bytes,
+            size_bytes: recovery.size_bytes.unwrap_or(0),
             reference: recovery.path,
         });
     }
@@ -1005,7 +1010,10 @@ fn retained_storage_report(
         sqlite,
         filesystem,
     );
-    if report.filesystem.inventory_completeness == "partial" {
+    report.controller_scratch_unknown_size_count = controller_scratch_unknown_size_count;
+    if controller_scratch_unknown_size_count > 0
+        || report.filesystem.inventory_completeness == "partial"
+    {
         report.totals_complete = false;
     }
     if let Some(command) = runtime_tmp_continuation {
@@ -1619,6 +1627,7 @@ fn build_retained_storage_report(
         largest_examples: examples,
         continuation,
         totals_complete: true,
+        controller_scratch_unknown_size_count: 0,
         source_continuations: Vec::new(),
         // One entry per category this report can account for. Omitting the
         // artifact-root categories used to leave an operator staring at bytes

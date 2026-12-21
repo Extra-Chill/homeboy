@@ -1013,9 +1013,10 @@ fn controller_routed_git_sync_rejects_shallow_source_checkout() {
 
 #[test]
 fn git_sync_of_detached_extension_source_preserves_source_revision() {
-    crate::test_support::with_isolated_home(|_| {
+    crate::test_support::with_isolated_home(|home| {
         let source = tempfile::tempdir().expect("source tempdir");
         let runner_root = tempfile::tempdir().expect("runner root tempdir");
+        let origin = home.path().join("origin.git");
         git(source.path(), &["init"]);
         git(source.path(), &["config", "user.email", "test@example.com"]);
         git(source.path(), &["config", "user.name", "Test User"]);
@@ -1027,6 +1028,12 @@ fn git_sync_of_detached_extension_source_preserves_source_revision() {
         .expect("write extension manifest");
         git(source.path(), &["add", "."]);
         git(source.path(), &["commit", "-m", "base"]);
+        // Keep the origin local so this revision check never depends on network
+        // access. The runner must still stage the unpublished detached commit.
+        git(
+            source.path(),
+            &["clone", "--bare", ".", origin.to_str().unwrap()],
+        );
         git(source.path(), &["checkout", "--detach", "HEAD"]);
         fs::write(
             source.path().join("wordpress/wordpress.json"),
@@ -1044,7 +1051,7 @@ fn git_sync_of_detached_extension_source_preserves_source_revision() {
                 "remote",
                 "add",
                 "origin",
-                "https://github.com/Extra-Chill/homeboy-extensions.git",
+                &format!("file://{}", origin.display()),
             ],
         );
         let detached_head =

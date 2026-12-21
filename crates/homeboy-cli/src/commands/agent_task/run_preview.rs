@@ -1062,6 +1062,7 @@ pub(super) fn cook_preview_resolved_request(
         },
         "publication": {
             "finalize": !args.no_finalize,
+            "ship": args.ship,
             "draft": args.draft_pr || !args.repro.is_declared(),
             "state_policy": "New PRs open as draft unless the repro is verified; --draft-pr forces draft. Existing PRs keep their state.",
             // `ready` marks a draft PR ready once its head is the candidate (#20636).
@@ -1310,6 +1311,9 @@ pub(crate) fn cook_replay_argv(args: &AgentTaskCookArgs) -> Vec<String> {
     }
     if args.no_finalize {
         argv.push("--no-finalize".to_string());
+    }
+    if args.ship {
+        argv.push("--ship".to_string());
     }
     if args.draft_pr {
         argv.push("--draft-pr".to_string());

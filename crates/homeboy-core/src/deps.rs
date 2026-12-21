@@ -2,7 +2,7 @@ use crate::component::{self, Component};
 use crate::cooperative_control::CooperativeControl;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -478,6 +478,7 @@ pub fn hydrate_declared_dependencies_for_component(
                 policy,
                 deadline,
                 None,
+                &mut DependencyHydrationRoots::default(),
             )
         }
         DependencyHydrationComponent::Unavailable => Ok(Vec::new()),
@@ -571,15 +572,20 @@ fn resolve_dependency_hydration_component_until(
     )
 }
 
+/// The package-manager roots already selected in one workspace hydration.
+/// Do not carry this across worktrees or gate runs: their inputs can change.
+#[derive(Default)]
+pub struct DependencyHydrationRoots(HashSet<(PathBuf, String)>);
+
 /// Hydrate one root from a previously resolved component, with its own deadline.
-/// Provider discovery uses the candidate path without resolving component identity again.
-/// Callers time their complete hydration operation.
+/// Share `roots` across the discovery walk so overlapping selections install once.
 pub fn hydrate_declared_dependencies_with_component(
     component: &Component,
     path: &Path,
     workspace: &str,
     package_root: &str,
     policy: &DependencyHydrationPolicy,
+    roots: &mut DependencyHydrationRoots,
 ) -> Result<Vec<DependencyHydrationOutcome>> {
     hydrate_declared_dependencies_unlocked(
         component,
@@ -589,6 +595,7 @@ pub fn hydrate_declared_dependencies_with_component(
         policy,
         policy.operation_deadline(),
         None,
+        roots,
     )
 }
 
@@ -609,6 +616,7 @@ pub(crate) fn hydrate_comparison_dependencies(
         &policy,
         Instant::now() + policy.timeout,
         Some(candidate),
+        &mut DependencyHydrationRoots::default(),
     )
 }
 
@@ -662,12 +670,13 @@ fn provider_hydration_plans(
 }
 
 /// Inspect the same provider plans the hydration executor consumes, without
-/// resolving auth, probing reusable state, touching caches, or installing.
+/// invoking scripts, resolving auth, probing reusable state, touching caches,
+/// or installing. Scripted extensions can declare static install hints.
 pub fn plan_declared_dependency_setup(
     component: &Component,
     path: &Path,
     checkout: &Path,
-    restrict_to_target: bool,
+    lab: bool,
 ) -> Result<Vec<DependencySetupCommand>> {
     let mut component = component.clone();
     component.local_path = path.display().to_string();
@@ -676,9 +685,11 @@ pub fn plan_declared_dependency_setup(
         provider::resolve_dependency_providers_optional_with_control(&component, path, &control)?;
     let mut commands = Vec::new();
     for provider in providers {
-        for plan in
-            provider_hydration_plans(&provider, &component, path, restrict_to_target, &control)?
-        {
+        if let provider::DependencyProvider::Extension(extension) = provider {
+            commands.extend(extension.preview_installs(path, checkout, lab)?);
+            continue;
+        }
+        for plan in provider_hydration_plans(&provider, &component, path, false, &control)? {
             let step = |action, command: &provider::DependencyProviderCommand| {
                 DependencySetupCommand::new(
                     &plan.provider_id,
@@ -708,6 +719,7 @@ fn hydrate_declared_dependencies_unlocked(
     policy: &DependencyHydrationPolicy,
     deadline: Instant,
     reuse_from: Option<&Path>,
+    roots: &mut DependencyHydrationRoots,
 ) -> Result<Vec<DependencyHydrationOutcome>> {
     let mut component = component.clone();
     if hydration_deadline_expired(policy, deadline) {
@@ -775,6 +787,12 @@ fn hydrate_declared_dependencies_unlocked(
         if hydration_deadline_expired(policy, deadline) {
             outcomes.push(deadline_hydration_outcome(policy, workspace, package_root));
             break;
+        }
+        if !roots
+            .0
+            .insert((plan.install.cwd.clone(), plan.provider_id.clone()))
+        {
+            continue;
         }
         if let Some(candidate) =
             reuse_from.filter(|candidate| !plan.cache_key_files.is_empty() && candidate.is_dir())
@@ -2004,9 +2022,12 @@ pub fn dependency_install_plan_for_component(
         }
     };
     let mut steps = Vec::new();
+    let mut roots = HashSet::new();
     for provider in providers {
-        let control = CooperativeControl::unbounded();
         for plan in provider.hydration_plans(&component, &resolved_path, &control)? {
+            if !roots.insert((plan.install.cwd.clone(), plan.provider_id.clone())) {
+                continue;
+            }
             steps.push(DependencyInstallPlanStep {
                 provider_id: plan.provider_id,
                 adapter_id: plan.adapter_id,
