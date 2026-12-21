@@ -1972,59 +1972,6 @@ fn component_review_test_gate_uses_cook_budget_and_preserves_environment_overrid
 
 #[cfg(unix)]
 #[test]
-fn declared_candidate_and_baseline_replay_identical_argv_deadline_and_outcomes() {
-    for (exit_code, outcome) in [
-        (
-            0,
-            homeboy_engine_primitives::test_execution::TestExecutionOutcome::Passed,
-        ),
-        (
-            7,
-            homeboy_engine_primitives::test_execution::TestExecutionOutcome::Failed,
-        ),
-    ] {
-        let (workspace, plan, environment) = declared_adapter_fixture(exit_code);
-        let runtime = tempfile::tempdir().expect("runtime");
-        let supervision = declared_supervision(false, Duration::from_secs(1));
-        let candidate = run_declared_test_with_supervision(
-            workspace.path(),
-            1,
-            &plan,
-            AgentTaskGateVisibility::Visible,
-            AgentTaskGateRevealPolicy::FullEvidence,
-            Some(runtime.path()),
-            Some(&supervision),
-            &environment,
-            &[],
-        )
-        .expect("candidate execution");
-        let baseline = run_declared_test_with_timeout(
-            workspace.path(),
-            1,
-            &plan,
-            AgentTaskGateVisibility::Visible,
-            AgentTaskGateRevealPolicy::FullEvidence,
-            runtime.path(),
-            &environment,
-            &[],
-        )
-        .expect("baseline execution");
-
-        assert_eq!(candidate.command, plan.declared_command().unwrap());
-        assert_eq!(candidate.command, baseline.command);
-        assert_eq!(candidate.stdout, "review|test|$HOME|42");
-        assert_eq!(candidate.stdout, baseline.stdout);
-        assert_eq!(candidate.test_execution_outcome, Some(outcome));
-        assert!(candidate.test_result.is_none());
-        assert_eq!(
-            candidate.test_execution_outcome,
-            baseline.test_execution_outcome
-        );
-    }
-}
-
-#[cfg(unix)]
-#[test]
 fn declared_supervised_stops_retain_their_typed_outcome() {
     use homeboy_engine_primitives::test_execution::TestExecutionOutcome;
     for (variable, value, cancelled, no_progress, termination, outcome) in [

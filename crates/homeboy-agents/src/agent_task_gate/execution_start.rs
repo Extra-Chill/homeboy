@@ -57,8 +57,9 @@ pub fn before_command_start() -> Result<()> {
     Ok(())
 }
 
-/// Differential probes are not candidate verification jobs. In an ordered
-/// round they must not start or update a replacement gate's recovery fence.
+/// Test stand-ins for receipts from earlier daemon jobs must not start or
+/// update a replacement gate's recovery fence.
+#[cfg(test)]
 pub(crate) fn without_candidate_tracking<T>(operation: impl FnOnce() -> T) -> T {
     struct Restore(Option<Start>, Option<Submitted>);
     impl Drop for Restore {

@@ -511,7 +511,7 @@ pub(crate) fn run_with_cook_progress_and_provenance(
             };
             let runtime = tempfile::tempdir()
                 .map_err(|error| homeboy::core::Error::internal_io(error.to_string(), None))?;
-            let mut report = if let Some(command) = command {
+            let report = if let Some(command) = command {
                 agent_task_gate::run_gate_command_with_supervision(
                     &cwd,
                     index,
