@@ -10,21 +10,13 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use super::{sqlite_error, ObservationDbStatus};
 use crate::{paths, Result};
 
-/// The only observation-store schema this binary creates or opens.
-///
-/// Homeboy keeps no migrations for older stores (#15742). The 28 historical
-/// migrations were squashed into [`BASELINE_SCHEMA`]; a store recorded at an
-/// older version is refused with an actionable error instead of upgraded.
-/// Changing the schema means editing the baseline, bumping this version, and
-/// renaming [`paths::OBSERVATION_DB_FILENAME`] to match, so the new schema gets
-/// its own store file while binaries on the old schema keep theirs.
-pub(crate) const SCHEMA_VERSION: i64 = 32;
+/// The current observation-store schema. Only v32 has an in-place upgrade;
+/// keep its filename so the existing ledger (including daemon jobs) is found.
+pub(crate) const SCHEMA_VERSION: i64 = 33;
+const PREVIOUS_SCHEMA_VERSION: i64 = 32;
 
-/// The full observation-store schema at [`SCHEMA_VERSION`].
-///
-/// There is no upgrade path: a store at any other version is refused and the
-/// operator recreates it. `baseline_schema_matches_the_pinned_fixture` pins
-/// this against a committed snapshot so accidental drift is caught.
+/// The observation-store baseline, with the event table defined separately
+/// so the in-place upgrade and fresh stores share the same DDL.
 const BASELINE_SCHEMA: &str = r#"
 CREATE TABLE schema_migrations (
     version INTEGER PRIMARY KEY,
@@ -203,34 +195,6 @@ CREATE INDEX idx_findings_tool_file
 CREATE INDEX idx_findings_fingerprint
     ON findings(fingerprint);
 
-CREATE TABLE control_plane_event_appends (
-    run_id TEXT NOT NULL,
-    idempotency_digest TEXT NOT NULL,
-    request_digest TEXT NOT NULL,
-    event_id TEXT NOT NULL,
-    sequence INTEGER NOT NULL,
-    event_json TEXT,
-    created_at TEXT NOT NULL,
-    durable_event_json TEXT,
-    PRIMARY KEY(run_id, idempotency_digest),
-    UNIQUE(run_id, sequence),
-    UNIQUE(event_id),
-    FOREIGN KEY(run_id) REFERENCES runs(id),
-    CHECK(length(idempotency_digest) = 64),
-    CHECK(length(request_digest) = 64),
-    CHECK(sequence > 0)
-);
--- `run.cancelled` is a lifecycle authority, not telemetry (#15718): its payload
--- is copied into `durable_event_json`, which per-run payload pruning never
--- touches, so a cancellation outlives the bounded progress window.
-CREATE INDEX idx_control_plane_event_appends_run_sequence
-    ON control_plane_event_appends(run_id, sequence);
-CREATE INDEX idx_control_plane_event_appends_run_retained
-    ON control_plane_event_appends(run_id, sequence) WHERE event_json IS NOT NULL;
-CREATE INDEX idx_control_plane_event_appends_run_durable
-    ON control_plane_event_appends(run_id, sequence)
-    WHERE durable_event_json IS NOT NULL;
-
 -- The kernel owns action acceptance and replay even when a domain extension
 -- owns the effect: the claim is the transactional intent/outbox a replacement
 -- controller reconciles instead of repeating an interrupted effect.
@@ -242,7 +206,6 @@ CREATE TABLE control_plane_action_claims (
     owner_pid INTEGER NOT NULL,
     owner_start_identity_json TEXT,
     accepted_at TEXT NOT NULL,
-    acknowledgement_json TEXT,
     completed_at TEXT,
     intent_json TEXT,
     fence_json TEXT,
@@ -252,7 +215,6 @@ CREATE TABLE control_plane_action_claims (
     lease_fence INTEGER NOT NULL DEFAULT 0,
     lease_expires_at TEXT,
     terminal_json TEXT,
-    audit_json TEXT,
     PRIMARY KEY(run_id, idempotency_digest),
     FOREIGN KEY(run_id) REFERENCES runs(id),
     CHECK(length(idempotency_digest) = 64),
@@ -434,6 +396,81 @@ CREATE TABLE workflow_cadences (
 );
 "#;
 
+const EVENT_LEDGER_TABLE: &str = r#"
+CREATE TABLE control_plane_event_appends (
+    run_id TEXT NOT NULL,
+    idempotency_digest TEXT NOT NULL,
+    request_digest TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    sequence INTEGER NOT NULL,
+    event_json TEXT,
+    created_at TEXT NOT NULL,
+    in_window INTEGER NOT NULL DEFAULT 0 CHECK(in_window IN (0, 1)),
+    durable INTEGER NOT NULL DEFAULT 0 CHECK(durable IN (0, 1)),
+    PRIMARY KEY(run_id, idempotency_digest),
+    UNIQUE(run_id, sequence),
+    UNIQUE(event_id),
+    FOREIGN KEY(run_id) REFERENCES runs(id),
+    CHECK(length(idempotency_digest) = 64),
+    CHECK(length(request_digest) = 64),
+    CHECK(sequence > 0),
+    CHECK((event_json IS NOT NULL) = (in_window OR durable))
+);
+"#;
+
+const EVENT_LEDGER_INDEXES: &str = r#"
+CREATE INDEX idx_control_plane_event_appends_run_sequence
+    ON control_plane_event_appends(run_id, sequence);
+CREATE INDEX idx_control_plane_event_appends_run_retained
+    ON control_plane_event_appends(run_id, sequence) WHERE in_window = 1;
+CREATE INDEX idx_control_plane_event_appends_run_durable
+    ON control_plane_event_appends(run_id, sequence) WHERE durable = 1;
+"#;
+
+const COPY_LEGACY_EVENTS: &str = r#"
+INSERT INTO control_plane_event_appends (
+    rowid, run_id, idempotency_digest, request_digest, event_id, sequence,
+    event_json, created_at, in_window, durable
+)
+SELECT rowid, run_id, idempotency_digest, request_digest, event_id, sequence,
+       COALESCE(event_json, durable_event_json), created_at,
+       event_json IS NOT NULL, durable_event_json IS NOT NULL
+FROM control_plane_event_appends_v32;
+DROP TABLE control_plane_event_appends_v32;
+"#;
+
+const DROP_LEGACY_CLAIM_PAYLOADS: &str = r#"
+-- Before the outbox, standalone claims could carry only an acknowledgement.
+-- Preserve that archival fact too; those rows have no effect_id to replay.
+UPDATE control_plane_action_claims
+SET terminal_json = json_object('acknowledgement', json(acknowledgement_json))
+WHERE effect_id IS NULL AND terminal_json IS NULL AND acknowledgement_json IS NOT NULL;
+ALTER TABLE control_plane_action_claims DROP COLUMN acknowledgement_json;
+ALTER TABLE control_plane_action_claims DROP COLUMN audit_json;
+"#;
+
+fn upgrade_v32(tx: &Transaction<'_>) -> Result<()> {
+    // Keep sequence, replay digests, and rowid (the intervention order tiebreaker).
+    tx.execute_batch(
+        "ALTER TABLE control_plane_event_appends RENAME TO control_plane_event_appends_v32;",
+    )
+    .and_then(|_| tx.execute_batch(EVENT_LEDGER_TABLE))
+    .and_then(|_| tx.execute_batch(COPY_LEGACY_EVENTS))
+    .and_then(|_| tx.execute_batch(EVENT_LEDGER_INDEXES))
+    .and_then(|_| tx.execute_batch(DROP_LEGACY_CLAIM_PAYLOADS))
+    .map_err(sqlite_error("upgrade control-plane ledger from v32"))?;
+    record_schema_version(tx)
+}
+
+fn record_schema_version(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute(
+        "INSERT INTO schema_migrations(version, applied_at) VALUES (?1, ?2)",
+        rusqlite::params![SCHEMA_VERSION, chrono::Utc::now().to_rfc3339()],
+    )
+    .map_err(sqlite_error("record observation store schema version"))?;
+    Ok(())
+}
+
 static SCHEMA_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 /// Read local observation-store status without creating the database.
@@ -454,10 +491,7 @@ pub fn status() -> Result<ObservationDbStatus> {
 }
 
 /// Create the baseline schema in an empty store, or accept a store already at
-/// [`SCHEMA_VERSION`]. Anything else is refused: there is no upgrade path.
-///
-/// A store recorded at a *newer* version is accepted, matching the previous
-/// behaviour where an older binary simply had no further migrations to apply.
+/// [`SCHEMA_VERSION`], upgrading v32 in place in one transaction.
 pub(crate) fn ensure_schema(connection: &Connection, path: &Path) -> Result<()> {
     let _guard = SCHEMA_LOCK
         .get_or_init(|| Mutex::new(()))
@@ -476,14 +510,13 @@ pub(crate) fn ensure_schema(connection: &Connection, path: &Path) -> Result<()> 
         StoreState::Current => {}
         StoreState::Empty => {
             tx.execute_batch(BASELINE_SCHEMA)
+                .and_then(|_| tx.execute_batch(EVENT_LEDGER_TABLE))
+                .and_then(|_| tx.execute_batch(EVENT_LEDGER_INDEXES))
                 .map_err(sqlite_error("create observation store baseline schema"))?;
-            tx.execute(
-                "INSERT INTO schema_migrations(version, applied_at) VALUES (?1, ?2)",
-                rusqlite::params![SCHEMA_VERSION, chrono::Utc::now().to_rfc3339()],
-            )
-            .map_err(sqlite_error("record observation store baseline schema"))?;
+            record_schema_version(&tx)?;
             super::cook_scheduler_migration::mark_repaired(&tx)?;
         }
+        StoreState::UpgradeV32 => upgrade_v32(&tx)?,
         StoreState::Unsupported(found) => return Err(unsupported_store_error(path, found)),
     }
     tx.commit()
@@ -494,9 +527,9 @@ pub(crate) fn ensure_schema(connection: &Connection, path: &Path) -> Result<()> 
 enum StoreState {
     /// No tables at all: a brand-new database file.
     Empty,
-    /// Recorded at (or beyond) the version this binary creates.
     Current,
-    /// Has tables but is unversioned (`None`) or recorded at an older version.
+    UpgradeV32,
+    /// Has tables but no supported version.
     Unsupported(Option<i64>),
 }
 
@@ -513,10 +546,10 @@ fn store_state(connection: &Connection) -> Result<StoreState> {
         });
     }
     let version = current_schema_version(connection)?;
-    Ok(if version >= SCHEMA_VERSION {
-        StoreState::Current
-    } else {
-        StoreState::Unsupported(Some(version))
+    Ok(match version {
+        SCHEMA_VERSION => StoreState::Current,
+        PREVIOUS_SCHEMA_VERSION => StoreState::UpgradeV32,
+        _ => StoreState::Unsupported(Some(version)),
     })
 }
 
@@ -530,7 +563,7 @@ fn unsupported_store_error(path: &Path, found: Option<i64>) -> crate::Error {
         crate::ErrorCode::ConfigInvalidValue,
         format!(
             "Observation store {path_label} has {found_label}; this Homeboy only opens schema \
-             version {SCHEMA_VERSION} and does not migrate older stores"
+             version {SCHEMA_VERSION} and can upgrade version {PREVIOUS_SCHEMA_VERSION}"
         ),
         serde_json::json!({
             "path": path_label,
@@ -895,11 +928,8 @@ fn table_exists(connection: &Connection, table: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn store_file_name_is_scoped_to_the_schema_version() {
-        assert_eq!(
-            crate::paths::OBSERVATION_DB_FILENAME,
-            format!("homeboy-v{}.sqlite", super::SCHEMA_VERSION)
-        );
+    fn store_file_name_keeps_the_v32_ledger_in_place() {
+        assert_eq!(crate::paths::OBSERVATION_DB_FILENAME, "homeboy-v32.sqlite");
     }
 
     use super::*;
@@ -1004,21 +1034,17 @@ mod tests {
     /// baseline_schema_matches_the_pinned_fixture` after an intended change.
     const SCHEMA_FIXTURE_PATH: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/observation-schema/v32-baseline-schema.json"
+        "/tests/fixtures/observation-schema/v33-baseline-schema.json"
     );
-    const MIGRATED_SCHEMA_FIXTURE: &str =
-        include_str!("../../../tests/fixtures/observation-schema/v32-baseline-schema.json");
-
-    fn migrated_schema_fixture() -> serde_json::Value {
-        serde_json::from_str(MIGRATED_SCHEMA_FIXTURE).expect("schema fixture")
-    }
+    const V32_SCHEMA_FIXTURE: &str =
+        include_str!("../../../tests/fixtures/observation-schema/v32-schema.sql");
 
     /// The baseline must match the pinned fixture exactly: every table,
     /// column (order, type, NOT NULL, default, primary-key position), foreign
     /// key, CHECK and UNIQUE constraint, index (columns, collation, direction,
     /// uniqueness, partial predicate) and trigger. `sql` text is compared after
     /// collapsing whitespace only. Any difference is a schema change, which
-    /// needs a new [`SCHEMA_VERSION`] because stores are never migrated.
+    /// needs a new [`SCHEMA_VERSION`].
     #[test]
     fn baseline_schema_matches_the_pinned_fixture() {
         let directory = tempfile::tempdir().expect("temp dir");
@@ -1055,16 +1081,16 @@ mod tests {
         assert_eq!(recorded_versions(&connection), vec![SCHEMA_VERSION]);
     }
 
-    /// A store recorded at any older version is refused with an actionable
+    /// A store recorded at an unsupported version is refused with an actionable
     /// error, and refusing it does not write anything to it.
     #[test]
     fn a_store_at_an_older_schema_version_is_refused() {
-        for version in [1, 8, 20, SCHEMA_VERSION - 1] {
+        for version in [1, 8, 20] {
             let directory = tempfile::tempdir().expect("temp dir");
             let path = directory.path().join("observations.sqlite");
             {
                 let connection = Connection::open(&path).expect("create old store");
-                replay_migrated_schema(&connection, 1..=version);
+                seed_schema_version(&connection, version);
             }
             let before = store_fingerprint(&path);
 
@@ -1099,6 +1125,65 @@ mod tests {
                 "refusing a version {version} store must not modify it"
             );
         }
+    }
+
+    #[test]
+    fn v32_upgrade_preserves_event_visibility_receipts_and_terminal_payload() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(crate::paths::OBSERVATION_DB_FILENAME);
+        let old = Connection::open(&path).unwrap();
+        seed_schema_version(&old, PREVIOUS_SCHEMA_VERSION);
+        old.execute_batch(
+            "INSERT INTO runs(id, kind, started_at, status) VALUES ('run', 'test', 'now', 'pass');
+             INSERT INTO control_plane_event_appends
+                 (rowid, run_id, idempotency_digest, request_digest, event_id, sequence,
+                  event_json, durable_event_json, created_at)
+             VALUES (10, 'run', printf('%064d', 1), printf('%064d', 11), 'run:event:1', 1,
+                     NULL, '{\"kind\":\"run.cancelled\"}', 'now'),
+                    (12, 'run', printf('%064d', 2), printf('%064d', 12), 'run:event:2', 2,
+                     NULL, NULL, 'now'),
+                    (14, 'run', printf('%064d', 3), printf('%064d', 13), 'run:event:3', 3,
+                     '{\"kind\":\"run.transitioned\"}', '{\"kind\":\"run.transitioned\"}', 'now');
+             INSERT INTO control_plane_action_claims
+                 (run_id, idempotency_digest, request_digest, state, owner_pid, accepted_at,
+                  effect_id, outbox_state, terminal_json, acknowledgement_json, audit_json)
+             VALUES ('run', printf('%064d', 4), printf('%064d', 14), 'completed', 1, 'now',
+                     'effect', 'terminal', '{\"acknowledgement\":{\"result\":\"report\"},\"audit\":{}}',
+                     '{\"result\":\"report\"}', '{}');
+             INSERT INTO daemon_jobs VALUES ('job', 'running', 1, 0, 0, '{}');",
+        ).unwrap();
+        drop(old);
+
+        let upgraded = open_initialized_connection(&path).unwrap();
+        assert_eq!(recorded_versions(&upgraded), vec![32, 33]);
+        let fresh = Connection::open_in_memory().unwrap();
+        ensure_schema(&fresh, &path).unwrap();
+        assert_eq!(
+            normalize_snapshot(schema_snapshot(&upgraded)),
+            normalize_snapshot(schema_snapshot(&fresh))
+        );
+        let events = query_rows(&upgraded, "SELECT rowid, request_digest, event_json, in_window, durable FROM control_plane_event_appends ORDER BY sequence", None);
+        assert_eq!(
+            events,
+            vec![
+                serde_json::json!({"rowid":10,"request_digest":format!("{:064}",11),"event_json":r#"{"kind":"run.cancelled"}"#,"in_window":0,"durable":1}),
+                serde_json::json!({"rowid":12,"request_digest":format!("{:064}",12),"event_json":null,"in_window":0,"durable":0}),
+                serde_json::json!({"rowid":14,"request_digest":format!("{:064}",13),"event_json":r#"{"kind":"run.transitioned"}"#,"in_window":1,"durable":1}),
+            ]
+        );
+        let report: String = upgraded.query_row("SELECT json_extract(terminal_json, '$.acknowledgement.result') FROM control_plane_action_claims WHERE effect_id = 'effect'", [], |row| row.get(0)).unwrap();
+        assert_eq!(report, "report");
+        assert_eq!(
+            upgraded
+                .query_row(
+                    "SELECT status FROM daemon_jobs WHERE job_id = 'job'",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )
+                .unwrap(),
+            "running"
+        );
+        assert!(query_rows(&upgraded, "PRAGMA foreign_key_check", None).is_empty());
     }
 
     /// Tables without a version record are not an empty store either.
@@ -1136,7 +1221,7 @@ mod tests {
         let path = directory.path().join("observations.sqlite");
         {
             let connection = Connection::open(&path).expect("create current store");
-            replay_migrated_schema(&connection, SCHEMA_VERSION..=SCHEMA_VERSION);
+            ensure_schema(&connection, &path).expect("create current store");
             connection
                 .execute_batch(
                     "INSERT INTO runs(id, kind, started_at, status) \
@@ -1152,37 +1237,19 @@ mod tests {
         let status = status_for_open_connection(&connection, path.clone(), true).expect("status");
         drop(connection);
 
-        let historical_records = migrated_schema_fixture()["recorded_versions"]
-            .as_array()
-            .expect("recorded versions")
-            .len() as i64;
         assert_eq!(status.schema_version, SCHEMA_VERSION);
-        assert_eq!(status.migration_count, historical_records);
+        assert_eq!(status.migration_count, 1);
         assert_eq!(store_fingerprint(&path), before);
     }
 
-    /// Rebuild a store exactly as the historical chain left it: the captured
-    /// object DDL verbatim, with `versions` recorded in `schema_migrations`.
-    fn replay_migrated_schema(connection: &Connection, versions: std::ops::RangeInclusive<i64>) {
-        let fixture = migrated_schema_fixture();
-        let objects = fixture["objects"].as_array().expect("fixture objects");
-        for kind in ["table", "index", "trigger", "view"] {
-            for object in objects.iter().filter(|object| object["type"] == kind) {
-                if let Some(sql) = object["sql"].as_str() {
-                    connection
-                        .execute_batch(sql)
-                        .expect("replay fixture object");
-                }
-            }
-        }
-        for version in versions {
-            connection
-                .execute(
-                    "INSERT INTO schema_migrations(version, applied_at) VALUES (?1, 'fixture')",
-                    [version],
-                )
-                .expect("record fixture version");
-        }
+    fn seed_schema_version(connection: &Connection, version: i64) {
+        connection.execute_batch(V32_SCHEMA_FIXTURE).unwrap();
+        connection
+            .execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (?1, 'fixture')",
+                [version],
+            )
+            .unwrap();
     }
 
     /// Everything observable about a store: its schema, its version records,
@@ -1228,8 +1295,7 @@ mod tests {
         snapshot
     }
 
-    /// Structural snapshot of every schema object SQLite knows about. This is
-    /// the same function that produced `MIGRATED_SCHEMA_FIXTURE`.
+    /// Structural snapshot of every schema object SQLite knows about.
     fn schema_snapshot(connection: &Connection) -> serde_json::Value {
         let objects = query_rows(
             connection,
