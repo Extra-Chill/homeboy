@@ -213,6 +213,10 @@ impl CookRecoveryStep {
                 reason,
                 operator_step,
             } => (reason.clone(), operator_step.clone()),
+            Self::FeedbackHandoff { command } => (
+                "the feedback attempt budget is spent; apply the feedback in a new Cook".to_string(),
+                command.clone(),
+            ),
             Self::Adopt { candidate_ref } => (
                 "adopt the preserved candidate".to_string(),
                 command(&["recover", run_id, "--candidate-ref", candidate_ref]),

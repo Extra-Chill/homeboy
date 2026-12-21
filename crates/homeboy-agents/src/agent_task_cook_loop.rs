@@ -1896,7 +1896,7 @@ mod tests {
     }
 
     #[test]
-    fn unclassified_candidate_gate_failure_does_not_spend_remediation_budget() {
+    fn candidate_code_gate_failure_spends_a_remediation_attempt() {
         let report = evaluate_cook_loop(AgentTaskCookLoopOptions {
             source_request: source_request(),
             promotion_report: promotion_report(
@@ -1935,8 +1935,8 @@ mod tests {
             metadata: Value::Null,
         });
 
-        assert_eq!(report.status, AgentTaskCookLoopStatus::RetriesExhausted);
-        assert!(report.follow_up_request.is_none());
+        assert_eq!(report.status, AgentTaskCookLoopStatus::RetryRequested);
+        assert!(report.follow_up_request.is_some());
     }
 
     #[test]

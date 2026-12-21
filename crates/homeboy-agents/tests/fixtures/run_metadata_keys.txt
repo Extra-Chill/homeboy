@@ -54,7 +54,6 @@ annotation environment_setup_failure
 annotation evidence_source
 annotation execution_step_failure
 annotation execution_step_resume_probe
-annotation failure_origin
 annotation failure_progression
 annotation finalization_error
 annotation invalid_event_lines
@@ -115,7 +114,6 @@ decisional agent_task_terminal_state
 decisional artifact
 decisional artifact_projection
 decisional attempt_dispatch
-decisional baseline_red
 decisional caller_workspace
 decisional cancelled_stale_running
 decisional candidate

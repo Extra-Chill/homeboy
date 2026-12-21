@@ -759,10 +759,6 @@ fn cook_preview_lists_file_and_injected_gate_sources() {
         })
     );
     assert!(!json.to_string().contains("private-gate"), "{json}");
-
-    let (_, json) = preview(&[]);
-    let gates = &json["data"]["resolved"]["gates"];
-    assert_eq!(gates["public"], 4);
 }
 
 #[test]

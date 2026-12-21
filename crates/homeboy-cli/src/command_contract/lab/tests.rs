@@ -98,7 +98,7 @@ fn recover_help_lists_placement_but_not_lab_offload_flags() {
             .lines()
             .filter(|line| line.starts_with("      --"))
             .count(),
-        63,
+        62,
         "{public_help}"
     );
     assert!(public_help.contains("      --detach"), "{public_help}");
