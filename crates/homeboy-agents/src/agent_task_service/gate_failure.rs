@@ -142,8 +142,19 @@ fn project_gate(index: usize, gate: &Value, cancellation: Option<&Value>) -> Val
                 .map(|command| homeboy_core::redaction::redact_string(&command))
         })
         .flatten();
-    let stdout = stream_text(gate, "stdout");
-    let stderr = stream_text(gate, "stderr");
+    // Comparable test gates retain raw output in the receipt, but failure
+    // feedback must not present inherited tests as candidate errors.
+    let delta = gate["cook_test_delta"].is_object();
+    let stdout = if delta {
+        ""
+    } else {
+        stream_text(gate, "stdout")
+    };
+    let stderr = if delta {
+        ""
+    } else {
+        stream_text(gate, "stderr")
+    };
     let nested = nested_review_result(stdout);
     let failed_tests = revealed
         .then(|| failed_test_ids(gate, nested.as_ref()))

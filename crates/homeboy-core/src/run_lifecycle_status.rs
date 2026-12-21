@@ -70,6 +70,7 @@ mod tests {
                 "repro_passes_on_base",
                 State::PartialFailure,
             ),
+            (BaselineRed, "baseline_red", State::PartialFailure),
             (
                 AwaitingAcceptance,
                 "awaiting_acceptance",
