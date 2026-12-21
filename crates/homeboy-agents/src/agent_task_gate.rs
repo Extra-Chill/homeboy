@@ -8,6 +8,7 @@ pub mod lint_scope;
 pub mod phases;
 pub mod placement;
 pub mod telemetry;
+pub(crate) mod test_delta;
 mod test_evidence;
 pub mod verdict;
 
@@ -1170,6 +1171,9 @@ pub struct AgentTaskGateReport {
     /// one re-run: durable flake evidence, not a refusal (#18300).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flaky: Option<AgentTaskGateFailureEvidence>,
+    /// Cook test failures classified against the immutable base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cook_test_delta: Option<test_delta::CookTestDelta>,
     /// The first run's evidence when supervision stopped this gate (wall-clock
     /// or no-progress limit), or its environment failed before a verdict, and
     /// Homeboy re-ran it once on the same candidate under the same budgets.
@@ -1930,6 +1934,7 @@ impl AgentTaskGateReport {
             workspace_mutation: None,
             label: None,
             flaky: None,
+            cook_test_delta: None,
             supervision_regate: None,
             bench_compare: None,
             cleanup_warning: None,
@@ -2004,6 +2009,7 @@ impl AgentTaskGateReport {
             workspace_mutation: None,
             label: None,
             flaky: None,
+            cook_test_delta: None,
             supervision_regate: None,
             bench_compare: None,
             cleanup_warning: None,

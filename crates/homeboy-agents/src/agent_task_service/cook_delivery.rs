@@ -116,13 +116,17 @@ impl CookOutcome {
     /// Record the `pre_execution_failure` status of a run that failed before
     /// any provider work, beside the failure the same commit records.
     pub(crate) fn record_pre_execution_failure(metadata: &mut Value) {
-        let status = if metadata["pre_execution_failure"]["error_code"]
-            == homeboy_core::ErrorCode::DependencyHydrationFailed.as_str()
-        {
-            CookStatus::DependencyHydrationFailed
-        } else {
-            CookStatus::PreExecutionFailure
-        };
+        let failure = &metadata["pre_execution_failure"];
+        let status =
+            if failure["details"]["classification"] == super::cook_test_baseline::BASELINE_RED {
+                CookStatus::BaselineRed
+            } else if failure["error_code"]
+                == homeboy_core::ErrorCode::DependencyHydrationFailed.as_str()
+            {
+                CookStatus::DependencyHydrationFailed
+            } else {
+                CookStatus::PreExecutionFailure
+            };
         Self::write(
             metadata,
             Some(Self {
@@ -140,7 +144,11 @@ impl CookOutcome {
         if Self::from_run_metadata(metadata).is_some_and(|outcome| {
             matches!(
                 outcome.status,
-                Some(CookStatus::PreExecutionFailure | CookStatus::DependencyHydrationFailed)
+                Some(
+                    CookStatus::PreExecutionFailure
+                        | CookStatus::DependencyHydrationFailed
+                        | CookStatus::BaselineRed
+                )
             )
         }) {
             Self::write(metadata, None);

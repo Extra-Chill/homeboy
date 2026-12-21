@@ -78,6 +78,13 @@ pub fn cook_pre_provider_wait_at(record: &AgentTaskRunRecord, now: DateTime<Utc>
                 with_detail(label),
             ))
         }
+        super::cook_test_baseline::PHASE => Some(wait_value(
+            super::cook_test_baseline::PHASE,
+            phase,
+            since,
+            now,
+            with_detail("measuring test failures on the pinned base"),
+        )),
         "repro_base_check" => Some(wait_value(
             "repro_base_check",
             phase,

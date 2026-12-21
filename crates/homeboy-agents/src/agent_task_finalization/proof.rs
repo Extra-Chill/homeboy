@@ -32,6 +32,7 @@ fn verified_command(id: &str, evidence: &Value) -> Option<AgentTaskReviewVerifie
             .and_then(Value::as_u64)
             .map(u128::from),
         status: "succeeded".into(),
+        cook_test_delta: serde_json::from_value(evidence["cook_test_delta"].clone()).ok(),
         test_execution_outcome: serde_json::from_value(evidence["test_execution_outcome"].clone())
             .ok(),
         candidate_commit: binding.candidate_commit,

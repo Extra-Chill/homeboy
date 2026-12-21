@@ -104,6 +104,7 @@ mod cook_repro;
 mod cook_review_continuation;
 mod cook_self_review;
 mod cook_task_pr;
+pub(crate) mod cook_test_baseline;
 pub use cook_repro::{CookReproBaseEvidence, CookReproBaseResult};
 mod cook_hydration_failure;
 mod cook_input_error;
