@@ -505,10 +505,20 @@ fn record_requested_stop(
     Ok(())
 }
 
-/// Work that only a replacement daemon can take: pending admissions, active
+/// Work that only a replacement daemon can take: startup handoffs, active
 /// workflows, or a Cook admission not yet materialized.
 fn replacement_is_waited_for(job_store: &JobStore) -> Result<bool> {
+    use crate::api_jobs::DaemonActiveJobRecoveryDisposition as Recovery;
     Ok(job_store.has_pending_admissions()
+        || job_store
+            .active_daemon_job_recovery_evidence(None)
+            .iter()
+            .any(|job| {
+                matches!(
+                    job.disposition,
+                    Recovery::ChildAdoption | Recovery::DriverRecovery
+                )
+            })
         || job_store
             .active_controller_jobs()
             .iter()

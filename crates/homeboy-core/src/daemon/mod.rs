@@ -3687,12 +3687,7 @@ fn recover_staged_direct_jobs_after_owner_death(
         // Staged submissions carry a remote target. A direct submission still
         // waiting for admission (no child reserved) is re-admitted from its
         // durable envelope rather than failed with the dead lease (#18147).
-        let Some(runner_id) = job.target_runner_id.clone().map(Some).unwrap_or_else(|| {
-            job_store
-                .unreserved_direct_execution_runner_id(job.id)
-                .ok()
-                .flatten()
-        }) else {
+        let Some(runner_id) = job_store.unreserved_direct_execution_runner_id(job.id)? else {
             continue;
         };
         let Some(proven_dead_lease) = job.daemon_lease_id.clone() else {

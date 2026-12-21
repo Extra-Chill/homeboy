@@ -371,11 +371,14 @@ daemon, and configured binary. An intentional rollback requires
 Unreleased builds reach Lab only through `runner dev-sync`; a source-built
 controller does not converge Lab to its commit.
 
-Refresh always restarts the active daemon in place on the promoted binary.
-Running jobs are re-adopted by the successor on the same state directory;
-refresh never waits for idle or stages selection behind active jobs. A failed
-restart is reported as a typed failure, not deferred. `reconnect_required` is
-always false; success requires the readiness postcondition. `runner status`
+Refresh restarts a connected daemon in place on the promoted binary when its
+active work can be handed off. The successor resumes recoverable running jobs
+and re-admits unstarted jobs held for admission when it has a durable request.
+If any job cannot be handed off, refresh leaves the daemon and selection
+unchanged and reports `restart_deferred` in the default output and human
+summary. A failed restart is reported separately as a typed failure.
+`reconnect_required` is always false; success requires the readiness
+postcondition. `runner status`
 also reports controller, configured executable, active daemon version,
 build identity, drift signals, and refresh commands under
 `selected_lab_runner.runner_homeboy`.
