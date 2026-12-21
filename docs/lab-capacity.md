@@ -8,6 +8,10 @@ already occupy slots and must not subtract from capacity a second time. Host
 overload refusal uses the existing PSI pressure thresholds (`admission_reason:
 pressure`), independently of slot capacity. Existing work is never preempted.
 
+On Linux, when the runner has a delegated job cgroup with `io.pressure`, admission uses that subtree's `full avg60` IO PSI. Daemon maintenance is outside that subtree; job IO still counts. Without workload PSI, admission falls back to host `/proc/pressure/io`. The pressure observation names the source it used.
+
+`homeboy runner doctor` warns when multiple Linux daemons have the same SQLite store open and identifies the runner service and competing PIDs. A Lab-local CLI refuses to auto-spawn a daemon beside a live runner service on the same store; use the Lab runner connection instead.
+
 Heavy execution and workflow steps take a slot before launching. A step's owner
 is its workflow instance (`root_durable_run_id`), else its linked run. Waiters are
 ordered by lane, then by the owner with the fewest active slots, then by earliest

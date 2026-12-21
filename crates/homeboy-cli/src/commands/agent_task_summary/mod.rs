@@ -1615,20 +1615,7 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         }
     }
     lines.extend(recorded_gate_and_hydration_lines(payload));
-    // One line per Cook attempt (#17893).
-    for attempt in payload
-        .get("attempts")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if let Ok(timing) = serde_json::from_value::<
-            homeboy::agents::agent_task_service::CookAttemptTiming,
-        >(attempt.clone())
-        {
-            lines.push(timing.summary_line());
-        }
-    }
+    lines.extend(attempt_timing_lines(payload));
     if let Some(progress) = string_value(payload, &["progress"]) {
         lines.push(format!("Progress: {progress}"));
     }
@@ -1851,6 +1838,23 @@ fn provider_activity_line(payload: &Value) -> Option<String> {
 fn gate_admission_line(payload: &Value) -> Option<String> {
     string_value(payload, &["live_phase", "admission_wait_summary"])
         .map(|wait| format!("Gate admission: {wait}"))
+        .or_else(|| {
+            string_value(payload, &["live_phase", "last_progress"])
+                .filter(|detail| detail.starts_with("gate queued="))
+                .map(|detail| format!("Gate: {detail}"))
+        })
+}
+
+fn attempt_timing_lines(payload: &Value) -> impl Iterator<Item = String> + '_ {
+    payload["attempts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|attempt| {
+            let timing: homeboy::agents::agent_task_service::CookAttemptTiming =
+                serde_json::from_value(attempt.clone()).ok()?;
+            timing.summary_line()
+        })
 }
 
 fn render_diagnosis(payload: &Value) -> Option<String> {
@@ -1864,6 +1868,7 @@ fn render_diagnosis(payload: &Value) -> Option<String> {
     lines.extend(provider_activity_line(payload));
     lines.extend(continuation_deadline_line(payload));
     lines.extend(gate_admission_line(payload));
+    lines.extend(attempt_timing_lines(payload));
     lines.extend(feedback_refusal_lines(payload));
     if let Some(class) = string_value(payload, &["root_cause", "class"]) {
         if !summary.contains(class) {

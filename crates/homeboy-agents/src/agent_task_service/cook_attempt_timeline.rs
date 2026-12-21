@@ -51,6 +51,9 @@ pub struct CookAttemptTiming {
     /// steps include setup/replay, unlike the gate command total in `gate_ms`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub phase_steps: BTreeMap<String, Vec<CookPhaseStepTiming>>,
+    /// Non-overlapping wall time by Cook phase, including a live gate hold.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub phase_totals_ms: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
     /// The first failed gate's failure summary, so a `gate_failed` attempt
@@ -75,8 +78,28 @@ impl CookAttemptTiming {
     }
 
     /// `attempt 2: admission 0.3m · gates 76.0m · materialize 12.0m · setup 0.4m · agent 3.6m · gate 4.8m (slowest: acceptance 3.6m) · finalize 1.1m → passed`
-    pub fn summary_line(&self) -> String {
+    ///
+    /// `None` when the attempt recorded no timing: a line without timing is
+    /// noise in human status and diagnose output.
+    pub fn summary_line(&self) -> Option<String> {
         let mut parts = Vec::new();
+        if !self.phase_totals_ms.is_empty() {
+            parts.push(format!(
+                "phases: {}",
+                COOK_PHASES
+                    .iter()
+                    .filter_map(|phase| {
+                        self.phase_totals_ms.get(*phase).map(|ms| {
+                            format!(
+                                "{phase} {}",
+                                crate::agent_task_gate::gate_duration(u128::from(*ms))
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            ));
+        }
         for (label, ms) in [
             ("admission", self.admission_ms),
             ("gates", self.pre_dispatch_gates_ms),
@@ -123,20 +146,17 @@ impl CookAttemptTiming {
                 self.step_summary("finalize")
             ));
         }
-        let mut line = format!("attempt {}:", self.attempt);
         if parts.is_empty() {
-            line.push_str(" no timing recorded");
-        } else {
-            line.push(' ');
-            line.push_str(&parts.join(" · "));
+            return None;
         }
+        let mut line = format!("attempt {}: {}", self.attempt, parts.join(" · "));
         if let Some(outcome) = &self.outcome {
             line.push_str(&format!(" → {outcome}"));
         }
         if let Some(reason) = &self.outcome_reason {
             line.push_str(&format!(" ({reason})"));
         }
-        line
+        Some(line)
     }
 }
 
@@ -173,7 +193,7 @@ pub fn cook_attempt_timeline_in_store(
                     .ok()
                     .flatten()
             });
-            Ok(attempt_timing(
+            let mut timing = attempt_timing(
                 attempt.attempt,
                 &spans,
                 promotion.as_ref(),
@@ -181,7 +201,9 @@ pub fn cook_attempt_timeline_in_store(
                 record
                     .as_ref()
                     .map_or(0, |record| running_provider_ms(record, now)),
-            ))
+            );
+            timing.phase_totals_ms = cook_phase_totals(spans, record.as_ref(), now);
+            Ok(timing)
         })
         .collect()
 }
@@ -327,12 +349,134 @@ fn attempt_timing(
         slowest_gate_phase: slowest_gate_phase(&phases).cloned(),
         finalize_ms: bucket_ms("finalize"),
         phase_steps,
+        phase_totals_ms: BTreeMap::new(),
         outcome: gate_outcome(&gates).or(state),
         outcome_reason: gates
             .iter()
             .filter(|gate| gate["status"] == "failed")
             .find_map(|gate| gate.pointer("/failure_evidence/summary")?.as_str())
             .map(|summary| summary.chars().take(240).collect()),
+    }
+}
+
+const COOK_PHASES: [&str; 7] = [
+    "admission",
+    "queue",
+    "materialization",
+    "base gate",
+    "agent",
+    "candidate gate",
+    "publication",
+];
+
+fn cook_phase_totals(
+    mut spans: Vec<homeboy_engine_primitives::phase_timing::PhaseSpan>,
+    record: Option<&crate::agent_task_lifecycle::AgentTaskRunRecord>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> BTreeMap<String, u64> {
+    use homeboy_engine_primitives::phase_timing::{PhaseSpan, PhaseStatus};
+    let live =
+        record.and_then(|record| crate::agent_task_lifecycle::cook_live_phase_at(record, now));
+    let live_wait = live
+        .as_ref()
+        .and_then(|phase| phase.admission_wait.as_ref());
+    if let Some((since, ms)) =
+        live_wait.and_then(|wait| wait.waiting_since.zip(wait.queued_ms(now)))
+    {
+        spans.push(PhaseSpan {
+            id: "gate.queue".into(),
+            attempt_id: None,
+            status: PhaseStatus::Running,
+            duration_ms: Some(ms as f64),
+            started_at: since.to_rfc3339(),
+            homeboy_version: String::new(),
+            usage: None,
+            blocking_reason: None,
+            child_run_id: None,
+            attributes: BTreeMap::new(),
+        });
+    }
+    // A running observation is superseded by its completed span at the same
+    // start time. Never age stale running observations on terminal attempts.
+    let completed: std::collections::BTreeSet<_> = spans
+        .iter()
+        .filter(|span| span.status != PhaseStatus::Running)
+        .map(|span| (span.id.clone(), span.started_at.clone()))
+        .collect();
+    let live_attempt = live.is_some() || record.is_some_and(|record| !record.state().is_terminal());
+    spans.retain_mut(|span| {
+        if span.status != PhaseStatus::Running || span.duration_ms.is_some() {
+            return true;
+        }
+        if !live_attempt || completed.contains(&(span.id.clone(), span.started_at.clone())) {
+            return false;
+        }
+        span.duration_ms = chrono::DateTime::parse_from_rfc3339(&span.started_at)
+            .ok()
+            .map(|start| {
+                (now - start.with_timezone(&chrono::Utc))
+                    .num_milliseconds()
+                    .max(0) as f64
+            });
+        true
+    });
+    let mut totals = BTreeMap::new();
+    for ((_, phase), ms) in homeboy_core::performance_hotspots::exclusive_wall_ms(&spans, |span| {
+        let phase = cook_phase(&span.id);
+        // Nested queue and materialization spans take precedence over their gate.
+        (
+            phase.map_or(usize::MAX, |phase| [1, 0, 2, 3, 4, 5, 6][phase]),
+            phase,
+        )
+    }) {
+        if let Some(phase) = phase {
+            totals.insert(COOK_PHASES[phase].to_owned(), ms.round() as u64);
+        }
+    }
+    if let Some(ms) = record
+        .map(|record| running_provider_ms(record, now))
+        .filter(|ms| *ms > 0)
+    {
+        let agent = totals.entry("agent".into()).or_default();
+        *agent = (*agent).max(ms);
+    }
+    totals
+}
+
+fn cook_phase(id: &str) -> Option<usize> {
+    use homeboy_core::performance_hotspots::{span_class, USAGE_BUCKETS};
+    let is = |prefix: &str| {
+        id == prefix
+            || id
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('.'))
+    };
+    if is("controller.queue.wait")
+        || is("stage.lab.queue_admission")
+        || is("stage.lab.wait_for_acceptance")
+        || is("stage.local_gate_admission")
+        || is("gate.queue")
+        || id.ends_with(".pressure_wait")
+        || id.ends_with(".capacity_wait")
+    {
+        Some(1)
+    } else if is("gate.lab.materialize") || setup_stage(id) == Some(SetupStage::Materialize) {
+        Some(2)
+    } else if is("gate.base")
+        || is("stage.repro_base_check")
+        || is("stage.baseline_gate_admission.gate")
+    {
+        Some(3)
+    } else if setup_stage(id) == Some(SetupStage::Admission) || is("stage.baseline_gate_admission")
+    {
+        Some(0)
+    } else {
+        match USAGE_BUCKETS[span_class(id).bucket] {
+            "agent" => Some(4),
+            "verify" => Some(5),
+            "finalize" => Some(6),
+            _ => None,
+        }
     }
 }
 
@@ -518,6 +662,12 @@ mod tests {
                             elapsed_ms: 216_000,
                         }),
                         finalize_ms: Some(266_000),
+                        phase_totals_ms: [
+                            ("agent".into(), 216_000),
+                            ("candidate gate".into(), 100_000),
+                            ("publication".into(), 266_000)
+                        ]
+                        .into(),
                         phase_steps: [
                             step_entry(("setup", "stage.workspace", 24_000)),
                             step_entry(("agent", "provider.command", 216_000)),
@@ -551,6 +701,11 @@ mod tests {
                         gate_ms: Some(60_000),
                         slowest_gate_phase: None,
                         finalize_ms: None,
+                        phase_totals_ms: [
+                            ("agent".into(), 120_000),
+                            ("candidate gate".into(), 60_000)
+                        ]
+                        .into(),
                         phase_steps: [
                             ("agent", "provider.command", 120_000),
                             ("gate", "gate.test", 60_000),
@@ -566,10 +721,10 @@ mod tests {
                 ]
             );
             assert_eq!(
-                timeline[1].summary_line(),
-                "attempt 2: agent 2.0m (provider.command 2.0m) · gate 1.0m · gate wall 1.0m (gate.test 1.0m) → gate_failed (the gate modified tracked files: dist/a.mjs)"
+                timeline[1].summary_line().unwrap(),
+                "attempt 2: phases: agent 2m0s · candidate gate 1m0s · agent 2.0m (provider.command 2.0m) · gate 1.0m · gate wall 1.0m (gate.test 1.0m) → gate_failed (the gate modified tracked files: dist/a.mjs)"
             );
-            let line = timeline[0].summary_line();
+            let line = timeline[0].summary_line().unwrap();
             assert!(
                 line.contains("gate 4.8m (slowest: acceptance 3.6m)"),
                 "{line}"
@@ -619,7 +774,7 @@ mod tests {
             let timeline = cook_attempt_timeline_in_store(&store, cook, now).expect("timeline");
 
             assert_eq!(timeline[0].agent_ms, Some(25 * 60_000));
-            assert!(timeline[0].summary_line().contains("agent 25.0m"));
+            assert!(timeline[0].summary_line().unwrap().contains("agent 25.0m"));
         });
     }
 
@@ -692,14 +847,12 @@ mod tests {
             assert_eq!(timing.materialize_ms, Some(659_000));
             assert_eq!(timing.setup_ms, Some(8_000));
             assert_eq!(timing.agent_ms, None);
-            let line = timing.summary_line();
+            let line = timing.summary_line().unwrap();
             assert!(!line.contains("queued"), "{line}");
-            assert!(
-                line.starts_with(
-                    "attempt 1: admission 0.3m (admit.runner.wait 0.3m) · gates 75.5m (stage.repro_base_check 43.2m)"
-                ),
-                "{line}"
-            );
+            assert_eq!(timing.phase_totals_ms["admission"], 16_000);
+            assert_eq!(timing.phase_totals_ms["base gate"], 2_651_000);
+            assert_eq!(timing.phase_totals_ms["materialization"], 659_000);
+            assert!(line.contains("base gate 44m11s"), "{line}");
         });
     }
 
@@ -748,7 +901,7 @@ mod tests {
                     {"id": "terminal.decision", "wall_ms": 30_000}
                 ])
             );
-            let line = timing.summary_line();
+            let line = timing.summary_line().unwrap();
             assert_eq!(timing.gate_ms, Some(100_000));
             assert_eq!(
                 projected["phase_steps"]["gate"],
