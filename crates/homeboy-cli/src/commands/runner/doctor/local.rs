@@ -26,6 +26,9 @@ pub fn report(
         .unwrap_or_else(|| workspace_root.join(".homeboy-artifacts"));
     let mut checks = Vec::new();
     let mut tools = BTreeMap::new();
+    checks.extend(checks::shared_daemon_store(
+        &homeboy::core::daemon::store_peers::store_peers(),
+    ));
 
     let homeboy = HomeboyProbe {
         version: homeboy_product_identity::product_version().to_string(),

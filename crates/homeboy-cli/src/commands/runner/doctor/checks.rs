@@ -306,6 +306,30 @@ pub fn ok(id: impl Into<String>, message: String, remediation: Option<String>) -
     }
 }
 
+pub(super) fn shared_daemon_store(
+    peers: &[homeboy::core::daemon::store_peers::StorePeer],
+) -> Option<RunnerCheck> {
+    if peers.len() < 2 {
+        return None;
+    }
+    let owners = peers
+        .iter()
+        .map(|peer| {
+            format!(
+                "pid {} ({})",
+                peer.pid,
+                peer.service.as_deref().unwrap_or("no runner service")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(warning(
+        "daemon.shared_store",
+        format!("Multiple Homeboy daemons have the same SQLite store open: {owners}"),
+        Some("Keep the owning runner service and stop the duplicate daemon through its own state directory after checking its jobs".into()),
+    ))
+}
+
 pub fn warning(id: impl Into<String>, message: String, remediation: Option<String>) -> RunnerCheck {
     RunnerCheck {
         id: id.into(),
