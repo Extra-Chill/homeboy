@@ -4645,10 +4645,10 @@ fn project_summary_fields(
         }
     }
     project_live_gate_verification(&mut resource, record);
+    let cook_state = crate::agent_task_lifecycle::CookRunState::of(record);
     if let Some(live) = crate::agent_task_lifecycle::cook_live_phase(record).filter(|live| {
         live.phase == "waiting_for_cook_driver"
-            || crate::agent_task_lifecycle::CookRunState::of(record).phase
-                == crate::agent_task_lifecycle::CookRunPhase::Continuing
+            || cook_state.phase == crate::agent_task_lifecycle::CookRunPhase::Continuing
     }) {
         let owner_pid = live.owner_pid;
         resource.state = ControlPlaneState::Running;
@@ -4666,6 +4666,15 @@ fn project_summary_fields(
             id: owner_pid.map_or_else(|| "null".to_string(), |pid| pid.to_string()),
         });
         resource.blocker = None;
+        if let Some(publication) = cook_state
+            .live_publication
+            .filter(|_| resource.publication.is_none())
+        {
+            resource.publication = Some(ControlPlaneStateSummary {
+                id: None,
+                state: publication.as_str().to_string(),
+            });
+        }
     }
     // A candidate the mission already produced keeps its own state: the fence
     // stops future work, not the regate and publication path.

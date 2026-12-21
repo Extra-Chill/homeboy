@@ -125,18 +125,21 @@ pub fn cook_live_phase_at(
     let claim_owner = continuation_owner_pid(record);
     let driver = pending_driver_pid(record);
     let continuation_owner = claim_owner.or(driver);
+    let state = CookRunState::of_at(record, now, &super::run_owner::SupervisorJobs::default());
+    let live_publication = state.live_publication;
     let promotion = record.active_promotion_progress();
-    if continuation_owner.is_none()
-        && promotion.is_none()
-        && !CookRunState::of(record).phase.is_in_flight()
-    {
+    if continuation_owner.is_none() && promotion.is_none() && !state.phase.is_in_flight() {
         return None;
     }
     let cook = record
         .metadata
         .get("cook_progress")
         .filter(|progress| progress.is_object());
-    if promotion.is_none() && cook.is_none() && continuation_owner.is_none() {
+    if promotion.is_none()
+        && cook.is_none()
+        && continuation_owner.is_none()
+        && live_publication.is_none()
+    {
         return None;
     }
     let text = |value: Option<&str>| {
@@ -199,14 +202,15 @@ pub fn cook_live_phase_at(
     let admission_wait = promotion.and_then(|p| p.admission_wait.clone());
     // A publication re-verification names its runner, target and queue
     // time instead of a generic gate phase (#20562).
-    let reverifying = super::cook_run_state::publication_reverification_at(record, now);
-    let phase = match &reverifying {
-        Some(_) => PUBLICATION_REVERIFYING_PHASE.to_string(),
-        None => phase,
+    let phase = match (&state.reverifying, live_publication) {
+        (Some(_), _) => PUBLICATION_REVERIFYING_PHASE.to_string(),
+        (_, Some(publication)) => format!("publication_{}", publication.as_str()),
+        _ => phase,
     };
-    let mut summary = match &reverifying {
-        Some(reverifying) => reverifying.describe(),
-        None => live_phase_summary(
+    let mut summary = match (&state.reverifying, live_publication) {
+        (Some(reverifying), _) => reverifying.describe(),
+        (_, Some(publication)) => publication.describe().to_string(),
+        _ => live_phase_summary(
             &phase,
             gate.as_deref(),
             gate_ordinal.zip(gate_total),
@@ -244,7 +248,7 @@ pub fn cook_live_phase_at(
         last_progress,
         last_progress_at,
         owner_pid,
-        owner_live,
+        owner_live: owner_live || live_publication.is_some(),
         admission_wait,
         admission_wait_summary,
         runner_job_id: if let Some(progress) = promotion {
@@ -278,7 +282,12 @@ pub fn cook_continuation_stall_at(
     now: DateTime<Utc>,
 ) -> Option<CookContinuationStall> {
     let live = cook_live_phase_at(record, now)?;
+    // The mission lock proves publication is owned, not that a recorded
+    // process is a continuation owner authorized for stall takeover.
     if !live.owner_live
+        || (live.phase.starts_with("publication_")
+            && continuation_owner_pid(record).is_none()
+            && live_run_owner_pid(record, RunOwnerRole::Promotion).is_none())
         || (live.continuation_started_at.is_none() && live.phase != "waiting_for_cook_driver")
     {
         return None;

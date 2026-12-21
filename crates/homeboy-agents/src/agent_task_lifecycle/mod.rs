@@ -99,7 +99,7 @@ pub use cook_effects::*;
 pub use cook_liveness::*;
 pub use cook_run_state::{
     legal_actions, live_gate_owner, CookDeclaration, CookRunEvent, CookRunPhase, CookRunState,
-    CookRunStatus, LiveGateOwner, PublicationReverification, UnsettledSuccess,
+    CookRunStatus, LiveGateOwner, LivePublication, PublicationReverification, UnsettledSuccess,
     LIVE_GATE_HEARTBEAT_WINDOW_SECONDS,
 };
 pub use detached_handoff::*;
