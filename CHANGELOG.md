@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.561.0] - 2026-12-21
+
+### Added
+- enforce per-job CPU grants on Lab
+
+### Fixed
+- recover Cook candidates that conflict with a moved target
+
 ## [0.560.5] - 2026-12-21
 
 ### Changed
