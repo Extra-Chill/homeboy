@@ -40,14 +40,8 @@ pub fn homeboy_root_env_default_under_home(name: &str, home: &Path) -> Option<Pa
 pub const CARGO_TARGETS_STORE: &str = "cargo-targets";
 pub const CONTROLLER_SCRATCH_STORE: &str = "controller-scratch";
 
-/// Observation-store file name, scoped to its schema version.
-///
-/// Homeboy never migrates the observation store across schema versions, so a
-/// store is only usable by binaries on its own schema. Naming the file by
-/// version lets binaries on different schemas share one data root — a runner
-/// serving controllers that upgrade at different times — each with its own
-/// store, instead of recreating a store the other refuses to open (#15944).
-/// The observation schema pins this name to its `SCHEMA_VERSION`.
+/// Observation-store filename. Schema v33 keeps the v32 filename so the
+/// existing ledger is upgraded in place rather than starting an empty store.
 pub const OBSERVATION_DB_FILENAME: &str = "homeboy-v32.sqlite";
 
 /// Immutable filesystem roots resolved at an application boundary.

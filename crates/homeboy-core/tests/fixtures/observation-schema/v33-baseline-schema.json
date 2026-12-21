@@ -495,7 +495,7 @@
     "idx_control_plane_action_claims_effect_id": {
       "columns": [
         {
-          "cid": 11,
+          "cid": 10,
           "coll": "BINARY",
           "desc": 0,
           "key": 1,
@@ -515,7 +515,7 @@
     "idx_control_plane_action_claims_outbox": {
       "columns": [
         {
-          "cid": 12,
+          "cid": 11,
           "coll": "BINARY",
           "desc": 0,
           "key": 1,
@@ -523,7 +523,7 @@
           "seqno": 0
         },
         {
-          "cid": 15,
+          "cid": 14,
           "coll": "BINARY",
           "desc": 0,
           "key": 1,
@@ -1832,13 +1832,13 @@
     },
     {
       "name": "idx_control_plane_event_appends_run_durable",
-      "sql": "CREATE INDEX idx_control_plane_event_appends_run_durable\n    ON control_plane_event_appends(run_id, sequence)\n    WHERE durable_event_json IS NOT NULL",
+      "sql": "CREATE INDEX idx_control_plane_event_appends_run_durable\n    ON control_plane_event_appends(run_id, sequence) WHERE durable = 1",
       "tbl_name": "control_plane_event_appends",
       "type": "index"
     },
     {
       "name": "idx_control_plane_event_appends_run_retained",
-      "sql": "CREATE INDEX idx_control_plane_event_appends_run_retained\n    ON control_plane_event_appends(run_id, sequence) WHERE event_json IS NOT NULL",
+      "sql": "CREATE INDEX idx_control_plane_event_appends_run_retained\n    ON control_plane_event_appends(run_id, sequence) WHERE in_window = 1",
       "tbl_name": "control_plane_event_appends",
       "type": "index"
     },
@@ -2108,13 +2108,13 @@
     },
     {
       "name": "control_plane_action_claims",
-      "sql": "CREATE TABLE control_plane_action_claims (\n    run_id TEXT NOT NULL,\n    idempotency_digest TEXT NOT NULL,\n    request_digest TEXT NOT NULL,\n    state TEXT NOT NULL,\n    owner_pid INTEGER NOT NULL,\n    owner_start_identity_json TEXT,\n    accepted_at TEXT NOT NULL,\n    acknowledgement_json TEXT,\n    completed_at TEXT,\n    intent_json TEXT,\n    fence_json TEXT,\n    effect_id TEXT,\n    outbox_state TEXT,\n    lease_owner TEXT,\n    lease_fence INTEGER NOT NULL DEFAULT 0,\n    lease_expires_at TEXT,\n    terminal_json TEXT,\n    audit_json TEXT,\n    PRIMARY KEY(run_id, idempotency_digest),\n    FOREIGN KEY(run_id) REFERENCES runs(id),\n    CHECK(length(idempotency_digest) = 64),\n    CHECK(length(request_digest) = 64),\n    CHECK(state IN ('running', 'completed'))\n)",
+      "sql": "CREATE TABLE control_plane_action_claims (\n    run_id TEXT NOT NULL,\n    idempotency_digest TEXT NOT NULL,\n    request_digest TEXT NOT NULL,\n    state TEXT NOT NULL,\n    owner_pid INTEGER NOT NULL,\n    owner_start_identity_json TEXT,\n    accepted_at TEXT NOT NULL,\n    completed_at TEXT,\n    intent_json TEXT,\n    fence_json TEXT,\n    effect_id TEXT,\n    outbox_state TEXT,\n    lease_owner TEXT,\n    lease_fence INTEGER NOT NULL DEFAULT 0,\n    lease_expires_at TEXT,\n    terminal_json TEXT,\n    PRIMARY KEY(run_id, idempotency_digest),\n    FOREIGN KEY(run_id) REFERENCES runs(id),\n    CHECK(length(idempotency_digest) = 64),\n    CHECK(length(request_digest) = 64),\n    CHECK(state IN ('running', 'completed'))\n)",
       "tbl_name": "control_plane_action_claims",
       "type": "table"
     },
     {
       "name": "control_plane_event_appends",
-      "sql": "CREATE TABLE control_plane_event_appends (\n    run_id TEXT NOT NULL,\n    idempotency_digest TEXT NOT NULL,\n    request_digest TEXT NOT NULL,\n    event_id TEXT NOT NULL,\n    sequence INTEGER NOT NULL,\n    event_json TEXT,\n    created_at TEXT NOT NULL,\n    durable_event_json TEXT,\n    PRIMARY KEY(run_id, idempotency_digest),\n    UNIQUE(run_id, sequence),\n    UNIQUE(event_id),\n    FOREIGN KEY(run_id) REFERENCES runs(id),\n    CHECK(length(idempotency_digest) = 64),\n    CHECK(length(request_digest) = 64),\n    CHECK(sequence > 0)\n)",
+      "sql": "CREATE TABLE control_plane_event_appends (\n    run_id TEXT NOT NULL,\n    idempotency_digest TEXT NOT NULL,\n    request_digest TEXT NOT NULL,\n    event_id TEXT NOT NULL,\n    sequence INTEGER NOT NULL,\n    event_json TEXT,\n    created_at TEXT NOT NULL,\n    in_window INTEGER NOT NULL DEFAULT 0 CHECK(in_window IN (0, 1)),\n    durable INTEGER NOT NULL DEFAULT 0 CHECK(durable IN (0, 1)),\n    PRIMARY KEY(run_id, idempotency_digest),\n    UNIQUE(run_id, sequence),\n    UNIQUE(event_id),\n    FOREIGN KEY(run_id) REFERENCES runs(id),\n    CHECK(length(idempotency_digest) = 64),\n    CHECK(length(request_digest) = 64),\n    CHECK(sequence > 0),\n    CHECK((event_json IS NOT NULL) = (in_window OR durable))\n)",
       "tbl_name": "control_plane_event_appends",
       "type": "table"
     },
@@ -2246,9 +2246,9 @@
     }
   ],
   "recorded_versions": [
-    32
+    33
   ],
-  "schema_version": 32,
+  "schema_version": 33,
   "tables": {
     "artifact_publication_intents": {
       "columns": [
@@ -2629,7 +2629,7 @@
           "cid": 7,
           "dflt_value": null,
           "hidden": 0,
-          "name": "acknowledgement_json",
+          "name": "completed_at",
           "notnull": 0,
           "pk": 0,
           "type": "TEXT"
@@ -2638,7 +2638,7 @@
           "cid": 8,
           "dflt_value": null,
           "hidden": 0,
-          "name": "completed_at",
+          "name": "intent_json",
           "notnull": 0,
           "pk": 0,
           "type": "TEXT"
@@ -2647,7 +2647,7 @@
           "cid": 9,
           "dflt_value": null,
           "hidden": 0,
-          "name": "intent_json",
+          "name": "fence_json",
           "notnull": 0,
           "pk": 0,
           "type": "TEXT"
@@ -2656,7 +2656,7 @@
           "cid": 10,
           "dflt_value": null,
           "hidden": 0,
-          "name": "fence_json",
+          "name": "effect_id",
           "notnull": 0,
           "pk": 0,
           "type": "TEXT"
@@ -2665,7 +2665,7 @@
           "cid": 11,
           "dflt_value": null,
           "hidden": 0,
-          "name": "effect_id",
+          "name": "outbox_state",
           "notnull": 0,
           "pk": 0,
           "type": "TEXT"
@@ -2674,22 +2674,13 @@
           "cid": 12,
           "dflt_value": null,
           "hidden": 0,
-          "name": "outbox_state",
-          "notnull": 0,
-          "pk": 0,
-          "type": "TEXT"
-        },
-        {
-          "cid": 13,
-          "dflt_value": null,
-          "hidden": 0,
           "name": "lease_owner",
           "notnull": 0,
           "pk": 0,
           "type": "TEXT"
         },
         {
-          "cid": 14,
+          "cid": 13,
           "dflt_value": "0",
           "hidden": 0,
           "name": "lease_fence",
@@ -2698,7 +2689,7 @@
           "type": "INTEGER"
         },
         {
-          "cid": 15,
+          "cid": 14,
           "dflt_value": null,
           "hidden": 0,
           "name": "lease_expires_at",
@@ -2707,19 +2698,10 @@
           "type": "TEXT"
         },
         {
-          "cid": 16,
+          "cid": 15,
           "dflt_value": null,
           "hidden": 0,
           "name": "terminal_json",
-          "notnull": 0,
-          "pk": 0,
-          "type": "TEXT"
-        },
-        {
-          "cid": 17,
-          "dflt_value": null,
-          "hidden": 0,
-          "name": "audit_json",
           "notnull": 0,
           "pk": 0,
           "type": "TEXT"
@@ -2831,12 +2813,21 @@
         },
         {
           "cid": 7,
-          "dflt_value": null,
+          "dflt_value": "0",
           "hidden": 0,
-          "name": "durable_event_json",
-          "notnull": 0,
+          "name": "in_window",
+          "notnull": 1,
           "pk": 0,
-          "type": "TEXT"
+          "type": "INTEGER"
+        },
+        {
+          "cid": 8,
+          "dflt_value": "0",
+          "hidden": 0,
+          "name": "durable",
+          "notnull": 1,
+          "pk": 0,
+          "type": "INTEGER"
         }
       ],
       "foreign_keys": [

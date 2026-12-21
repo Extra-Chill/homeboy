@@ -12,8 +12,8 @@
 //! sequences per job, a digest per submission) so a commit can diff the
 //! in-memory view against the database without re-reading it.
 //!
-//! The observation store is never migrated: a schema bump starts a fresh
-//! file, and jobs that were in flight in the previous one are dropped.
+//! The v32-to-v33 observation-store upgrade leaves daemon tables and jobs
+//! in place, including jobs that were in flight.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
