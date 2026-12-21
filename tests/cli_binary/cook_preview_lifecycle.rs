@@ -163,6 +163,8 @@ fn fixture_command(
         .current_dir(repo)
         .env("PATH", path)
         .env("HOME", home)
+        .env("HOMEBOY_CONFIG_ROOT", home.join(".config/homeboy"))
+        .env("HOMEBOY_DATA_DIR", home.join(".local/share/homeboy"))
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
         .env_remove("HOMEBOY_CONFIG_ROOT")
@@ -271,6 +273,102 @@ fn assert_unrunnable_gate_refusal(text: &str) {
         text.contains("Declare a gate that runs from the repository itself"),
         "{text}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn cook_explicit_base_must_exist_on_origin() {
+    let (home, repository, repo, path) = preflight_fixture();
+    let origin = repository.path().join("origin.git");
+    let upstream = repository.path().join("upstream.git");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        output.stdout
+    };
+    for (name, remote) in [("origin", &origin), ("upstream", &upstream)] {
+        let remote = remote.to_str().unwrap();
+        git(&["init", "--quiet", "--bare", "--initial-branch=main", remote]);
+        git(&["remote", "add", name, remote]);
+    }
+    git(&["branch", "trunk"]);
+    git(&["push", "--quiet", "origin", "main", "trunk"]);
+    git(&["push", "--quiet", "upstream", "trunk"]);
+    // Even a stale tracking ref for the exact name isn't authoritative.
+    git(&["update-ref", "refs/remotes/origin/upstream/trunk", "HEAD"]);
+    let worktrees = git(&["worktree", "list", "--porcelain"]);
+    let run_id = "cook-base-admission";
+    let data = home.path().join(".local/share/homeboy");
+    let store = homeboy_agents::agent_task_lifecycle::AgentTaskLifecycleStore::new(
+        homeboy_core::paths::PathRoots::new(
+            home.path().join(".config/homeboy"),
+            data.clone(),
+            data.join("artifacts"),
+        ),
+    );
+    let cook = |base: &str, mode: &str| {
+        fixture_command(home.path(), &repo, &path)
+            .args([
+                "--placement",
+                "local",
+                "agent-task",
+                "cook",
+                "--goal",
+                "Check base admission",
+                "--head",
+                "fix/base-admission",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--base",
+                base,
+                "--verify",
+                "true",
+                "--run-id",
+                run_id,
+                mode,
+            ])
+            .output()
+            .expect("run Cook")
+    };
+    for mode in ["--preview", "--wait", "--detach"] {
+        let output = cook("upstream/trunk", mode);
+        assert!(!output.status.success(), "{mode}: {output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{mode}: {error}: {output:?}"));
+        let error = &result["diagnostics"];
+        assert_eq!(error["code"], "validation.invalid_argument", "{result}");
+        assert_eq!(error["details"]["field"], "base", "{result}");
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains("Branches on origin: main, trunk"),
+            "{message}"
+        );
+        assert!(message.contains("--base trunk"), "{message}");
+        assert!(
+            !store.record_exists_readonly(run_id).unwrap(),
+            "{mode} created a Cook record"
+        );
+        assert_eq!(git(&["worktree", "list", "--porcelain"]), worktrees);
+    }
+    let preview = cook("trunk", "--preview");
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(
+        !store.record_exists_readonly(run_id).unwrap(),
+        "preview created a Cook record"
+    );
+    let submit = cook("trunk", "--detach");
+    assert!(submit.status.success(), "{submit:?}");
+    assert!(
+        store.record_exists_readonly(run_id).unwrap(),
+        "valid submission was not admitted"
+    );
+    let _ = fixture_command(home.path(), &repo, &path)
+        .args(["daemon", "stop"])
+        .output();
 }
 
 #[test]
@@ -1041,6 +1139,8 @@ where
     let output = Command::new(homeboy_bin())
         .args(args)
         .env("HOME", home)
+        .env("HOMEBOY_CONFIG_ROOT", home.join(".config/homeboy"))
+        .env("HOMEBOY_DATA_DIR", home.join(".local/share/homeboy"))
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
         .env("HOMEBOY_NO_UPDATE_CHECK", "1")

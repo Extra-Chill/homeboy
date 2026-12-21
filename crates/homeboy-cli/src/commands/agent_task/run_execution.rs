@@ -134,11 +134,16 @@ pub(crate) fn validate_cook_admission(
         .ok()
         .and_then(|repo| repo.as_ref())
         .map(|repo| &repo.component);
+    let source_cwd = super::run_repository::registered_primary_cook_cwd(args);
+    if let Some(path) = &source_cwd {
+        super::run_destination::use_primary_cook_source(args, path)?;
+    }
     validate_cook_request(args, provenance, PrTitlePolicy::for_component(component))?;
     super::run_destination::validate_cook_destination_inputs(args)?;
     let repository = repository?;
     validate_existing_cook_destination(args)?;
     preflight_pull_request_branch_claim(args, repository.as_ref())?;
+    super::run_base_admission::validate_explicit_cook_base(args, repository.as_ref())?;
     Ok(repository)
 }
 

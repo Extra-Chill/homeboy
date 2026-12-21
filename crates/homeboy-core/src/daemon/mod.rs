@@ -41,9 +41,9 @@ pub mod controller_job_driver;
 #[cfg(test)]
 mod controller_terminal_regression;
 mod daemon_lease;
-#[cfg(test)]
-mod drain_queue_tests;
 mod job_ownership;
+#[cfg(test)]
+mod reservation_admission_tests;
 pub use job_ownership::{DaemonJobOwnership, OrphanedDaemonJob};
 pub mod lifecycle_plan;
 
@@ -211,8 +211,8 @@ impl ControllerJobSubmissionDisposition {
 pub struct ControllerJobSubmission {
     pub job: crate::api_jobs::Job,
     pub disposition: ControllerJobSubmissionDisposition,
-    /// `Some("daemon_draining")` when the job was queued in
-    /// `pending_resource_admission` for the replacement daemon.
+    /// Why the job waits in `pending_resource_admission` (for example a held
+    /// reservation), if it does.
     pub pending_admission: Option<String>,
 }
 
@@ -251,8 +251,7 @@ fn daemon_request_error(operation: &str, error: &reqwest::Error, delivered: bool
 }
 
 impl LocalControllerJobClient {
-    /// Connect to the serving lease. Admission is checked per request so that
-    /// draining leases can still accept continuations of runs they own.
+    /// Connect to the serving lease.
     pub fn connect_current_build() -> Result<Self> {
         let (daemon, admission_guard) = converge_then_guard_admission(
             || ensure_running(DEFAULT_ADDR),
@@ -697,7 +696,6 @@ fn replace_daemon(status: &DaemonStatus) -> Result<()> {
 pub fn restart_idle_daemon() -> Result<bool> {
     let status = read_status()?;
     if !status.running
-        || status.draining()
         || status.has_restart_blocking_work()
         || lifecycle_plan::mutation_refusal(&lifecycle_plan::plan_local()).is_some()
     {
@@ -837,35 +835,17 @@ impl DaemonStatus {
                 .any(|job| job.disposition.blocks_daemon_replacement())
     }
 
-    /// Whether this lease can admit new root work. Stale and explicitly
-    /// draining leases remain available only for owned-run continuations.
+    /// Whether this lease can admit new root work.
     pub fn admits_work(&self) -> bool {
-        self.running && self.reachable && self.fresh && !self.draining()
-    }
-
-    /// An explicitly requested `recover --drain` serves only owned runs;
-    /// new roots wait for its replacement.
-    pub fn draining(&self) -> bool {
-        self.freshness.lease_id.as_deref().is_some_and(|lease| {
-            drain_path()
-                .ok()
-                .and_then(|path| std::fs::read_to_string(path).ok())
-                .is_some_and(|marker| marker == lease)
-        })
+        self.running && self.reachable && self.fresh
     }
 
     /// Structured admission evidence shared by status and Cook.
     pub fn admission_report(&self) -> serde_json::Value {
         json!({
-            "state": if self.draining() { "draining" } else if self.admits_work() { "serving" } else { "unavailable" },
-            "waiting_for": self.draining().then_some("daemon_replacement"),
+            "state": if self.admits_work() { "serving" } else { "unavailable" },
             "daemon_version": self.freshness.daemon_version,
             "active_jobs": self.freshness.active_jobs,
-            "drain_holders": if self.draining() {
-                Some(lifecycle_plan::drain_holders(self, crate::api_jobs::timestamp_ms()))
-            } else {
-                None
-            },
             "summary": self.render_summary(),
         })
     }
@@ -881,12 +861,7 @@ impl DaemonStatus {
 
     /// Render [`DaemonStatus::summary`] from the status's own evidence.
     pub fn render_summary(&self) -> String {
-        let mut summary = if self.draining() {
-            format!(
-                "waiting_for: daemon_replacement; daemon draining: {} owned jobs remaining",
-                self.freshness.active_jobs
-            )
-        } else if self.running && self.reachable {
+        let mut summary = if self.running && self.reachable {
             "daemon process is live and its API is reachable".to_string()
         } else if self.running {
             "daemon process is live but its API is unreachable".to_string()
@@ -1898,9 +1873,6 @@ struct DaemonPassHealth {
 /// the observation store, and they upsert one bounded health record per pass
 /// name. Fast successful passes do not touch the store.
 fn observed_daemon_pass(name: &str, body: impl FnOnce() -> Result<()>) {
-    if !maintenance_allowed() {
-        return;
-    }
     let started = Instant::now();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
     let duration = started.elapsed();
@@ -1979,9 +1951,10 @@ fn record_daemon_pass_health(
 
 const STORAGE_MAINTENANCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Leftovers from the JSON job store, orphan recovery, and the old generation
-/// registry. Lease write temporaries are still used, so sweep only at startup
-/// under the owner lock, before this daemon starts publishing its lease.
+/// Leftovers from the JSON job store, orphan recovery, the old generation
+/// registry, and the retired `recover --drain` marker. Lease write temporaries
+/// are still used, so sweep only at startup under the owner lock, before this
+/// daemon starts publishing its lease.
 fn is_superseded_daemon_state_file(name: &str) -> bool {
     matches!(
         name,
@@ -1991,6 +1964,7 @@ fn is_superseded_daemon_state_file(name: &str) -> bool {
             | "leaseless-recovery.json"
             | "generations.json"
             | ".generations.lock"
+            | "state.drain"
     ) || name.starts_with("jobs.json.")
         || (name.starts_with("leaseless-orphan-") && name.ends_with(".snapshot"))
         || name.ends_with(".json.replay-tombstones.sqlite")
@@ -2241,13 +2215,6 @@ fn spawn_completion_notifier(shutdown: mpsc::Receiver<()>) -> std::thread::JoinH
     })
 }
 
-/// A draining or replaced process must not mutate shared maintenance state.
-/// Check at each pass, rather than just when the worker starts: an installer
-/// can replace the executable while the worker sleeps between ticks.
-fn maintenance_allowed() -> bool {
-    !intake_draining()
-}
-
 #[cfg(test)]
 #[test]
 fn slow_or_failed_daemon_passes_upsert_one_health_record() {
@@ -2309,31 +2276,11 @@ fn slow_or_failed_daemon_passes_upsert_one_health_record() {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn draining_daemon_runs_no_maintenance_pass() {
-    crate::test_support::with_isolated_home(|_| {
-        let state = write_state("127.0.0.1:31001".parse().unwrap(), None).unwrap();
-        let calls = std::cell::Cell::new(0);
-        maintenance_tick(|| calls.set(calls.get() + 1));
-        assert_eq!(calls.get(), 1);
-        drain_then_replace(&state.lease_id).unwrap();
-        maintenance_tick(|| calls.set(calls.get() + 1));
-        observed_daemon_pass("must_not_run", || {
-            calls.set(calls.get() + 1);
-            Ok(())
-        });
-        assert_eq!(calls.get(), 1);
-    });
-}
-
 fn maintenance_tick(body: impl FnOnce()) {
-    if maintenance_allowed() {
-        isolated_tick(|| {
-            let _ = reservation::current();
-        });
-        isolated_tick(body);
-    }
+    isolated_tick(|| {
+        let _ = reservation::current();
+    });
+    isolated_tick(body);
 }
 
 /// Run one tick body with every failure contained, including a panic.
@@ -4150,17 +4097,12 @@ impl ControllerJobAdmission {
     }
 }
 
-/// The admission reason for work received while this lease drains.
-pub const DAEMON_DRAINING_ADMISSION_REASON: &str = "daemon_draining";
-
-/// Admit a typed controller job. A draining lease still persists new root
-/// work, queued in `pending_resource_admission` with reason `daemon_draining`;
-/// the replacement daemon's startup admission starts it (#17707).
+/// Admit a typed controller job.
 pub(crate) fn admit_controller_job(
     request: ControllerJobRequest,
     job_store: &JobStore,
 ) -> Result<ControllerJobAdmission> {
-    let mut controller_job = controller_job_state(&request).map_err(|error| {
+    let controller_job = controller_job_state(&request).map_err(|error| {
         stale_capability::classify_admission_error(
             error,
             request.submitter_build.as_deref(),
@@ -4174,10 +4116,6 @@ pub(crate) fn admit_controller_job(
             },
         )
     })?;
-    if !post_admits_owned_work("/controller/jobs", Some(&json!(request)), job_store) {
-        controller_job.pending_admission_reason =
-            Some(DAEMON_DRAINING_ADMISSION_REASON.to_string());
-    }
     let outcome = job_store.admit_controller_job(
         format!("controller.{}", request.job_type),
         request.idempotency_key.clone(),
@@ -4281,7 +4219,6 @@ pub(crate) fn start_controller_job(
     if job_store.get(job_id)?.status != JobStatus::Queued {
         return job_store.get(job_id);
     }
-    // Queued for the replacement: this draining lease never starts it.
     if reservation::holding(
         controller
             .request
@@ -4289,7 +4226,6 @@ pub(crate) fn start_controller_job(
             .and_then(|v| v.as_str()),
     )?
     .is_some()
-        || (controller.pending_admission_reason.is_some() && intake_draining())
     {
         return job_store.get(job_id);
     }
@@ -4344,12 +4280,9 @@ fn recover_controller_job(job_store: &JobStore, job_id: Uuid) {
     let Some(restart) = job_store.controller_restart(job_id) else {
         return;
     };
-    // Work queued during a predecessor's drain is admitted here, through the
-    // normal start path, once this lease is not itself draining.
+    // Queued work is admitted here, through the normal start path.
     let ControllerRestart::Resume { derived_checkpoint } = restart else {
-        if !intake_draining() {
-            let _ = start_controller_job(job_id, job_store);
-        }
+        let _ = start_controller_job(job_id, job_store);
         return;
     };
     // Completion custody fences every recovery entry point, including explicit
@@ -5043,6 +4976,7 @@ mod tests {
             "state.json.legacy-lease-0a1b",
             "state.startup-0a1b.stderr",
             "generations.json.dead-lease-0a1b",
+            "state.drain",
         ];
         let live = [
             "state.json",
@@ -5055,7 +4989,6 @@ mod tests {
             "workflow-cadences.sqlite-wal",
             "workflow-cadences.sqlite-shm",
             "state.pre-8879-nuke.json",
-            "state.drain",
             "service-manager-owner",
             "owner.contender.json",
             "generations.notes",
@@ -8142,186 +8075,14 @@ fn daemon_unavailable_error(
 
 const DAEMON_REPAIR_COMMAND: &str = "homeboy daemon ensure-running";
 
-/// During manual drain, only a controller continuation linked to an active
-/// run of this lease may enter.
-fn post_admits_owned_work(path: &str, body: Option<&serde_json::Value>, store: &JobStore) -> bool {
-    if !intake_draining() {
-        return true;
-    }
-    if path.split('?').next() != Some("/controller/jobs") {
-        return false;
-    }
-    let request = body
-        .cloned()
-        .and_then(|body| serde_json::from_value::<ControllerJobRequest>(body).ok());
-    let linked = request.as_ref().and_then(continuation_run_id);
-    let lease = heartbeat_lease().ok();
-    let Some(lease) = lease else { return false };
-    let evidence = store.active_daemon_job_recovery_evidence(Some(&lease.lease_id));
-    let mut owned: Vec<String> = evidence
-        .iter()
-        .filter(|job| job.daemon_lease_id.as_deref() == Some(lease.lease_id.as_str()))
-        .filter_map(|job| job.linked_durable_run_id.clone())
-        .collect();
-    for (id, controller) in store.active_controller_jobs() {
-        if store
-            .get(id)
-            .is_ok_and(|job| job.daemon_lease_id.as_deref() == Some(lease.lease_id.as_str()))
-            && controller.job_type == "workflow"
-        {
-            if let Some(instance) = controller
-                .request
-                .get("instance")
-                .and_then(serde_json::Value::as_str)
-            {
-                owned.push(instance.to_string());
-            }
-        }
-    }
-    admits_owned_run(true, linked.as_deref(), owned.iter().map(String::as_str))
-}
-
-/// Only step/work requests can continue a run during replacement; a linked
-/// workflow request still starts new root work.
-fn continuation_run_id(request: &ControllerJobRequest) -> Option<String> {
-    let step = match request.job_type.as_str() {
-        step_job::STEP_JOB_TYPE => &request.request,
-        "work" => request.request.get("request")?,
-        _ => return None,
-    };
-    step.get("root_durable_run_id")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| {
-            controller_job_driver::driver(&request.job_type, request.version)
-                .ok()?
-                .linked_durable_run_id(&request.request)
-        })
-}
-
-fn admits_owned_run<'a>(
-    draining: bool,
-    linked: Option<&str>,
-    owned: impl Iterator<Item = &'a str>,
-) -> bool {
-    !draining || linked.is_some_and(|run| owned.into_iter().any(|owned| owned == run))
-}
-
-#[cfg(test)]
-mod owned_admission_tests {
-    use super::*;
-
-    #[test]
-    fn only_step_and_work_requests_are_owned_continuations() {
-        for (job_type, payload, expected) in [
-            (
-                "step",
-                json!({"root_durable_run_id": "owned"}),
-                Some("owned"),
-            ),
-            (
-                "work",
-                json!({"request": {"root_durable_run_id": "owned"}}),
-                Some("owned"),
-            ),
-            ("workflow", json!({"instance": "owned"}), None),
-            ("workflow", json!({"root_durable_run_id": "owned"}), None),
-        ] {
-            let request = ControllerJobRequest {
-                job_type: job_type.to_string(),
-                version: 1,
-                idempotency_key: "continuation".to_string(),
-                active_idempotency_key: None,
-                request: payload,
-                submitter_build: None,
-            };
-            assert_eq!(
-                continuation_run_id(&request).as_deref(),
-                expected,
-                "{job_type}"
-            );
-        }
-    }
-
-    #[test]
-    fn root_and_continuation_admission_table() {
-        for (state, draining) in [("admitting", false), ("draining", true)] {
-            for (linked, expected) in [
-                (None, !draining),
-                (Some("owned"), true),
-                (Some("foreign"), !draining),
-            ] {
-                assert_eq!(
-                    admits_owned_run(draining, linked, ["owned"].into_iter()),
-                    expected,
-                    "{state}: {linked:?}"
-                );
-            }
-        }
-    }
-}
-
-fn intake_draining() -> bool {
-    daemon_draining()
-}
-
-fn daemon_draining_error() -> Error {
-    let mut error = Error::validation_invalid_argument(
-        "daemon_draining",
-        "waiting_for: daemon_replacement; this lease admits only continuations of its owned runs",
-        None,
-        None,
-    );
-    error.details["classification"] = json!("daemon_draining");
-    error
-}
-
 /// The queued admission receipt callers see instead of a rejection.
 fn pending_admission_report(reason: Option<String>) -> serde_json::Value {
     match reason {
-        Some(reason) => crate::pending_admission::PendingAdmission {
-            waiting_for: Some("daemon_replacement".to_string()),
-            ..crate::pending_admission::PendingAdmission::held(Some(reason))
+        Some(reason) => {
+            crate::pending_admission::PendingAdmission::held(Some(reason)).record(json!({}))
         }
-        .record(json!({})),
         None => json!({ "status": "admitted" }),
     }
-}
-
-fn drain_path() -> Result<std::path::PathBuf> {
-    Ok(crate::paths::daemon_state_file()?.with_extension("drain"))
-}
-
-fn daemon_draining() -> bool {
-    let Ok(path) = drain_path() else { return false };
-    let Ok(lease) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    validate_lease_file(&match crate::paths::daemon_state_file() {
-        Ok(path) => path,
-        Err(_) => return false,
-    })
-    .ok()
-    .and_then(|validation| validation.state)
-    .is_some_and(|state| state.lease_id == lease)
-}
-
-/// Lease-bound drain: no signals are sent and protected jobs remain owned.
-pub fn drain_then_replace(lease_id: &str) -> Result<()> {
-    let _fence = try_acquire_daemon_job_admission_fence()?.ok_or_else(|| {
-        Error::internal_unexpected("daemon admission busy; retry homeboy daemon recover")
-    })?;
-    let state = validate_lease_file(&crate::paths::daemon_state_file()?)?
-        .state
-        .ok_or_else(|| Error::internal_unexpected("no daemon lease"))?;
-    if state.lease_id != lease_id {
-        return Err(Error::internal_unexpected(
-            "daemon lease changed before drain",
-        ));
-    }
-    std::fs::write(drain_path()?, lease_id).map_err(|error| {
-        Error::internal_io(error.to_string(), Some("request daemon drain".to_string()))
-    })
 }
 
 /// Every daemon lifecycle mutation (stale replacement, dead-lease cleanup)

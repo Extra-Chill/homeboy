@@ -395,17 +395,6 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
             }
         }
         value["recoverable"] = json!(recoverable);
-        if agent_task_lifecycle::is_unmaterialized_cook_admission(&record)
-            && matches!(value["state"].as_str(), Some("running" | "queued"))
-        {
-            if let Ok(status) = homeboy::core::daemon::read_status() {
-                let admission = status.admission_report();
-                if admission["waiting_for"] == "daemon_replacement" {
-                    value["waiting_for"] = admission["waiting_for"].clone();
-                    value["daemon_admission"] = admission;
-                }
-            }
-        }
         // A legacy retry reservation has neither an executable plan nor an
         // admission driver. Never present it as healthy capacity waiting.
         if record.state() == homeboy_lifecycle_contract::RunExecutionState::Queued

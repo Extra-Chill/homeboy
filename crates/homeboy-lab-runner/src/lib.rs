@@ -592,19 +592,20 @@ pub use transport::RunnerTransport;
 pub(crate) use transport::{connected_daemon_session, select_runner_transport, RunnerFileTransfer};
 pub use upgrade_runners::register as register_runner_upgrade;
 pub use workspace::{
-    hydrate_prepared_workspace_source_snapshot, list_workspaces, plan_workspace_pull,
-    prune_workspaces, pull_workspace, resolve_workspace_ref, sync_workspace, update_workspace,
+    classify_workspace, hydrate_prepared_workspace_source_snapshot, lab_host_runner_id,
+    lab_host_workspace_roots, list_workspaces, plan_workspace_pull, prune_workspaces,
+    pull_workspace, record_lab_workspace, resolve_workspace_ref, sync_workspace, update_workspace,
     verify_workspace_ref_hydration_source, workspace_snapshots, ByteFileCounts,
-    RunnerWorkspaceCurrentSummary, RunnerWorkspaceListEntry, RunnerWorkspaceListOutput,
-    RunnerWorkspaceMaterializationContract, RunnerWorkspaceMaterializationPlan,
-    RunnerWorkspaceOutputPaths, RunnerWorkspacePruneEntry, RunnerWorkspacePruneOptions,
-    RunnerWorkspacePruneOutput, RunnerWorkspacePruneSkippedEntry, RunnerWorkspacePullOptions,
-    RunnerWorkspacePullOutput, RunnerWorkspacePullPlan, RunnerWorkspaceRefResolution,
-    RunnerWorkspaceSnapshotAppliedFilters, RunnerWorkspaceSnapshotEntry,
-    RunnerWorkspaceSnapshotFilters, RunnerWorkspaceSnapshotsOutput, RunnerWorkspaceSyncMode,
-    RunnerWorkspaceSyncOptions, RunnerWorkspaceSyncOutput, RunnerWorkspaceUpdateOptions,
-    RunnerWorkspaceUpdateOutput, WorkspaceContentManifest, WorkspaceContentManifestEntry,
-    WorkspaceControl,
+    RunnerWorkspaceClassification, RunnerWorkspaceCurrentSummary, RunnerWorkspaceListEntry,
+    RunnerWorkspaceListOutput, RunnerWorkspaceMaterializationContract,
+    RunnerWorkspaceMaterializationPlan, RunnerWorkspaceOutputPaths, RunnerWorkspacePruneEntry,
+    RunnerWorkspacePruneOptions, RunnerWorkspacePruneOutput, RunnerWorkspacePruneSkippedEntry,
+    RunnerWorkspacePullOptions, RunnerWorkspacePullOutput, RunnerWorkspacePullPlan,
+    RunnerWorkspaceRefResolution, RunnerWorkspaceSnapshotAppliedFilters,
+    RunnerWorkspaceSnapshotEntry, RunnerWorkspaceSnapshotFilters, RunnerWorkspaceSnapshotsOutput,
+    RunnerWorkspaceSyncMode, RunnerWorkspaceSyncOptions, RunnerWorkspaceSyncOutput,
+    RunnerWorkspaceUpdateOptions, RunnerWorkspaceUpdateOutput, WorkspaceContentManifest,
+    WorkspaceContentManifestEntry, WorkspaceControl,
 };
 pub use workspace::{
     materialization_commit, materialization_plan, prune_workspace_blobs, reap_run_workspace,
@@ -922,6 +923,10 @@ pub fn load_in_roots(roots: &homeboy_core::paths::PathRoots, id: &str) -> Result
     }
 
     if let Some(runner) = execution_context_runner(id) {
+        return Ok(runner);
+    }
+
+    if let Some(runner) = workspace::lab_host_runner_in_roots(roots, id) {
         return Ok(runner);
     }
 

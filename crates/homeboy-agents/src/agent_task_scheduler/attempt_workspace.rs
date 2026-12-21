@@ -595,6 +595,7 @@ fn verified_initial_cook_candidate_baseline(
         });
     }
     Ok(Some(crate::agent_task::AgentTaskCandidate {
+        excluded_dependency_paths: 0,
         base_sha: parent,
         candidate_sha: commit.to_string(),
         tree_sha: expected_tree.to_string(),
@@ -972,6 +973,7 @@ pub(super) fn prepare_attempt_workspace_in_root(
             &["checkout", "--detach", &candidate_baseline.candidate_sha],
         )?;
     }
+    let before_setup = crate::agent_task_candidate_tree::workspace_tree(&attempt_root)?;
     let setup = hydrate_attempt_workspace(
         &attempt_root,
         &root,
@@ -980,6 +982,7 @@ pub(super) fn prepare_attempt_workspace_in_root(
             .as_bool()
             .unwrap_or(true),
     );
+    crate::agent_task_dependency_paths::DependencyPaths::record(&attempt_root, before_setup)?;
     request.metadata["cook_attempt_workspace_setup"] = setup;
     let attempt_base_sha = run_git_trimmed(&attempt_root, &["rev-parse", "HEAD"])?;
     Arc::get_mut(&mut workspace)
@@ -1019,8 +1022,8 @@ const ATTEMPT_SETUP_WORKSPACE: &str = "cook_attempt_workspace";
 ///
 /// Setup is best-effort: a failure is recorded as evidence and the provider
 /// still runs, because a repository whose work does not need the missing piece
-/// must not be blocked by it. Installs use the providers' frozen-lockfile
-/// commands, so they never add lockfile changes to the harvested patch.
+/// must not be blocked by it. Harvest separately excludes unchanged setup
+/// output, including lockfiles written by installs.
 fn hydrate_attempt_workspace(
     attempt_root: &Path,
     source_root: &Path,

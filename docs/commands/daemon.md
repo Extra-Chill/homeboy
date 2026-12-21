@@ -188,8 +188,7 @@ One planner decides both the executable steps and the single next lifecycle
 action. `recover` reports that action as `lifecycle_plan`, and `homeboy daemon
 plan` prints it: `converged`, `transition` (the authorized repair),
 `needs_attestation` (the exact dead-generation jobs startup recovery could not
-prove gone before a successor starts), `draining` (an explicit drain), or
-`blocked`. `recover` is the only
+prove gone before a successor starts), `wait`, or `blocked`. `recover` is the only
 recovery verb.
 
 ### Startup recovers its dead predecessor
@@ -313,6 +312,7 @@ contract and return the same JSON envelope shape as other daemon responses.
 - `GET /rigs/:id`
 - `POST /rigs/:id/check`
 - `GET /runs?kind=bench&component=<id>&rig=<id>&status=<status>&limit=<n>`
+- `GET /runs/find?q=<query>&limit=<n>` (the `runs find` resolver over the daemon's run index)
 - `GET /runs/:id`
 - `GET /runs/:id/artifacts`
 - `GET /runs/:id/artifacts/sync`

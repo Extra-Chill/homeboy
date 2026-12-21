@@ -879,7 +879,7 @@ fn stale_daemon_hands_a_running_workflow_step_to_its_replacement() {
         let store = snapshot();
         // Installation made the serving lease stale. The running step's
         // process is detached and its driver re-adopts it, so it does not hold
-        // the old daemon: the drain ends while the step is still running
+        // the old daemon: the upgrade stops it while the step is still running
         // (#17870), and nothing waits for it before new work is admitted.
         let mut stale = lease.clone();
         stale.build_identity.version = "0.0.0".to_string();
@@ -902,8 +902,9 @@ fn stale_daemon_hands_a_running_workflow_step_to_its_replacement() {
                 crate::api_jobs::DaemonActiveJobRecoveryDisposition::DriverRecovery
             );
         }
-        drain_then_replace(&lease.lease_id).unwrap();
+        shutdown.store(true, Ordering::Release);
         wait(&|| server.is_finished());
+        shutdown.store(false, Ordering::Release);
         server.join().unwrap().unwrap();
         let store = snapshot();
         assert!(!release.exists(), "the step is still running");

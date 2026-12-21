@@ -1,7 +1,7 @@
 //! The one durable record of work waiting in `pending_resource_admission`
 //! (#20386).
 //!
-//! A daemon admission hold, a daemon-draining submission receipt, a Cook
+//! A daemon admission hold, a held controller submission receipt, a Cook
 //! driver retrying Lab admission and an execution step whose Lab readiness is
 //! unobserved all record the same wait. [`PendingAdmission::record`] is the
 //! one writer of that record and [`PendingAdmission::read`] the one reader,
@@ -20,7 +20,7 @@ const LEGACY_REASON_KEYS: [&str; 2] = ["reason", "blocker"];
 /// Work held in `pending_resource_admission`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct PendingAdmission {
-    /// Why admission is held (`pressure`, `daemon_draining`, …).
+    /// Why admission is held (`pressure`, `reservation:<id>`, …).
     #[serde(
         rename = "pending_admission_reason",
         skip_serializing_if = "Option::is_none"
@@ -103,9 +103,9 @@ mod tests {
 
     #[test]
     fn pending_admission_reads_every_legacy_shape_and_round_trips() {
-        let draining = PendingAdmission {
-            reason: Some("daemon_draining".into()),
-            waiting_for: Some("daemon_replacement".into()),
+        let held = PendingAdmission {
+            reason: Some("reservation:res-1".into()),
+            waiting_for: Some("reservation_release".into()),
             ..PendingAdmission::default()
         };
         let pressure = PendingAdmission {
@@ -124,8 +124,8 @@ mod tests {
         // Shapes persisted before the owner, one per former reason key.
         let legacy = [
             (
-                json!({"status": status, "reason": "daemon_draining", "waiting_for": "daemon_replacement"}),
-                &draining,
+                json!({"status": status, "reason": "reservation:res-1", "waiting_for": "reservation_release"}),
+                &held,
             ),
             (
                 json!({"status": status, "pending_admission_reason": "pressure", "host": "controller", "message": "queued"}),
@@ -147,7 +147,7 @@ mod tests {
                 "{persisted}"
             );
         }
-        for wait in [&draining, &pressure, &unobserved, &driver] {
+        for wait in [&held, &pressure, &unobserved, &driver] {
             let record = wait.record(json!({"status": "other", "evidence": 1}));
             assert_eq!(record["status"], status);
             assert_eq!(record["evidence"], 1);

@@ -67,6 +67,10 @@ pub(crate) fn provision_cook_destination(
         homeboy::core::worktree_provider::resolve_native_worktree_mutation_target(handle)?
             .map(|target| (target.path, target.source_kind))
     };
+    let source_cwd = args
+        .repository_identity
+        .as_ref()
+        .and_then(|identity| identity.get("primary_source_cwd"));
     // Admission (`validate_cook_admission`) already judged an existing
     // destination's worktree root and repository identity.
     if let Some((path, kind)) = existing {
@@ -86,6 +90,7 @@ pub(crate) fn provision_cook_destination(
             "kind": if preview { Some("preview_local") } else { kind.as_deref() },
             "handle": handle,
             "path": path,
+            "primary_source_cwd": source_cwd,
         }));
     }
     if !preview {
@@ -103,12 +108,14 @@ pub(crate) fn provision_cook_destination(
             "rematerialize": rematerialize,
             "handle": destination.ownership.handle, "path": destination.ownership.path,
             "branch": destination.ownership.branch,
+            "primary_source_cwd": source_cwd,
             "intent": { "handle": intent.handle, "repo": intent.repo, "base": intent.base,
                 "head": intent.head, "task_url": intent.task_url },
         }));
     }
     Ok(serde_json::json!({
         "action": "lookup_pending", "kind": "native", "handle": intent.handle,
+        "primary_source_cwd": source_cwd,
         "provision_intent": {
             "repo": intent.repo, "base": intent.base, "head": intent.head, "task_url": intent.task_url,
         },
@@ -226,7 +233,7 @@ pub(super) fn cook_provision_repository(args: &AgentTaskCookArgs) -> Option<Stri
         .or_else(|| args.dispatch.repo.primary().map(str::to_string))
 }
 
-/// An explicit CWD is the Cook workspace authority. A co-supplied destination
+/// A linked-worktree CWD is the Cook destination. A co-supplied destination
 /// can only name that same existing worktree; never consult a provider merely
 /// to rediscover a path the operator already supplied.
 pub(super) fn validate_cook_cwd_destination_identity(
@@ -319,6 +326,55 @@ pub(crate) fn resolve_cook_destination_with_component_lint_gate(
     Ok(args)
 }
 
+/// A registered primary checkout can attest the source, never the mutation
+/// destination. From here on, use the same destination flow as repo-only Cook.
+pub(super) fn use_primary_cook_source(
+    args: &mut AgentTaskCookArgs,
+    path: &Path,
+) -> homeboy::core::Result<()> {
+    super::run_repository::validate_cook_checkout_remote(args, path)?;
+    if args.head.is_none()
+        && !args.dispatch.task_url.as_deref().is_some_and(|url| {
+            derived_cook_branch(url).is_ok()
+                || homeboy::agents::agent_task_service::is_github_pull_request_url(url)
+        })
+    {
+        return Err(primary_cook_branch_required(args, path));
+    }
+    args.dispatch.cwd = None;
+    if let Some(identity) = args.repository_identity.as_mut() {
+        identity["primary_source_cwd"] = json!(path);
+    }
+    Ok(())
+}
+
+fn primary_cook_branch_required(args: &AgentTaskCookArgs, path: &Path) -> homeboy::core::Error {
+    let component =
+        cook_component_id(args).expect("primary Cook source has a registered component");
+    use homeboy::core::error::{ActionSafety, ExecutableAction};
+
+    let replay = super::run_preview::primary_cook_replacement_argv(args, component);
+    let action = ExecutableAction::new(
+        "cook_with_head",
+        "Replace <branch> with your task branch and rerun Cook",
+        "homeboy",
+        replay.into_iter().skip(1),
+        ActionSafety::Mutating,
+    )
+    .requiring_confirmation("Replace <branch> and any redacted arguments before running");
+    let command = action.render_command();
+    let mut error = homeboy::core::Error::validation_invalid_argument(
+        "cwd",
+        "Cook cannot use a primary checkout as its destination; supply --head or a GitHub task URL to derive a linked worktree",
+        Some(path.display().to_string()),
+        None,
+    )
+    .with_hint(format!("Replace <branch> with your task branch and run: {command}"))
+    .with_action(action);
+    error.details["next_action_command"] = json!(command);
+    error
+}
+
 /// The destination inputs a Cook needs before anything is admitted: an
 /// explicit `--cwd`/`--to-worktree`, or `--task-url`/`--head` to derive one.
 /// `--repo` can come from the task URL, so destination resolution checks it. Admission (including `--detach` submission) and destination
@@ -405,22 +461,23 @@ pub(crate) fn resolve_cook_destination(
     args.dispatch.task_url = task_url.clone();
     // Resolve the requested branch before task discovery. An explicit --head is
     // authoritative through candidate reuse, provisioning, and finalization.
-    let handle_repository = cook_component_id(&args).unwrap_or(repo).to_string();
-    // Admission resolved the repository once (#16365); only an unregistered
-    // checkout falls back to the requested path.
+    // Native creation by registered ID uses the registered checkout, not a
+    // same-remote clone in the current directory. Scan the refs creation can
+    // actually adopt, including unpushed remnants of interrupted Cooks.
     let requested = cook_provision_repository(&args);
     let source_checkout = repository
-        .map(|repository| repository.source_checkout.as_path())
+        .map(|repository| repository.root.as_path())
         .or_else(|| {
             requested
                 .as_deref()
                 .map(Path::new)
                 .filter(|path| path.is_dir())
         });
+    let handle_repository = requested.as_deref().unwrap_or(repo);
     let head = match args.head.clone() {
         Some(head) => head,
         None => fresh_derived_cook_branch(
-            &handle_repository,
+            handle_repository,
             &derived_cook_branch(
                 task_url
                     .as_deref()
@@ -432,10 +489,8 @@ pub(crate) fn resolve_cook_destination(
     if args.issue_resolution.is_some() {
         args.issue_resolution.as_mut().unwrap()["head"] = json!(head);
     }
-    let handle = homeboy::core::worktree_provider::native_handle_for_branch(
-        requested.as_deref().unwrap_or(repo),
-        &head,
-    )?;
+    let handle =
+        homeboy::core::worktree_provider::native_handle_for_branch(handle_repository, &head)?;
     args.to_worktree = Some(handle.clone());
     let derived = args.head.is_none();
     if derived {

@@ -459,7 +459,6 @@ mod tests {
             ("pressure", "pressure"),
             ("reservation", "lease"),
             ("reservation:hold-1", "lease"),
-            ("daemon_draining", "lease"),
             ("not_connected", "runner_connect"),
         ] {
             assert_eq!(AdmissionVerdict::blocking_label(reason), Some(label));

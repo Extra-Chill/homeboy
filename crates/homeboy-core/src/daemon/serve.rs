@@ -124,13 +124,8 @@ where
         });
     }
 
-    let mut serve_result = accept_until_stop(
-        &listener,
-        &connection_tx,
-        &job_store,
-        request_limit,
-        shutdown_set,
-    );
+    let mut serve_result =
+        accept_until_stop(&listener, &connection_tx, request_limit, shutdown_set);
 
     // Test-support fault boundary: wedge the drain after a requested stop, as a
     // blocked serving thread does, so the shutdown deadline is observable.
@@ -138,9 +133,8 @@ where
     if shutdown_set() {
         let _ = crate::test_support::wait_at_file_gate("HOMEBOY_TEST_DAEMON_SHUTDOWN_DRAIN_GATE");
     }
-    let replacing = intake_draining();
     drop(connection_tx);
-    let shutdown_requested = replacing || shutdown_set();
+    let shutdown_requested = shutdown_set();
     // From here the successor owns every running child: supervisors stop
     // acting on cancellation so none signals a tree it would re-adopt.
     if shutdown_requested {
@@ -231,7 +225,7 @@ where
         .is_some_and(|stop| stop.reason == lifetime::SelfStopReason::ReplacedBinary);
     if service_manager.is_none()
         && ((binary_replaced && !job_store.active_job_ids().is_empty())
-            || ((replacing || binary_replaced) && replacement_is_waited_for(&job_store)?))
+            || (binary_replaced && replacement_is_waited_for(&job_store)?))
     {
         // Release custody before launching ensure-running; it must not observe
         // this daemon's owner lock or listening socket as a competing serve.
@@ -415,12 +409,11 @@ where
     (connection_tx, workers)
 }
 
-/// Accept connections until a requested stop, a finished drain, the request
-/// limit, or an accept failure.
+/// Accept connections until a requested stop, the request limit, or an
+/// accept failure.
 fn accept_until_stop(
     listener: &TcpListener,
     connection_tx: &mpsc::SyncSender<TcpStream>,
-    job_store: &JobStore,
     request_limit: Option<usize>,
     shutdown_set: impl Fn() -> bool,
 ) -> Result<()> {
@@ -429,11 +422,6 @@ fn accept_until_stop(
         // A requested stop is checked before anything that reads the store, so
         // a slow freshness report never delays it (#17891).
         if shutdown_set() {
-            return Ok(());
-        }
-        if intake_draining()
-            && daemon_freshness_report(job_store).is_ok_and(|report| report.active_jobs == 0)
-        {
             return Ok(());
         }
         let stream = match listener.accept() {

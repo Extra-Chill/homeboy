@@ -22,29 +22,31 @@ pub(crate) use util::ssh_client_for_runner;
 
 pub use pull::{plan_workspace_pull, pull_workspace};
 pub(crate) use sync::require_runner_workspace_disk_headroom;
-pub(crate) use sync::save_prepared_source_cache;
 pub(crate) use sync::update_workspace_resource_lifecycle;
 #[cfg(test)]
 pub(crate) use sync::workspace_resource_lifecycle;
 pub(crate) use sync::write_runner_state_file;
 #[cfg(test)]
 pub(crate) use sync::INVOCATIONS;
-pub use sync::{estimate_cook_materialization, CookMaterializationEstimate};
 pub use sync::{
-    hydrate_prepared_workspace_source_snapshot, list_workspaces, prune_workspaces,
-    reap_run_workspace, resolve_workspace_ref, verify_workspace_ref_hydration_source,
+    classify_workspace, hydrate_prepared_workspace_source_snapshot, lab_host_runner_id,
+    lab_host_workspace_roots, list_workspaces, prune_workspaces, reap_run_workspace,
+    record_lab_workspace, resolve_workspace_ref, verify_workspace_ref_hydration_source,
     workspace_snapshots,
+};
+pub use sync::{estimate_cook_materialization, CookMaterializationEstimate};
+pub(crate) use sync::{
+    lab_host_runner_in_roots, sync_gate_tree, sync_workspace_batch_controlled,
+    workspace_snapshot_at_path,
 };
 pub use sync::{
     materialization_commit, materialization_plan, prune_workspace_blobs, sync_workspace,
     update_workspace,
 };
-pub(crate) use sync::{
-    sync_gate_tree, sync_workspace_batch_controlled, workspace_snapshot_at_path,
-};
+pub(crate) use sync::{save_prepared_source_cache, sync_workspace_with_prepared_source};
 pub use types::{
-    ByteFileCounts, RunnerWorkspaceCurrentSummary, RunnerWorkspaceListEntry,
-    RunnerWorkspaceListOutput, RunnerWorkspaceMaterializationContract,
+    ByteFileCounts, RunnerWorkspaceClassification, RunnerWorkspaceCurrentSummary,
+    RunnerWorkspaceListEntry, RunnerWorkspaceListOutput, RunnerWorkspaceMaterializationContract,
     RunnerWorkspaceMaterializationPlan, RunnerWorkspaceOutputPaths, RunnerWorkspacePruneEntry,
     RunnerWorkspacePruneOptions, RunnerWorkspacePruneOutput, RunnerWorkspacePruneSkippedEntry,
     RunnerWorkspacePullOptions, RunnerWorkspacePullOutput, RunnerWorkspacePullPlan,

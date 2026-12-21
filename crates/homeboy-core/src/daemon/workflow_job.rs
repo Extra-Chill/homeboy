@@ -505,10 +505,9 @@ fn run_instance(
         if state.status.is_terminal() {
             return finish(&request, &state, job_id, store);
         }
-        // Leave the checkpoint and child ledger untouched for driver recovery.
-        // Protected children finish independently; advancing here would keep a
-        // continuous workflow's old daemon alive indefinitely after an upgrade.
-        if super::intake_draining() {
+        // A stopping daemon leaves the checkpoint and child ledger untouched
+        // for its successor's recovery instead of scheduling more work.
+        if super::replacement_stop::supervising_daemon_stopping(job.job()) {
             job.yield_for_recovery(to_value(&state)?)?;
             return Ok(Value::Null);
         }
@@ -523,7 +522,7 @@ fn run_instance(
         super::workflow_notify::step_notifications(&request, &state);
         let now_ms = now_ms();
         for event in observe(&request, &state, job_id, store) {
-            if super::intake_draining() {
+            if super::replacement_stop::supervising_daemon_stopping(job.job()) {
                 job.yield_for_recovery(to_value(&state)?)?;
                 return Ok(Value::Null);
             }
@@ -547,7 +546,7 @@ fn run_instance(
                 break;
             }
         }
-        if super::intake_draining() {
+        if super::replacement_stop::supervising_daemon_stopping(job.job()) {
             job.yield_for_recovery(to_value(&state)?)?;
             return Ok(Value::Null);
         }

@@ -49,6 +49,9 @@ pub struct RunnerLifecycleWorkspace {
     pub path: String,
     pub kind: &'static str,
     pub owner: &'static str,
+    /// The workspace's recorded owner and whether cleanup may reclaim it, as
+    /// the runner workspace prune decides it on this host.
+    pub reclamation: homeboy::runner::RunnerWorkspaceClassification,
 }
 
 #[derive(Debug, Serialize)]
@@ -123,6 +126,11 @@ pub(super) fn lifecycle(
         );
     let finalization =
         finalization_for_status(&runner_id, job_id.as_deref(), run_id.as_deref(), status);
+    let reclamation = homeboy::runner::classify_workspace(
+        &runner_id,
+        std::path::Path::new(&workspace),
+        homeboy::core::cleanup::resolve_cleanup_policy(Default::default())?.runner_min_age_hours,
+    )?;
     let mut outcome = RunOutcomeEnvelope::new(status_label(status))
         .with_run_id(run_id.clone())
         .with_runner_id(Some(runner_id.clone()));
@@ -157,6 +165,7 @@ pub(super) fn lifecycle(
                     .to_string(),
                 kind: "runner_workspace",
                 owner: "homeboy.runner",
+                reclamation,
             },
             lifecycle,
             resource_lifecycle,
@@ -346,5 +355,43 @@ mod tests {
         assert_eq!(value["finalization"]["state"], "blocked");
         assert_eq!(value["resource_lifecycle"]["cleanup_policy"], "manual");
         assert_eq!(value["resource_lifecycle"]["status"], "retained");
+    }
+
+    #[test]
+    fn lifecycle_names_the_workspace_owner_and_reclaimability_reason() {
+        homeboy::test_support::with_isolated_home(|root| {
+            let workspace = root.path().join("_lab_workspaces/repo-0123456789ab");
+            let state = root
+                .path()
+                .join("_lab_workspaces/repo-0123456789ab-homeboy-state");
+            std::fs::create_dir_all(&workspace).unwrap();
+            std::fs::create_dir_all(&state).unwrap();
+            std::fs::write(
+                state.join("runner-workspace.json"),
+                json!({
+                    "schema": "homeboy/runner-workspace/v1",
+                    "job_id": "job-7",
+                    "local_path": root.path().join("missing-source"),
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let (output, _) = lifecycle(
+                "lab-a".to_string(),
+                workspace.display().to_string(),
+                Some("job-7".to_string()),
+                None,
+                Some(RunnerLifecycleStatusArg::Running),
+                None,
+            )
+            .expect("lifecycle output");
+            let reclamation = &serde_json::to_value(&output).unwrap()["workspace"]["reclamation"];
+
+            assert_eq!(reclamation["owner"], "job:job-7");
+            assert_eq!(reclamation["state"], "retained");
+            assert_eq!(reclamation["reason"], "younger_than_min_age");
+            assert_eq!(reclamation["retention_hours"], 24);
+        });
     }
 }

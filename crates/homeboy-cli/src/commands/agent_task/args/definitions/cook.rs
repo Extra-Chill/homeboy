@@ -2133,15 +2133,12 @@ pub struct AgentTaskCookArgs {
     /// --head outside [A-Za-z0-9_-] with `-`, so branch `fix/1234-x` is handle
     /// `repo@fix-1234-x`. Existing destinations are reused. A missing destination
     /// is created after durable Cook admission through Homeboy's native
-    /// worktree lifecycle. When omitted, an explicit
-    /// --cwd is the canonical destination. Otherwise, --repo plus --head (or
-    /// --task-url) derives it; a handle disagreeing with --head is refused.
-    /// An explicit --workspace or --cwd Git checkout
-    /// can infer --repo when its remote maps to exactly one
-    /// configured component; an explicit --repo must match that checkout. When
-    /// paired with --cwd, this must name the same existing local or active
-    /// registered linked task worktree; --cwd remains the Cook workspace
-    /// authority.
+    /// worktree lifecycle. When omitted, a linked --cwd is the destination;
+    /// otherwise, --repo plus --head (or --task-url) derives a managed worktree.
+    /// A registered primary --cwd supplies the source repository, not the
+    /// destination. An explicit --workspace or --cwd can infer --repo from an
+    /// unambiguous configured Git remote. With a linked --cwd, --to-worktree
+    /// must name that same task worktree.
     #[arg(long, value_name = "HANDLE")]
     pub to_worktree: Option<String>,
     /// Legacy promotion-provider argv. Omit it for native promotion.
