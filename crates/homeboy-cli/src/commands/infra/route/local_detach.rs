@@ -428,10 +428,8 @@ fn intercept_local_detached_cook_once(
     // restart, recover under the exact lease and continue this same request
     // instead of making the operator reconstruct it (#13513).
     let controller_client = if cli.detach_after_handoff() {
-        admission.record(
-            homeboy::core::daemon::LocalControllerJobClient::connect_current_build_recovering_idle(
-            ),
-        )?
+        admission
+            .record(homeboy::core::daemon::LocalControllerJobClient::connect_current_build())?
     } else {
         match homeboy::core::daemon::LocalControllerJobClient::connect_current_build() {
             Ok(client) => client,

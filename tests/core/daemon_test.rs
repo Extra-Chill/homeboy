@@ -3322,35 +3322,22 @@ fn startup_recovery_terminalizes_a_predecessor_job_whose_child_is_dead() {
 }
 
 #[test]
-fn startup_recovery_protects_a_running_child() {
+fn startup_recovery_fails_a_live_pid_without_a_verifiable_start_identity() {
     let ledger = startup_recovery_ledger();
-    let diagnostics = run_startup_recovery(&ledger);
-    assert_eq!(diagnostics.protected_job_ids, vec![ledger.live_child]);
-    assert_eq!(
-        ledger_status(&ledger, ledger.live_child),
-        JobStatus::Running
-    );
+    run_startup_recovery(&ledger);
+    assert_eq!(ledger_status(&ledger, ledger.live_child), JobStatus::Failed);
 }
 
 #[test]
-fn startup_recovery_leaves_a_pidless_job_untouched_and_reports_it() {
+fn startup_recovery_records_why_a_pidless_job_failed() {
     let ledger = startup_recovery_ledger();
-    let events = ledger
-        .successor
-        .events(ledger.pidless)
-        .expect("events")
-        .len();
-    let diagnostics = run_startup_recovery(&ledger);
-    assert_eq!(diagnostics.needs_attestation_job_ids, vec![ledger.pidless]);
-    assert_eq!(ledger_status(&ledger, ledger.pidless), JobStatus::Running);
-    assert_eq!(
-        ledger
-            .successor
-            .events(ledger.pidless)
-            .expect("events")
-            .len(),
-        events
-    );
+    run_startup_recovery(&ledger);
+    let job = ledger.successor.get(ledger.pidless).unwrap();
+    assert_eq!(job.status, JobStatus::Failed);
+    assert!(job
+        .stale_reason
+        .unwrap()
+        .contains("no recorded execution identity"));
 }
 
 #[test]

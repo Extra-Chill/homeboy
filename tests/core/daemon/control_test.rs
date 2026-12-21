@@ -1092,31 +1092,26 @@ fn ensure_running_defers_a_stale_service_managed_daemon_to_its_manager() {
     assert_eq!(super::stale_daemon_action(&fresh), None);
 }
 
-/// #17891: a stale drain that no active job holds has nothing left to wait
-/// for. `ensure-running` must restart it (and prove the replacement), not
-/// report the still-stale daemon as success.
+/// An explicit drain does not keep a stale build running. The successor
+/// reconciles active jobs through `RestartDisposition`.
 #[test]
-fn ensure_running_restarts_a_stale_drain_that_no_job_holds() {
+fn ensure_running_restarts_a_stale_drain_even_with_active_jobs() {
     with_isolated_home(|_| {
-        let mut idle = managed_status(Some(fake_daemon(4242, "lease-drain")), false);
+        let mut stale = managed_status(Some(fake_daemon(4242, "lease-drain")), false);
+        stale.freshness.active_jobs = 1;
         std::fs::write(
             super::super::drain_path().expect("drain path"),
             "lease-drain",
         )
         .expect("record drain marker");
-        assert!(idle.draining(), "the drain marker names this lease");
-        assert!(!super::defers_to_drain(&idle));
+        assert!(stale.draining(), "the drain marker names this lease");
+        assert!(!super::defers_to_drain(&stale));
         assert_eq!(
-            super::stale_daemon_action(&idle),
+            super::stale_daemon_action(&stale),
             Some(super::StaleDaemonAction::RestartServiceManaged(
                 "lease-drain"
             ))
         );
-
-        // While protected jobs hold the drain, it still finishes the
-        // replacement itself.
-        idle.freshness.active_jobs = 1;
-        assert!(super::defers_to_drain(&idle));
     });
 }
 

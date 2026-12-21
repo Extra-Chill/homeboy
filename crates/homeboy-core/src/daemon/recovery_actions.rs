@@ -20,7 +20,7 @@
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::lifecycle_plan::{Attestation, BlockCause, Plan, Step, WaitCause};
+use super::lifecycle_plan::{Attestation, BlockCause, Plan, Step};
 use super::{DaemonRepairStep, DaemonStaleReasonCode, DaemonStatus};
 use crate::error::{ActionSafety, ExecutableAction};
 
@@ -422,82 +422,32 @@ fn plan_recovery_steps(status: &DaemonStatus) -> DaemonRecoveryPlan {
         ),
         None => "daemon is not fresh and recorded no stale reason code".to_string(),
     };
-    // A live stale daemon that still owns jobs is replaced once they finish.
-    let busy = status.running && freshness.active_jobs > 0;
-    DaemonRecoveryPlan::diagnose(reason, |reason| {
-        if busy {
-            Plan::Wait {
-                cause: WaitCause::BusyStaleDaemon,
-                reason,
-            }
-        } else {
-            Plan::Blocked {
-                cause: BlockCause::Unauthorized,
-                reason,
-            }
-        }
+    DaemonRecoveryPlan::diagnose(reason, |reason| Plan::Blocked {
+        cause: BlockCause::Unauthorized,
+        reason,
     })
 }
 
-/// A fresh lease whose daemon still runs an executable an upgrade has since
-/// replaced on disk.
-///
-/// Build drift is not a compatibility failure, so the lease stays fresh and
-/// work is still admitted. But the daemon serves the previous build until it
-/// is idle long enough to stop itself, and reporting "nothing to recover"
-/// hides that: after `homeboy upgrade`, `daemon status`, `plan` and `recover`
-/// all claimed convergence while `active_version` was the old release
-/// (#18290). Name the wait and the jobs holding it instead. Nothing is
-/// signaled: the replaced-binary self-stop owns the replacement.
+/// An executable swap is a build change even when the lease schema and
+/// Lab contract remain compatible.
 fn replaced_executable_plan(status: &DaemonStatus) -> Option<DaemonRecoveryPlan> {
-    let state = status.state.as_ref().filter(|_| status.running)?;
+    let state = status
+        .state
+        .as_ref()
+        .filter(|_| status.running && status.reachable)?;
     if !state.executable.replaced() {
         return None;
     }
-    let started = &state.build_identity.display;
-    let path = state.executable.path.display();
-    let holders = super::lifecycle_plan::drain_holders(status, crate::api_jobs::timestamp_ms());
-    let reason = if status.freshness.active_jobs == 0 {
-        format!(
-            "daemon pid {} still runs {started}, but {path} was replaced on disk; it stops itself once idle and its replacement runs the installed binary",
-            state.pid
-        )
-    } else if holders.is_empty() {
-        format!(
-            "daemon pid {} still runs {started}, but {path} was replaced on disk; it restarts onto the installed binary after its {} active job(s) finish",
-            state.pid, status.freshness.active_jobs
-        )
-    } else {
-        format!(
-            "daemon pid {} still runs {started}, but {path} was replaced on disk; it restarts onto the installed binary after {} protected job(s) finish: {}",
-            state.pid,
-            holders.len(),
-            super::lifecycle_plan::describe_drain_holders(&holders)
-        )
-    };
-    Some(DaemonRecoveryPlan::diagnose(reason, |reason| Plan::Wait {
-        cause: WaitCause::ReplacedExecutable,
-        reason,
-    }))
-}
-
-/// Whether an admission preflight may apply this daemon's canonical idle
-/// restart without asking an operator to supply any additional evidence.
-///
-/// This policy is intentionally independent of the command requesting daemon
-/// admission. It trusts only the authoritative status report and accepts only
-/// the bounded in-place replacement plan: an explicitly restartable lease whose active
-/// jobs are all restart-safe (no workload a replacement would lose), no
-/// attestations, and no other mutation mixed into the plan.
-pub fn authorizes_automatic_idle_restart(status: &DaemonStatus) -> bool {
-    let plan = plan_recovery(status);
-    !status.fresh
-        && !status.has_restart_blocking_work()
-        && status.freshness.restartable
-        && plan.executable
-        && plan.required_confirmations.is_empty()
-        && plan.steps.len() == 1
-        && plan.steps[0].code == DAEMON_ENSURE_RUNNING
+    Some(DaemonRecoveryPlan {
+        lifecycle: Plan::Transition { step: Step::Repair {
+            lease_id: Some(state.lease_id.clone()),
+            codes: vec![DAEMON_ENSURE_RUNNING.to_string()],
+        } },
+        steps: vec![DaemonRepairStep::executable(DAEMON_ENSURE_RUNNING, ensure_running())],
+        reason: format!("the executable for daemon pid {} was replaced on disk; restart onto the installed build and recover jobs at startup", state.pid),
+        required_confirmations: Vec::new(),
+        executable: true,
+    })
 }
 
 #[cfg(test)]
@@ -623,44 +573,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn fresh_daemon_on_a_replaced_executable_waits_instead_of_reporting_converged() {
+    fn a_replaced_executable_plans_restart_even_with_active_jobs() {
         let dir = tempfile::tempdir().expect("temp dir");
         let executable = replaced_executable(dir.path());
-
         for active_jobs in [0, 2] {
             let plan = plan_recovery(&with_executable(
                 status(None, Vec::new(), active_jobs),
                 executable.clone(),
             ));
-            assert!(
-                matches!(
-                    plan.lifecycle,
-                    Plan::Wait {
-                        cause: WaitCause::ReplacedExecutable,
-                        ..
-                    }
-                ),
-                "{active_jobs} active job(s): {:?}",
-                plan.lifecycle
-            );
-            assert!(!plan.executable, "nothing is signaled");
-            assert_eq!(plan.steps.len(), 1);
-            assert_eq!(plan.steps[0].code, DAEMON_DIAGNOSE);
-            assert!(
-                plan.reason.contains("was replaced on disk"),
-                "{}",
-                plan.reason
-            );
-            assert!(
-                !plan.reason.contains("nothing to recover"),
-                "{}",
-                plan.reason
-            );
+            assert!(plan.executable);
+            assert_eq!(plan.steps[0].code, DAEMON_ENSURE_RUNNING);
+            assert!(plan.reason.contains("was replaced on disk"));
         }
-        let busy = plan_recovery(&with_executable(status(None, Vec::new(), 2), executable));
-        assert!(busy.reason.contains("2 active job(s)"), "{}", busy.reason);
-        // A wait never refuses mutation: work is still admitted meanwhile.
-        assert!(super::super::lifecycle_plan::mutation_refusal(&busy.lifecycle).is_none());
     }
 
     #[test]
@@ -746,44 +670,8 @@ mod tests {
         for step in &plan.steps {
             assert!(step.action.is_some(), "{} carries no argv", step.code);
         }
-        assert!(authorizes_automatic_idle_restart(&status));
     }
 
-    #[test]
-    fn automatic_idle_restart_refuses_active_jobs_and_non_restart_plans() {
-        let active = status(
-            Some(super::super::DaemonStaleReasonCode::LabContractVersionMismatch),
-            vec![DaemonRepairStep::executable(
-                DAEMON_ENSURE_RUNNING,
-                ensure_running(),
-            )],
-            1,
-        );
-        assert!(!authorizes_automatic_idle_restart(&active));
-
-        let mut inconsistent = status(
-            Some(super::super::DaemonStaleReasonCode::LabContractVersionMismatch),
-            vec![DaemonRepairStep::executable(
-                DAEMON_ENSURE_RUNNING,
-                ensure_running(),
-            )],
-            0,
-        );
-        inconsistent
-            .active_job_recovery_evidence
-            .push(recovery_evidence(Uuid::nil()));
-        assert!(!authorizes_automatic_idle_restart(&inconsistent));
-
-        let diagnosis = status(
-            Some(super::super::DaemonStaleReasonCode::LabContractVersionMismatch),
-            vec![DaemonRepairStep::executable(DAEMON_DIAGNOSE, diagnose())],
-            0,
-        );
-        assert!(!authorizes_automatic_idle_restart(&diagnosis));
-    }
-
-    /// #11105: a report the freshness table authorizes nothing for used to
-    /// leave an operator with no subcommand to run and no statement of why.
     #[test]
     fn a_report_matching_no_branch_still_yields_a_step_and_a_reason() {
         let plan = plan_recovery(&status(
@@ -915,7 +803,7 @@ mod tests {
     /// Replacement may proceed without any attestation when every active job
     /// carries durable terminal evidence: no workload remains.
     #[test]
-    fn terminal_evidence_authorizes_automatic_idle_restart() {
+    fn terminal_evidence_does_not_require_attestation() {
         let mut status = status(
             Some(super::super::DaemonStaleReasonCode::LabContractVersionMismatch),
             vec![DaemonRepairStep::executable(
@@ -929,7 +817,6 @@ mod tests {
         let plan = plan_recovery(&status);
         assert!(plan.executable);
         assert!(plan.required_confirmations.is_empty());
-        assert!(authorizes_automatic_idle_restart(&status));
     }
 
     fn recovery_evidence(job_id: Uuid) -> crate::api_jobs::DaemonActiveJobRecoveryEvidence {

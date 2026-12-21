@@ -28,9 +28,10 @@ active jobs in its scope and its launcher has exited, the idle window runs.
 When it lapses, the daemon takes the lifecycle lock and admission fence that
 `daemon stop` takes, re-checks that the lease is still its own and still idle,
 and drains through the same path as SIGTERM. If a lifecycle command holds the
-lock, it retries after another idle window. An idle daemon whose binary was
-replaced stops after 30 seconds instead, and a daemon whose state directory
-was removed stops at once. A subsequent command starts a new daemon using the retained durable store. Disposable clients do not need to leave a resident process behind.
+lock, it retries after another idle window. A daemon whose binary was
+replaced stops promptly even with jobs in flight. Its successor uses the same
+ledger to recover those jobs; a CLI-launched daemon arranges the handoff if
+work is outstanding. A daemon whose state directory was removed stops at once.
 
 `serve` is an explicitly resident launch, appropriate for services. Set
 `HOMEBOY_DAEMON_IDLE_TIMEOUT_SECS` to a positive number to select another idle
@@ -187,7 +188,8 @@ One planner decides both the executable steps and the single next lifecycle
 action. `recover` reports that action as `lifecycle_plan`, and `homeboy daemon
 plan` prints it: `converged`, `transition` (the authorized repair),
 `needs_attestation` (the exact dead-generation jobs startup recovery could not
-prove gone), `wait` (a busy stale daemon), or `blocked`. `recover` is the only
+prove gone before a successor starts), `draining` (an explicit drain), or
+`blocked`. `recover` is the only
 recovery verb.
 
 ### Startup recovers its dead predecessor
@@ -200,13 +202,11 @@ controller jobs, a starting daemon reconciles every active job in its scope
 whose lease is not its own:
 
 - staged direct `runner.exec` jobs are requeued under the new lease;
-- a job whose recorded child still runs is protected;
-- a job whose recorded child is dead is terminalized with its retained
-  evidence, or with the terminal result it recorded;
-- controller jobs keep their resume semantics (`recover_controller_jobs`);
-- a running job with no recorded child identity is left untouched and reported
-  as needing attestation, because nothing in process can prove its workload is
-  gone.
+- runner children with a verified start identity are re-adopted, and retained
+  results are settled;
+- resumable controller jobs resume through their drivers;
+- jobs the successor cannot continue fail with a durable cause. Failure to
+  verify a process does not authorize signaling it.
 
 Jobs of another daemon scope in the shared ledger are never touched.
 
@@ -217,11 +217,9 @@ controller `homeboy runner connect <runner>` does it for the remote runner.
 
 ### `--attest-absent`: jobs with no child identity
 
-A daemon that died before recording a job's child PID leaves that job running
-in the store with nothing to check. Startup recovery reports it in
-`needs_attestation_job_ids`, `status` lists it with the `needs_attestation`
-disposition, and `plan` reports `needs_attestation` with the exact job IDs.
-Once you have inspected the host and the workload is gone, attest it:
+Before a successor starts, `daemon plan` can identify active jobs of a dead
+generation with no recorded child identity. To terminalize those jobs without
+starting a successor, inspect the host and attest that the workload is gone:
 
 ```sh
 homeboy daemon recover --attest-absent <job-id> [<job-id>...]
