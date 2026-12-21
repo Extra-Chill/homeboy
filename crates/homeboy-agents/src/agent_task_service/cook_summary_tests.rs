@@ -458,3 +458,82 @@ fn status_renders_the_reverifying_line_while_the_driver_reverifies() {
         Some("agent_task.publication_not_attempted")
     );
 }
+
+/// #20550: a gate-passed Cook whose live driver has not published yet reports
+/// publication as queued, then in progress, and refuses a duplicate recovery.
+/// Only once the driver is gone is the unattempted publication the verdict.
+#[test]
+fn live_driver_publication_reads_queued_then_in_progress_not_unattempted() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let cook_id = "cook-20550";
+        let run_id = "cook-20550-attempt-1";
+        let plan = crate::agent_task_scheduler::AgentTaskPlan::new("publication", Vec::new());
+        crate::agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submit attempt");
+        let store = AgentTaskLifecycleStore::from_environment().expect("store");
+        crate::agent_task_lifecycle::record_cook_attempt_in_store(&store, cook_id, 1, run_id)
+            .expect("index attempt");
+        let mut metadata = delivery(json!({
+            "promotion": promotion("applied", json!([{
+                "id": "cargo-test", "status": "succeeded", "command": ["cargo", "test"], "exit_code": 0
+            }])),
+        }));
+        metadata["cook_id"] = json!(cook_id);
+        let mut record = declaring(record(RunExecutionState::Succeeded, metadata));
+        record.run_id = run_id.to_string();
+
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (held, holding) = std::sync::mpsc::channel();
+        let driver = std::thread::spawn(move || {
+            let recipes = crate::agent_task_service::CookRecipeStore::from_current_data_root()
+                .expect("recipes");
+            let _guard = recipes.try_acquire_cook_driver(cook_id).unwrap().unwrap();
+            held.send(()).unwrap();
+            released.recv().unwrap();
+        });
+        holding.recv().unwrap();
+
+        use crate::agent_task_lifecycle::{CookRunPhase, LivePublication};
+        let state = CookRunState::of(&record);
+        assert_eq!(state.unsettled_success, None);
+        assert_eq!(state.live_publication, Some(LivePublication::Queued));
+        assert_eq!(state.phase, CookRunPhase::Continuing);
+        assert!(!state.allows(ControlPlaneAction::Recover));
+        let summary = cook_summary_in_store(&store, &record);
+        assert!(!summary.terminal);
+        assert_eq!(summary.why_no_pr, None);
+        let projected = crate::orchestration::project_record(&record, None, None).expect("project");
+        assert_eq!(
+            projected.state,
+            homeboy_control_plane_contract::ControlPlaneState::Running
+        );
+        assert_eq!(projected.publication.expect("publication").state, "queued");
+        assert!(projected
+            .progress
+            .expect("progress")
+            .starts_with("publication queued"));
+        assert_eq!(
+            crate::agent_task_lifecycle::cook_continuation_stall(&record),
+            None
+        );
+
+        record.metadata["cook_progress"] = json!({ "phase": "finalization" });
+        assert_eq!(
+            CookRunState::of(&record).live_publication,
+            Some(LivePublication::InProgress)
+        );
+        let projected = crate::orchestration::project_record(&record, None, None).expect("project");
+        assert_eq!(
+            projected.publication.expect("publication").state,
+            "in_progress"
+        );
+
+        release.send(()).unwrap();
+        driver.join().unwrap();
+        let state = CookRunState::of(&record);
+        assert_eq!(state.live_publication, None);
+        assert_eq!(
+            state.unsettled_success.map(|unsettled| unsettled.class()),
+            Some("agent_task.publication_not_attempted")
+        );
+    });
+}

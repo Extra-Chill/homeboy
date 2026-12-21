@@ -716,6 +716,89 @@ fn unsettled_success(record: &AgentTaskRunRecord) -> Option<UnsettledSuccess> {
         .then_some(UnsettledSuccess::PublicationNotAttempted)
 }
 
+/// Publication still owned by the Cook driver, before a receipt or refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LivePublication {
+    Queued,
+    InProgress,
+}
+
+impl LivePublication {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::InProgress => "in_progress",
+        }
+    }
+
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            Self::Queued => "publication queued",
+            Self::InProgress => "publication in progress",
+        }
+    }
+
+    fn observe(
+        record: &AgentTaskRunRecord,
+        store: Option<&super::AgentTaskLifecycleStore>,
+    ) -> Option<Self> {
+        if !matches!(
+            record.state(),
+            RunExecutionState::Succeeded | RunExecutionState::CandidateRecoverable
+        ) {
+            return None;
+        }
+        let declaration = record.cook_declaration()?;
+        if !declaration.publication_requested {
+            return None;
+        }
+        let delivery =
+            crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata)?;
+        if delivery.promotion()
+            != Some(crate::agent_task_promotion::AgentTaskPromotionStatus::Applied)
+            || delivery.blocker.is_some()
+            || delivery.has_publication_receipt()
+            || (declaration.gates > 0 && !candidate_gates_passed(Some(&delivery)))
+            || crate::agent_task_service::CookOutcome::from_run_metadata(&record.metadata)
+                .and_then(|outcome| outcome.status)
+                .is_some_and(|status| !status.is_in_flight())
+        {
+            return None;
+        }
+        let cook_id = record.metadata.get("cook_id")?.as_str()?;
+        let ambient;
+        let store = match store {
+            Some(store) => store,
+            None => {
+                ambient = super::AgentTaskLifecycleStore::from_environment().ok()?;
+                &ambient
+            }
+        };
+        let index = super::cook_index_in_store(store, cook_id).ok()?;
+        if index.latest_run_id != record.run_id
+            || !crate::agent_task_service::CookRecipeStore::for_lifecycle_store(store)
+                .foreign_cook_driver(cook_id)
+                .is_ok_and(|holder| holder.is_some())
+        {
+            return None;
+        }
+        let finalizing = record
+            .metadata
+            .pointer("/cook_progress/phase")
+            .and_then(Value::as_str)
+            == Some("finalization")
+            || record
+                .active_promotion_progress()
+                .is_some_and(|progress| progress.phase == "finalization");
+        Some(if finalizing {
+            Self::InProgress
+        } else {
+            Self::Queued
+        })
+    }
+}
+
 /// The one classification of a Cook run, read by every surface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CookRunState {
@@ -742,6 +825,9 @@ pub struct CookRunState {
     /// A live driver re-verifying the candidate on a moved target (#20562).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reverifying: Option<PublicationReverification>,
+    /// The current verified candidate is still being delivered by its driver.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_publication: Option<LivePublication>,
     /// The record's execution reads `succeeded`, but the Cook has not
     /// succeeded: the run is classified recoverable and this names why
     /// (#20062).
@@ -782,10 +868,11 @@ impl CookRunState {
         record: &AgentTaskRunRecord,
         store: &super::AgentTaskLifecycleStore,
     ) -> Self {
-        Self::of_at(
+        Self::classify(
             record,
             chrono::Utc::now(),
             &SupervisorJobs::read_in_store(store),
+            Some(store),
         )
     }
 
@@ -793,6 +880,15 @@ impl CookRunState {
         record: &AgentTaskRunRecord,
         now: chrono::DateTime<chrono::Utc>,
         jobs: &SupervisorJobs,
+    ) -> Self {
+        Self::classify(record, now, jobs, None)
+    }
+
+    fn classify(
+        record: &AgentTaskRunRecord,
+        now: chrono::DateTime<chrono::Utc>,
+        jobs: &SupervisorJobs,
+        store: Option<&super::AgentTaskLifecycleStore>,
     ) -> Self {
         let execution_phase = CookRunPhase::of_execution(record.state());
         // Delivery, fences and live owners refine the execution phase; they
@@ -812,13 +908,18 @@ impl CookRunState {
         // A live driver re-verifying the candidate on a moved target is
         // still publishing it (#20562).
         let reverifying = publication_reverification_at(record, now);
+        let live_publication = if reverifying.is_some() {
+            Some(LivePublication::InProgress)
+        } else {
+            LivePublication::observe(record, store)
+        };
         let unsettled_success = (execution_phase == CookRunPhase::Succeeded
             && !live_continuation
-            && reverifying.is_none()
+            && live_publication.is_none()
             && !record.owner_process_is_running())
         .then(|| unsettled_success(record))
         .flatten();
-        let phase = if terminal && (live_continuation || reverifying.is_some()) {
+        let phase = if terminal && (live_continuation || live_publication.is_some()) {
             CookRunPhase::Continuing
         } else if unsettled_success.is_some()
             || (execution_phase == CookRunPhase::Succeeded
@@ -853,9 +954,10 @@ impl CookRunState {
             live_owner: live_continuation
                 || record.owner_process_is_running()
                 || live_gate.is_some()
-                || reverifying.is_some(),
+                || live_publication.is_some(),
             live_gate,
             reverifying,
+            live_publication,
             unsettled_success,
             waiting_owner,
             orphaned_owner: jobs.orphaned_controller_job(record),
@@ -1187,6 +1289,7 @@ mod tests {
             live_owner,
             live_gate: None,
             reverifying: None,
+            live_publication: None,
             unsettled_success: None,
             waiting_owner: None,
             orphaned_owner: None,
