@@ -377,12 +377,13 @@ pub(crate) fn sync_gate_tree(
     };
     let bundle_bytes = bundle.as_ref().map_or(0, |(_, _, bytes)| *bytes);
     let mode = if seeded && fallback_reason.is_none() {
-        "runner_origin_fetch"
+        GitMaterializationMode::RunnerOriginFetch
     } else if bundle.is_some() {
-        "controller_bundle"
+        GitMaterializationMode::ControllerBundle
     } else {
-        "runner_object_cache"
-    };
+        GitMaterializationMode::RunnerObjectCache
+    }
+    .as_str();
     let mut metadata = workspace_metadata(WorkspaceMetadataRequest {
         runner_id: &runner.id,
         local_path: &cwd,
