@@ -5302,6 +5302,9 @@ mod tests {
             resource.lease_id = format!("lease-{index}");
             resource.lifecycle_state = "released".to_string();
             resource.ephemeral = true;
+            // This test exercises output and deletion limits, not the separate
+            // best-effort walk deadline. Use the recorded-size path in both passes.
+            resource.size_bytes = Some(1);
             resources.push(resource);
         }
         write_index_at(
