@@ -660,6 +660,7 @@ fn continuation_lost_to_runner_build_skew_diagnoses_as_version_skew() {
                     },
                     retries: 0,
                     generation: 0,
+                    verified_rearms: 0,
                 }),
                 scheduler: None,
             }));
