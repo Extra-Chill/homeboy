@@ -658,6 +658,14 @@ fn assert_detached_cook_materializes_attempt(force_pressure: bool) {
     assert!(status.status.success(), "{status_stdout}\n{status_stderr}");
     assert!(status_stdout.contains(&attempt_id), "{status_stdout}");
     assert!(!status_stdout.contains("\"tasks\": []"), "{status_stdout}");
+    let mut diagnose = context.command(TestBinary::HomeboyFixture);
+    diagnose.args(["agent-task", "diagnose", cook_id, "--json"]);
+    let diagnose = bounded_output(diagnose);
+    assert!(diagnose.status.success(), "{diagnose:?}");
+    assert!(
+        String::from_utf8_lossy(&diagnose.stdout).contains(cook_id),
+        "{diagnose:?}"
+    );
     let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
     let attempt_record = lifecycle_store
         .read_record(&attempt_id)
@@ -1615,18 +1623,14 @@ fn duplicate_cook_admission_key_reuses_pending_cook() {
     let context = HermeticTestContext::new();
     let (_checkout_guard, checkout) =
         homeboy_core::test_support::shared_committed_git_repo_fixture("duplicate-admission-key");
-    let submit = || {
+    let submit = |detach| {
         let mut command = context.command(TestBinary::HomeboyFixture);
+        command.args(["--placement", "lab", "agent-task", "cook"]);
+        if detach {
+            command.arg("--detach");
+        }
         command
-            .args([
-                "--placement",
-                "lab",
-                "agent-task",
-                "cook",
-                "--backend",
-                "fixture",
-                "--repo",
-            ])
+            .args(["--backend", "fixture", "--repo"])
             .arg(&checkout)
             .args([
                 "--base",
@@ -1643,7 +1647,7 @@ fn duplicate_cook_admission_key_reuses_pending_cook() {
         assert!(output.status.success(), "{output:?}");
         output
     };
-    let first = submit();
+    let first = submit(false);
     // stdout opens with the submission receipt (#20069), then the admission result.
     let first_stdout = std::str::from_utf8(&first.stdout).expect("Cook stdout");
     let mut first_lines = first_stdout.lines();
@@ -1655,7 +1659,7 @@ fn duplicate_cook_admission_key_reuses_pending_cook() {
     assert_eq!(receipt["task_id"], cook_id);
     assert_eq!(pending["status"], "pending_resource_admission");
 
-    let duplicate = submit();
+    let duplicate = submit(false);
     let stderr = String::from_utf8_lossy(&duplicate.stderr);
     let stdout = std::str::from_utf8(&duplicate.stdout).expect("Cook stdout");
     assert!(
@@ -1671,6 +1675,103 @@ fn duplicate_cook_admission_key_reuses_pending_cook() {
     );
     let envelope: serde_json::Value = serde_json::from_str(stdout).expect("keyed Cook result JSON");
     assert_eq!(envelope["data"]["cook_id"], cook_id);
+
+    let detached = submit(true);
+    let receipt: serde_json::Value = serde_json::from_slice(&detached.stdout).unwrap();
+    assert_eq!(receipt["task_id"], cook_id, "{detached:?}");
+}
+
+#[test]
+fn cook_list_pages_large_history_without_contacting_runner() {
+    use homeboy_core::observation::NewRunRecordBuilder;
+
+    let context = HermeticTestContext::new();
+    let store =
+        ObservationStore::open_initialized_for_lifecycle_in_roots(&context.path_roots()).unwrap();
+    let servers = context.config_dir().join("servers");
+    std::fs::create_dir_all(&servers).unwrap();
+    std::fs::write(servers.join("lab.json"), r#"{"host":"fixture.invalid","user":"fixture","runner":{"workspace_root":"/fixture","homeboy_path":"/fixture/homeboy"}}"#).unwrap();
+    let bin = context.root().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let marker = context.root().join("ssh-contacted");
+    homeboy_test_support::write_executable(
+        &bin.join("ssh"),
+        "#!/bin/sh\ntouch \"$COOK_LIST_SSH_MARKER\"\nexit 1\n",
+        0o755,
+    )
+    .unwrap();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    for i in 0..2_000 {
+        let id = format!("agent-task-list-{i:04}");
+        let record = agent_task_lifecycle::AgentTaskRunRecord::new_queued(
+            &id,
+            "test-plan",
+            "",
+            "2026-12-01T00:00:00Z",
+        );
+        store
+            .start_run_with_id(
+                NewRunRecordBuilder::new("agent-task")
+                    .metadata(serde_json::json!({"agent_task_run": record}))
+                    .build(),
+                id,
+            )
+            .unwrap();
+    }
+    let page = |cursor: Option<&serde_json::Value>| {
+        let mut command = context.command(TestBinary::HomeboyFixture);
+        command
+            .env("PATH", &path)
+            .env("COOK_LIST_SSH_MARKER", &marker)
+            .args(["--placement", "lab", "agent-task", "list", "--json"]);
+        if let Some(cursor) = cursor {
+            command.arg("--cursor").arg(cursor.to_string());
+        }
+        let started = Instant::now();
+        let output = bounded_output(command);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "list exceeded its latency budget"
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert!(!marker.exists(), "list contacted the runner");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["data"].clone()
+    };
+    let first = page(None);
+    assert_eq!(first["count"], 50, "{first}");
+    assert!(first["next_cursor"].is_object(), "{first}");
+    let second = page(Some(&first["next_cursor"]));
+    assert_eq!(second["count"], 50, "{second}");
+    assert!(first["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| second["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|other| row["cook_id"] != other["cook_id"])));
+}
+
+#[test]
+fn detached_preview_refuses_instead_of_returning_success_without_an_id() {
+    let output = homeboy(&[
+        "agent-task",
+        "cook",
+        "--detach",
+        "--preview",
+        "--prompt",
+        "fixture",
+    ]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("'--detach' cannot be used with '--preview'"),
+        "{output:?}"
+    );
 }
 
 #[test]

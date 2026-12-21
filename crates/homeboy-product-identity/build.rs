@@ -13,13 +13,11 @@ fn main() {
     let manifest = root.join("Cargo.toml");
 
     println!("cargo:rerun-if-changed=../../Cargo.toml");
-    println!(
-        "cargo:rustc-env=HOMEBOY_PRODUCT_VERSION={}",
-        root_package_version(&manifest)
-    );
+    let version = root_package_version(&manifest);
+    println!("cargo:rustc-env=HOMEBOY_PRODUCT_VERSION={version}");
     println!("cargo:rerun-if-env-changed=HOMEBOY_PRODUCT_GIT_COMMIT");
     println!("cargo:rerun-if-env-changed=HOMEBOY_PRODUCT_GIT_DIRTY");
-    emit_git_identity(root);
+    emit_git_identity(root, &version);
 }
 
 fn root_package_version(manifest: &Path) -> String {
@@ -63,7 +61,7 @@ fn rerun_if_changed_when_present(root: &Path, path: &Path) {
     }
 }
 
-fn emit_git_identity(root: &Path) {
+fn emit_git_identity(root: &Path, version: &str) {
     let git_dir = resolve_git_dir(root).unwrap_or_else(|| root.join(".git"));
     // Ask Git where each shared ref lives without resolving repository identity
     // in this build script (which runs before homeboy-core can be built).
@@ -72,6 +70,8 @@ fn emit_git_identity(root: &Path) {
             .map(|path| root.join(path))
             .unwrap_or_else(|| git_dir.join(name))
     };
+    let release_tag = format!("refs/tags/v{version}");
+    rerun_if_changed_when_present(root, &git_path("refs/tags"));
     let head_path = git_dir.join("HEAD");
     rerun_if_changed_when_present(root, &head_path);
     for name in ["packed-refs", "refs/notes/homeboy-snapshot"] {
@@ -83,15 +83,8 @@ fn emit_git_identity(root: &Path) {
         }
     }
 
-    // `.git/index` is deliberately NOT declared. This build script runs
-    // `git status --porcelain` below, which refreshes the index stat cache and
-    // rewrites `.git/index` -- so declaring it makes the script dirty its own
-    // input and re-run forever, exactly like a missing path would.
-    //
-    // The cost is that `HOMEBOY_PRODUCT_GIT_DIRTY` is only recomputed when
-    // HEAD or a ref moves, not when the worktree becomes dirty. That is the
-    // correct trade: a provenance stamp must never rebuild the workspace
-    // because someone touched a file.
+    // Untagged builds are always development builds, so they don't need to
+    // invalidate the workspace on each edit just to refresh their provenance.
 
     if let Some(provenance) = synthetic_snapshot_provenance(root) {
         println!(
@@ -106,10 +99,30 @@ fn emit_git_identity(root: &Path) {
         println!("cargo:rustc-env=HOMEBOY_PRODUCT_GIT_COMMIT={commit}");
         println!("cargo:rustc-env=HOMEBOY_PRODUCT_GIT_DIRTY={dirty}");
     } else {
-        if let Some(commit) = git_output(root, &["rev-parse", "HEAD"]) {
+        let head = git_output(root, &["rev-parse", "HEAD"]);
+        if let Some(commit) = &head {
             println!("cargo:rustc-env=HOMEBOY_PRODUCT_GIT_COMMIT={commit}");
         }
-        if let Some(status) = git_output(root, &["status", "--porcelain"]) {
+        let tagged_commit = git_output(root, &["rev-parse", &format!("{release_tag}^{{commit}}")]);
+        let at_release_tag = head.is_some() && head == tagged_commit;
+        if at_release_tag {
+            // Unlike display provenance, the migration permission must not
+            // survive editing a release checkout and rebuilding incrementally.
+            // Git runs without optional locks so status won't refresh the index.
+            rerun_if_changed_when_present(root, &git_path("index"));
+            rerun_if_changed_when_present(root, &git_path(&release_tag));
+            if let Some(files) = git_output_raw(root, &["ls-files", "-z"]) {
+                for file in files.split('\0').filter(|file| !file.is_empty()) {
+                    // Watch even missing tracked files, so restoring one can
+                    // promote a dirty tagged checkout back to a release build.
+                    println!("cargo:rerun-if-changed=../../{file}");
+                }
+            }
+        }
+        if let Some(status) = git_output(root, &["--no-optional-locks", "status", "--porcelain"]) {
+            if status.is_empty() && at_release_tag {
+                println!("cargo:rustc-env=HOMEBOY_PRODUCT_RELEASE_BUILD=1");
+            }
             println!(
                 "cargo:rustc-env=HOMEBOY_PRODUCT_GIT_DIRTY={}",
                 if status.is_empty() { "false" } else { "true" }

@@ -348,6 +348,56 @@ fn candidate_base_advanced(
 /// Failure code for [`candidate_base_advanced`].
 pub(crate) const CANDIDATE_BASE_ADVANCED: &str = "candidate_base_advanced";
 
+/// Turn a verified fast-forward of the destination into the same durable
+/// repair input used for a moved publication target. Never pin dirty or
+/// unrelated checkouts and never reset the destination to the stale base.
+pub(super) fn record_moved_destination(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    options: &super::CookRequest,
+    run_id: &str,
+    error: &Error,
+) -> Result<()> {
+    let Some(path) = error.details["destination"].as_str().map(Path::new) else {
+        return Ok(());
+    };
+    let record = store.read_record_bounded(run_id)?;
+    let Some(candidate) = record.candidate.as_ref() else {
+        return Ok(());
+    };
+    let (head, dirty) = head_and_dirty_paths(path)?;
+    if !dirty.is_empty()
+        || error.details["actual"] != head
+        || error.details["expected"] != candidate.base_sha
+        || !run_git_trimmed(
+            path,
+            &["merge-base", "--is-ancestor", &candidate.base_sha, &head],
+        )
+        .is_ok()
+    {
+        return Ok(());
+    }
+    let branch = run_git_trimmed(path, &["symbolic-ref", "--short", "HEAD"])
+        .unwrap_or_else(|_| options.finalization.base.clone());
+    let verdict = crate::agent_task_finalization::TargetMoveRefusal {
+        cause: "target_move.destination_advanced".into(),
+        branch,
+        tip: head.clone(),
+        paths: Vec::new(),
+        candidate_sha: candidate.candidate_sha.clone(),
+    };
+    store.record_cook_delivery_blocker(run_id, super::CookDeliveryBlocker {
+        code: super::CookDeliveryBlockerCode::BaseConflict,
+        message: format!("The Cook destination advanced from {} to {head}; rework the retained candidate on the new base", candidate.base_sha),
+        paths: Vec::new(),
+        next_action: Some(format!("homeboy agent-task recover {}", homeboy_core::error::posix_quote_arg(run_id))),
+        cause: Some(verdict.cause.clone()),
+        target_move: Some(verdict),
+        evidence: super::cook_delivery::RECORDED_BLOCKER_EVIDENCE.into(),
+        output: None,
+    })?;
+    Ok(())
+}
+
 /// Select the base for the successor's submission, not for the mission.
 /// A true conflict cannot be replayed automatically; the provider gets the
 /// retained candidate and conflict context as feedback, on a clean base.

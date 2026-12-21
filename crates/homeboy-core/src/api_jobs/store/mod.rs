@@ -1026,6 +1026,17 @@ impl JobStore {
         sql_store::ledger_snapshot(path)
     }
 
+    /// Read non-terminal jobs across all daemon scopes without migrating or
+    /// reconciling the ledger.
+    pub fn active_jobs_at_path(path: &Path) -> Result<Vec<Job>> {
+        Ok(sql_store::read_active_jobs_readonly(path)?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|stored| stored.job)
+            .filter(|job| !job.status.is_terminal())
+            .collect())
+    }
+
     /// Count non-terminal jobs without opening or reconciling the durable store.
     ///
     /// Daemon status runs in a separate CLI process, so using [`Self::open`]

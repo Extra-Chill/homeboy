@@ -578,7 +578,9 @@ pub(crate) fn exit_code_for_error(code: ErrorCode) -> i32 {
         | ErrorCode::GitCommandFailed
         | ErrorCode::GitTransientTransport => 20,
 
-        ErrorCode::ObservationStoreBusy | ErrorCode::GithubRateLimited => 20,
+        ErrorCode::ObservationStoreBusy
+        | ErrorCode::ObservationStoreNewerSchema
+        | ErrorCode::GithubRateLimited => 20,
 
         // Exhausted storage is an environment fault, not a bug in the command
         // that happened to be holding the pen when the filesystem gave out. It

@@ -597,6 +597,7 @@ impl ObservationStore {
             });
         }
         let connection = schema::open_readonly_connection(&path)?;
+        schema::reject_newer_schema(&connection, &path)?;
         Ok(Self {
             connection,
             path,
@@ -1860,10 +1861,8 @@ impl ObservationStore {
         }
         if let Some(cursor) = filter.after.as_ref() {
             // Keyset resume in the canonical `started_at DESC, id DESC` order.
-            // Expanded rather than written as a row-value comparison so the
-            // predicate does not depend on the linked SQLite version.
-            predicates.push("(started_at < ? OR (started_at = ? AND id < ?))");
-            values.push(&cursor.started_at);
+            // A tuple comparison lets SQLite seek directly to the cursor.
+            predicates.push("(started_at, id) < (?, ?)");
             values.push(&cursor.started_at);
             values.push(&cursor.id);
         }
@@ -1871,6 +1870,17 @@ impl ObservationStore {
             String::new()
         } else {
             format!("WHERE {}", predicates.join(" AND "))
+        };
+        // The kind/component index cannot supply recency order when the
+        // component is unspecified. Walk the ordered index and stop at LIMIT
+        // instead of sorting the entire history for one kind. The in-memory
+        // placeholder for a missing store has none of the store's indexes.
+        let placeholder = self.connection.path().is_none_or(str::is_empty);
+        let index = match (&filter.kind, &filter.component_id, &filter.status) {
+            _ if placeholder => "",
+            (Some(_), None, Some(_)) => "INDEXED BY idx_runs_status_started_at_desc",
+            (Some(_), None, None) => "INDEXED BY idx_runs_started_at_desc",
+            _ => "",
         };
         values.push(&probe);
         values.push(&offset);
@@ -1880,7 +1890,7 @@ impl ObservationStore {
                 r#"
                 SELECT id, kind, component_id, started_at, finished_at, status, command, cwd,
                        homeboy_version, git_sha, rig_id, metadata_json
-                FROM runs
+                FROM runs {index}
                 {where_clause}
                 ORDER BY started_at DESC, id DESC
                 LIMIT ? OFFSET ?
