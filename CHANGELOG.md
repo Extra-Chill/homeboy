@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.561.3] - 2026-12-21
+
+### Fixed
+- separate Cook gate queue time from command runtime
+- rearm a failed unclaimed continuation whose candidate passed its gates
+- gate pre-existing base test failures as a delta instead of aborting baseline_red
+
 ## [0.561.2] - 2026-12-21
 
 ### Fixed
