@@ -71,7 +71,14 @@ mod linux {
             let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
             let (name, fields) = stat.split_once('(')?.1.rsplit_once(") ")?;
             let mut fields = fields.split_whitespace();
-            let io = ProcessIo::read(pid);
+            // Reaping a job transfers its I/O into the daemon's procfs totals.
+            // Keep that out of outside_jobs; job trees still use cumulative
+            // procfs counters as a fallback when cgroup accounting is absent.
+            let io = if pid == std::process::id() {
+                ProcessIo::read_self()
+            } else {
+                ProcessIo::read(pid)
+            };
             Some(Self {
                 pid,
                 name: name.chars().filter(|c| !c.is_control()).collect(),
@@ -235,6 +242,31 @@ mod linux {
             *io = io.max(before);
         }
         (current, report)
+    }
+
+    #[test]
+    fn daemon_process_sample_excludes_waited_child_writes() {
+        // The system temp directory can be tmpfs, which does not charge
+        // storage I/O. Use the checkout's filesystem for the workload.
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let file = dir.path().join("child-writes");
+        let pid = std::process::id();
+        let sample = || Process::read(pid).unwrap().io.unwrap();
+        let procfs_before = ProcessIo::read(pid).unwrap();
+        let daemon_before = sample();
+        let child = std::process::Command::new("dd")
+            .args(["if=/dev/zero", "bs=1048576", "count=8", "conv=fsync"])
+            .arg(format!("of={}", file.display()))
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{:?}", child.stderr);
+        let daemon = sample().since(daemon_before).write_bytes;
+        let procfs = ProcessIo::read(pid)
+            .unwrap()
+            .since(procfs_before)
+            .write_bytes;
+        eprintln!("one reaped 8 MiB workload: procfs={procfs}, daemon-only={daemon}");
+        assert!(procfs.saturating_sub(daemon) >= 4 * 1024 * 1024);
     }
 
     fn push_consumer(

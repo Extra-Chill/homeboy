@@ -29,6 +29,10 @@ pub(super) fn write_bytes() -> Option<u64> {
     None
 }
 
+pub(super) fn writes_since(before: Option<u64>) -> Option<u64> {
+    write_bytes()?.checked_sub(before?)
+}
+
 pub fn host_pressure() -> serde_json::Value {
     serde_json::json!({
         "load": homeboy_engine_primitives::host_telemetry::load_average(),

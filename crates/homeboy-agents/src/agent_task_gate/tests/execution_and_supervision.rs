@@ -1057,6 +1057,74 @@ fn gate_setup_hydrates_only_descendant_roots_a_gate_names() {
     }
 }
 
+/// Run with --nocapture on Linux; /proc/self/io includes reaped descendants.
+/// Set HOMEBOY_GATE_IO_BENCH_DIR to place generated trees on the target disk.
+#[cfg(target_os = "linux")]
+#[test]
+fn changed_component_gate_hydration_does_not_materialize_unchanged_dependencies() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let checkout = match std::env::var_os("HOMEBOY_GATE_IO_BENCH_DIR") {
+            Some(path) => tempfile::tempdir_in(path).unwrap(),
+            None => tempfile::tempdir().unwrap(),
+        };
+        let root = checkout.path();
+        let adapters = home
+            .path()
+            .join(".config/homeboy/extensions/dependency-adapters");
+        fs::create_dir_all(&adapters).unwrap();
+        fs::write(adapters.join("index.json"), r#"{"schema":"homeboy-extension/dependency-adapter-index/v1","manifests":[{"id":"fixture","ecosystem":"fixture","path":"fixture.json"}]}"#).unwrap();
+        fs::write(adapters.join("fixture.json"), r#"{"schema":"homeboy-extension/dependency-adapter-manifest/v1","id":"fixture","version":1,"ecosystem":"fixture","project_signals":{"root_files":["project.json"]},"package_managers":[{"id":"fixture","selection":{"priority":1,"files":["workspace.lock"]},"commands":{"install":{"command":"mkdir -p vendor && dd if=/dev/zero of=vendor/blob bs=1048576 count=4 2>/dev/null"}},"outputs":[{"path":"vendor","kind":"directory"}]}]}"#).unwrap();
+        homeboy_test_support::git::init(root);
+        fs::write(root.join(".gitignore"), "vendor/\n").unwrap();
+        let paths: Vec<_> = (0..24)
+            .map(|i| format!("plugins/component {i:02}"))
+            .collect();
+        for path in &paths {
+            let dir = root.join(path);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("project.json"), "{}").unwrap();
+            fs::write(dir.join("workspace.lock"), "v1").unwrap();
+        }
+        homeboy_test_support::git::run(root, &["add", "."]);
+        homeboy_test_support::git::run(root, &["commit", "-qm", "base"]);
+        let base = homeboy_core::git::run_git(root, &["rev-parse", "HEAD"], "base").unwrap();
+        let base = base.trim();
+        let changed = &paths[11];
+        fs::write(
+            root.join(changed).join("project.json"),
+            "{\"changed\":true}",
+        )
+        .unwrap();
+        let guards = paths.iter().map(|path| format!(
+            "if git --no-optional-locks diff --quiet --no-renames {base} -- ':(literal){path}'; then :; else changed=$?; if [ \"$changed\" -gt 1 ]; then exit \"$changed\"; fi; homeboy --placement local review test fixture --path '{path}' || exit $?; fi"
+        )).collect::<Vec<_>>().join("; ");
+        let program = format!("( {guards} )");
+        let argv = legacy_gate_argv(&program);
+        let projected =
+            super::super::gate_secret_env::changed_component_hydration_commands(root, &argv)
+                .expect("recognize generated review loop");
+        assert!(projected.contains(changed));
+        assert!(!projected.contains(&paths[0]));
+        let measure = |command: &str| {
+            let before = super::super::telemetry::write_bytes().unwrap();
+            let outcomes = hydrate_gate_dependency_roots(root, "fixture", &[command]).unwrap();
+            let writes = super::super::telemetry::write_bytes().unwrap() - before;
+            (outcomes, writes)
+        };
+        let (after, after_bytes) = measure(&projected);
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert_eq!(after[0].package_root, *changed);
+        assert!(root.join(changed).join("vendor/blob").is_file());
+        assert!(!root.join(&paths[0]).join("vendor").exists());
+        fs::remove_dir_all(root.join(changed).join("vendor")).unwrap();
+        let (before, before_bytes) = measure(&program);
+        assert_eq!(before.len(), paths.len(), "{before:?}");
+        eprintln!(
+            "synthetic gate dependency hydration write_bytes: {before_bytes} -> {after_bytes}"
+        );
+    });
+}
+
 #[test]
 fn gate_dependency_hydration_records_one_phase_for_multiple_candidates() {
     let timing_dir = tempfile::tempdir().unwrap();

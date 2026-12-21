@@ -68,10 +68,20 @@ an install.
 Lab workspaces can restore declared dependency outputs on the same runner instead
 of reinstalling. The cache matches the provider and install command, the contents
 of its lockfiles and manifests, the runner's toolchain, and its OS and architecture.
-Restores copy into the workspace; the job does not run against a shared install
-tree. Installs without a complete cache key or output layout run normally.
+Restores materialize private outputs; the job does not run against a shared
+install tree. On Linux, publication first tries to reflink directory outputs.
+When reflinks are unavailable (for example on ext4), it stores compressed
+archives rather than writing a second expanded tree. If archiving is unavailable,
+publication falls back to a private copy. Restoring an archive still writes the
+expanded dependency tree to the workspace. Installs without a complete cache key
+or output layout run normally.
 `agent-task status` and `diagnose` report recorded Lab setup steps with `cache`
-set to `hit`, `miss`, or `bypassed` where available.
+set to `hit`, `miss`, or `bypassed` where available. On Linux, the receipt's
+`gate.lab.materialize.dependency_hydration` span carries `proc_write_bytes`
+when measured. This is a `/proc/self/io` delta including reaped descendants,
+separate from the gate command's write count. It does not cover the earlier
+workspace transfer or separate dependency clones or runtime setup performed
+inside the command.
 
 The Node.js adapter uses `yarn install --immutable` for Yarn Berry (a `.yarnrc.yml`
 or a `packageManager` version of Yarn 2 or later), and `--frozen-lockfile` for

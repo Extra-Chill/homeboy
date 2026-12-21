@@ -5,7 +5,9 @@
 //! declared outputs (`vendor/`, `node_modules/`) are saved under a key made of
 //! the provider, install argv, declared outputs, platform, tool version, and the
 //! contents of the provider's key files (lockfiles and manifests). A later
-//! workspace whose key matches restores that copy instead of reinstalling.
+//! workspace whose key matches restores private outputs instead of reinstalling.
+//! Prefer reflinks; on filesystems such as ext4, compress the cache publication
+//! rather than writing a second expanded dependency tree.
 use super::provider::DependencyProviderHydrationPlan;
 use super::DependencyInstallOutputKind;
 use fs4::fs_std::FileExt;
@@ -14,7 +16,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-const CACHE_SCHEMA: &str = "homeboy/dependency-output-cache/v1";
+const CACHE_SCHEMA: &str = "homeboy/dependency-output-cache/v2";
 /// Keep an idle tree for a week. Retain the existing count bound as well,
 /// since each entry contains a full dependency tree.
 const IDLE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -114,7 +116,13 @@ impl OutputCache {
             let _ = remove_path(&self.entry);
         }
         if !self.entry.is_dir()
-            || !copy_outputs(&self.entry, install_root, &self.outputs, &self.optional)
+            || !restore_outputs(
+                &self.entry.join("tree"),
+                install_root,
+                &self.outputs,
+                &self.optional,
+                Some(&self.entry),
+            )
         {
             return false;
         }
@@ -138,7 +146,7 @@ impl OutputCache {
         ));
         let _ = remove_path(&staging);
         let saved = std::fs::create_dir_all(&staging).is_ok()
-            && self.outputs.iter().all(|output| {
+            && self.outputs.iter().enumerate().all(|(index, output)| {
                 if output
                     .ancestors()
                     .any(|part| install_root.join(part).is_symlink())
@@ -149,11 +157,11 @@ impl OutputCache {
                 if self.optional.contains(output) && !source.is_dir() {
                     return !source.exists() && !source.is_symlink();
                 }
-                let target = staging.join(output);
+                let target = staging.join("tree").join(output);
                 target
                     .parent()
                     .is_some_and(|parent| std::fs::create_dir_all(parent).is_ok())
-                    && copy_preserving(&source, &target)
+                    && save_output(&source, &target, &staging, index)
             })
             && std::fs::write(staging.join(LAST_USED), b"").is_ok()
             && std::fs::rename(&staging, &self.entry).is_ok();
@@ -230,6 +238,16 @@ pub(super) fn copy_outputs(
     outputs: &[PathBuf],
     optional: &[PathBuf],
 ) -> bool {
+    restore_outputs(source, target, outputs, optional, None)
+}
+
+fn restore_outputs(
+    source: &Path,
+    target: &Path,
+    outputs: &[PathBuf],
+    optional: &[PathBuf],
+    archive_entry: Option<&Path>,
+) -> bool {
     if outputs.iter().any(|output| {
         target.join(output).symlink_metadata().is_ok()
             || output.ancestors().skip(1).any(|parent| {
@@ -241,15 +259,23 @@ pub(super) fn copy_outputs(
     }) {
         return false;
     }
-    for output in outputs {
-        if optional.contains(output) && !source.join(output).exists() {
+    for (index, output) in outputs.iter().enumerate() {
+        let tree = source.join(output);
+        let archive = archive_entry
+            .map(|entry| archive_path(entry, index))
+            .filter(|archive| archive.is_file());
+        if archive.is_none() && optional.contains(output) && !tree.exists() {
             continue;
         }
         let destination = target.join(output);
         let copied = destination
             .parent()
             .is_some_and(|parent| fs::create_dir_all(parent).is_ok())
-            && copy_preserving(&source.join(output), &destination);
+            && if let Some(archive) = archive {
+                unpack_output(&archive, &destination)
+            } else {
+                copy_preserving(&tree, &destination, false)
+            };
         if !copied {
             for output in outputs {
                 let _ = remove_path(&target.join(output));
@@ -323,16 +349,83 @@ fn version(tool: &str, cwd: &Path, environment: &[(String, String)]) -> Option<S
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// Copy a tree keeping symlinks, modes, and timestamps (`node_modules/.bin`
-/// and pnpm's layout are symlinks).
-fn copy_preserving(source: &Path, target: &Path) -> bool {
-    let mut command = Command::new("cp");
+fn archive_path(entry: &Path, index: usize) -> PathBuf {
+    entry.join(".archives").join(format!("{index}.tar.gz"))
+}
+
+fn save_output(source: &Path, target: &Path, entry: &Path, index: usize) -> bool {
     #[cfg(target_os = "linux")]
-    command.arg("--reflink=auto");
+    if source.is_dir() && !source.is_symlink() {
+        if copy_preserving(source, target, true) {
+            return true;
+        }
+        if remove_path(target).is_err() {
+            return false;
+        }
+        let archive = archive_path(entry, index);
+        if archive
+            .parent()
+            .is_some_and(|parent| fs::create_dir_all(parent).is_ok())
+            && pack_output(source, &archive)
+        {
+            return true;
+        }
+        if remove_path(&archive).is_err() {
+            return false;
+        }
+    }
+    let _ = (entry, index);
+    copy_preserving(source, target, false)
+}
+
+#[cfg(target_os = "linux")]
+fn pack_output(source: &Path, archive: &Path) -> bool {
+    quiet(
+        Command::new("tar")
+            .env_remove("TAR_OPTIONS")
+            .arg("-czf")
+            .arg(archive)
+            .arg("-C")
+            .arg(source)
+            .arg("."),
+    )
+}
+
+fn unpack_output(archive: &Path, destination: &Path) -> bool {
+    let Some(parent) = destination.parent() else {
+        return false;
+    };
+    let Ok(stage) = tempfile::tempdir_in(parent) else {
+        return false;
+    };
+    quiet(
+        Command::new("tar")
+            .env_remove("TAR_OPTIONS")
+            .arg("-xzf")
+            .arg(archive)
+            .arg("-p")
+            .arg("--no-same-owner")
+            .arg("-C")
+            .arg(stage.path()),
+    ) && fs::rename(stage.path(), destination).is_ok()
+}
+
+/// Preserve symlinks, modes, and timestamps, but never link a gate's files to
+/// the cache's inodes. A hardlink would allow mutations through either path.
+fn copy_preserving(source: &Path, target: &Path, reflink_only: bool) -> bool {
+    let mut command = Command::new("cp");
+    if cfg!(target_os = "linux") {
+        command.arg(if reflink_only {
+            "--reflink=always"
+        } else {
+            "--reflink=auto"
+        });
+    }
+    quiet(command.arg("-a").arg(source).arg(target))
+}
+
+fn quiet(command: &mut Command) -> bool {
     command
-        .arg("-a")
-        .arg(source)
-        .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -353,6 +446,57 @@ fn remove_path(path: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compressed_cache_restore_keeps_private_outputs_and_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let entry = temp.path().join("cache");
+        let archive = archive_path(&entry, 0);
+        let source = temp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let payload = vec![b'a'; 1024 * 1024];
+        fs::write(source.join("tool"), &payload).unwrap();
+        fs::set_permissions(source.join("tool"), fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("tool", source.join("link")).unwrap();
+        assert!(pack_output(&source, &archive));
+        assert!(fs::metadata(&archive).unwrap().len() < 10 * 1024);
+
+        let cache = OutputCache {
+            root: temp.path().to_path_buf(),
+            entry,
+            outputs: vec!["vendor".into(), "optional".into()],
+            optional: vec!["vendor".into(), "optional".into()],
+        };
+        fs::write(source.join("tool"), b"edited after publication").unwrap();
+        assert!(cache.restore(&workspace));
+        let tool = workspace.join("vendor/tool");
+        assert_eq!(fs::read(&tool).unwrap(), payload);
+        assert_eq!(
+            fs::metadata(&tool).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::read_link(workspace.join("vendor/link")).unwrap(),
+            Path::new("tool")
+        );
+        assert!(!workspace.join("optional").exists());
+        fs::write(&tool, b"gate-local mutation").unwrap();
+        assert!(
+            !cache.restore(&workspace),
+            "never overwrite existing outputs"
+        );
+        fs::remove_dir_all(workspace.join("vendor")).unwrap();
+        assert!(cache.restore(&workspace));
+        assert_eq!(fs::read(&tool).unwrap(), payload);
+        fs::remove_dir_all(workspace.join("vendor")).unwrap();
+        fs::write(&archive, b"corrupt").unwrap();
+        assert!(!cache.restore(&workspace));
+        assert_eq!(fs::read_dir(&workspace).unwrap().count(), 0);
+    }
 
     #[test]
     fn lock_tightens_a_runner_owned_root_created_with_the_default_umask() {
