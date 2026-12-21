@@ -1,6 +1,6 @@
 //! Replacement execution fencing belongs at command start, not gate admission.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use homeboy_core::Result;
@@ -14,7 +14,6 @@ thread_local! {
     static BEFORE_COMMAND: RefCell<Option<Start>> = RefCell::new(None);
     static ON_JOB_SUBMITTED: RefCell<Option<Submitted>> = RefCell::new(None);
     static ON_OWNED_JOB_SUBMITTED: RefCell<Option<OwnedSubmitted>> = RefCell::new(None);
-    static BASE_REPLAY: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(crate) fn with_command_start<T>(start: Start, operation: impl FnOnce() -> T) -> T {
@@ -45,9 +44,6 @@ pub(crate) fn with_fresh_dispatch_guard<T>(
 }
 
 pub(super) fn check_fresh_dispatch() -> Result<()> {
-    if base_replay_active() {
-        return Ok(());
-    }
     FRESH_DISPATCH_GUARD.with(|slot| slot.borrow().clone().map_or(Ok(()), Err))
 }
 
@@ -61,8 +57,9 @@ pub fn before_command_start() -> Result<()> {
     Ok(())
 }
 
-/// Differential probes are not candidate verification jobs. In an ordered
-/// round they must not start or update a replacement gate's recovery fence.
+/// Test stand-ins for receipts from earlier daemon jobs must not start or
+/// update a replacement gate's recovery fence.
+#[cfg(test)]
 pub(crate) fn without_candidate_tracking<T>(operation: impl FnOnce() -> T) -> T {
     struct Restore(Option<Start>, Option<Submitted>);
     impl Drop for Restore {
@@ -78,28 +75,6 @@ pub(crate) fn without_candidate_tracking<T>(operation: impl FnOnce() -> T) -> T 
     with_fresh_dispatch_guard(None, operation)
 }
 
-/// Run `operation` as a base replay: every gate it starts replays a failed
-/// gate on the immutable base, and its durable progress says so (#19676).
-pub(crate) fn with_base_replay<T>(operation: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            BASE_REPLAY.with(|replay| replay.set(self.0));
-        }
-    }
-    let _restore = Restore(BASE_REPLAY.with(|replay| replay.replace(true)));
-    operation()
-}
-
-/// Whether the gate starting on this thread is a base replay rather than
-/// candidate verification.
-pub(crate) fn base_replay_active() -> bool {
-    BASE_REPLAY.with(Cell::get)
-}
-
-/// Run `operation` with `submitted` recording each runner job a gate hands
-/// to a remote daemon, so recovery can find the job after a controller that
-/// died before it saw the job start (#18709).
 pub(crate) fn with_job_submission<T>(submitted: Submitted, operation: impl FnOnce() -> T) -> T {
     struct Restore(Option<Submitted>);
     impl Drop for Restore {

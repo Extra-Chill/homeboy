@@ -1857,7 +1857,7 @@ fn a_recoverable_cook_batch_announces_each_blocker_once() {
                     blocker_code: Some(
                         match cook_id.ends_with("-n3-a1") {
                             true => "base_conflict",
-                            false => "gate_baseline_red",
+                            false => "gate_failed",
                         }
                         .into(),
                     ),

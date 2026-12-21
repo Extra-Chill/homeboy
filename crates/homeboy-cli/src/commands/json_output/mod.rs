@@ -846,10 +846,9 @@ fn agent_task_command_run(
     let summary_stdout = stdout_result.as_ref().ok().and_then(|payload| {
         let kind = summary_kind?;
         // Diagnose's compact report is a stdout presentation, not a change
-        // to the piped JSON summary. Keep the existing baseline display.
+        // to the piped JSON summary.
         if kind == super::agent_task_summary::AgentTaskSummaryKind::Diagnose
             && !super::utils::response::human_output()
-            && !payload["baseline_stop_remedy"].is_string()
         {
             return None;
         }

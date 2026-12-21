@@ -69,7 +69,6 @@ pub enum CookStatus {
     Superseded,
     NoCandidate,
     /// Gates failed on the verified base as well as the candidate.
-    BaselineRed,
     FinalizationFailed,
     GateDeclarationInvalid,
     ReproPassesOnBase,
@@ -118,7 +117,6 @@ impl CookStatus {
             Self::SupersededByActiveCook => "superseded_by_active_cook",
             Self::Superseded => "superseded",
             Self::NoCandidate => "no_candidate",
-            Self::BaselineRed => "baseline_red",
             Self::FinalizationFailed => "finalization_failed",
             Self::GateDeclarationInvalid => "gate_declaration_invalid",
             Self::ReproPassesOnBase => "repro_passes_on_base",

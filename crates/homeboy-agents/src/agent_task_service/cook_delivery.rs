@@ -29,7 +29,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::cook::*;
-use super::cook_baseline::compare_gate_failures_to_verified_base;
 use super::cook_promotion::*;
 use super::cook_recipe::CookRecipeStore;
 use super::AgentTaskRunResult;
@@ -361,10 +360,6 @@ pub enum CookDeliveryBlockerCode {
     /// The task was resolved outside the Cook, so its candidate has nothing
     /// left to deliver (#20209).
     ResolvedExternally,
-    /// Every gate that rejected the candidate fails the same way on the
-    /// immutable base, so re-running the declared gates cannot verify it
-    /// (#19943, #20291).
-    GateBaselineRed,
     Environment,
     /// The candidate's gate verdict stopped delivery.
     #[serde(untagged)]
@@ -384,7 +379,6 @@ impl CookDeliveryBlockerCode {
             Self::Policy => "policy",
             Self::Cancelled => "cancelled",
             Self::ResolvedExternally => "resolved_externally",
-            Self::GateBaselineRed => "gate_baseline_red",
             Self::Environment => "environment",
         }
     }
@@ -786,12 +780,10 @@ impl CookDelivery {
                     | AgentTaskPromotionStatus::Gate(GateVerdict::NoChangesGateFailed)
             )
         ) {
-            blocked(promotion.and_then(baseline_red_blocker).unwrap_or_else(|| {
-                gate_blocker(
-                    CookDeliveryBlockerCode::Gate(GateVerdict::GateFailed),
-                    &gates,
-                )
-            }))
+            blocked(gate_blocker(
+                CookDeliveryBlockerCode::Gate(GateVerdict::GateFailed),
+                &gates,
+            ))
         } else if promotion_status
             == Some(AgentTaskPromotionStatus::Gate(
                 GateVerdict::GateEnvironmentUnavailable,
@@ -883,9 +875,6 @@ impl CookDelivery {
             ) => (recoverable, Some(CookStatus::CandidateRecoverable)),
             (CookDeliveryState::Blocked, Some(Code::Environment)) => {
                 (recoverable, Some(CookStatus::BlockedEnvironment))
-            }
-            (CookDeliveryState::Blocked, Some(Code::GateBaselineRed)) => {
-                (recoverable, Some(CookStatus::BaselineRed))
             }
             (CookDeliveryState::Blocked, Some(Code::ResolvedExternally)) => (
                 Some(RunExecutionState::Succeeded),
@@ -1197,27 +1186,6 @@ fn gate_blocker(code: CookDeliveryBlockerCode, gates: &[CookDeliveryGate]) -> Co
         target_move: None,
         output: gate.and_then(|gate| gate.output.clone()),
     }
-}
-
-/// The blocker of a candidate rejected only by gates that also fail on the
-/// immutable base (#20291). Its message is the cause
-/// [`super::cook_recovery::baseline_red_refusal`] reports; the read surface
-/// that knows the Cook adds the commands that make progress.
-fn baseline_red_blocker(promotion: &Value) -> Option<CookDeliveryBlocker> {
-    let report: crate::agent_task_promotion::AgentTaskPromotionReport =
-        serde_json::from_value(promotion.clone()).ok()?;
-    report
-        .blocked_only_by_baseline_red()
-        .then(|| CookDeliveryBlocker {
-            code: CookDeliveryBlockerCode::GateBaselineRed,
-            message: super::cook_recovery::baseline_red_cause(&report),
-            paths: Vec::new(),
-            next_action: None,
-            cause: None,
-            evidence: "/cook_delivery/artifacts/promotion".to_string(),
-            target_move: None,
-            output: None,
-        })
 }
 
 fn manual_failure_blocker(failure: &Value) -> CookDeliveryBlocker {
@@ -1560,13 +1528,8 @@ pub(super) fn publication_status(finalization: &Value) -> (CookStatus, bool) {
     (status, published)
 }
 
-fn to_json<T: Serialize>(value: &T) -> Result<Value> {
-    serde_json::to_value(value).map_err(|error| Error::internal_json(error.to_string(), None))
-}
-
-/// Apply the candidate and run its gates (promotion). Continues with the
-/// report, a gate-failed one compared against its verified base; ends the
-/// Cook when another live owner holds the claim or promotion was rejected.
+/// Apply the candidate and run its gates. Return the candidate verdict,
+/// or end the Cook if another live owner holds the claim or promotion was rejected.
 pub(super) fn ensure_verified(
     ctx: &mut CookDeliveryContext<'_, '_>,
     record: &AgentTaskRunRecord,
@@ -1600,7 +1563,7 @@ pub(super) fn ensure_verified(
     // A regate the operator starts on an already-cancelled mission may
     // publish; a cancel that lands during this promotion ends it unpublished.
     let fenced_at_start = mission_fenced(lifecycle_store, cook_id);
-    let mut promotion = match promote_with_gate_setup_retries(
+    let promotion = match promote_with_gate_setup_retries(
         ctx.side_effects,
         lifecycle_store,
         options,
@@ -1690,79 +1653,7 @@ pub(super) fn ensure_verified(
         );
         return Ok(ControlFlow::Break(report));
     }
-    compare_failed_gates_to_verified_base(lifecycle_store, options, run_id, &mut promotion)?;
     Ok(ControlFlow::Continue(promotion))
-}
-
-/// Replay a gate-failed promotion's failing gates on its verified base, so the
-/// report tells the candidate's own failures from inherited ones.
-fn compare_failed_gates_to_verified_base(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    options: &CookRequest,
-    run_id: &str,
-    promotion: &mut AgentTaskPromotionReport,
-) -> Result<()> {
-    if !promotion.status.gate_failed() {
-        return Ok(());
-    }
-    let timing = match lifecycle_store.open_observation_initialized() {
-        Ok(store) => Some(store),
-        Err(error) => {
-            homeboy_core::log_status!(
-                "observe",
-                "gate replay timing persistence failed: {}",
-                error
-            );
-            None
-        }
-    };
-    let _replay_phase = timing
-        .as_ref()
-        .map(|store| store.phase_timer(run_id).into_guard("gate.replay"));
-    let base_sha = promotion
-        .verified_base
-        .as_ref()
-        .map(|base| base.sha.clone())
-        .ok_or_else(|| {
-            Error::validation_invalid_argument(
-                "promotion.verified_base",
-                "gate-failed Cook promotion has no immutable verified base for differential verification",
-                None,
-                None,
-            )
-        })?;
-    let repository_root = promotion.target.path.clone().ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "promotion.target.path",
-            "gate-failed Cook promotion has no candidate repository path for differential verification",
-            None,
-            None,
-        )
-    })?;
-    // The differential replays run after the promotion's supervision
-    // scope closed. Reopen the declared scope so a Lab runner enforces
-    // the declared gate budgets instead of its defaults (#15856).
-    crate::agent_task_promotion::with_gate_supervision(
-        options.gates.declared_supervision(),
-        || {
-            compare_gate_failures_to_verified_base(
-                &lifecycle_store.open_observation_initialized()?,
-                promotion,
-                &options.gates,
-                std::path::Path::new(&repository_root),
-                &base_sha,
-                options.gates.gate_timeout(),
-                options
-                    .gates
-                    .gate_environment
-                    .admitted_component_id
-                    .as_deref(),
-                |_compared, _total| Ok(()),
-            )
-        },
-    )?;
-    lifecycle_store.record_promotion(run_id, to_json(promotion)?)?;
-    Ok(())
 }
 
 /// Publish a green candidate (commit, push, PR) on the base its gates

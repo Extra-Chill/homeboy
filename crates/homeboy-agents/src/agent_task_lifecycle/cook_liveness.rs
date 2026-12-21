@@ -36,10 +36,10 @@ pub const DEFAULT_COOK_CONTINUATION_DEADLINE_SECONDS: u64 = 3 * 60 * 60;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CookLivePhase {
     pub schema: &'static str,
-    /// `gating`, `preparing_gates`, `finalizing`, `base_gates`, or the
+    /// `gating`, `preparing_gates`, `finalizing`, or the
     /// controller phase.
     pub phase: String,
-    /// `gating: gate 2/3 npm test, base replay (4.2m)`
+    /// `gating: gate 2/3 npm test (4.2m)`
     pub summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gate: Option<String>,
@@ -47,8 +47,6 @@ pub struct CookLivePhase {
     pub gate_ordinal: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gate_total: Option<u64>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub base_replay: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase_started_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,9 +81,6 @@ pub struct CookLivePhase {
     pub continuation_retry: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continuation_retry_limit: Option<u32>,
-    /// The pre-agent base gate the Cook is on, when it is in base gating.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub base_gate: Option<super::CookBaseGate>,
     /// Gate runner jobs replaced for this pass (#20227).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gate_restart_count: Option<u64>,
@@ -154,13 +149,8 @@ pub fn cook_live_phase_at(
             .map(str::to_string)
     };
     let raw_phase = text(source, "phase").unwrap_or_else(|| "continuing".into());
-    let base_gate = promotion
-        .is_none()
-        .then(|| super::cook_base_gate(record))
-        .flatten();
     let phase = match (promotion.is_some(), raw_phase.as_str()) {
         (false, _) if driver.is_some() => "waiting_for_cook_driver".to_string(),
-        (false, _) if base_gate.is_some() => super::BASE_GATES_PHASE.to_string(),
         (true, "gate") => "gating".to_string(),
         (true, "hydration" | "gate_materialization") => "preparing_gates".to_string(),
         (true, "apply") => "applying".to_string(),
@@ -172,7 +162,6 @@ pub fn cook_live_phase_at(
     let position = promotion.map(|progress| &progress["gate_position"]);
     let gate_ordinal = position.and_then(|position| position["ordinal"].as_u64());
     let gate_total = position.and_then(|position| position["total"].as_u64());
-    let base_replay = position.is_some_and(|position| position["base_replay"] == true);
     let phase_started_at = text(source, "phase_started_at");
     // Claiming advances the record timestamp before promotion can report
     // progress, including while reconstructing the attempt request.
@@ -212,17 +201,12 @@ pub fn cook_live_phase_at(
         Some(_) => PUBLICATION_REVERIFYING_PHASE.to_string(),
         None => phase,
     };
-    let mut summary = match (
-        base_gate.as_ref().filter(|_| driver.is_none()),
-        &reverifying,
-    ) {
-        (Some(base_gate), _) => base_gate.summary(now),
-        (None, Some(reverifying)) => reverifying.describe(),
-        (None, None) => live_phase_summary(
+    let mut summary = match &reverifying {
+        Some(reverifying) => reverifying.describe(),
+        None => live_phase_summary(
             &phase,
             gate.as_deref(),
             gate_ordinal.zip(gate_total),
-            base_replay,
             phase_elapsed_seconds,
         ),
     };
@@ -250,7 +234,6 @@ pub fn cook_live_phase_at(
         gate,
         gate_ordinal,
         gate_total,
-        base_replay,
         continuation_elapsed_seconds,
         continuation_deadline_seconds: continuation_started_at
             .as_ref()
@@ -267,8 +250,6 @@ pub fn cook_live_phase_at(
         admission_wait_summary,
         runner_job_id: if let Some(progress) = promotion {
             text(progress, "runner_job_id")
-        } else if let Some(base_gate) = &base_gate {
-            base_gate.runner_job_id.clone()
         } else if continuation_owner.is_none() {
             record.runner_job_id().map(str::to_string)
         } else {
@@ -279,7 +260,6 @@ pub fn cook_live_phase_at(
             .map(|work| work.retries),
         continuation_retry_limit: continuation_owner
             .map(|_| crate::agent_task_service::MAX_CONTINUATION_RETRIES),
-        base_gate,
         gate_restart_count,
         last_gate_restart,
     })
@@ -386,7 +366,6 @@ fn live_phase_summary(
     phase: &str,
     gate: Option<&str>,
     position: Option<(u64, u64)>,
-    base_replay: bool,
     elapsed_seconds: Option<u64>,
 ) -> String {
     let mut parts = Vec::new();
@@ -396,9 +375,6 @@ fn live_phase_summary(
         }
         (Some(gate), None) => parts.push(format!("gate {gate}")),
         (None, _) => {}
-    }
-    if base_replay {
-        parts.push("base replay".to_string());
     }
     let mut summary = phase.to_string();
     if !parts.is_empty() {

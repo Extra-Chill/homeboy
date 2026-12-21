@@ -1,5 +1,17 @@
 # Recorded gate verdicts
 
+## Cook gate execution
+
+Cook runs ordinary verification gates on the candidate, not on the pinned base.
+After admission, Cook starts the provider without running ordinary gates. A
+failed candidate gate blocks successful delivery; Cook does not run the same
+gate on the base to decide whether to accept the failure. Declaration and
+toolchain preflight can still reject a gate that cannot be run.
+
+Explicit repro gates are different: `--repro` and `--repro-file` must fail on
+the pinned base and pass on the candidate. A repro that passes on base stops
+Cook before the provider starts.
+
 ## Local host admission
 
 Local gates on one host share an admission queue across every process using
@@ -44,76 +56,6 @@ holders (Cook, gate index, elapsed), pressure, `lab_charged_holders`, and ranked
 `eta_seconds`, the fields the Lab step queue publishes. `agent-task status`
 reports `local_admission` for a queued Cook. Private command text is never
 published in these views.
-
-## Cook base admission
-
-Before dispatching a provider, Cook checks the ordinary deterministic gates
-on its pinned base, using the same check as batch preflight. Under the default
-`new-failures-only` policy, a red test gate with a complete set of structured
-failure IDs is recorded as `baseline_red` and deferred to candidate comparison.
-Other ordinary red gates still stop Cook before dispatch, as do ordinary red
-gates under `strict` or `require-pass`. The refusal explains when the test runner
-could not identify all failing tests. The baseline verdict and Cook summary show
-the available IDs subject to the gate's reveal policy.
-
-Mix ordinary gates with `--verify-require-pass <COMMAND>` or
-`--verify-require-pass-file <PATH>` for acceptance checks that must pass on the
-candidate. Cook still observes these gates on its pinned base, but a red base
-is evidence, not a reason to stop dispatch. Unlike `--repro`, these gates need
-not fail on base. File inputs are snapshotted like `--verify-file`, and the
-policy is retained for repair and recovery. Preview entries and gate verdicts
-identify the override as `baseline_policy: "require-pass"`; ordinary gates use
-the Cook's `--baseline-policy`. If the same public program is declared both
-ways, the must-pass policy wins. Comparison benchmarks and repro gates retain
-their separate base/candidate contracts.
-
-Within a workflow instance, baseline preflight verdicts are shared by
-repository, base commit, gate and execution inputs, under a per-gate lock.
-Siblings reuse both passes and failures. An already-dispatched attempt can
-finish, but Cook checks for a shared red verdict before it can spend another
-attempt. An unavailable check is not cached as a red verdict.
-
-Candidate comparison still classifies failures when it runs (for example,
-when regating an already-produced candidate). An existing comparison
-observation records `baseline_status: "reused: <baseline run id>"`.
-
-Each conclusive comparison records `baseline_comparison.failure_attribution` in
-the gate receipt: `classification` is `gate_already_red_on_baseline` when every
-candidate failure also fails on the base, or `candidate_broke_gate` otherwise,
-with complete `base_failures` and `head_failures` lists and the set difference
-in `new_failures` (the intersection is `inherited_failures`).
-When both runs identify their test failures from complete structured results,
-only new failures block. Inherited failures keep their failed exit code and are
-reported as accepted inherited failures, not passing tests.
-
-When the initial comparison would blame the candidate, Cook performs one extra
-run on each side under the same timeout and recorded gate inputs. Only failures
-present in both candidate runs and absent from the union of baseline failures
-block promotion. `failure_attribution.flaky_failures` lists identities seen in
-only one run on either side; these never block on their own. For example, base
-`{a,b}` then `{a}` and candidate `{a,b,c}` then `{a,c}` produces inherited `{a}`,
-new `{c}`, and flaky `{b}`. An opaque candidate that passes its extra run is
-explicitly recorded as flaky-passing, with its original failure evidence retained.
-Replay errors or timeouts remain inconclusive and cannot excuse a failed gate.
-
-Subset acceptance requires comparable failure identities on both sides. If
-neither run names its failures, a red base and red candidate are reported as
-`baseline_red`; their normalized failure fingerprints are retained in the
-base/head lists as evidence. If only one side names failures, the runs are not comparable
-and the candidate failure blocks as `candidate_broke_gate`.
-The pre-dispatch check records `cook_gate_baseline` on the run regardless of
-baseline policy. For candidate verification,
-`--baseline-policy=require-pass` and per-gate must-pass declarations keep the
-base comparison and its `failure_attribution` on the gate as evidence, but never
-accept a candidate failure as inherited: a gate the base also fails stays
-`failed` with `baseline_comparison.result` `candidate_regression`, so the Cook
-repairs it within its attempt budget and publishes a draft if it stays red.
-Repro gates retain their separate requirement to demonstrate the issue on base.
-
-Cook reports, control-plane status/list summaries, and shared CLI verdicts expose
-an `inherited_failures` count of accepted red gates. Completion notifications name
-that count explicitly as inherited, not passing. Lifecycle success remains success;
-this additive evidence distinguishes it from an entirely green verification.
 
 ## Candidate verdict reuse
 

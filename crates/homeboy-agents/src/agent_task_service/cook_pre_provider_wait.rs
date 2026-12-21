@@ -2,8 +2,7 @@
 //!
 //! A read-only projection over what the run already recorded: the controller
 //! startup phase in `cook_progress` (with its `phase_started_at` heartbeat
-//! clock), the baseline gate admission evidence the admission reports, and the
-//! Lab materialization phase. Status reads it; nothing here admits, schedules
+//! clock) and the Lab materialization phase. Status reads it; nothing here admits, schedules
 //! or writes.
 
 use chrono::{DateTime, Utc};
@@ -11,8 +10,7 @@ use serde_json::{json, Value};
 
 use crate::agent_task_gate::phases::format_minutes;
 use crate::agent_task_lifecycle::{
-    cook_base_gate, AgentTaskLifecycleStore, AgentTaskRunRecord,
-    BASE_GATE_ADMISSION_PROGRESS_PHASE, CONTROLLER_PRE_PROVIDER_PHASES,
+    AgentTaskLifecycleStore, AgentTaskRunRecord, CONTROLLER_PRE_PROVIDER_PHASES,
 };
 
 /// The structured pre-provider wait for `record`, or `None` when the run is
@@ -66,7 +64,6 @@ pub fn cook_pre_provider_wait_at(record: &AgentTaskRunRecord, now: DateTime<Utc>
         None => label.to_string(),
     };
     match phase {
-        BASE_GATE_ADMISSION_PROGRESS_PHASE => Some(baseline_gate_wait(record, since, now)),
         "gate_toolchain_preflight" | "dependency_tool_preflight" => {
             let label = if phase == "gate_toolchain_preflight" {
                 "gate readiness probe (gate toolchains)"
@@ -106,46 +103,6 @@ pub fn cook_pre_provider_wait_at(record: &AgentTaskRunRecord, now: DateTime<Utc>
     }
 }
 
-/// Baseline gate admission: the base gate's Lab run and whether it is queued
-/// or running, or the base-gate lock held by another Cook, as
-/// [`cook_base_gate`] reads the recorded evidence.
-fn baseline_gate_wait(
-    record: &AgentTaskRunRecord,
-    since: Option<&str>,
-    now: DateTime<Utc>,
-) -> Value {
-    let phase = BASE_GATE_ADMISSION_PROGRESS_PHASE;
-    let Some(base_gate) = cook_base_gate(record) else {
-        return wait_value(
-            phase,
-            phase,
-            since,
-            now,
-            "baseline gate admission".to_string(),
-        );
-    };
-    let waiting_for = if base_gate.state == "waiting_for_lock" {
-        "baseline_gate_lock"
-    } else {
-        phase
-    };
-    let mut wait = wait_value(waiting_for, phase, since, now, base_gate.detail());
-    if let Some(holder) = &base_gate.holder {
-        let mut holder = holder.clone();
-        holder["local"] = json!(true);
-        wait["holder"] = holder;
-    }
-    wait["command"] = json!(base_gate.gate);
-    wait["runner_id"] = json!(base_gate.runner_id);
-    wait["lab_run_id"] = json!(base_gate.lab_run_id);
-    wait["state"] = json!(base_gate.state);
-    if let Some(index) = base_gate.gate_index {
-        wait["gate_index"] = json!(index);
-        wait["gate_count"] = json!(base_gate.gate_count);
-    }
-    wait
-}
-
 fn wait_value(
     waiting_for: &str,
     phase: &str,
@@ -171,7 +128,6 @@ fn parse(value: &str) -> Option<DateTime<Utc>> {
         .map(|value| value.with_timezone(&Utc))
 }
 
-/// ``waiting: baseline gate 1/2 `cargo test` on homeboy-lab, Lab run lab-gate-1 queued, 21.0m``
 pub fn cook_pre_provider_wait_line(wait: &Value) -> Option<String> {
     let detail = wait["detail"].as_str()?;
     Some(match wait["elapsed_ms"].as_u64() {
@@ -256,70 +212,6 @@ mod tests {
     }
 
     #[test]
-    fn baseline_gate_admission_names_the_gate_and_runner() {
-        let record = record(json!({"cook_progress": {
-            "phase": "baseline_gate_admission",
-            "phase_started_at": "2026-11-29T19:23:25Z",
-            "updated_at": "2026-11-29T19:44:00Z",
-            "detail": "still running; elapsed=1235s",
-            "activity_observed_at": "2026-11-29T19:33:00Z",
-            "activity": {"baseline_gate_admission": {
-                "scope": "gate", "state": "running", "gate_index": 2, "gate_count": 2,
-                "command": "cargo test --workspace --lib -q", "runner_id": "homeboy-lab",
-            }},
-        }}));
-
-        let wait = cook_pre_provider_wait_at(&record, now()).expect("wait");
-
-        assert_eq!(wait["waiting_for"], "baseline_gate_admission");
-        assert_eq!(wait["phase"], "baseline_gate_admission");
-        assert_eq!(wait["since"], "2026-11-29T19:23:25Z");
-        assert_eq!(wait["elapsed_ms"], 1_260_000);
-        assert_eq!(wait["runner_id"], "homeboy-lab");
-        assert_eq!(
-            cook_pre_provider_wait_line(&wait).unwrap(),
-            "waiting: baseline gate 2/2 `cargo test --workspace --lib -q` on homeboy-lab, running, 21.0m"
-        );
-    }
-
-    #[test]
-    fn baseline_gate_lock_names_the_local_holder_cook() {
-        let record = record(json!({"cook_progress": {
-            "phase": "baseline_gate_admission",
-            "phase_started_at": "2026-11-29T19:23:25Z",
-            "activity_observed_at": "2026-11-29T19:23:26Z",
-            "activity": {"baseline_gate_admission": {
-                "scope": "gate", "state": "waiting_for_lock",
-                "command": "cargo fmt --all --check", "runner_id": "homeboy-lab",
-                "holder": {"cook_id": "wf-cook-n1", "run_id": "wf-cook-n1-attempt-1", "pid": 42},
-            }},
-        }}));
-
-        let wait = cook_pre_provider_wait_at(&record, now()).expect("wait");
-
-        assert_eq!(wait["waiting_for"], "baseline_gate_lock");
-        assert_eq!(wait["holder"]["cook_id"], "wf-cook-n1");
-        assert_eq!(wait["holder"]["local"], true);
-        assert!(wait["detail"]
-            .as_str()
-            .unwrap()
-            .contains("held by local Cook wf-cook-n1 (run wf-cook-n1-attempt-1)"));
-    }
-
-    #[test]
-    fn stale_baseline_evidence_from_an_earlier_pass_is_not_reported() {
-        let record = record(json!({"cook_progress": {
-            "phase": "baseline_gate_admission",
-            "phase_started_at": "2026-11-29T19:23:25Z",
-            "activity_observed_at": "2026-11-29T18:00:00Z",
-            "activity": {"baseline_gate_admission": {"state": "waiting_for_lock"}},
-        }}));
-        let wait = cook_pre_provider_wait_at(&record, now()).expect("wait");
-        assert_eq!(wait["waiting_for"], "baseline_gate_admission");
-        assert_eq!(wait["detail"], "baseline gate admission");
-    }
-
-    #[test]
     fn pre_admit_readiness_probe_is_a_gate_readiness_wait() {
         for (phase, kind) in [
             ("gate_toolchain_preflight", "gate toolchains"),
@@ -368,7 +260,7 @@ mod tests {
             "cook_progress": {"phase": "provider_start"},
         }));
         assert!(cook_pre_provider_wait_at(&bound, now()).is_none());
-        bound.metadata = json!({"cook_progress": {"phase": "baseline_gate_admission"}});
+        bound.metadata = json!({"cook_progress": {"phase": "gate_toolchain_preflight"}});
         bound.set_state_for_test(RunExecutionState::Failed);
         assert!(cook_pre_provider_wait_at(&bound, now()).is_none());
         let provider = record(json!({"cook_progress": {"phase": "provider_running"}}));

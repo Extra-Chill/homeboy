@@ -236,7 +236,7 @@ fn gate_counts(
     let mut counts = CookStatusGateCounts::default();
     for gate in delivery.into_iter().flat_map(|delivery| &delivery.gates) {
         match gate.state {
-            AgentTaskGateStatus::Succeeded | AgentTaskGateStatus::AcceptedInheritedFailure => {
+            AgentTaskGateStatus::Succeeded => {
                 counts.passed += 1;
             }
             AgentTaskGateStatus::Failed => counts.failed += 1,

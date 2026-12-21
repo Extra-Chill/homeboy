@@ -110,12 +110,8 @@ pub(crate) fn friction(store: &ObservationStore, args: RunsFrictionArgs) -> CmdR
                 && d.pointer("/publication/published").and_then(Value::as_bool) != Some(true)
                 && d["gates"].as_array().is_some_and(|g| {
                     !g.is_empty()
-                        && g.iter().all(|g| {
-                            matches!(
-                                g["state"].as_str(),
-                                Some("succeeded" | "accepted_inherited_failure")
-                            )
-                        })
+                        && g.iter()
+                            .all(|g| matches!(g["state"].as_str(), Some("succeeded")))
                 })
         });
         let submission_to_pr_ms = super::cook_timing::submission_to_pr_ms(store, run)?;
