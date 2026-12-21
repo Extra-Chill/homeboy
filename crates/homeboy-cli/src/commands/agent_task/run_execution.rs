@@ -139,6 +139,7 @@ pub(crate) fn validate_cook_admission(
     let repository = repository?;
     validate_existing_cook_destination(args)?;
     preflight_pull_request_branch_claim(args, repository.as_ref())?;
+    super::run_base_admission::validate_explicit_cook_base(args, repository.as_ref())?;
     Ok(repository)
 }
 

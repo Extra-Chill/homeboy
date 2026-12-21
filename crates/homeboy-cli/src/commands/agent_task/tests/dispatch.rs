@@ -1780,11 +1780,30 @@ fn cook_fork_clone_upstream_remote_is_not_an_identity_conflict() {
             .status()
             .expect("create linked worktree")
             .success());
-        let fork = "https://github.com/fork-owner/two-factor.git";
+        // Admission probes origin for the replayed --base main. Keep the fork
+        // distinct from upstream without contacting GitHub.
+        let origin = tempfile::tempdir().expect("fork origin");
+        let fork_path = origin.path().join("two-factor.git");
+        crate::test_support::run_git_command(
+            base.path(),
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                ".",
+                fork_path.to_str().unwrap(),
+            ],
+        );
+        let fork = format!("file://localhost{}", fork_path.display());
         let upstream = "https://github.com/WordPress/two-factor.git";
-        add_remote(base.path(), "origin", fork);
+        add_remote(base.path(), "origin", &fork);
         add_remote(base.path(), "upstream", upstream);
-        register_component("two-factor", base.path(), fork);
+        write_component_without_collision_validation(homeboy::core::component::Component {
+            id: "two-factor".to_string(),
+            local_path: base.path().display().to_string(),
+            remote_url: Some(fork),
+            ..Default::default()
+        });
 
         // The detached child replays the preview's destination as --to-worktree.
         let cook = |repo: Option<&str>| {
@@ -1810,7 +1829,8 @@ fn cook_fork_clone_upstream_remote_is_not_an_identity_conflict() {
         assert_eq!(resolved.component.as_deref(), Some("two-factor"));
         assert_eq!(
             resolved.repository_identity.expect("identity")["remote_identity"],
-            "git://github.com/fork-owner/two-factor"
+            format!("git://localhost{}", fork_path.with_extension("").display())
+                .to_ascii_lowercase()
         );
         super::super::run::validate_cook_admission(&mut child_args(), None)
             .expect("detached handoff destination validation passes");
