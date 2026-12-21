@@ -1379,6 +1379,7 @@ mod tests {
             vec!["BoxTree.php".to_string(), "Capture.php".to_string()],
         );
         promotion.candidate = Some(crate::agent_task::AgentTaskCandidate {
+            excluded_dependency_paths: 0,
             base_sha: base.clone(),
             candidate_sha: candidate_sha.clone(),
             tree_sha,
@@ -2899,6 +2900,7 @@ mod tests {
                 dirty: Some(true),
             },
             candidate: Some(crate::agent_task::AgentTaskCandidate {
+                excluded_dependency_paths: 0,
                 base_sha: "base".to_string(),
                 candidate_sha: "patch".to_string(),
                 tree_sha: "abc123".to_string(),

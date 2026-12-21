@@ -40,6 +40,11 @@ pub(crate) fn measure(
     environment.auto_offload = false;
     // This checkout is already pinned; do not rewrite the shared origin ref.
     environment.base_ref = None;
+    // Promotion scopes changed-since gates to the candidate; a base sample
+    // scopes to the base itself, so admission and promotion share one record.
+    environment
+        .variables
+        .insert("HOMEBOY_GATE_DIFF_HEAD".into(), base.to_string());
     if environment.lab_runner.is_none() {
         environment.lab_runner = crate::agent_task_gate::placement::declared_runner(command)?;
     }

@@ -1912,6 +1912,11 @@ fn promote_committed_changes(
 ) -> Result<AgentTaskPromotionReport> {
     let mut outcome = outcome.clone();
     outcome.candidate = Some(crate::agent_task::AgentTaskCandidate {
+        excluded_dependency_paths: outcome
+            .candidate
+            .as_ref()
+            .filter(|candidate| candidate.candidate_sha == committed_patch.candidate)
+            .map_or(0, |candidate| candidate.excluded_dependency_paths),
         base_sha: committed_patch.base_ref.clone(),
         candidate_sha: committed_patch.candidate.clone(),
         tree_sha: committed_patch.tree_sha.clone(),
@@ -2510,6 +2515,14 @@ fn run_promotion_gates_inner(
     // Generated gates are templates until the immutable candidate is harvested.
     // Never resolve a moving remote branch in the executable gate.
     let mut bound_options = options.clone();
+    if let Some(candidate) = committed_candidate {
+        // Changed-since gates must scope against the committed candidate, not
+        // union in files the gate's own setup wrote to the worktree.
+        bound_options.gates.gate_environment.variables.insert(
+            "HOMEBOY_GATE_DIFF_HEAD".into(),
+            candidate.candidate_sha.clone(),
+        );
+    }
     let base_branch = options
         .base_ref
         .as_deref()
@@ -3483,6 +3496,7 @@ mod lab_gate_binding_tests {
         )
         .unwrap();
         crate::agent_task::AgentTaskCandidate {
+            excluded_dependency_paths: 0,
             base_sha,
             candidate_sha,
             tree_sha,
@@ -4956,19 +4970,22 @@ fn capture_declared_base_with_git_and_timeout(
             timeout,
         ));
     }
+    let reference = format!("refs/heads/{base_ref}");
     let sha = String::from_utf8_lossy(&observed.stdout)
-        .split_whitespace()
-        .next()
-        .filter(|sha| !sha.is_empty())
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .find_map(|(sha, name)| (name == reference && !sha.is_empty()).then_some(sha))
         .ok_or_else(|| {
-            Error::validation_invalid_argument(
+            let mut error = Error::validation_invalid_argument(
                 "base_ref",
                 format!(
                     "declared base `{base_ref}` was not found on origin before promotion gates"
                 ),
                 None,
                 None,
-            )
+            );
+            error.details["reason"] = serde_json::json!("origin_branch_missing");
+            error
         })?
         .to_string();
     fetch_declared_base_sha(worktree_path, base_ref, &sha, git, environment, timeout)?;

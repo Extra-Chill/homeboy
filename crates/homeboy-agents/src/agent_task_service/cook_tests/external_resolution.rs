@@ -200,6 +200,7 @@ fn candidate_already_on_base_supersedes_instead_of_retrying() {
             promotion.provenance["worktree_path"] = serde_json::json!(path);
             promotion.changed_files = vec!["lib.rs".to_string()];
             promotion.candidate = Some(crate::agent_task::AgentTaskCandidate {
+                excluded_dependency_paths: 0,
                 base_sha: base.clone(),
                 candidate_sha: candidate.clone(),
                 tree_sha: git(&work, &["rev-parse", "HEAD^{tree}"]),
@@ -234,6 +235,7 @@ fn finalization_on_a_target_containing_the_candidate_supersedes_without_an_alert
         applied.target.path = Some(path.clone());
         applied.changed_files = vec!["lib.rs".to_string()];
         applied.candidate = Some(crate::agent_task::AgentTaskCandidate {
+            excluded_dependency_paths: 0,
             base_sha: base.clone(),
             candidate_sha: candidate.clone(),
             tree_sha: git(&work, &["rev-parse", "HEAD^{tree}"]),

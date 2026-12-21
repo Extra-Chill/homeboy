@@ -974,6 +974,9 @@ pub(crate) fn existing_cook_caller_workspace(
     };
     let mut resolved = args.clone();
     resolve_cook_repository(&mut resolved)?;
+    if registered_primary_cook_cwd(&resolved).is_some() {
+        return Ok(None);
+    }
     Ok(Some(serde_json::json!({
         "repository": resolved.dispatch.repo.primary(),
         "working_directory": path,
@@ -1040,12 +1043,37 @@ pub(super) fn validate_cook_destination_identity(
     args: &AgentTaskCookArgs,
     destination: &Path,
 ) -> homeboy::core::Result<()> {
-    let identity = args.repository_identity.as_ref();
     homeboy::core::worktree_provider::require_linked_worktree_mutation_path(
         destination,
         &destination.display().to_string(),
     )?;
-    let Some(expected) = identity
+    validate_cook_checkout_remote(args, destination)
+}
+
+pub(super) fn registered_primary_cook_cwd(args: &AgentTaskCookArgs) -> Option<PathBuf> {
+    let identity = args.repository_identity.as_ref()?;
+    identity.get("component_id")?.as_str()?;
+    let cwd = Path::new(args.dispatch.cwd.as_deref()?)
+        .canonicalize()
+        .ok()?;
+    // Only reinterpret exact checkout roots attested during repository
+    // selection, not paths inside a worktree or arbitrary non-linked paths.
+    if identity.get("workspace_path")?.as_str()? != cwd.to_str()? {
+        return None;
+    }
+    use homeboy::core::git;
+    let git_dir = git::output_optional(&cwd, &["rev-parse", "--absolute-git-dir"])?;
+    let git_dir = Path::new(git_dir.trim()).canonicalize().ok()?;
+    (git_dir == git::git_common_dir(&cwd, None).ok()?).then_some(cwd)
+}
+
+pub(super) fn validate_cook_checkout_remote(
+    args: &AgentTaskCookArgs,
+    destination: &Path,
+) -> homeboy::core::Result<()> {
+    let Some(expected) = args
+        .repository_identity
+        .as_ref()
         .and_then(|identity| identity.get("remote_identity"))
         .and_then(Value::as_str)
     else {
@@ -1166,7 +1194,7 @@ pub(super) fn fresh_derived_cook_branch(
     Err(homeboy::core::Error::validation_invalid_argument(
         "to_worktree",
         format!(
-            "every derived destination for `{base}` from generation {first} to {last} is retired; to rework an existing branch pass its PR as --task-url https://github.com/<owner>/<repo>/pull/<n>, or pass --to-worktree and --head explicitly"
+            "every derived destination for `{base}` from generation {first} to {last} is already occupied; pass a fresh --head to choose another destination"
         ),
         Some(base.to_string()),
         None,

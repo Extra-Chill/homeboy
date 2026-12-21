@@ -14,6 +14,7 @@ pub mod agent_task_candidate_tree;
 pub mod agent_task_config_materialization;
 pub mod agent_task_contract;
 pub(crate) mod agent_task_cook_loop;
+mod agent_task_dependency_paths;
 pub mod agent_task_dispatch_plan;
 pub mod agent_task_dispatch_service;
 pub mod agent_task_executor_evidence;

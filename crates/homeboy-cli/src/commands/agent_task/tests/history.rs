@@ -34,6 +34,7 @@ fn persist_cook_run(
             record.metadata[key] = value.clone();
         }
         record.candidate = candidate_sha.map(|sha| AgentTaskCandidate {
+            excluded_dependency_paths: 0,
             base_sha: "base".to_string(),
             candidate_sha: sha.to_string(),
             tree_sha: "tree".to_string(),
