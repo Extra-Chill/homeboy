@@ -99,32 +99,45 @@ impl TargetMove {
         let branch = target.branch.as_str();
         let live = target.live_sha.clone().unwrap_or_default();
         let (verdict, code, mut error, tip, paths) = match self {
-            Self::Unmoved | Self::Disjoint { .. } | Self::Reverified { .. } | Self::Skipped { .. } => return None,
+            Self::Unmoved
+            | Self::Disjoint { .. }
+            | Self::Reverified { .. }
+            | Self::Skipped { .. } => return None,
             Self::Contained { tip } => (
                 "contained",
                 CookDeliveryBlockerCode::ResolvedExternally,
                 Error::invalid_argument(
                     "candidate",
-                    format!("the current target `{branch}` at {tip} already contains the Cook changes"),
+                    format!(
+                        "the current target `{branch}` at {tip} already contains the Cook changes"
+                    ),
                 ),
                 tip.clone(),
                 Vec::new(),
             ),
-            Self::Conflict { tip, paths } => (
-                "conflict",
-                CookDeliveryBlockerCode::BaseConflict,
-                Error::validation_invalid_argument(
+            Self::Conflict { tip, paths } => {
+                let next = format!(
+                    "homeboy agent-task recover {}",
+                    homeboy_core::error::posix_quote_arg(run_id)
+                );
+                let mut error = Error::validation_invalid_argument(
                     "candidate",
                     format!(
-                        "candidate {candidate_sha} conflicts with the moved target `{branch}` at {tip} on {}; repair it onto the current target",
+                        "candidate {candidate_sha} conflicts with the moved target `{branch}` at {tip} on {}; repair it with `{next}`",
                         paths.join(", ")
                     ),
                     None,
-                    None,
-                ),
-                tip.clone(),
-                paths.clone(),
-            ),
+                    Some(vec![next.clone()]),
+                );
+                error.details["next_command"] = serde_json::Value::String(next);
+                (
+                    "conflict",
+                    CookDeliveryBlockerCode::BaseConflict,
+                    error,
+                    tip.clone(),
+                    paths.clone(),
+                )
+            }
             Self::Red { gates } => {
                 let mut error = super::validate_finalization_gates(gates)
                     .err()
