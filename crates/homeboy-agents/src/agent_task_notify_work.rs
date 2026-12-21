@@ -17,7 +17,6 @@ pub(super) struct Work {
     pub facts: Vec<(String, String)>,
     /// The versioned Cook summary every read surface emits (#18817).
     pub summary: homeboy_control_plane_contract::CookSummary,
-    pub baseline_failure: Option<Value>,
 }
 
 impl Work {
@@ -140,13 +139,6 @@ pub(super) fn metadata(report: &AgentTaskCookReport, component: Option<&str>) ->
             ));
         }
     }
-    let baseline_failure = record.as_ref().and_then(|record| {
-        record.metadata["cook_gate_baseline"]
-            .as_array()?
-            .iter()
-            .find(|gate| crate::agent_task_service::red_base_prerequisite(gate))
-            .cloned()
-    });
     let summary = record
         .as_ref()
         .map(|record| match &report.report_stores {
@@ -174,7 +166,6 @@ pub(super) fn metadata(report: &AgentTaskCookReport, component: Option<&str>) ->
         links,
         facts,
         summary,
-        baseline_failure,
     }
 }
 

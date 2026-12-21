@@ -186,6 +186,44 @@ fn compact_doctor_projection_bounds_evidence_and_renders_action() {
 }
 
 #[test]
+fn compact_doctor_projection_leaves_inode_accounting_in_full_output() {
+    let (mut report, _) = run("local").expect("local doctor report");
+    let filesystem = serde_json::json!({
+        "path": "/fixture",
+        "total_bytes": 11_000, "used_bytes": 1_000, "free_bytes": 10_000,
+        "total_inodes": 100, "used_inodes": 96, "free_inodes": 4,
+    });
+    let pressure = serde_json::from_value(serde_json::json!({
+        "schema": homeboy::core::runner_inventory::PRESSURE_SCHEMA,
+        "disk": filesystem,
+        "roots": [{
+            "name": "controller-scratch", "root": "/fixture/scratch",
+            "bytes": 500, "entries": 90, "inodes": 91, "filesystem": filesystem,
+            "measurement": "measured", "source": "walk", "complete": true, "errors": 0,
+        }],
+        "deadline_ms": 2_000, "elapsed_ms": 1,
+    }))
+    .expect("pressure fixture");
+    report.pressure = Some(pressure);
+
+    let compact = compact_projection(&report);
+    let compact_disk = &compact["pressure"]["disk"];
+    let compact_root = &compact["pressure"]["roots"][0];
+    assert_eq!(compact_disk["free_bytes"], 10_000);
+    assert_eq!(compact_root["entries"], 90);
+    for key in ["total_inodes", "used_inodes", "free_inodes"] {
+        assert!(compact_disk.get(key).is_none());
+    }
+    assert!(compact_root.get("inodes").is_none());
+    assert!(compact_root.get("filesystem").is_none());
+
+    let full = output_projection(report, true);
+    assert_eq!(full["pressure"]["disk"], filesystem);
+    assert_eq!(full["pressure"]["roots"][0]["inodes"], 91);
+    assert_eq!(full["pressure"]["roots"][0]["filesystem"], filesystem);
+}
+
+#[test]
 fn doctor_projection_retains_provider_readiness_in_compact_and_full_modes() {
     for full in [false, true] {
         let (mut report, _) = run("local").expect("local doctor report");

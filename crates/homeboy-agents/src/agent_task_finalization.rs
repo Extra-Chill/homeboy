@@ -580,7 +580,6 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
                 changed_files = reverified_files;
                 intent.changed_files.clone_from(&changed_files);
                 if gates_reran {
-                    options.review_dossier.inherited_failures.clear();
                     options.review_dossier.verified_commands = verified_commands;
                     options.evidence.verification.targeted_checks_run = options
                         .review_dossier
@@ -1303,9 +1302,7 @@ pub(crate) fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result
         let unexecuted = gates.iter().all(|gate| {
             matches!(
                 gate.status,
-                HomeboyGateStatus::Passed
-                    | HomeboyGateStatus::AcceptedInheritedFailure
-                    | HomeboyGateStatus::Blocked
+                HomeboyGateStatus::Passed | HomeboyGateStatus::Blocked
             )
         });
         let mut refusal = Error::validation_invalid_argument(
@@ -1678,8 +1675,6 @@ fn validate_durable_publication_eligibility(
         ),
         Ok(crate::agent_task_promotion::AgentTaskPromotionCandidate::Git { .. })
     );
-    // The same passing verdict recovery step selection uses: a proven
-    // inherited failure passes and stays recorded as evidence (#17508).
     let failed_draft = gate_failed_draft
         && (promotion.status
             == crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(
@@ -1780,7 +1775,7 @@ fn validate_durable_publication_eligibility(
     }
 
     let reason = if !green_gates {
-        "publication refused: gates are not green; at least one gate is required and inherited failures must have baseline proof"
+        "publication refused: gates are not green; at least one passing gate is required"
     } else if !fingerprinted_candidate {
         "publication refused: candidate is not fingerprinted"
     } else if promotion.status != crate::agent_task_promotion::AgentTaskPromotionStatus::Applied {

@@ -374,7 +374,6 @@ fn manual_finalization_options(
         verified_commands: Vec::new(),
         cook_run: None,
         failed_gates: Vec::new(),
-        inherited_failures: Vec::new(),
         self_review: None,
         changed_public_contracts: evidence.changed_public_contracts.clone(),
         public_contract_evidence: evidence.public_contract_evidence.clone(),

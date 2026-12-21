@@ -471,82 +471,6 @@ esac
     }
 }
 
-/// `--preview --check-gates` runs the declared gates on the resolved base
-/// before any provider work, and a gate red there fails the preview (#16888).
-#[cfg(unix)]
-#[test]
-fn check_gates_preview_fails_on_a_gate_red_on_base() {
-    let home = tempfile::tempdir().expect("home");
-    let repository = tempfile::tempdir().expect("repository");
-    let repo = repository.path().join("fixture");
-    initialize_git_repository(&repo);
-    let base = String::from_utf8(
-        Command::new("git")
-            .args(["-C", repo.to_str().unwrap(), "rev-parse", "HEAD"])
-            .output()
-            .expect("git rev-parse")
-            .stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-    let path = super::fake_pi::install(home.path(), "test model");
-    let preview = |gate: &str| {
-        Command::new(homeboy_bin())
-            .current_dir(&repo)
-            .env("PATH", &path)
-            .env("HOME", home.path())
-            .env("XDG_CONFIG_HOME", home.path().join(".config"))
-            .env("XDG_DATA_HOME", home.path().join(".local/share"))
-            .env("HOMEBOY_NO_UPDATE_CHECK", "1")
-            .args([
-                "--placement",
-                "local",
-                "agent-task",
-                "cook",
-                "--repo",
-                repo.to_str().unwrap(),
-                "--base",
-                "main",
-                "--head",
-                "fix/check-gates",
-                "--prompt",
-                "Change the fixture",
-                "--human",
-                "--no-finalize",
-                "--verify",
-                gate,
-                "--preview",
-                "--check-gates",
-            ])
-            .output()
-            .expect("run Cook preview")
-    };
-    let text = |output: &std::process::Output| {
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
-    };
-
-    let red = preview("echo 'fixture is broken' >&2; false");
-    assert!(!red.status.success(), "{}", text(&red));
-    assert!(
-        text(&red).contains(&format!("is red on base {base}: fixture is broken")),
-        "{}",
-        text(&red)
-    );
-
-    let green = preview("test -f README.md");
-    assert!(green.status.success(), "{}", text(&green));
-    assert!(
-        text(&green).contains(&format!("Base gates: 1 green on main ({base})")),
-        "{}",
-        text(&green)
-    );
-}
-
 #[test]
 fn unresolved_backend_preview_binds_stable_replay_lifecycle_without_mutation() {
     let home = tempfile::tempdir().expect("home");
@@ -835,21 +759,6 @@ fn cook_preview_lists_file_and_injected_gate_sources() {
         })
     );
     assert!(!json.to_string().contains("private-gate"), "{json}");
-
-    let (_, json) = preview(&[
-        "--verify-require-pass",
-        "test -f ready",
-        "--verify-require-pass-file",
-        "acceptance.sh",
-    ]);
-    let gates = &json["data"]["resolved"]["gates"];
-    assert_eq!(gates["public"], 4);
-    assert_eq!(gates["baseline_policy"], "new-failures-only");
-    assert_eq!(gates["entries"][2]["source"], "verify-require-pass");
-    assert_eq!(gates["entries"][2]["baseline_policy"], "require-pass");
-    assert_eq!(gates["entries"][3]["source"], "verify-require-pass-file");
-    assert_eq!(gates["entries"][3]["baseline_policy"], "require-pass");
-    assert_eq!(gates["entries"][3]["path"], "acceptance.sh");
 }
 
 #[test]

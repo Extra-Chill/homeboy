@@ -457,7 +457,8 @@ fn compact_lab_capacity(value: &serde_json::Value) -> serde_json::Value {
     })
 }
 
-/// Pressure without root paths or record provenance, which `--full` keeps.
+/// Pressure without detailed inode accounting, root paths, or record
+/// provenance. Those stay in `--full` so roots do not crowd out checks.
 fn compact_pressure(
     pressure: &homeboy::core::runner_inventory::PressureReport,
 ) -> serde_json::Value {

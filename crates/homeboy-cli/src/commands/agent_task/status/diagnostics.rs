@@ -945,8 +945,8 @@ pub(super) fn attach_lab_admission_wait(
 }
 
 /// What a non-terminal Cook is doing before its provider starts (#19554):
-/// readiness probes, baseline gate admission (or another Cook's base-gate
-/// lock), Lab source materialization, or any other controller startup phase.
+/// readiness probes, repro checks, Lab source materialization, or another
+/// controller startup phase.
 /// A more specific wait already attached (Lab admission, local pressure,
 /// operator) keeps its `waiting_for`; the structured `wait` is still shown.
 pub(super) fn attach_pre_provider_wait(value: &mut Value, record: &AgentTaskRunRecord) {

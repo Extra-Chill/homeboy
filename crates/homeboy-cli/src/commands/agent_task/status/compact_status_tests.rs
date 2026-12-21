@@ -365,62 +365,6 @@ fn duplicate_artifacts_uri(index: usize) -> String {
     format!("homeboy://{}-{index}", "u".repeat(8 * 1024))
 }
 
-/// #19554: a non-terminal Cook blocked in baseline gate admission reports a
-/// real wait reason (not "queued" with `waiting_for: null`) in the JSON and
-/// a `waiting:` line in the human summary.
-#[test]
-fn baseline_gate_admission_projects_waiting_for_and_summary_line() {
-    use homeboy::agents::agent_task_lifecycle::AgentTaskRunRecord;
-    use homeboy_lifecycle_contract::RunExecutionState;
-
-    let started = chrono::Utc::now() - chrono::Duration::minutes(21);
-    let mut record = AgentTaskRunRecord::new_queued(
-        "wf-cook-n0-attempt-1".to_string(),
-        "plan".to_string(),
-        "/plan".to_string(),
-        started.to_rfc3339(),
-    );
-    record.metadata = json!({"cook_id": "wf-cook-n0", "cook_progress": {
-        "phase": "baseline_gate_admission",
-        "phase_started_at": started.to_rfc3339(),
-        "updated_at": chrono::Utc::now().to_rfc3339(),
-        "detail": "still running; elapsed=1260s",
-        "activity_observed_at": chrono::Utc::now().to_rfc3339(),
-        "activity": {"baseline_gate_admission": {
-            "scope": "gate", "state": "running",
-            "command": "cargo test --workspace --lib -q", "runner_id": "homeboy-lab",
-        }},
-    }});
-    record.set_state_for_test(RunExecutionState::Running);
-    let mut value = json!({
-        "schema": "homeboy/control-plane-run/v1",
-        "run": "wf-cook-n0-attempt-1",
-        "state": "running",
-        "phase": "provider_start",
-        "waiting_for": null,
-    });
-
-    super::attach_pre_provider_wait(&mut value, &record);
-    let compact = compact_control_plane_status(value);
-
-    assert_eq!(compact["waiting_for"], "baseline_gate_admission");
-    assert_eq!(compact["wait"]["phase"], "baseline_gate_admission");
-    assert_eq!(compact["wait"]["runner_id"], "homeboy-lab");
-    assert!(compact["wait"]["elapsed_ms"].as_u64().unwrap() >= 21 * 60_000);
-    assert!(compact["wait"]["since"].is_string());
-    let human = crate::commands::agent_task_summary::render_agent_task_summary(
-        crate::commands::agent_task_summary::AgentTaskSummaryKind::Status,
-        &compact,
-    )
-    .expect("human summary");
-    assert!(
-        human.contains(
-            "waiting: baseline gate `cargo test --workspace --lib -q` on homeboy-lab, running, 21."
-        ),
-        "{human}"
-    );
-}
-
 /// A more specific wait (Lab admission) keeps its token; the structured
 /// pre-provider `wait` is still attached.
 #[test]

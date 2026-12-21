@@ -112,6 +112,21 @@ impl<T, E: std::fmt::Display> MaterializationIo<T> for std::result::Result<T, E>
         self.map_err(|source| {
             let context = format!("{side} materialization");
             let mut error = Error::internal_io(source.to_string(), Some(context.clone()));
+            if error.is_storage_exhausted() {
+                let probe = super::existing_ancestor(path).map(|ancestor| {
+                    homeboy_core::observation::disk_budget::disk_budget(
+                        ancestor,
+                        &context,
+                        "capacity unavailable",
+                    )
+                });
+                error = homeboy_core::capacity::storage_exhaustion_at(
+                    path,
+                    probe.as_ref().and_then(|disk| disk.available_bytes),
+                    probe.as_ref().and_then(|disk| disk.available_inodes),
+                    source.to_string(),
+                );
+            }
             error.message = format!(
                 "{}: {operation} {}: {source} ({context})",
                 error.message,

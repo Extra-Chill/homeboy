@@ -625,9 +625,8 @@ fn attach_provider_activity(value: &mut Value, record: &AgentTaskRunRecord) {
 /// still its last recorded lifecycle phase (#20632): a Lab-dispatched Cook
 /// keeps `cook_progress.phase = provider_start` while its runner gates.
 fn attach_timeline_phase(value: &mut Value, record: &AgentTaskRunRecord) {
-    if value["phase"] != agent_task_lifecycle::BASE_GATES_PHASE
-        && (value["phase"].as_str().is_none()
-            || value["phase"] != record.metadata["cook_progress"]["phase"])
+    if value["phase"].as_str().is_none()
+        || value["phase"] != record.metadata["cook_progress"]["phase"]
     {
         return;
     }
@@ -637,22 +636,6 @@ fn attach_timeline_phase(value: &mut Value, record: &AgentTaskRunRecord) {
     if let Some(current) =
         agent_task_service::cook_timeline_phase_in_store(&store, record, chrono::Utc::now())
     {
-        if current.phase == agent_task_lifecycle::BASE_GATES_PHASE {
-            value["state"] = json!("running");
-            value["progress"] = json!(current.label);
-            if let Some(live) = value["live_phase"].as_object_mut() {
-                live.insert("summary".to_string(), json!(current.label));
-                live.insert(
-                    "phase_started_at".to_string(),
-                    json!(current.phase_started_at),
-                );
-                live.insert(
-                    "phase_elapsed_seconds".to_string(),
-                    json!(current.phase_elapsed_seconds),
-                );
-                live.remove("base_gate");
-            }
-        }
         value["phase"] = json!(current.phase);
         value["current_phase"] = json!(current);
     }
