@@ -238,32 +238,36 @@ pub(crate) fn record_lab_offload_phase_with_submission_in_store(
         )?,
     };
     let record_id = record.run_id.clone();
-    let updated = lifecycle_store.mutate_record(&record.run_id, |record| {
-        if record.state().is_terminal() {
-            return false;
-        }
-        record.updated_at = Some(now_timestamp());
-        let phase_started_at = record.updated_at.clone().unwrap_or_else(now_timestamp);
-        let metadata = record.ensure_metadata_object();
-        record_lab_offload_phase_metadata(
-            lifecycle_store,
-            &record_id,
-            metadata,
-            input.phase,
-            &phase_started_at,
-        );
-        metadata.insert("provider_state".to_string(), json!("pending"));
-        if let Some(remote_workspace) = input.remote_workspace {
-            metadata.insert("remote_workspace".to_string(), json!(remote_workspace));
-        }
-        if let Some(source_checkout) = input.source_checkout {
-            metadata.insert("source_checkout".to_string(), source_checkout.clone());
-        }
-        if let Some(provider_rotation) = input.provider_rotation {
-            metadata.insert("provider_rotation".to_string(), provider_rotation.clone());
-        }
-        true
-    })?;
+    let updated = lifecycle_store.advance_when(
+        &record.run_id,
+        AgentTaskAdvance::BindRunnerExecution,
+        |record, _| {
+            if record.state().is_terminal() {
+                return false;
+            }
+            record.updated_at = Some(now_timestamp());
+            let phase_started_at = record.updated_at.clone().unwrap_or_else(now_timestamp);
+            if let Some(workspace) = input.remote_workspace {
+                record.set_remote_workspace(workspace);
+            }
+            let metadata = record.ensure_metadata_object();
+            record_lab_offload_phase_metadata(
+                lifecycle_store,
+                &record_id,
+                metadata,
+                input.phase,
+                &phase_started_at,
+            );
+            metadata.insert("provider_state".to_string(), json!("pending"));
+            if let Some(source_checkout) = input.source_checkout {
+                metadata.insert("source_checkout".to_string(), source_checkout.clone());
+            }
+            if let Some(provider_rotation) = input.provider_rotation {
+                metadata.insert("provider_rotation".to_string(), provider_rotation.clone());
+            }
+            true
+        },
+    )?;
     let updated = match updated {
         Some(record) => record,
         None => lifecycle_store.read_record(&record.run_id)?,
@@ -297,14 +301,9 @@ pub fn record_local_lab_identity_fallback(
     record.updated_at = Some(now_timestamp());
     let metadata = record.ensure_metadata_object();
     for key in [
-        "runner_id",
-        "runner_job_id",
-        "runner_execution_record",
-        "runner_submission_intent",
         "handoff_acceptance",
         "lab_staging_controller_job_id",
         "lab_staging_controller_runner_id",
-        "remote_workspace",
         "remote_command",
     ] {
         metadata.remove(key);
@@ -332,6 +331,8 @@ pub fn record_local_lab_identity_fallback(
         AgentTaskAdvance::ReleaseLabHandoff,
         |record, write| {
             record.set_lab_handoff(write, None);
+            record.set_runner_binding(write, None, None);
+            record.clear_runner_transport();
             record.release_run_owner(write, RunOwnerRole::LabAdmission);
             Ok(())
         },
@@ -777,10 +778,6 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
     });
     let metadata = record.ensure_metadata_object();
     metadata.insert("kind".to_string(), json!("lab_offload_detached_handoff"));
-    if let Some(intent) = metadata.get_mut("runner_submission_intent") {
-        intent["state"] = json!("accepted");
-        intent["accepted_at"] = json!(accepted_at);
-    }
     record_lab_offload_phase_metadata(
         lifecycle_store,
         &run_id,
@@ -795,16 +792,6 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
         json!("controller handoff complete; awaiting authoritative runner daemon result"),
     );
     metadata.insert("provider_state".to_string(), json!("active"));
-    // The accepted handoff is the one owner of the runner and job identity.
-    // Drop the proxy's pre-acceptance runner binding and planned execution so
-    // no second copy can disagree with it.
-    metadata.remove("runner_id");
-    metadata.remove("runner_job_id");
-    metadata.remove("runner_execution_record");
-    metadata.insert(
-        "remote_workspace".to_string(),
-        json!(input.remote_workspace),
-    );
     metadata.insert("remote_command".to_string(), json!(input.remote_command));
     record_pending_dispatch_acceptance_receipt(
         metadata,
@@ -823,6 +810,9 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
         AgentTaskAdvance::BindLabHandoff,
         |record, write| {
             record.set_lab_handoff(write, Some(accepted));
+            record.set_runner_binding(write, None, None);
+            record.clear_runner_transport();
+            record.set_remote_workspace(input.remote_workspace);
             record.release_run_owner(write, RunOwnerRole::LabAdmission);
             Ok(())
         },
@@ -910,10 +900,10 @@ fn record_lab_offload_proxy_in_store(
         materialization.remove("runner_job_id");
     }
     if let Some(metadata) = task.metadata.as_object_mut() {
-        metadata.remove("runner_job_id");
+        metadata.remove(super::runner_exec::RUNNER_JOB_ID_FIELD);
     }
     if let Some(metadata) = plan.metadata.as_object_mut() {
-        metadata.remove("runner_job_id");
+        metadata.remove(super::runner_exec::RUNNER_JOB_ID_FIELD);
     }
     let mut record = match lifecycle_store.read_record(&run_id) {
         Ok(record) => record,
@@ -970,18 +960,18 @@ fn record_lab_offload_proxy_in_store(
     if record.state().is_terminal() {
         return Ok(record);
     }
-    lifecycle_store.mutate_record(&run_id, |stored| {
+    lifecycle_store.advance_when(&run_id, AgentTaskAdvance::BindRunnerExecution, |stored, write| {
         if stored.state().is_terminal() || stored.lab_handoff() != record.lab_handoff() {
-            return RecordMutation::Skip;
+            return false;
         }
-        stored.plan_path = record.plan_path;
+        stored.plan_path.clone_from(&record.plan_path);
+        stored.set_runner_binding(write, Some(runner_id), None);
+        if remote_workspace != "pending" {
+            stored.set_remote_workspace(remote_workspace);
+        }
+        stored.runner_observation_mut().execution = Some(homeboy_core::runner_execution_envelope::RunnerExecutionRecord::planned(&run_id, runner_id, "daemon"));
         let metadata = stored.ensure_metadata_object();
         metadata.insert("kind".to_string(), json!("lab_offload_controller_proxy"));
-        // This record is the controller's durable projection of a runner handoff.
-        // It remains controller-owned until a runner-local record is independently
-        // discovered, so controller-generated commands must keep resolving here.
-        metadata.insert("lifecycle_store_owner".to_string(), json!("controller"));
-        metadata.insert("runner_id".to_string(), json!(runner_id));
         if !durable_plan
             .map(|plan| plan.services.is_empty())
             .unwrap_or(true)
@@ -996,24 +986,12 @@ fn record_lab_offload_proxy_in_store(
                 }),
             );
         }
-        if remote_workspace != "pending" {
-            metadata.insert("remote_workspace".to_string(), json!(remote_workspace));
-        }
         if !remote_command.is_empty() {
             metadata.insert("remote_command".to_string(), json!(remote_command));
         }
         metadata.insert(METADATA_KEY_RETRYABLE.to_string(), json!(true));
-        metadata.insert(
-            "runner_execution_record".to_string(),
-            serde_json::to_value(
-                homeboy_core::runner_execution_envelope::RunnerExecutionRecord::planned(
-                    &run_id, runner_id, "daemon",
-                ),
-            )
-            .unwrap_or(Value::Null),
-        );
         stored.updated_at = Some(now_timestamp());
-        RecordMutation::RenewWorkspace
+        true
     })?;
     lifecycle_store.read_record(&run_id)
 }
@@ -1089,9 +1067,6 @@ mod admission_tests {
 
             let record = store::read_record(run_id).expect("fallback record");
             assert!(record.lab_handoff().is_none());
-            assert!(record.metadata.get("runner_id").is_none());
-            assert!(record.metadata.get("runner_job_id").is_none());
-            assert!(record.metadata.get("runner_execution_record").is_none());
             assert_eq!(
                 record.metadata["lab_identity_fallback"]["selected_runner"],
                 "homeboy-lab"

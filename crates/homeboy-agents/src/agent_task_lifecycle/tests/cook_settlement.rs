@@ -11,11 +11,13 @@ fn continuation_settlement_matrix() {
                 for runner in [false, true] {
                     for outcome in [R::Succeeded, R::CandidateRecoverable, R::Failed] {
                         let state = if terminal { outcome } else { R::Running };
-                        let record: AgentTaskRunRecord = serde_json::from_value(serde_json::json!({
+                        let mut record: AgentTaskRunRecord = serde_json::from_value(serde_json::json!({
                             "schema": "homeboy/agent-task-run/v1", "run_id": "run", "plan_id": "plan",
                             "state": state, "submitted_at": "2026-01-01T00:00:00Z", "plan_path": "/plan",
-                            "metadata": if runner { serde_json::json!({"runner_id": "runner"}) } else { serde_json::json!({}) },
                         })).unwrap();
+                        if runner {
+                            record.set_runner_binding_for_test(Some("runner"), None);
+                        }
                         let settlement = CookSettlement(continuation);
                         let expected = terminal
                             && !driver

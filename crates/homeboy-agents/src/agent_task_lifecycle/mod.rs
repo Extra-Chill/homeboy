@@ -93,6 +93,7 @@ pub use control_plane_identities::{
     canonical_fanout_mission, canonical_mission, split_transport_retry_suffix,
     CanonicalControlPlaneIdentities,
 };
+pub(crate) use conversion::legacy_remote_run_id;
 pub use cook_continuation::*;
 pub use cook_effects::*;
 pub use cook_liveness::*;

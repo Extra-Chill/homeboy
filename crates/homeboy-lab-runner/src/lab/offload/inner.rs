@@ -519,9 +519,6 @@ pub(crate) fn exec_lab_context(
                 &lab_lifecycle_store,
                 run_id,
                 runner_id,
-                &remote_cwd,
-                &context.remote_command,
-                &secret_env_names,
             )?;
         }
     }

@@ -927,11 +927,7 @@ pub(super) fn cook_continuation_status(
         .pointer("/runner_queue/state")
         .and_then(Value::as_str)
         == Some("waiting_for_capacity");
-    let runner_disconnected = record
-        .metadata
-        .get("runner_liveness")
-        .and_then(Value::as_str)
-        == Some("disconnected");
+    let runner_disconnected = record.runner_disconnected();
     let placement_authority = record.execution_placement_decision().map(|decision| {
         use homeboy_lab_contract::{Placement, RunnerSelectionSource};
         let runner_source = decision.runner.as_ref().map(|runner| runner.source);
@@ -993,7 +989,7 @@ pub(super) fn cook_continuation_status(
             "state": format!("{:?}", record.state()),
             "run_id": run_id,
             "runner_id": runner_id,
-            "runner_job_status": record.metadata.get("runner_job_status"),
+            "runner_job_status": record.runner_job_status(),
         },
         "placement_authority": placement_authority,
         "remaining_phases": ["harvest", "review", "gates", "promotion", "finalization"],

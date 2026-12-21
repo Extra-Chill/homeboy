@@ -1910,7 +1910,7 @@ mod tests {
                 .as_str()
                 .expect("recovery message")
                 .contains("recovered orphaned durable cook recipe"));
-            assert_eq!(record.metadata["runner_id"], expected_runner);
+            assert_eq!(record.runner_id().unwrap_or_default(), expected_runner);
             assert!(record.execution_placement_decision().is_none());
             assert_eq!(aggregate.plan_id, expected_plan);
             assert_eq!(aggregate.totals.failed, 1);

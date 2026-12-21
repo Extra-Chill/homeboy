@@ -73,10 +73,18 @@ pub fn recover_transport_proxy_in_store(
         return Ok(None);
     }
 
-    let Some(runner_id) = transport_proxy_runner_id(&record) else {
-        return Ok(None);
+    let Some(runner_id) = record.runner_id().map(str::to_owned) else {
+        return Err(Error::validation_invalid_argument(
+            "run_id",
+            format!(
+                "Transport proxy {} has no typed runner binding; use `homeboy agent-task recover {}` instead of resuming it locally",
+                record.run_id, record.run_id
+            ),
+            None,
+            None,
+        ));
     };
-    let runner_job_id = transport_proxy_runner_job_id(&record);
+    let runner_job_id = record.runner_job_id().map(str::to_owned);
     let Some(runner_job_id) = runner_job_id else {
         return resume_transport_proxy_on_runner_in_store(lifecycle_store, record, runner_id);
     };
@@ -88,14 +96,11 @@ pub fn recover_transport_proxy_in_store(
         let metadata = record.ensure_metadata_object();
         metadata.insert(METADATA_KEY_RETRYABLE.into(), json!(true));
         metadata.insert("transport_recovery".into(), json!("required"));
-        metadata.insert("runner_id".into(), json!(runner_id));
-        metadata.insert("runner_job_id".into(), json!(runner_job_id));
         reconcile_runner_job_snapshot_in_store(lifecycle_store, &mut record, snapshot)?;
     }
     record = annotate_transport_recovery(
         lifecycle_store,
         &record,
-        &runner_id,
         Some(&runner_job_id),
         snapshot.is_err(),
     )?;
@@ -115,7 +120,6 @@ pub fn recover_transport_proxy_in_store(
 fn annotate_transport_recovery(
     store: &AgentTaskLifecycleStore,
     observed: &AgentTaskRunRecord,
-    runner_id: &str,
     job_id: Option<&str>,
     disconnected: bool,
 ) -> Result<AgentTaskRunRecord> {
@@ -141,10 +145,6 @@ fn annotate_transport_recovery(
             metadata.insert(METADATA_KEY_RETRYABLE.into(), json!(true));
         }
         metadata.insert("transport_recovery".into(), json!("required"));
-        metadata.insert("runner_id".into(), json!(runner_id));
-        if let Some(job_id) = job_id {
-            metadata.insert("runner_job_id".into(), json!(job_id));
-        }
         if disconnected {
             stored.annotate_runner_disconnected();
         }
@@ -165,8 +165,8 @@ pub fn recover_terminal_transport_proxy_evidence(run_id: &str) -> Result<bool> {
         return Ok(false);
     }
     let (Some(runner_id), Some(runner_job_id)) = (
-        transport_proxy_runner_id(&record),
-        transport_proxy_runner_job_id(&record),
+        record.runner_id().map(str::to_owned),
+        record.runner_job_id().map(str::to_owned),
     ) else {
         return Ok(false);
     };
@@ -269,9 +269,7 @@ fn resume_transport_proxy_on_runner_in_store(
     runner_id: String,
 ) -> Result<Option<TransportProxyRecovery>> {
     let remote_workspace = record
-        .metadata
-        .get("remote_workspace")
-        .and_then(Value::as_str)
+        .remote_workspace()
         .filter(|path| !path.trim().is_empty());
     let remote_command = record
         .metadata
@@ -292,7 +290,7 @@ fn resume_transport_proxy_on_runner_in_store(
         })
     });
     let Some((remote_workspace, remote_command)) = resume else {
-        record = annotate_transport_recovery(lifecycle_store, &record, &runner_id, None, false)?;
+        record = annotate_transport_recovery(lifecycle_store, &record, None, false)?;
         return Ok(Some(TransportProxyRecovery::ReconnectRequired {
             record,
             next_action: format!("homeboy runner connect {runner_id}"),
@@ -354,14 +352,7 @@ pub(crate) fn bind_pending_lab_handoff_snapshot_in_store(
         .lab_handoff()
         .filter(|_| !CookRunState::accepted_lab_handoff(record))
         .map(|handoff| handoff.runner_id.clone())
-        .or_else(|| record.runner_id().map(str::to_string))
-        // A proxy interrupted *before* Lab acceptance has neither an accepted
-        // runner_job_id nor a Pending controller handoff — the controller only
-        // recorded its planned execution intent. On recovery the runner accepts
-        // a fresh replacement job; bind it from that durable execution record's
-        // runner so snapshot validation converges instead of rejecting a valid
-        // replacement against an empty controller job id (#9382).
-        .or_else(|| planned_execution_record_runner_id(record));
+        .or_else(|| record.runner_id().map(str::to_string));
     let Some(runner_id) = runner_id else {
         return Ok(());
     };
@@ -373,12 +364,7 @@ pub(crate) fn bind_pending_lab_handoff_snapshot_in_store(
     {
         return Ok(());
     }
-    let remote_workspace = record
-        .metadata
-        .get("remote_workspace")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    let remote_workspace = record.remote_workspace().unwrap_or_default().to_string();
     let remote_command = record
         .metadata
         .get("remote_command")
@@ -416,68 +402,10 @@ pub(crate) fn bind_pending_lab_handoff_snapshot_in_store(
     Ok(())
 }
 
-/// The runner id recorded on a controller-owned proxy's durable execution
-/// record when it has a planned (pre-acceptance) execution intent but no
-/// accepted runner job yet.
-///
-/// This is the recovery-safe fallback for
-/// [`bind_pending_lab_handoff_snapshot_in_store`]:
-/// it only yields a runner when the execution record is *planned* (not yet
-/// bound to a job id), so binding a replacement job cannot latch onto a
-/// terminal execution record. The outer lifecycle record owns run identity.
-fn planned_execution_record_runner_id(record: &AgentTaskRunRecord) -> Option<String> {
-    let execution = record
-        .metadata
-        .get("runner_execution_record")
-        .and_then(|value| {
-            serde_json::from_value::<
-                    homeboy_core::runner_execution_envelope::RunnerExecutionRecord,
-                >(value.clone())
-                .ok()
-        })?;
-    if execution.job_id.is_some() {
-        return None;
-    }
-    let runner_id = execution.runner_id.trim();
-    (!runner_id.is_empty()).then(|| runner_id.to_string())
-}
-
 pub(crate) fn is_transport_proxy(record: &AgentTaskRunRecord) -> bool {
     record
         .metadata
         .get("kind")
         .and_then(Value::as_str)
         .is_some_and(|kind| kind.ends_with("_controller_proxy"))
-}
-
-fn transport_proxy_runner_id(record: &AgentTaskRunRecord) -> Option<String> {
-    record.runner_id().map(str::to_string).or_else(|| {
-        record
-            .metadata
-            .get("runner_execution_record")
-            .and_then(|value| {
-                serde_json::from_value::<
-                    homeboy_core::runner_execution_envelope::RunnerExecutionRecord,
-                >(value.clone())
-                .ok()
-            })
-            .map(|execution| execution.runner_id)
-            .filter(|runner_id| !runner_id.trim().is_empty())
-    })
-}
-
-fn transport_proxy_runner_job_id(record: &AgentTaskRunRecord) -> Option<String> {
-    record.runner_job_id().map(str::to_string).or_else(|| {
-        record
-            .metadata
-            .get("runner_execution_record")
-            .and_then(|value| {
-                serde_json::from_value::<
-                    homeboy_core::runner_execution_envelope::RunnerExecutionRecord,
-                >(value.clone())
-                .ok()
-            })
-            .and_then(|execution| execution.job_id)
-            .filter(|job_id| !job_id.trim().is_empty())
-    })
 }

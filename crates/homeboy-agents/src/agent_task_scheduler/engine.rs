@@ -2792,7 +2792,7 @@ fn child_run_id(outcome: &AgentTaskOutcome) -> Option<String> {
     first_non_empty_json_string([
         outcome.metadata.get("child_run_id"),
         outcome.metadata.get("run_id"),
-        outcome.metadata.get("remote_run_id"),
+        crate::agent_task_lifecycle::legacy_remote_run_id(&outcome.metadata),
         outcome.metadata.get("provider_run_id"),
         outcome.metadata.pointer("/provider_handle/provider_run_id"),
         outcome.outputs.pointer("/provider_run_result/run_id"),

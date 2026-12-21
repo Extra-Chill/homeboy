@@ -853,7 +853,7 @@ fn terminal_record_publishes_workspace_authority() {
             expired_at: None,
         }),
     );
-    terminal.metadata["remote_workspace"] = json!("/runner/workspace");
+    terminal.set_remote_workspace("/runner/workspace");
 
     left.write_record(&terminal).expect("terminal record");
 
