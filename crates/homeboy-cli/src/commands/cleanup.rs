@@ -1420,14 +1420,13 @@ fn artifact_root_records(
 
     let persisted = runs_service::cleanup_persisted_artifacts(PersistedArtifactCleanupOptions {
         apply: false,
-        older_than_days: policy.terminal_run_days,
+        age_policy: TerminalRunAgePolicy::configured(policy.terminal_run_days),
         run_id: None,
         kind: None,
         artifact_type: None,
         run_kind: None,
         component_id: None,
         limit: policy.limit,
-        terminal_only: true,
     })?;
     let artifact_root = persisted.artifact_root.display().to_string();
     for row in persisted.rows {
@@ -2668,8 +2667,6 @@ fn run_cleanup_category(
                     let output = runs_service::retain_terminal_runs(
                         runs_service::TerminalRunRetentionOptions {
                             apply,
-                            // `--older-than-days` overrides every kind; the
-                            // configured window keeps the per-kind floors.
                             age_policy: TerminalRunAgePolicy::resolve(
                                 terminal_run_days,
                                 args.older_than_days,
@@ -2720,14 +2717,16 @@ fn run_cleanup_category(
                     let persisted = runs_service::cleanup_persisted_artifacts(
                         PersistedArtifactCleanupOptions {
                             apply,
-                            older_than_days: terminal_run_days,
+                            age_policy: TerminalRunAgePolicy::resolve(
+                                terminal_run_days,
+                                args.older_than_days,
+                            ),
                             run_id: None,
                             kind: None,
                             artifact_type: None,
                             run_kind: None,
                             component_id: None,
                             limit,
-                            terminal_only: true,
                         },
                     )?;
                     let resources = cleanup_executor_evidence(apply, policy.scan_limit())?;

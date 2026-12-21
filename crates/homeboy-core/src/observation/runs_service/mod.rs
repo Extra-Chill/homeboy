@@ -26,7 +26,7 @@ use serde_json::Value;
 
 use super::{
     ArtifactCleanupCandidateRecord, ArtifactCleanupFilter, ArtifactRecord, ObservationStore,
-    RunListFilter, RunRecord, RunStatus,
+    RunListFilter, RunRecord, RunStatus, TerminalRunAgePolicy,
 };
 use crate::artifact_links::{cached_validated_viewer_links, public_artifact_url};
 use crate::engine::temp::CleanupSizeTotals;
@@ -52,15 +52,13 @@ pub struct ArtifactFetchOutcome {
 #[derive(Debug, Clone)]
 pub struct PersistedArtifactCleanupOptions {
     pub apply: bool,
-    pub older_than_days: i64,
+    pub age_policy: TerminalRunAgePolicy,
     pub run_id: Option<String>,
     pub kind: Option<String>,
     pub artifact_type: Option<String>,
     pub run_kind: Option<String>,
     pub component_id: Option<String>,
     pub limit: i64,
-    /// Only terminal, known run states may release persisted evidence.
-    pub terminal_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
