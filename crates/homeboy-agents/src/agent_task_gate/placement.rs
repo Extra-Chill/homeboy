@@ -2017,6 +2017,13 @@ fn carry_setup_download_caches(
     setup: &[AgentTaskGateSetupEvidence],
 ) {
     for (name, directory) in setup.iter().flat_map(|outcome| &outcome.download_cache) {
+        // This npm mapping refers to hydration's private HOME envelope. Let
+        // the gate build its own envelope around the same download store.
+        if name.eq_ignore_ascii_case("npm_config_cache")
+            && directory == super::environment_setup::PRIVATE_NPM_CACHE
+        {
+            continue;
+        }
         if !gate_declares(environment, name) {
             environment
                 .variables

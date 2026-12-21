@@ -575,7 +575,13 @@ fn managed_run_temp_dir_in_root(
         "{ALLOCATION_STAGING_PREFIX}{}",
         uuid::Uuid::new_v4()
     ));
-    fs::create_dir(&staging).map_err(|error| {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    if producer == Some(shared_cache::PRODUCER) {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&staging).map_err(|error| {
         Error::internal_io(error.to_string(), Some(format!("create temp dir {prefix}")))
     })?;
     let owner = RuntimeRunOwner {
@@ -590,7 +596,7 @@ fn managed_run_temp_dir_in_root(
             .flatten(),
         run_id: None,
         invocation_ids: Vec::new(),
-        state: "active".to_string(),
+        state: initial_owner_state(producer).to_string(),
         created_at: chrono::Utc::now().to_rfc3339(),
         completed_at: None,
         reason: None,
@@ -624,6 +630,14 @@ fn managed_run_temp_dir_in_root(
             Err(error)
         }
     }
+}
+
+fn initial_owner_state(_producer: Option<&str>) -> &'static str {
+    #[cfg(unix)]
+    if _producer == Some(shared_cache::PRODUCER) {
+        return "cache";
+    }
+    "active"
 }
 
 pub(crate) fn mark_run_dir_succeeded(path: &Path) {
@@ -928,6 +942,8 @@ mod owner_support {
 use owner_support::*;
 
 pub(super) mod scratch;
+#[cfg(unix)]
+pub(super) mod shared_cache;
 mod storage;
 use storage::*;
 
@@ -1544,6 +1560,14 @@ fn cleanup_runtime_tmp_root(
                 })
                 .unwrap_or(0);
             let lifecycle_protection = inspection_owner_protection(&owner);
+            #[cfg(unix)]
+            let lifecycle_protection = lifecycle_protection.or_else(|| {
+                if shared_cache::is_cache(&owner) {
+                    shared_cache::try_cleanup_lease(&path).err()
+                } else {
+                    None
+                }
+            });
             let pin_state = runtime_temp_pin_state(&path);
             let protection_reason = lifecycle_protection.or_else(|| match pin_state {
                 RuntimeTempPinState::Active(pid) => {
@@ -1697,6 +1721,22 @@ fn cleanup_runtime_tmp_root(
             row.reason = reason;
             output.skipped_count += 1;
         } else if let Some(reason) = eligibility_reason {
+            // Hold the exclusive cache lease through removal, not just inspection.
+            #[cfg(unix)]
+            let _cache_lease = if options.apply && shared_cache::is_cache(&inspection.owner) {
+                match shared_cache::try_cleanup_lease(&inspection.path) {
+                    Ok(lease) => Some(lease),
+                    Err(protection) => {
+                        row.reason = protection.clone();
+                        row.protection_reason = Some(protection);
+                        output.skipped_count += 1;
+                        output.rows.push(row);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             if options.apply {
                 if let Some(protection) = managed_deletion_protection(
                     &inspection.path,

@@ -1,5 +1,8 @@
 mod implementation;
 
+#[cfg(unix)]
+pub use implementation::shared_cache::SharedRuntimeCache;
+
 pub use implementation::scratch::{
     allocate_scratch, list_scratch, pin_scratch, release_scratch, unpin_scratch, ScratchAllocation,
     ScratchLease, WorkloadScratch, SCRATCH_PRODUCER,
