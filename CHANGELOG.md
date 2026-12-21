@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.561.5] - 2026-12-21
+
+### Fixed
+- publish cumulative changes after remediation
+- expire passed runs and their artifacts after seven days
+
 ## [0.561.4] - 2026-12-21
 
 ### Fixed
