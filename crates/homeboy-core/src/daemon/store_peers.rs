@@ -2,6 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The unit that holds runner jobs' cgroups. It never serves a daemon itself:
+/// a daemon inside it was started by a job and no service manager owns it.
+pub const JOB_TREE_UNIT: &str = "homeboy-runner-jobs.service";
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct StorePeer {
     pub pid: u32,
@@ -78,7 +82,11 @@ fn service_unit(cgroup: &str) -> Option<&str> {
         .lines()
         .filter_map(|line| line.strip_prefix("0::"))
         .flat_map(|path| path.split('/'))
-        .find(|part| part.starts_with("homeboy-runner") && part.ends_with(".service"))
+        .find(|part| {
+            part.starts_with("homeboy-runner")
+                && part.ends_with(".service")
+                && *part != JOB_TREE_UNIT
+        })
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -99,6 +107,12 @@ mod tests {
             (22, &db, true, "0::/user.slice/session.scope"),
             (23, &other, true, "0::/user.slice/homeboy-runner.service"),
             (24, &db, false, "0::/user.slice/session.scope"),
+            (
+                25,
+                &db,
+                true,
+                "0::/user.slice/homeboy-runner-jobs.service/jobs/1",
+            ),
         ] {
             let process = procfs.join(pid.to_string());
             std::fs::create_dir_all(process.join("fd")).unwrap();
@@ -114,9 +128,10 @@ mod tests {
         let peers = peers_in(&db, &procfs);
         assert_eq!(
             peers.iter().map(|peer| peer.pid).collect::<Vec<_>>(),
-            [21, 22]
+            [21, 22, 25]
         );
         assert_eq!(peers[0].service.as_deref(), Some("homeboy-runner.service"));
         assert_eq!(peers[1].service, None);
+        assert_eq!(peers[2].service, None, "a job's daemon is not a service");
     }
 }
