@@ -54,7 +54,6 @@ annotation environment_setup_failure
 annotation evidence_source
 annotation execution_step_failure
 annotation execution_step_resume_probe
-annotation failure_origin
 annotation failure_progression
 annotation finalization_error
 annotation invalid_event_lines
@@ -115,7 +114,6 @@ decisional agent_task_terminal_state
 decisional artifact
 decisional artifact_projection
 decisional attempt_dispatch
-decisional baseline_red
 decisional caller_workspace
 decisional cancelled_stale_running
 decisional candidate
@@ -141,7 +139,6 @@ decisional cook_continuation_admission
 decisional cook_continuation_workspace
 decisional cook_delivery
 decisional cook_dispatch_acceptance_receipts
-decisional cook_gate_baseline
 decisional cook_id
 decisional cook_index
 decisional cook_initial_candidate_baseline
@@ -225,8 +222,6 @@ decisional plan_id
 decisional pre_execution_failure
 decisional pre_execution_recovery
 decisional previous_failure_set
-decisional promotion_progress
-decisional promotion_progress_frames
 decisional prompt_input_v1
 decisional provider
 decisional provider_budget_consumed
@@ -249,10 +244,6 @@ decisional recovery_step_terminal
 decisional remote_plan_path
 decisional remote_run_id
 decisional remote_workspace
-decisional replacement_gate_execution_fence_supersessions
-decisional replacement_gate_execution_fences
-decisional replacement_gate_execution_jobs
-decisional replacement_gate_job_adoptions
 decisional repo
 decisional retried_from
 decisional retries

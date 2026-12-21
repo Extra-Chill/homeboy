@@ -52,11 +52,6 @@ pub use cook_attempt_workspace::{
 mod cook_baseline;
 mod cook_dependency_setup;
 mod cook_pre_provider_wait;
-pub(crate) use cook_baseline::{
-    awaits_base_comparison, baseline_failure_error, baseline_failure_name, compare_gate_failures,
-    compare_gate_failures_to_verified_base, promotion_blocked_only_by_known_flakes,
-    recorded_base_explains_failure, red_base_prerequisite,
-};
 pub use cook_pre_provider_wait::{
     cook_pre_provider_wait, cook_pre_provider_wait_at, cook_pre_provider_wait_line,
     cook_runner_heartbeat_in_store, cook_runner_heartbeat_line,
@@ -127,8 +122,9 @@ pub use cook_list::{
 mod discovery;
 mod lab_admission;
 pub use lab_admission::{
-    admission_queue_blocker, cook_admission_wait, execution_step_wait, local_run_exists,
-    project_pressure_holders, queued_admission, step_admission_wait, QueuedAdmission,
+    admission_queue_blocker, cook_admission_wait, cook_controller_behind_wait, execution_step_wait,
+    local_run_exists, project_pressure_holders, queued_admission, step_admission_wait,
+    QueuedAdmission,
 };
 mod execution;
 mod execution_step;
@@ -180,10 +176,6 @@ pub use cook_promotion::*;
 pub use cook_recipe::*;
 #[cfg(any(test, feature = "test-support"))]
 pub use cook_recovery::recovery_plans_built_for_test;
-pub(crate) use cook_recovery::{
-    baseline_red_next_steps, baseline_red_regate_command, incomplete_review_recovery_command,
-    record_base_conflict, regate_recovery_command,
-};
 pub use cook_recovery::{
     cook_recovery_delegation, ensure_recover_failure_contract, is_store_contention,
     is_store_contention_message, local_operator, owned_pr_rework_admission,
@@ -198,6 +190,10 @@ pub use cook_recovery::{
 };
 #[cfg(test)]
 pub(crate) use cook_recovery::{cook_recovery_step, CookRecoveryInputs};
+pub(crate) use cook_recovery::{
+    incomplete_review_recovery_command, record_base_conflict, recorded_delivery_blocker,
+    regate_recovery_command,
+};
 pub use cook_task_pr::COOK_TASK_PR_FIELDS;
 
 /// Observe the local controller daemon with the one freshness report

@@ -334,6 +334,15 @@ pub struct AgentTaskRunRecord {
     /// The exact base bound to a delivery repair by its queued submission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery_repair_base: Option<Box<crate::agent_task_schedule::DeliveryRepairBase>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    promotion_progress: Option<Box<super::PromotionProgress>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    promotion_progress_frames: Vec<super::PromotionProgressFrame>,
+    #[serde(
+        default,
+        skip_serializing_if = "super::ReplacementGateExecution::is_empty"
+    )]
+    replacement_gate_execution: super::ReplacementGateExecution,
     /// The run's canonical execution placement decision. The record is its
     /// only owner; it changes only through
     /// [`AgentTaskRunRecord::adopt_execution_placement`].
@@ -787,7 +796,6 @@ pub(crate) const CONTROLLER_PRE_PROVIDER_PHASES: &[&str] = &[
     "worktree_provider_ensure",
     "gate_toolchain_preflight",
     "dependency_tool_preflight",
-    "baseline_gate_admission",
     "repro_base_check",
     "provider_ready",
     "provider_start",
@@ -841,6 +849,9 @@ impl AgentTaskRunRecord {
             cook_continuation: None,
             delivery_repair_base: None,
             cancellation: None,
+            promotion_progress: None,
+            promotion_progress_frames: Vec::new(),
+            replacement_gate_execution: Default::default(),
             cook_continuation_deadline_seconds: None,
             cook_declaration: None,
             execution_placement_decision: None,
@@ -1402,6 +1413,56 @@ impl AgentTaskRunRecord {
         }
     }
 
+    pub fn promotion_progress(&self) -> Option<&super::PromotionProgress> {
+        self.promotion_progress.as_deref()
+    }
+
+    pub(crate) fn active_promotion_progress(&self) -> Option<&super::PromotionProgress> {
+        self.promotion_progress().filter(|progress| progress.active)
+    }
+
+    pub(crate) fn set_promotion_progress(
+        &mut self,
+        _: &SealedWrite,
+        progress: Option<super::PromotionProgress>,
+    ) {
+        self.promotion_progress = progress.map(Box::new);
+    }
+
+    pub(crate) fn promotion_progress_mut(
+        &mut self,
+        _: &SealedWrite,
+    ) -> Option<&mut super::PromotionProgress> {
+        self.promotion_progress.as_deref_mut()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_promotion_progress_for_test(&mut self, progress: Option<super::PromotionProgress>) {
+        self.set_promotion_progress(&SealedWrite::for_test(), progress);
+    }
+
+    pub fn promotion_progress_frames(&self) -> &[super::PromotionProgressFrame] {
+        &self.promotion_progress_frames
+    }
+
+    pub(crate) fn promotion_progress_frames_mut(
+        &mut self,
+        _: &SealedWrite,
+    ) -> &mut Vec<super::PromotionProgressFrame> {
+        &mut self.promotion_progress_frames
+    }
+
+    pub(crate) fn replacement_gate_execution(&self) -> &super::ReplacementGateExecution {
+        &self.replacement_gate_execution
+    }
+
+    pub(crate) fn replacement_gate_execution_mut(
+        &mut self,
+        _: &SealedWrite,
+    ) -> &mut super::ReplacementGateExecution {
+        &mut self.replacement_gate_execution
+    }
+
     pub(crate) fn execution_custody(&self) -> Option<&ExecutionCustody> {
         self.execution_custody.as_ref()
     }
@@ -1409,12 +1470,23 @@ impl AgentTaskRunRecord {
     /// Keep the stored record's execution custody, detached handoff and Cook
     /// continuation on a record about to replace it. Only a typed transition
     /// changes those, so a replacement that is not one carries them forward.
-    pub(crate) fn keep_sealed_state_from(&mut self, _: &SealedWrite, stored: Option<&Self>) {
+    pub(crate) fn keep_sealed_state_from(&mut self, write: &SealedWrite, stored: Option<&Self>) {
         self.execution_custody = stored.and_then(|stored| stored.execution_custody.clone());
         self.detached_handoff = stored.and_then(|stored| stored.detached_handoff.clone());
         self.cook_continuation = stored.and_then(|stored| stored.cook_continuation.clone());
         self.delivery_repair_base = stored.and_then(|stored| stored.delivery_repair_base.clone());
         self.cancellation = stored.and_then(|stored| stored.cancellation.clone());
+        self.keep_promotion_state_from(write, stored);
+    }
+
+    pub(crate) fn keep_promotion_state_from(&mut self, _: &SealedWrite, stored: Option<&Self>) {
+        self.promotion_progress = stored.and_then(|stored| stored.promotion_progress.clone());
+        self.promotion_progress_frames = stored
+            .map(|stored| stored.promotion_progress_frames.clone())
+            .unwrap_or_default();
+        self.replacement_gate_execution = stored
+            .map(|stored| stored.replacement_gate_execution.clone())
+            .unwrap_or_default();
     }
 
     /// Carry Cook-owned identity across a resubmission of `existing`, which
@@ -1438,6 +1510,7 @@ impl AgentTaskRunRecord {
         self.execution_placement_decision = existing.execution_placement_decision.clone();
         self.delivery_repair_base = existing.delivery_repair_base.clone();
         self.cancellation = existing.cancellation.clone();
+        self.keep_promotion_state_from(write, Some(existing));
         if keep_lab_handoff {
             self.lab_handoff = existing.lab_handoff.clone();
         }

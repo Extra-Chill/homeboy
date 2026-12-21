@@ -50,7 +50,7 @@ fn run_job(command: &mut Command, is_cancelled: impl FnMut() -> bool) -> Measure
         None,
         None,
         Some(1),
-        None,
+        (None, None),
     )
     .expect("runner job completes")
 }
@@ -246,6 +246,7 @@ exit 1
         None,
         None,
         Some(1),
+        None,
     )
     .unwrap();
     let stderr = String::from_utf8_lossy(&output.output.stderr);
@@ -419,7 +420,7 @@ fn delegated_cancel_kills_escaped_descendants() {
         None,
         None,
         Some(1),
-        Some(&dir),
+        (Some(&dir), None),
     )
     .expect("cancelled job completes");
 

@@ -1305,15 +1305,28 @@ pub(super) fn validate_cook_provider_execution_plan(
 ) -> homeboy::core::Result<homeboy::agents::agent_task_schedule::AgentTaskPlan> {
     let mut readiness_cache =
         homeboy::agents::agent_task_provider::ProviderRuntimeReadinessCache::process_local();
+    let preflight = homeboy_core::parsed_command_preflight::captured_result();
+    // Routing persists this Cook as a queued admission that selects its
+    // placement on replay, so the absent placement is a wait, not a rejection.
+    if preflight.as_ref().is_some_and(|preflight| {
+        crate::commands::infra::route::cook_requires_unmaterialized_admission_for_placement(
+            preflight.placement.requested,
+            preflight,
+        )
+    }) {
+        return homeboy::agents::agent_task_provider::admit_deferred_plan_provider_dispatchability(
+            plan,
+            catalog,
+            &mut readiness_cache,
+        );
+    }
     // A Lab-placed Cook proves provider readiness on the runner with the
     // runner's credentials; controller-local credentials must not reject it.
     let selected_plan = homeboy::agents::agent_task_provider::admit_plan_provider_dispatchability(
         &plan,
         &catalog,
         &mut readiness_cache,
-        homeboy_core::parsed_command_preflight::captured_result()
-            .as_ref()
-            .map(|result| &result.placement),
+        preflight.as_ref().map(|result| &result.placement),
     )?;
     Ok(selected_plan)
 }

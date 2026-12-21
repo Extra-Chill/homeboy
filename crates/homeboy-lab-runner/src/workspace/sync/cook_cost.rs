@@ -240,10 +240,11 @@ pub(super) fn materialize_source(
                                 plan.bundle_bytes = Some(0);
                                 plan.actual_materialization_mode = Some(
                                     if fetched {
-                                        "runner_origin_fetch"
+                                        GitMaterializationMode::RunnerOriginFetch
                                     } else {
-                                        "runner_object_cache"
+                                        GitMaterializationMode::RunnerObjectCache
                                     }
+                                    .as_str()
                                     .into(),
                                 );
                                 return Ok(None);
@@ -265,12 +266,13 @@ pub(super) fn materialize_source(
     plan.bundle_bytes = Some(bytes);
     plan.actual_materialization_mode = Some(
         if bytes == 0 {
-            "runner_object_cache"
+            GitMaterializationMode::RunnerObjectCache
         } else if fetched && plan.fallback_reason.is_none() && !bundle.prerequisites.is_empty() {
-            "runner_origin_fetch"
+            GitMaterializationMode::RunnerOriginFetch
         } else {
-            "controller_bundle"
+            GitMaterializationMode::ControllerBundle
         }
+        .as_str()
         .into(),
     );
     Ok(Some(bundle))
@@ -465,7 +467,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cook_source_transport_default_opt_in_and_fallback() {
+    fn cook_source_transport_provenance_default_opt_in_and_fallback() {
         use std::os::unix::fs::PermissionsExt;
 
         crate::test_support::with_isolated_home(|home| {
@@ -546,25 +548,72 @@ exec git upload-pack "$COOK_UPSTREAM"
                     .unwrap(),
                     expected
                 );
-                output.materialization_plan
+                let remote = Path::new(&output.remote_path);
+                let snapshot = crate::lab::offload::workspace_stage::snapshot_for_workspace_stage(
+                    id,
+                    &source,
+                    &output,
+                    &output.remote_path,
+                )
+                .unwrap();
+                let (manifest, hash) = output.content.as_ref().unwrap();
+                let policy = WORKSPACE_CONTENT_DEFAULT_PERMISSION_POLICY;
+                let lab = serde_json::json!({
+                    "status": "offloaded",
+                    "runner_id": id,
+                    "remote_workspace": output.remote_path,
+                    "sync_mode": output.materialization_plan.actual_materialization_mode,
+                    "source_snapshot": snapshot,
+                    "workspace_verification": {
+                        "schema": "homeboy/lab-workspace-verification/v2",
+                        "identity": output.snapshot_identity,
+                        "permission_policy": policy,
+                        "content_hash_algorithm": crate::workspace_content_hash_algorithm(policy).unwrap(),
+                        "content_hash": hash,
+                        "content_manifest": manifest,
+                        "sync_excludes": snapshot.sync_excludes,
+                        "source_snapshot": snapshot,
+                        "primary_workspace": output.materialization_plan,
+                    },
+                });
+                let provenance = crate::workspace::verify_lab_workspace(
+                    &output.remote_path,
+                    remote,
+                    snapshot,
+                    lab,
+                )
+                .expect("staged source must pass harvest provenance verification");
+                crate::workspace::verify_lab_workspace_git_root(remote, &provenance)
+                    .expect("staged source must pass harvest Git checkout verification");
+                output
             };
             assert_eq!(estimate("direct").estimated_bytes, 0);
             assert!(estimate("opt-in").estimated_bytes > 0);
             assert!(estimate("host-opt-in").estimated_bytes > 0);
             let direct = sync("direct", "published", &base);
             assert_eq!(
-                direct.actual_materialization_mode.as_deref(),
+                direct
+                    .materialization_plan
+                    .actual_materialization_mode
+                    .as_deref(),
                 Some("runner_origin_fetch")
             );
-            assert!(direct.controller_git_bundle.is_none());
+            assert!(direct.materialization_plan.controller_git_bundle.is_none());
             let count = fs::read_to_string(&trace).unwrap().lines().count();
-            let warm = sync("direct", "warm", &base);
+            let warm = sync("direct", "warm", &base).materialization_plan;
             assert_eq!(
                 warm.actual_materialization_mode.as_deref(),
                 Some("runner_object_cache")
             );
+            save_prepared_source_cache("direct", direct.local_path.as_str(), &direct.remote_path)
+                .expect("cache the staged checkout");
+            let prepared = sync("direct", "prepared", &base).materialization_plan;
+            assert_eq!(
+                prepared.actual_materialization_mode.as_deref(),
+                Some("prepared_source_view")
+            );
             for id in ["opt-in", "host-opt-in"] {
-                let opted = sync(id, "opted", &base);
+                let opted = sync(id, "opted", &base).materialization_plan;
                 assert_eq!(
                     opted.actual_materialization_mode.as_deref(),
                     Some("controller_bundle")
@@ -583,7 +632,7 @@ exec git upload-pack "$COOK_UPSTREAM"
             git(&["commit", "-m", "local work"]);
             let head = git(&["rev-parse", "HEAD"]);
             runner("thin", serde_json::json!({}));
-            let thin = sync("thin", "thin", &head);
+            let thin = sync("thin", "thin", &head).materialization_plan;
             assert_eq!(
                 thin.actual_materialization_mode.as_deref(),
                 Some("runner_origin_fetch")
@@ -600,7 +649,7 @@ exec git upload-pack "$COOK_UPSTREAM"
                 "origin",
                 "git@blocked.example:repo.git",
             ]);
-            let fallback = sync("fallback", "fallback", &head);
+            let fallback = sync("fallback", "fallback", &head).materialization_plan;
             assert_eq!(
                 fallback.actual_materialization_mode.as_deref(),
                 Some("controller_bundle")

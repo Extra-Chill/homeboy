@@ -351,34 +351,12 @@ pub(super) fn cook_startup_workspace(options: &CookRequest) -> Option<&Path> {
         })
 }
 
-/// Resolve a gate source without ensuring the task worktree.
-pub(super) fn cook_baseline_startup_source(options: &CookRequest) -> Result<Option<PathBuf>> {
-    if !cook_workspace_lookup_pending(&options.identity.initial_plan) {
-        return Ok(options.workspace.source_worktree_path.clone());
-    }
-    // A pending PR destination has no head to compare yet. Its base gates
-    // must wait for provisioning rather than pinning the source checkout.
-    if is_cook_pr_rework(&options.identity.initial_plan.metadata["cook_issue_resolution"]) {
-        return Ok(None);
-    }
-    let provision = &options.identity.initial_plan.metadata["cook_provision"];
-    provision["provision_intent"]["repo"]
-        .as_str()
-        .map(homeboy_core::worktree::create_source_checkout)
-        .transpose()
-}
-
 pub(super) fn pin_and_persist_initial_cook_workspace_base(
     store: &CookRecipeStore,
     lifecycle_store: &AgentTaskLifecycleStore,
     options: &mut CookRequest,
 ) -> Result<()> {
-    let workspace = if super::cook_baseline::has_base_gates(&options.gates) {
-        cook_baseline_startup_source(options)?
-    } else {
-        None
-    }
-    .or_else(|| cook_startup_workspace(options).map(Path::to_path_buf));
+    let workspace = cook_startup_workspace(options).map(Path::to_path_buf);
     pin_and_persist_cook_base_at(store, lifecycle_store, options, workspace.as_deref())
 }
 

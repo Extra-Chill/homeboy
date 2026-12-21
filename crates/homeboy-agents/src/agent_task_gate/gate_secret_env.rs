@@ -334,54 +334,6 @@ fn tokenize(script: &str) -> Vec<Token> {
     tokens
 }
 
-/// Recognize explicit and older unmarked differential review gates. A compound
-/// shell program might do other work, so only accept a single invocation.
-pub(super) fn is_cook_base_diff_review(program: &str, base_sha: Option<&str>) -> bool {
-    let tokens = tokenize(program.trim());
-    let Some(words) = tokens
-        .iter()
-        .map(|token| match token {
-            Token::Word(word) => Some(word.as_str()),
-            Token::Op(_) => None,
-        })
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    let assignments = words
-        .iter()
-        .take_while(|word| {
-            word.split_once('=').is_some_and(|(name, _)| {
-                !name.is_empty()
-                    && !name.starts_with(|c: char| c.is_ascii_digit())
-                    && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-            })
-        })
-        .count();
-    let [executable, args @ ..] = &words[assignments..] else {
-        return false;
-    };
-    if program_name(executable) != "homeboy" || program.contains(['<', '>', '$', '`']) {
-        return false;
-    }
-    let args = match args {
-        ["--placement", _, rest @ ..] => rest,
-        _ => args,
-    };
-    let ["review", "lint" | "test", args @ ..] = args else {
-        return false;
-    };
-    let is_base = |value: &str| {
-        value == super::lint_scope::COOK_BASE_SHA_PLACEHOLDER || base_sha == Some(value)
-    };
-    let args = args.split(|word| *word == "--").next().unwrap_or_default();
-    args.windows(2)
-        .any(|pair| pair[0] == "--changed-since" && is_base(pair[1]))
-        || args
-            .iter()
-            .any(|arg| arg.strip_prefix("--changed-since=").is_some_and(is_base))
-}
-
 /// Project the commands that need eager hydration from Cook's generated
 /// changed-component loop. Only review lint/test can hydrate themselves if a
 /// previous branch changes their scope after this probe. Fall back to the

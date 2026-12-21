@@ -10,7 +10,7 @@ In aggregate cleanup, `--limit N` lowers the shared JSON detail budget to at mos
 
 ## `homeboy cleanup compact-store`
 
-On legacy observation stores, space freed by data repairs stays on SQLite's
+Space freed by observation-store upgrades and retention stays on SQLite's
 freelist until reclaimed. Stop the Homeboy daemon and pause other Homeboy
 processes that use the same store, then run:
 
@@ -19,13 +19,13 @@ homeboy --placement local cleanup compact-store
 ```
 
 This is explicit, synchronous maintenance, not part of store open or any
-automatic sweep. It enables incremental auto-vacuum. A legacy store without
-an auto-vacuum page map needs one full SQLite `VACUUM`, which can take time,
-block other writers, and require up to twice the database size in additional
-free disk space. On a successful conversion the command reports
-`auto_vacuum: "incremental"` and `converted: true`; on an already-incremental
-store (including new stores), it reports `converted: false` and does not
-rewrite the file. Restart the daemon afterward. Subsequent terminal retention
+automatic sweep. It enables incremental auto-vacuum and runs a full SQLite
+`VACUUM` if the store has free pages or needs an auto-vacuum page map. That
+rewrite can take time, block other writers, and require up to twice the
+database size in additional free disk space. The command reports
+`auto_vacuum: "incremental"`; `converted` reports whether the auto-vacuum
+mode changed, not whether the file was rewritten. Restart the daemon afterward.
+Subsequent terminal retention
 passes reclaim at most 32 pages each, even when no runs expire in that pass.
 
 ## `homeboy cleanup artifacts`
@@ -141,20 +141,21 @@ homeboy cleanup --include shared-cargo-targets --apply
 
 Managed runs with an explicit `CARGO_TARGET_DIR` appear in this inventory at their actual path with a caller-owned retention reason and active lease state. Homeboy keeps that lifecycle state under its managed root and never deletes the explicit path, including source-tree targets. A registration directory is lifecycle-only: when Cargo output is found inside it, those bytes are reported at the registration path and reclaimed like any managed store, and a registration whose recorded target no longer exists is reported as `orphaned_explicit_registration` and reclaimed. The recorded explicit path itself is never deleted. Raw Cargo commands run outside Homeboy are not intercepted; use a managed component capability run when lifecycle visibility is required.
 
-Shared-store recency comes from Homeboy's last-used lifecycle metadata. Stores
-without it are reported as skipped and retained, even if their names resemble
-old Homeboy cache slots or their files are stale. Cleanup does not reconstruct
-ownership from names or recursively scan timestamps to migrate old stores.
+Shared-store recency comes from Homeboy's last-used lifecycle metadata. For a
+store without that record, cleanup uses the newest modification time in the
+store and requires the full `retention.shared_store_days` idle window, even
+under size or reserve pressure. Held Homeboy or Cargo build locks and fresh
+leases protect these stores, and apply rechecks liveness and recency before
+removal. Direct-child symlinks and invalid lifecycle records are not reclaimed.
 
 ## Caller-Created Cargo Targets
 
 Builds run with `CARGO_TARGET_DIR=<path>` outside Homeboy (triage, comparisons,
 candidate checks) leave Cargo target directories that carry no Homeboy
 lifecycle metadata and sit outside any Git worktree. They are their own
-category, `caller-cargo-targets`, rather than part of `shared-cargo-targets`:
-that category's contract is that it only removes stores proven by Homeboy's
-own lifecycle sidecars, and it never deletes a caller-owned path. This category
-is the explicit opt-out of that rule, under a different proof.
+category, `caller-cargo-targets`, when outside Homeboy's shared target root.
+The shared root belongs to `shared-cargo-targets` even when its targets have
+no lifecycle metadata.
 
 ```bash
 homeboy cleanup --include caller-cargo-targets
@@ -353,7 +354,7 @@ apply.
 | `leaked-test-homes` | — (aggregate only) | Isolated test homes abandoned by killed test processes, under `$TMPDIR`, `/tmp`, `/var/tmp`, `/dev/shm` | `hb-test-<pid>-` filename marker directly under a scanned root, plus a liveness probe on that PID; the database is deliberately **not** consulted | Fixed 1h floor, not operator-overridable, plus a 2 GiB retained-byte ceiling that relaxes the floor for the oldest *abandoned* entries only. A running owner, an unrecorded owner, a symlink, and a non-directory are all unreachable |
 | `release-artifacts` | — (aggregate only) | Superseded durable release copies under `<artifact-root>/release/<repo>/<version>/` | Version directory under a repository directory in the release store; the database is deliberately **not** consulted. `orphaned-artifact-bytes` cannot reach these — they are referenced by durable release records and correctly inventory as zero orphans | `retention.release_artifact_max_count` (default 5) and `retention.release_artifact_max_bytes` (default 2 GiB), both per repository, stricter wins. The newest release of every repository is structurally unreachable, a fixed 1h floor covers an in-flight publication, and retention is monotone in age. Sizes are hardlink-corrected, so the numbered and canonical copies of one payload are billed once |
 | `controller-scratch` | — (aggregate only) | Released controller scratch resources, including ephemeral attempt Git worktrees | Scratch index ownership with pid liveness; a linked worktree is proved by Git's own two-way `.git`/`gitdir` pointers, never by a database join | Released leases use `retention.controller_scratch_recovery_days` (14); interrupted and orphaned leases retain their separate safety window. `--older-than-days` overrides lease age, not recovery artifact age. A linked attempt worktree is additionally retained unless every commit reachable from its HEAD is already reachable from a branch, tag, or remote-tracking ref in its source repository. Removal goes through `git worktree remove`; a worktree that cannot be unregistered is reported and retained, never deleted behind Git. A terminal attempt's checkout is preserved before removal as `commits.patch` plus tracked changes and untracked files up to 4 MiB in total (smallest first); untracked files over that bound are listed (paths and bytes) in the recovery record as `omitted_untracked`, the record and the `preserved_workspaces` entry are marked `partial`, and `partially_preserved_workspace_count` counts them. Once a run's last lease is removed, its empty `attempts/<run>/` directory is removed too Also owns `<artifact_root>/controller-scratch-recovery/<run>`: reclaimed once the run is terminal, none of its leases remain on disk, and it is older than `retention.controller_scratch_recovery_days` (14); `--older-than-days` does not apply to it |
-| `shared-cargo-targets` | — (aggregate only) | Shared Cargo target stores | Store layout below Homeboy's data directory | `retention.shared_store_days` and byte budget; an unexpired lease preserves the store independently |
+| `shared-cargo-targets` | — (aggregate only) | Shared Cargo target stores | Directories under the resolved shared Cargo target root | `retention.shared_store_days` and byte budget for lifecycle-backed stores; stores without a last-used record must pass the mtime idle floor. Active leases and locks protect stores |
 | `caller-cargo-targets` | — (aggregate only) | Cargo target directories Homeboy did not create, under the OS temp dir, the runtime temp root, controller scratch, and the parent directories of registered component checkouts (at most 4 levels deep), plus the XDG cache dir and `$HOME` (at most 2 levels deep, hidden entries skipped, `.rustc_info.json` required) | Cargo's `CACHEDIR.TAG` signature plus a Cargo layout (`debug/`, `release/`, or `.rustc_info.json`); targets inside a Git worktree (owned by `repo-artifacts`) and Homeboy-managed stores (owned by `shared-cargo-targets`) are never candidates | Fixed 24h idle floor over the newest top-level entry and `.fingerprint` mtime. A running process whose `CARGO_TARGET_DIR` names the target, a held `.cargo-lock`, and a registered caller-owned explicit target all retain. Not part of unattended retention |
 
 The `persisted-run-artifacts` sweep applies the fixed `P30D` TTL to directories
@@ -371,7 +372,7 @@ A specialist survives only when it accepts a *narrowing* argument the aggregate
 cannot express, or when it is the operator escape hatch for a policy the
 aggregate deliberately never applies:
 
-- `cleanup compact-store` — explicitly convert legacy observation stores while offline.
+- `cleanup compact-store` — explicitly reclaim free pages and enable incremental vacuum while offline.
 - `cleanup artifacts` — `--path`, `--all-worktrees`, `--self`, `--temp-root`, `--sort`,
   `--merged-only`, `--min-age-days`, `--include-active-worktrees`.
 - `runs artifact cleanup-persisted` — `--run-id`, `--kind`, `--type`,

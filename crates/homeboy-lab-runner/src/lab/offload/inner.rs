@@ -406,6 +406,7 @@ fn lab_runner_exec_options(
         run_id_owns_generic_exec: false,
         detach_after_handoff: context.detach_after_handoff,
         allow_concurrent: false,
+        cpus: None,
         mirror_evidence: context.mirror_evidence,
         print_handoff: context.print_handoff,
         setup_step: None,

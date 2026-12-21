@@ -236,6 +236,7 @@ impl RemoteRunnerJobRequest {
         envelope.secret_env = Some(secret_env_plan);
         envelope.dispatch = Some(RunnerExecutionDispatch {
             runner_id: request.runner_id,
+            cpus: None,
             project_id: request.project_id,
             operation: request.operation,
             command: request.command,

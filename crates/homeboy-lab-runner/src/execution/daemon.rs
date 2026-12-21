@@ -75,6 +75,7 @@ pub(super) fn exec_via_daemon(
     setup_step: Option<&str>,
     accepted_daemon_identity: Option<String>,
     allow_concurrent: bool,
+    cpus: Option<u64>,
 ) -> Result<(RunnerExecOutput, i32)> {
     let stop = match CLIENT_INTERRUPT.get() {
         Some(stop) if !detach_after_handoff => stop.clone(),
@@ -122,6 +123,7 @@ pub(super) fn exec_via_daemon(
     }
     let secret_env_names = secret_env_plan.secret_env_names();
     let envelope = runner_api_execution_envelope(RunnerApiExecutionInput {
+        cpus,
         runner_id: runner.id.clone(),
         project_id,
         command: command.clone(),

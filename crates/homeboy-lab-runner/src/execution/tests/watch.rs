@@ -74,6 +74,7 @@ fn start_direct_daemon_job(
         None,
         None,
         false,
+        None,
     )
     .expect("zero-wait direct daemon handoff");
     output.job_id.expect("accepted job id")
@@ -189,6 +190,7 @@ fn watch_follow_reproduces_the_daemon_event_log_and_reports_promotion_once() {
             None,
             None,
             false,
+            None,
         )
         .expect("watched direct-daemon handoff");
         releaser.join().expect("releaser thread");
@@ -210,16 +212,8 @@ fn watch_follow_reproduces_the_daemon_event_log_and_reports_promotion_once() {
         // Every promotion frame is reported exactly once each, in log order.
         let record = homeboy_agents::agent_task_lifecycle::reconcile_status(run_id)
             .expect("controller record");
-        let reported = record
-            .metadata
-            .get("promotion_progress_frames")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let reported_sequences: Vec<u64> = reported
-            .iter()
-            .filter_map(|frame| frame["sequence"].as_u64())
-            .collect();
+        let reported = record.promotion_progress_frames();
+        let reported_sequences: Vec<u64> = reported.iter().map(|frame| frame.sequence).collect();
         let daemon_promotion_sequences: Vec<u64> = full_log
             .iter()
             .filter(|event| {
@@ -359,6 +353,7 @@ fn attached_hydration_keeps_heartbeating_while_watch_is_stalled() {
             None,
             None,
             false,
+            None,
         );
         daemon.join().unwrap();
         assert_eq!(result.unwrap().0.job.unwrap().status, JobStatus::Succeeded);
@@ -437,6 +432,7 @@ fn attached_exec_cancelled_by_the_daemon_exits_non_zero_with_the_reason() {
             None,
             None,
             false,
+            None,
         )
         .expect("attached exec reports the daemon cancellation");
         daemon.join().unwrap();

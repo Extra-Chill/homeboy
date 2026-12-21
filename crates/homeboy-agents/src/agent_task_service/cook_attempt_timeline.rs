@@ -24,8 +24,7 @@ pub struct CookAttemptTiming {
     /// Admission waits (`admit*`, `schedule`, Lab queue admission/acceptance).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_ms: Option<u64>,
-    /// Pre-dispatch gate work: readiness probes, baseline gate admission
-    /// (including a wait on another Cook's base-gate lock) and repro checks.
+    /// Pre-dispatch gate work: readiness probes, and repro checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_dispatch_gates_ms: Option<u64>,
     /// Lab source materialization before the runner accepted the attempt.
@@ -360,7 +359,6 @@ fn setup_stage(id: &str) -> Option<SetupStage> {
     } else if is("stage.gate_toolchain_preflight")
         || is("stage.dependency_tool_preflight")
         || is("stage.gate_declaration_preflight")
-        || is("stage.baseline_gate_admission")
         || is("stage.repro_base_check")
     {
         Some(SetupStage::PreDispatchGates)
@@ -383,10 +381,7 @@ fn gate_outcome(gates: &[&Value]) -> Option<String> {
     if statuses.is_empty() {
         return None;
     }
-    let outcome = if statuses
-        .iter()
-        .any(|status| matches!(*status, "failed" | "accepted_inherited_failure"))
-    {
+    let outcome = if statuses.iter().any(|status| matches!(*status, "failed")) {
         "gate_failed"
     } else if statuses
         .iter()
@@ -668,8 +663,7 @@ mod tests {
             let store = AgentTaskLifecycleStore::from_environment().expect("store");
             let cook = "timeline-split-cook";
             // The #19554 evidence timeline: a 16 s Lab admission wait, two
-            // readiness probes, a baseline gate admission blocked on another
-            // Cook's base-gate lock, then Lab source materialization.
+            // readiness probes, a repro check, then Lab source materialization.
             record_attempt(
                 &store,
                 cook,
@@ -679,8 +673,8 @@ mod tests {
                     ("admit", 16_000, 2_000),
                     ("stage.gate_toolchain_preflight", 18_000, 1_000_000),
                     ("stage.dependency_tool_preflight", 1_018_000, 880_000),
-                    ("stage.baseline_gate_admission", 1_898_000, 2_651_000),
-                    ("stage.baseline_gate_admission.gate.1", 2_000_000, 60_000),
+                    ("stage.repro_base_check", 1_898_000, 2_651_000),
+                    ("stage.repro_base_check.gate.1", 2_000_000, 60_000),
                     ("stage.lab.materializing", 4_549_000, 659_000),
                     ("stage.workspace", 5_208_000, 6_000),
                 ],
@@ -702,7 +696,7 @@ mod tests {
             assert!(!line.contains("queued"), "{line}");
             assert!(
                 line.starts_with(
-                    "attempt 1: admission 0.3m (admit.runner.wait 0.3m) · gates 75.5m (stage.baseline_gate_admission 43.2m)"
+                    "attempt 1: admission 0.3m (admit.runner.wait 0.3m) · gates 75.5m (stage.repro_base_check 43.2m)"
                 ),
                 "{line}"
             );

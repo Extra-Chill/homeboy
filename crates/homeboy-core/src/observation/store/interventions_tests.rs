@@ -16,7 +16,7 @@ fn interventions_are_durable_bounded_and_targeted() {
     store
         .connection
         .execute(
-            "UPDATE control_plane_event_appends SET event_json = NULL",
+            "UPDATE control_plane_event_appends SET in_window = 0 WHERE durable = 1",
             [],
         )
         .unwrap();

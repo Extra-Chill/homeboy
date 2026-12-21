@@ -569,6 +569,8 @@ fn cook_validation_uses_valid_fallback_without_mutating_durable_primary() {
         AgentTaskProviderRotationEntry, AgentTaskProviderRotationPolicy,
     };
 
+    // Validation reads the captured placement; keep another test's capture out.
+    let _scope = crate::core::parsed_command_preflight::isolate_captured_result_for_test();
     let fake = FakePi::with_probes("exit 99", "printf 'test fallback\\n'");
     let provider = fake.provider();
     let catalog = homeboy::agents::agent_task_provider::AgentTaskProviderCatalog {
@@ -874,58 +876,6 @@ fn compiled_plan_preview_emits_placement_admission_schema() {
         assert_eq!(
             preview["resolved"]["placement"]["admission"]["deferred_to"],
             "execution_placement_admission"
-        );
-    });
-}
-
-#[test]
-fn run_base_gates_preview_reports_failed_command_without_admitting_a_cook() {
-    crate::test_support::with_isolated_home(|_| {
-        let (repository, workspace) = linked_preview_workspace();
-        let _capacity = declare_preview_fixture_capacity(repository.path());
-        let failing = "printf 'fixture is red\\nmore detail\\n' >&2; exit 1";
-        let args = cook(&[
-            "homeboy",
-            "agent-task",
-            "cook",
-            "--preview",
-            "--run-base-gates",
-            "--base",
-            "task",
-            "--backend",
-            "fixture",
-            "--repo",
-            "fixture-repository",
-            "--prompt",
-            "Change the fixture",
-            "--to-worktree",
-            workspace.to_str().unwrap(),
-            "--no-finalize",
-            "--verify",
-            failing,
-            "--verify",
-            "true",
-        ]);
-        let (preview, code) = preview_cook(args, None).expect("run gates in preview");
-        assert_eq!(code, 1, "{preview}");
-        assert_eq!(preview["failure"]["code"], "baseline_red");
-        let check = &preview["resolved"]["gates"]["base_check"];
-        assert_eq!(
-            check["base_sha"],
-            homeboy::core::git::head_sha(&workspace).unwrap()
-        );
-        assert_eq!(check["gates"][0]["command"], failing);
-        assert_eq!(check["gates"][0]["status"], "baseline_red");
-        assert_eq!(check["gates"][0]["summary_line"], "fixture is red");
-        assert_eq!(check["gates"][1]["command"], "true");
-        assert_eq!(check["gates"][1]["status"], "passed");
-        assert!(
-            homeboy::agents::agent_task_lifecycle::list_records_in_store(
-                &homeboy::agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
-                    .unwrap()
-            )
-            .unwrap()
-            .is_empty()
         );
     });
 }

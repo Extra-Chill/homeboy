@@ -4,6 +4,40 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.561.1] - 2026-12-21
+
+### Fixed
+- tolerate unknown child start identities in the job ledger
+
+## [0.561.0] - 2026-12-21
+
+### Added
+- enforce per-job CPU grants on Lab
+
+### Fixed
+- recover Cook candidates that conflict with a moved target
+
+## [0.560.5] - 2026-12-21
+
+### Changed
+- promotion progress and replacement-gate fences as typed fields
+
+### Fixed
+- upgrade restarts and re-adopts work instead of draining until idle
+- explain controller-behind admission waits
+
+## [0.560.4] - 2026-12-21
+
+### Fixed
+- reclaim idle shared Cargo targets without lifecycle metadata
+- verify Lab Git materialization modes at harvest
+- deduplicate control-plane ledger payloads
+
+## [0.560.3] - 2026-12-21
+
+### Changed
+- remove base gates; verify ordinary gates only on the candidate
+
 ## [0.560.2] - 2026-12-21
 
 ### Changed

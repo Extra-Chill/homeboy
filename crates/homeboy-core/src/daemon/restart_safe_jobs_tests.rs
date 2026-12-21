@@ -1,6 +1,4 @@
-//! A stale daemon is replaceable when every active job survives the handoff
-//! (#17666, #17870): driver-recovery jobs, including a live process the driver
-//! supervises, resume in the successor; an unprovable owner keeps protection.
+//! Replacement under load does not depend on whether the successor can resume a job.
 
 use super::*;
 use crate::api_jobs::{ControllerJobState, ControllerJobSubmissionOutcome};
@@ -152,12 +150,11 @@ fn a_stale_daemon_whose_jobs_its_successor_resumes_is_restartable() {
             vec![recovery_actions::DAEMON_ENSURE_RUNNING]
         );
         assert!(!status.replacement_blocked, "{status:?}");
-        assert!(recovery_actions::authorizes_automatic_idle_restart(&status));
     });
 }
 
 #[test]
-fn a_stale_daemon_with_an_unprovable_execution_owner_stays_blocked() {
+fn a_stale_daemon_with_an_unprovable_execution_owner_is_restartable() {
     with_isolated_home(|_| {
         let status = stale_daemon_status(&[json!({}), json!({ "live_pid": 0x7fff_fff0_u32 })]);
 
@@ -166,11 +163,11 @@ fn a_stale_daemon_with_an_unprovable_execution_owner_stays_blocked() {
             .iter()
             .any(|evidence| evidence.disposition.blocks_daemon_replacement()));
         assert_eq!(status.freshness.active_jobs, 1);
-        assert!(!status.freshness.restartable);
-        assert!(status.freshness.repair_plan.is_empty());
-        assert!(status.replacement_blocked);
-        assert!(!recovery_actions::authorizes_automatic_idle_restart(
-            &status
+        assert!(status.freshness.restartable);
+        assert!(!status.replacement_blocked);
+        assert!(matches!(
+            control::stale_daemon_action(&status),
+            Some(control::StaleDaemonAction::RestartInPlace(_))
         ));
     });
 }
@@ -208,65 +205,35 @@ fn started(status: &DaemonStatus) -> DaemonStartResult {
     }
 }
 
-/// A client of another build connecting to the shared daemon while a Cook is
-/// in flight on it stopped the daemon, orphaning the Cook: its driver-recovery
-/// job counted as restart-safe. A compatible daemon can keep serving, so it is
-/// drained or the client refused, and it is replaced only once idle.
 #[test]
-fn a_client_of_another_build_never_stops_a_compatible_daemon_with_work_in_flight() {
+fn a_client_replaces_a_compatible_daemon_of_another_build_with_work_in_flight() {
     with_isolated_home(|_| {
         let status = other_build_daemon_status(&[json!({})]);
-        assert!(status.fresh, "{status:?}");
+        assert!(status.fresh);
+        assert_eq!(status.active_job_recovery_evidence.len(), 1);
         let lease_id = status.state.as_ref().unwrap().lease_id.clone();
-        let job_ids = status.in_flight_job_ids();
-        assert_eq!(job_ids.len(), 1);
-
-        // The installed CLI drains it instead of restarting it.
         assert_eq!(
             control::stale_daemon_action(&status),
-            Some(control::StaleDaemonAction::DrainThenRestart(&lease_id))
+            Some(control::StaleDaemonAction::RestartInPlace(&lease_id))
         );
 
-        // A client that needs its own build is refused, naming both builds
-        // and the job; the daemon is never signalled.
-        let error = control::ensure_running_current_build_with(
-            || Ok(started(&status)),
-            || Ok(status.clone()),
-            |_| panic!("must not stop a daemon with work in flight"),
-        )
-        .expect_err("refused while the job is in flight");
-        assert!(error.message.contains(OTHER_BUILD), "{}", error.message);
-        assert!(
-            error
-                .message
-                .contains(&crate::build_identity::current().display),
-            "{}",
-            error.message
-        );
-        assert!(
-            error.message.contains(&job_ids[0].to_string()),
-            "{}",
-            error.message
-        );
-        assert_eq!(error.details["classification"], "daemon_build_busy");
-    });
-
-    // Once idle, the same client replaces it.
-    with_isolated_home(|_| {
-        let idle = other_build_daemon_status(&[]);
-        let mut current = idle.clone();
-        current.state.as_mut().unwrap().build_identity = crate::build_identity::current();
-        let mut reads = std::collections::VecDeque::from([idle.clone(), current]);
+        let mut current = status.clone();
+        let replacement = current.state.as_mut().unwrap();
+        replacement.build_identity = crate::build_identity::current();
+        replacement.lease_id = "successor".to_owned();
+        let mut reads = [status.clone(), current.clone()].into_iter();
+        let mut starts = [started(&status), started(&current)].into_iter();
         let mut stopped = Vec::new();
-        control::ensure_running_current_build_with(
-            || Ok(started(&idle)),
-            || Ok(reads.pop_front().expect("status read")),
-            |lease_id| {
-                stopped.push(lease_id.to_string());
+        let result = control::ensure_running_current_build_with(
+            || Ok(starts.next().unwrap()),
+            || Ok(reads.next().unwrap()),
+            |id| {
+                stopped.push(id.to_owned());
                 Ok(())
             },
         )
-        .expect("idle daemon replaced");
-        assert_eq!(stopped, vec![idle.state.unwrap().lease_id]);
+        .expect("busy daemon replaced");
+        assert_eq!(stopped, vec![lease_id]);
+        assert_eq!(result.lease_id, "successor");
     });
 }

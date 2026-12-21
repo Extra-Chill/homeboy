@@ -1530,7 +1530,10 @@ impl CliRuntime {
                     return std::process::ExitCode::from(2);
                 }
             };
-        let early_detach = new_cook_submission && cli.detach_after_handoff();
+        let mut early_detach = new_cook_submission && cli.detach_after_handoff();
+        // A new submission that waits runs the resource preflight before its
+        // launch validation; a detached one leaves it to the step that runs it.
+        let hot_preflight_done = new_cook_submission && !early_detach;
         place_colocated_auto_cook(&mut cli, crate::runner::lab_runner_wait_target);
         if let Err(error) = place_required_environment(&mut cli) {
             output_runtime::emit_json_result_for_identity(
@@ -1699,7 +1702,16 @@ impl CliRuntime {
                 )
             })();
             match result {
-                Ok((report, 0)) if report["failure"].is_null() => {}
+                Ok((report, 0)) if report["failure"].is_null() => {
+                    // A Cook routing persists as a queued admission has no
+                    // local step to hand off to: the launcher records it.
+                    early_detach &= !crate::core::parsed_command_preflight::captured_result()
+                        .is_some_and(|preflight| {
+                            crate::commands::route::cook_requires_unmaterialized_admission(
+                                &cli, &preflight,
+                            )
+                        });
+                }
                 Ok((report, code)) => {
                     let code = code.max(1);
                     output_runtime::emit_json_result_for_identity(
@@ -1897,7 +1909,7 @@ impl CliRuntime {
         // and persisted evidence reuse this preflight decision rather than
         // probing the host a second time.
         let managed_runner_placement = resource_policy::is_managed_runner_placement_context();
-        if !new_cook_submission {
+        if !hot_preflight_done {
             if let Some(exit_code) = preflight_hot_command(
                 &cli,
                 &normalized,

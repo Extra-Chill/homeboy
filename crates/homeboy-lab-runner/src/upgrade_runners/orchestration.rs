@@ -24,6 +24,11 @@ pub fn preflight_configured_runners_for_upgrade(
         let Some(homeboy_path) = configured_binary_pin(runner) else {
             continue;
         };
+        // A runner already executing the candidate can read its own manifests.
+        // Do not wait on a separate extension inventory before promotion.
+        if runner_binary_is_current(runner, homeboy_path, candidate_version) {
+            continue;
+        }
         if let Some(detail) = runner_manifest_preflight(runner, homeboy_path, candidate_version) {
             failures.push(runner_upgrade_failure_entry(
                 &runner.id,
@@ -36,6 +41,16 @@ pub fn preflight_configured_runners_for_upgrade(
     }
 
     Ok(failures)
+}
+
+pub(super) fn runner_binary_is_current(runner: &Runner, homeboy_path: &str, target: &str) -> bool {
+    crate::connection::probe_runner_binary_version(runner, homeboy_path)
+        .ok()
+        .flatten()
+        .as_deref()
+        .and_then(parse_cli_version_output)
+        .as_deref()
+        == Some(target.trim_start_matches('v'))
 }
 
 /// Query only the runner's manifest summary. This admission does not install,
@@ -371,9 +386,8 @@ pub fn upgrade_configured_runners(
             .filter(|runner| configured_binary_pin(runner).is_some())
             .filter(|runner| match runner.kind {
                 RunnerKind::Local => true,
-                RunnerKind::Ssh => {
-                    crate::connection::status(&runner.id).is_ok_and(|status| status.is_connected())
-                }
+                RunnerKind::Ssh => crate::connection::persisted_status(&runner.id)
+                    .is_ok_and(|status| status.is_connected()),
             })
             .collect()
     } else {
@@ -479,7 +493,7 @@ pub(crate) fn upgrade_runners(
     (updated, skipped)
 }
 
-fn configured_binary_pin(runner: &Runner) -> Option<&str> {
+pub(super) fn configured_binary_pin(runner: &Runner) -> Option<&str> {
     runner
         .settings
         .homeboy_path
@@ -587,10 +601,9 @@ fn configured_homeboy_path(runner: &Runner) -> String {
         .unwrap_or_else(|| "homeboy".to_string())
 }
 
-/// Upgrade one runner: converge its binary on `target`, then — only once the
-/// binary is converged or already current — sync extensions and report the
-/// daemon drift that remains. Service-unit binaries are reconciled afterwards
-/// by [`converge_service_binaries_for_entries`].
+/// Upgrade one runner: converge its binary on `target`, sync extensions if the
+/// binary changed, and report any remaining daemon drift. Service-unit
+/// binaries are checked afterwards by [`converge_service_binaries_for_entries`].
 pub fn upgrade_runner_with_executor(
     runner: &Runner,
     extension_updates: &[ExtensionUpgradeEntry],
@@ -667,9 +680,12 @@ pub fn upgrade_runner_with_executor(
         }
     };
 
-    progress::begin_step(&runner.id, progress::ConvergenceStep::ExtensionSync);
-    let (extensions_synced, extensions_skipped, extensions_failed) =
-        sync_runner_extensions(runner, &homeboy_path, extension_updates, exec);
+    let (extensions_synced, extensions_skipped, extensions_failed) = if upgraded {
+        progress::begin_step(&runner.id, progress::ConvergenceStep::ExtensionSync);
+        sync_runner_extensions(runner, &homeboy_path, extension_updates, exec)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
     let stale_daemon = status(&runner.id)
         .ok()
         .and_then(|report| report.stale_daemon)

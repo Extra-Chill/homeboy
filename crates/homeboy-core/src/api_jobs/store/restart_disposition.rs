@@ -22,8 +22,8 @@ pub(super) enum DeadGenerationRecovery<'a> {
     NeedsAttestation,
 }
 
-/// One ledger verdict, with projections for supervision, startup recovery and
-/// daemon replacement.
+/// One ledger verdict for supervision, startup reconciliation and status.
+/// Stale-build replacement does not depend on the verdict for any individual job.
 pub(super) struct RestartDisposition {
     active: bool,
     controller_owned: bool,
@@ -38,7 +38,7 @@ pub(super) struct RestartDisposition {
 }
 
 impl RestartDisposition {
-    /// The handoff verdict shared by refresh and drain. A pending reason alone
+    /// The handoff evidence reported to refresh and drain. A pending reason alone
     /// is not enough: startup needs a controller admission or a replayable
     /// exec request, and neither may have already started or been claimed.
     pub(super) fn replacement_handoff(&self) -> Option<DaemonActiveJobRecoveryDisposition> {
@@ -51,6 +51,28 @@ impl RestartDisposition {
             Some(Evidence::DriverRecovery)
         } else {
             None
+        }
+    }
+
+    /// Whether startup can admit or resume a controller or re-adopt a child.
+    pub(super) fn continues_after_restart(&self) -> bool {
+        self.controller_pending_admission
+            || self.controller_resume.is_some()
+            || self.child_adoption.is_some()
+    }
+
+    pub(super) fn restart_failure_cause(&self) -> &'static str {
+        match &self.ownership.state {
+            Some(LocalChildLiveness::IdentityMismatch) => {
+                "recorded child identity no longer matches"
+            }
+            Some(LocalChildLiveness::Unsupported(_)) => {
+                "execution owner identity could not be verified"
+            }
+            _ if self.controller_owned => "controller driver or recoverable checkpoint unavailable",
+            Some(LocalChildLiveness::Live) => "no supervisor can re-adopt the recorded child",
+            Some(LocalChildLiveness::Dead) => "recorded child exited without a recoverable result",
+            None => "no recorded execution identity or recoverable result",
         }
     }
 
@@ -162,8 +184,19 @@ impl JobStore {
             .and_then(|state| controller_job_driver::driver(&state.job_type, state.version).ok());
         let owner =
             controller_state.and_then(|state| controller_execution_owner(state, driver.as_deref()));
+        let child = active.then(|| stored.recorded_child_start()).flatten();
+        let root = child.as_ref().map(|(pid, identity)| {
+            process::process_identity_state_with_start_identity(*pid, None, Some(identity))
+        });
+        let owner_unavailable = matches!(owner, Some(ControllerJobExecutionOwner::Unavailable));
+        let ownership = execution_liveness(stored, owner, &|child| inspect_child(child, root));
         let controller_resume = controller_state.and_then(|state| {
-            if !active || matches!(owner, Some(ControllerJobExecutionOwner::Unavailable)) {
+            if !active || driver.is_none() || owner_unavailable {
+                return None;
+            }
+            if state.recovery_attempted
+                && !ownership.allows_repeat_recovery(stored.local_child.is_some())
+            {
                 return None;
             }
             if state.checkpoint.is_some() {
@@ -179,13 +212,10 @@ impl JobStore {
                 derived_checkpoint: Some(checkpoint),
             })
         });
-        let child = active.then(|| stored.recorded_child_start()).flatten();
-        let root = child.as_ref().map(|(pid, identity)| {
-            process::process_identity_state_with_start_identity(*pid, None, Some(identity))
-        });
         // An exited root can still be recovered from its durable exit record.
         let child_adoption = child.filter(|_| {
-            stored.job.status == JobStatus::Running
+            controller_state.is_none()
+                && stored.job.status == JobStatus::Running
                 && matches!(
                     root,
                     Some(ProcessIdentityState::Live | ProcessIdentityState::Dead)
@@ -209,7 +239,7 @@ impl JobStore {
             controller_resume,
             controller_pending_admission,
             child_adoption,
-            ownership: execution_liveness(stored, owner, &|child| inspect_child(child, root)),
+            ownership,
             queued,
             queued_for_replacement: controller_pending_admission
                 || (stored.pending_admission_reason.is_some()

@@ -501,52 +501,6 @@ pub(super) fn accepted_detached_dispatcher(
     Ok(Some(Arc::new(AcceptedDetachedAttemptDispatcher)))
 }
 
-/// A runner-only repository path must never disappear behind an exit status.
-#[test]
-fn lab_gate_terminal_continuation_records_runner_only_path_failure() {
-    with_corrected_gate_failure(true, |options, target| {
-        let (cook, run) = (&options.identity.cook_id, &options.identity.initial_run_id);
-        let store = test_lifecycle_store();
-        let mut promotion = persisted_promotion_for_attempt(run).unwrap().unwrap();
-        let runner_root = target.join("runner-only-checkout");
-        assert!(!runner_root.exists());
-        promotion.target.path = Some(runner_root.display().to_string());
-        promotion.deterministic_gates[0].environment.lab_runner = Some("lab".into());
-        store
-            .record_promotion(run, serde_json::to_value(promotion).unwrap())
-            .unwrap();
-        let recipes = CookRecipeStore::from_current_data_root().unwrap();
-        recipes.enqueue_terminal_continuation(cook, run).unwrap();
-        let claim = recipes.claim_continuation_for(cook, run).unwrap().unwrap();
-        let mut backend = CaptureBackend::default();
-        let result = recipes.consume_claimed_with_dispatcher(
-            claim,
-            &accepted_detached_dispatcher,
-            |cook_id, run_id| {
-                continue_terminal(cook_id, run_id, &mut backend)
-                    .map(|result| (result.exit_code, result.value.disposition))
-            },
-        );
-        let record = store.read_record(run).unwrap();
-        let cause = record.metadata["cook_controller_failure"]["message"]
-            .as_str()
-            .unwrap();
-        assert!(!cause.contains("status 1"), "{cause}");
-        assert!(
-            cause.contains("canonicalize Cook gate repository root"),
-            "{cause}"
-        );
-        let error = result.expect_err("a non-zero Cook report must retain its cause");
-        assert_eq!(error.message, cause);
-        assert_eq!(
-            record.cook_continuation_work().map(|work| &work.stage),
-            Some(&agent_task_lifecycle::CookContinuationStage::Failed {
-                diagnostic: cause.to_string()
-            })
-        );
-    });
-}
-
 #[test]
 fn live_continuation_is_visible_and_recovery_leaves_its_claim_untouched() {
     with_own_green_gates(|options, _| {
@@ -605,7 +559,6 @@ fn stalled_continuation_owner_is_fenced_so_recovery_takes_it_over() {
             agent_task_lifecycle::PromotionGatePosition {
                 ordinal: Some(2),
                 total: 3,
-                base_replay: true,
             },
         )
         .unwrap();
@@ -623,9 +576,11 @@ fn stalled_continuation_owner_is_fenced_so_recovery_takes_it_over() {
                 *owner_pid = stale_owner.id();
             }
             record.set_cook_continuation_for_test(Some(continuation));
-            let progress = &mut record.metadata["promotion_progress"];
-            progress["updated_at"] = serde_json::json!(silent_since);
-            progress["phase_started_at"] = serde_json::json!(silent_since);
+            let progress = record
+                .promotion_progress_mut(&agent_task_lifecycle::SealedWrite::for_test())
+                .unwrap();
+            progress.updated_at = Some(silent_since.clone());
+            progress.phase_started_at = Some(silent_since.clone());
             record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
                 agent_task_lifecycle::RunOwnerRole::Promotion,
                 stale_owner.id(),
@@ -637,10 +592,7 @@ fn stalled_continuation_owner_is_fenced_so_recovery_takes_it_over() {
         let status = crate::orchestration::run_from_current_environment(cook).unwrap();
         assert_eq!(status.phase.as_deref(), Some("gating"));
         let progress = status.progress.unwrap_or_default();
-        assert!(
-            progress.contains("gate 2/3 npm test, base replay"),
-            "{progress}"
-        );
+        assert!(progress.contains("gate 2/3 npm test"), "{progress}");
         assert!(progress.contains("stalled"), "{progress}");
 
         let fenced = agent_task_lifecycle::fence_stalled_cook_continuation_in_store(&store, run)
@@ -654,17 +606,18 @@ fn stalled_continuation_owner_is_fenced_so_recovery_takes_it_over() {
         let _ = stale_owner.wait();
 
         let record = store.read_record(run).unwrap();
-        let progress = &record.metadata["promotion_progress"];
-        assert_eq!(progress["active"], false);
+        let progress = record.promotion_progress().unwrap();
+        assert!(!progress.active);
         assert_eq!(
-            progress["detail"]
-                .as_str()
+            progress
+                .detail
+                .as_deref()
                 .map(|detail| detail.starts_with(&format!(
                     "stalled continuation owner fenced by recover: {}",
                     fenced.message
                 ))),
             Some(true),
-            "{progress}"
+            "{progress:?}"
         );
         assert!(crate::agent_task_service::cook_recipe::abandoned_cook_continuation(&record));
         assert_eq!(
@@ -695,7 +648,6 @@ fn live_owner_past_the_continuation_deadline_is_fenced_and_settles_recoverable()
             agent_task_lifecycle::PromotionGatePosition {
                 ordinal: Some(1),
                 total: 1,
-                base_replay: false,
             },
         )
         .unwrap();
@@ -718,7 +670,10 @@ fn live_owner_past_the_continuation_deadline_is_fenced_and_settles_recoverable()
             }
             record.set_cook_continuation_for_test(Some(continuation));
             // Still making progress: only the deadline is exceeded.
-            record.metadata["promotion_progress"]["started_at"] = serde_json::json!(started);
+            record
+                .promotion_progress_mut(&agent_task_lifecycle::SealedWrite::for_test())
+                .unwrap()
+                .started_at = Some(started.clone());
             record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
                 agent_task_lifecycle::RunOwnerRole::Promotion,
                 live_owner.id(),
@@ -740,7 +695,7 @@ fn live_owner_past_the_continuation_deadline_is_fenced_and_settles_recoverable()
 
         let record = store.read_record(run).unwrap();
         assert_eq!(record.candidate, before.candidate, "candidate retained");
-        assert_eq!(record.metadata["promotion_progress"]["active"], false);
+        assert!(!record.promotion_progress().unwrap().active);
         let failure = &record.metadata["cook_controller_failure"];
         assert_eq!(failure["error_code"], "deadline_exceeded", "{failure}");
         assert_eq!(failure["next_action"], verdict.next_action.as_str());
@@ -1176,15 +1131,10 @@ fn every_wedged_cook_state_has_one_progressing_recovery_step() {
 #[test]
 fn applied_candidate_gate_verdicts_select_a_completing_recovery_step() {
     use crate::agent_task_gate::{
-        AgentTaskGateBaselineComparison, AgentTaskGateDifferentialResult,
         AgentTaskGateFailureClassification, AgentTaskGateFailureEvidence, AgentTaskGateStatus,
     };
     use crate::agent_task_service::CookRecoveryStep;
-    for second in [
-        AgentTaskGateStatus::AcceptedInheritedFailure,
-        AgentTaskGateStatus::Failed,
-        AgentTaskGateStatus::Succeeded,
-    ] {
+    for second in [AgentTaskGateStatus::Failed, AgentTaskGateStatus::Succeeded] {
         with_own_green_gates(|options, target| {
             let cook = &options.identity.cook_id;
             let run = &options.identity.initial_run_id;
@@ -1205,17 +1155,6 @@ fn applied_candidate_gate_verdicts_select_a_completing_recovery_step() {
                     failed_tests: Vec::new(),
                     agent_feedback: String::new(),
                     diagnostics: Vec::new(),
-                });
-            }
-            if second == AgentTaskGateStatus::AcceptedInheritedFailure {
-                gate.baseline_comparison = Some(AgentTaskGateBaselineComparison {
-                    base_ref: "main".to_string(),
-                    exit_code: 1,
-                    failure_fingerprint: "inherited".to_string(),
-                    matches_candidate_failure: true,
-                    result: AgentTaskGateDifferentialResult::BaselineRed,
-                    diagnostic: None,
-                    failure_attribution: None,
                 });
             }
             promotion.deterministic_gates.push(gate);
@@ -1474,7 +1413,6 @@ fn push_added_gate(
     setup: Vec<crate::agent_task_gate::AgentTaskGateSetupEvidence>,
 ) {
     use crate::agent_task_gate::{
-        AgentTaskGateBaselineComparison, AgentTaskGateDifferentialResult,
         AgentTaskGateFailureClassification, AgentTaskGateFailureEvidence,
     };
     let mut gate = promotion.deterministic_gates[0].clone();
@@ -1484,7 +1422,7 @@ fn push_added_gate(
     gate.setup = setup;
     gate.failure_evidence = Some(AgentTaskGateFailureEvidence {
         classification: AgentTaskGateFailureClassification::CandidateCode,
-        summary: "added gate failed identically on the immutable baseline".to_string(),
+        summary: "added gate failed during setup".to_string(),
         command: gate.command.join(" "),
         exit_code: 1,
         stdout_tail: String::new(),
@@ -1493,22 +1431,12 @@ fn push_added_gate(
         agent_feedback: String::new(),
         diagnostics: Vec::new(),
     });
-    gate.baseline_comparison = Some(AgentTaskGateBaselineComparison {
-        base_ref: "main".to_string(),
-        exit_code: 1,
-        failure_fingerprint: "inherited".to_string(),
-        matches_candidate_failure: true,
-        result: AgentTaskGateDifferentialResult::BaselineRed,
-        diagnostic: None,
-        failure_attribution: None,
-    });
     promotion.deterministic_gates.push(gate);
     promotion.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
 }
 
 /// A gate whose `promotion.gate_setup` step stalled (`composer
-/// install stopped making progress`) never reached a verdict, even when the
-/// baseline stalled identically. It classifies as
+/// install stopped making progress`) never reached a verdict. It classifies as
 /// `gate_environment_unavailable` and recovery re-runs the gates instead of
 /// counting a required-gate failure or publishing over it.
 #[test]
@@ -1539,12 +1467,7 @@ fn cook_recovery_classifies_stalled_gate_setup_as_gate_environment_unavailable()
             stderr: String::new(),
             missing_outputs: Vec::new(),
         };
-        // Recorded the way the issue's Cook did: accepted as inherited.
-        push_added_gate(
-            &mut promotion,
-            AgentTaskGateStatus::AcceptedInheritedFailure,
-            vec![stall],
-        );
+        push_added_gate(&mut promotion, AgentTaskGateStatus::Failed, vec![stall]);
         assert!(!promotion.finalization_eligible());
         test_lifecycle_store()
             .record_promotion(run, serde_json::to_value(&promotion).unwrap())

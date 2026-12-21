@@ -1573,9 +1573,6 @@ fn validate_replacement_proof_finalization_eligibility(
                     crate::agent_task_gate::AgentTaskGateStatus::Succeeded => {
                         evidence.exit_code == 0
                     }
-                    crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure => {
-                        evidence.exit_code == gate.exit_code
-                    }
                     _ => false,
                 }
         }) {
@@ -1605,7 +1602,6 @@ fn validate_replacement_proof_finalization_eligibility(
         .copied()
         .filter(|gate| match gate.status {
             crate::agent_task_gate::AgentTaskGateStatus::Succeeded => gate.exit_code == 0,
-            crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure => true,
             _ => false,
         })
         .collect::<Vec<_>>();
@@ -1633,7 +1629,6 @@ pub(super) fn replacement_gate_operation_key(run_id: &str) -> String {
 
 const REPLACEMENT_GATE_PROOF_CLAIM_LEASE: std::time::Duration =
     std::time::Duration::from_secs(30 * 60);
-const REPLACEMENT_GATE_EXECUTION_FENCES_KEY: &str = "replacement_gate_execution_fences";
 
 /// Re-run deterministic gates on the candidate for `recover --regate`, with
 /// the recorded gates or the operator's replacement commands, whether the
@@ -1769,8 +1764,6 @@ fn regate_candidate_gates_owned(
                 .map(str::to_owned);
         }
     }
-    let gate_timeout = gates.gate_timeout();
-    let component_id = gates.gate_environment.component_id().map(str::to_owned);
     let original = persisted_promotion_for_attempt(run_id)?.ok_or_else(|| {
         Error::validation_invalid_argument(
             "cook_delivery.artifacts.promotion",
@@ -1890,7 +1883,6 @@ fn regate_candidate_gates_owned(
     // scope: they reach the gate runner without explicit supervision and rely
     // on the active scope for the declared budgets on a Lab runner (#15856).
     let supervision = gates.foreground_supervision();
-    let declared_gates = gates.clone();
     let job_submission: std::rc::Rc<dyn Fn(&str, &str, &Value) -> Result<()>> = {
         let lifecycle_store = lifecycle_store.clone();
         let run_id = run_id.to_string();
@@ -1970,18 +1962,7 @@ fn regate_candidate_gates_owned(
             },
         );
         gate_job_adoptions = adoptions;
-        let mut replacement = resumed?;
-        super::cook_baseline::compare_gate_failures_to_verified_base(
-            &observation_store,
-            &mut replacement,
-            &declared_gates,
-            &target_path,
-            &verified_base.sha,
-            gate_timeout,
-            component_id.as_deref(),
-            |_, _| Ok(()),
-        )?;
-        Ok(replacement)
+        resumed
     });
     record_replacement_gate_job_adoptions(lifecycle_store, run_id, &gate_job_adoptions)?;
     if let Some(stop) = foreground_gate_stop() {
@@ -1996,11 +1977,16 @@ fn regate_candidate_gates_owned(
         )?);
     }
     if recovering_interrupted_execution {
-        lifecycle_store.mutate_record(run_id, |record| {
-            record.metadata[REPLACEMENT_GATE_EXECUTION_JOBS_KEY]
-                .as_object_mut()
-                .is_some_and(|jobs| jobs.remove("verify-replacement").is_some())
-        })?;
+        lifecycle_store.advance_when(
+            run_id,
+            AgentTaskAdvance::ReplacementGate,
+            |record, write| {
+                let jobs = &mut record.replacement_gate_execution_mut(write).jobs;
+                let changed = !jobs.is_empty();
+                jobs.clear();
+                changed
+            },
+        )?;
     }
     let adopted_gate_jobs = gate_job_adoptions
         .iter()
@@ -2022,10 +2008,8 @@ fn regate_candidate_gates_owned(
             .iter()
             .filter(|gate| {
                 // Exit 0 alone is not proof: unexecuted gates also carry it.
-                (gate.status == crate::agent_task_gate::AgentTaskGateStatus::Succeeded
-                    && gate.exit_code == 0)
-                    || gate.status
-                        == crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure
+                gate.status == crate::agent_task_gate::AgentTaskGateStatus::Succeeded
+                    && gate.exit_code == 0
             })
             .map(
                 |gate| crate::agent_task_promotion::AgentTaskPromotionCommandReport {
@@ -2079,30 +2063,23 @@ fn supersede_interrupted_replacement_gate_fence(
     lifecycle_store.advance_when(run_id, kind, |record, write| {
         superseded = Value::Null;
         let owner = record.run_owner(ReplacementGate).cloned();
-        let metadata = record.ensure_metadata_object();
-        let Some(fence) = metadata
-            .get_mut(REPLACEMENT_GATE_EXECUTION_FENCES_KEY)
-            .and_then(Value::as_object_mut)
-            .and_then(|fences| fences.remove("verify-replacement"))
-        else {
+        let execution = record.replacement_gate_execution_mut(write);
+        if let Some(fence) = execution.fence.take() {
+            superseded = fence.evidence();
+            execution
+                .supersessions
+                .push(agent_task_lifecycle::ReplacementGateFenceSupersession {
+                    fence,
+                    owner,
+                    superseded_at: chrono::Utc::now().to_rfc3339(),
+                });
+        } else if owner.is_some() && execution.jobs.is_empty() {
+            // The typed owner survived an upgrade, but its execution evidence did not.
+            superseded = serde_json::json!({ "state": "unknown_after_upgrade" });
+        } else {
             return false;
-        };
-        superseded = fence.clone();
-        let supersessions = metadata
-            .entry("replacement_gate_execution_fence_supersessions".to_string())
-            .or_insert_with(|| serde_json::json!([]));
-        if !supersessions.is_array() {
-            *supersessions = serde_json::json!([]);
         }
-        let supersessions = supersessions.as_array_mut().expect("array");
-        supersessions.push(serde_json::json!({
-            "schema": "homeboy/agent-task-replacement-gate-fence-supersession/v1",
-            "superseded_by": "regate",
-            "reason": REGATE_SUPERSEDES_FENCE_REASON,
-            "fence": fence,
-            "owner": owner,
-            "superseded_at": chrono::Utc::now().to_rfc3339(),
-        }));
+        let supersessions = &mut execution.supersessions;
         let overflow = supersessions.len().saturating_sub(16);
         supersessions.drain(..overflow);
         record.release_run_owner(write, ReplacementGate);
@@ -2242,11 +2219,14 @@ fn bind_persisted_promotion_artifact(
 pub(crate) fn replacement_gate_execution_owner_live(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Option<bool> {
-    record
-        .metadata
-        .get(REPLACEMENT_GATE_EXECUTION_FENCES_KEY)?
-        .get("verify-replacement")?;
-    Some(live_run_owner_pid(record, ReplacementGate).is_some())
+    let execution = record.replacement_gate_execution();
+    let live = live_run_owner_pid(record, ReplacementGate).is_some();
+    // An owner without typed execution evidence may be an interrupted
+    // pre-upgrade run. Never treat it as a fresh execution without consent.
+    (execution.fence.is_some()
+        || (execution.jobs.is_empty() && record.run_owner(ReplacementGate).is_some())
+        || live)
+        .then_some(live)
 }
 
 fn owns_replacement_gate(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
@@ -2262,17 +2242,8 @@ pub(crate) fn mark_replacement_gate_execution_started(
 ) -> Result<()> {
     let kind = AgentTaskAdvance::ReplacementGate;
     lifecycle_store.advance_when(run_id, kind, |record, write| {
-        let fences = record
-            .ensure_metadata_object()
-            .entry(REPLACEMENT_GATE_EXECUTION_FENCES_KEY.to_string())
-            .or_insert_with(|| serde_json::json!({}));
-        if !fences.is_object() {
-            *fences = serde_json::json!({});
-        }
-        fences["verify-replacement"] = serde_json::json!({
-            "schema": "homeboy/agent-task-replacement-gate-execution-fence/v1",
-            "state": "started",
-        });
+        record.replacement_gate_execution_mut(write).fence =
+            Some(agent_task_lifecycle::ReplacementGateFence::Controller);
         record.hand_run_owner_to_current_process(write, ReplacementGate);
         true
     })?;
@@ -2289,18 +2260,11 @@ fn finish_replacement_gate_execution(
         return false;
     }
     record.release_run_owner(write, ReplacementGate);
-    for key in [
-        REPLACEMENT_GATE_EXECUTION_FENCES_KEY,
-        REPLACEMENT_GATE_EXECUTION_JOBS_KEY,
-    ] {
-        if let Some(entries) = record.metadata[key].as_object_mut() {
-            entries.remove("verify-replacement");
-        }
-    }
+    let execution = record.replacement_gate_execution_mut(write);
+    execution.fence = None;
+    execution.jobs.clear();
     true
 }
-
-const REPLACEMENT_GATE_EXECUTION_JOBS_KEY: &str = "replacement_gate_execution_jobs";
 
 /// Record a runner job the replacement gates handed to a daemon, as soon as
 /// the daemon accepted it and before it may leave the daemon's queue. The
@@ -2317,29 +2281,16 @@ pub(crate) fn mark_replacement_gate_job_submitted(
     lifecycle_store.advance_when(run_id, kind, |record, write| {
         let owned = owns_replacement_gate(record);
         record.hand_run_owner_to_current_process(write, ReplacementGate);
-        let entries = record
-            .ensure_metadata_object()
-            .entry(REPLACEMENT_GATE_EXECUTION_JOBS_KEY.to_string())
-            .or_insert_with(|| serde_json::json!({}));
-        if !entries.is_object() {
-            *entries = serde_json::json!({});
+        let jobs = &mut record.replacement_gate_execution_mut(write).jobs;
+        if !owned {
+            jobs.clear();
         }
-        let entry = &mut entries["verify-replacement"];
-        if !owned || !entry["jobs"].is_array() {
-            *entry = serde_json::json!({
-                "schema": "homeboy/agent-task-replacement-gate-execution-jobs/v1",
-                "jobs": [],
-            });
-        }
-        entry["jobs"]
-            .as_array_mut()
-            .expect("array")
-            .push(serde_json::json!({
-                "runner_id": runner_id,
-                "job_id": job_id,
-                "submission": submission,
-                "submitted_at": chrono::Utc::now().to_rfc3339(),
-            }));
+        jobs.push(agent_task_lifecycle::ReplacementGateJob {
+            runner_id: runner_id.to_owned(),
+            job_id: job_id.to_owned(),
+            submission: submission.clone(),
+            submitted_at: chrono::Utc::now().to_rfc3339(),
+        });
         true
     })?;
     Ok(())
@@ -2401,22 +2352,18 @@ impl AdmittedGateJob {
 fn dead_owner_admitted_gate_jobs(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Option<Vec<AdmittedGateJob>> {
-    let entry = record
-        .metadata
-        .get(REPLACEMENT_GATE_EXECUTION_JOBS_KEY)?
-        .get("verify-replacement")?;
-    if live_run_owner_pid(record, ReplacementGate).is_some() {
+    let jobs = &record.replacement_gate_execution().jobs;
+    if jobs.is_empty() || live_run_owner_pid(record, ReplacementGate).is_some() {
         return None;
     }
     let owner_pid = record
         .run_owner(ReplacementGate)
         .and_then(|owner| owner.pid());
-    let jobs = entry["jobs"].as_array()?;
     Some(
         jobs.iter()
             .filter_map(|job| {
-                let runner_id = job["runner_id"].as_str()?;
-                let job_id = job["job_id"].as_str()?;
+                let runner_id = &job.runner_id;
+                let job_id = &job.job_id;
                 // An unreadable daemon cannot prove the gate started; the
                 // regate then goes through that runner's own admission.
                 let state = crate::agent_task_gate::placement::gate_job(runner_id, job_id)
@@ -2427,7 +2374,7 @@ fn dead_owner_admitted_gate_jobs(
                     job_id: job_id.to_string(),
                     owner_pid,
                     state,
-                    submission: job.get("submission").cloned().unwrap_or(Value::Null),
+                    submission: job.submission.clone(),
                 })
             })
             .collect(),
@@ -2460,37 +2407,31 @@ fn reconcile_admitted_replacement_gate_jobs(
         return Ok(Vec::new());
     };
     let running = jobs.iter().find(|job| job.running()).cloned();
-    lifecycle_store.mutate_record(run_id, |record| {
-        let metadata = record.ensure_metadata_object();
-        let fenced = metadata
-            .get(REPLACEMENT_GATE_EXECUTION_FENCES_KEY)
-            .and_then(|fences| fences.get("verify-replacement"))
-            .is_some();
-        let admitted = running.as_ref().or_else(|| jobs.first());
-        if let Some(job) = admitted.filter(|_| !fenced) {
-            let fences = metadata
-                .entry(REPLACEMENT_GATE_EXECUTION_FENCES_KEY.to_string())
-                .or_insert_with(|| serde_json::json!({}));
-            if !fences.is_object() {
-                *fences = serde_json::json!({});
-            }
-            fences["verify-replacement"] = serde_json::json!({
-                "schema": "homeboy/agent-task-replacement-gate-execution-fence/v1",
-                "state": "started",
-                "reconciled_from": "daemon_job_start",
-                "runner_job": job.to_value(),
-            });
-        }
-        if jobs.is_empty() {
-            if let Some(entries) = metadata
-                .get_mut(REPLACEMENT_GATE_EXECUTION_JOBS_KEY)
-                .and_then(Value::as_object_mut)
+    lifecycle_store.advance_when(
+        run_id,
+        AgentTaskAdvance::ReplacementGate,
+        |current, write| {
+            let execution = current.replacement_gate_execution_mut(write);
+            if let Some(job) = running
+                .as_ref()
+                .or_else(|| jobs.first())
+                .filter(|_| execution.fence.is_none())
             {
-                entries.remove("verify-replacement");
+                execution.fence =
+                    Some(agent_task_lifecycle::ReplacementGateFence::DaemonJobStart {
+                        runner_job: job.to_value(),
+                    });
+            } else if jobs.is_empty() {
+                execution.jobs.clear();
+                if execution.fence.is_none() {
+                    current.release_run_owner(write, ReplacementGate);
+                }
+            } else {
+                return false;
             }
-        }
-        true
-    })?;
+            true
+        },
+    )?;
     match running {
         Some(job) => {
             let mut error = live_replacement_gate_execution_error(run_id);
@@ -2519,25 +2460,23 @@ fn record_replacement_gate_job_adoptions(
     if outcomes.is_empty() {
         return Ok(());
     }
-    lifecycle_store.mutate_record(run_id, |record| {
-        let entries = record
-            .ensure_metadata_object()
-            .entry("replacement_gate_job_adoptions".to_string())
-            .or_insert_with(|| serde_json::json!([]));
-        if !entries.is_array() {
-            *entries = serde_json::json!([]);
-        }
-        let entries = entries.as_array_mut().expect("array");
-        let recorded_at = chrono::Utc::now().to_rfc3339();
-        entries.extend(outcomes.iter().map(|outcome| {
-            let mut outcome = outcome.clone();
-            outcome["recorded_at"] = Value::from(recorded_at.clone());
-            outcome
-        }));
-        let overflow = entries.len().saturating_sub(16);
-        entries.drain(..overflow);
-        true
-    })?;
+    lifecycle_store.advance_when(
+        run_id,
+        AgentTaskAdvance::ReplacementGate,
+        |record, write| {
+            let entries = &mut record.replacement_gate_execution_mut(write).adoptions;
+            let recorded_at = chrono::Utc::now().to_rfc3339();
+            entries.extend(outcomes.iter().cloned().map(|outcome| {
+                agent_task_lifecycle::ReplacementGateJobAdoption {
+                    outcome,
+                    recorded_at: recorded_at.clone(),
+                }
+            }));
+            let overflow = entries.len().saturating_sub(16);
+            entries.drain(..overflow);
+            true
+        },
+    )?;
     Ok(())
 }
 
@@ -2897,15 +2836,6 @@ fn cook_finalization_options_with_receipt(
         .iter()
         .map(|verified| verified.command.clone())
         .collect();
-    let inherited_gates = promotion
-        .deterministic_gates
-        .iter()
-        .filter(|gate| {
-            gate.status == crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure
-        })
-        .map(|gate| format!("{}: baseline-red (`{}`)", gate.id, gate.command.join(" ")))
-        .collect::<Vec<_>>();
-    let inherited_failure_count = inherited_gates.len();
     let attempt_summary = if promotion.status
         == crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
     {
@@ -2913,16 +2843,10 @@ fn cook_finalization_options_with_receipt(
             "{} deterministic cook gate attempt(s) completed; verification failed",
             promotion.deterministic_gates.len()
         )
-    } else if inherited_failure_count == 0 {
+    } else {
         format!(
             "{} deterministic cook gate attempt(s) completed green",
             promotion.deterministic_gates.len()
-        )
-    } else {
-        format!(
-            "{} deterministic cook gate attempt(s) completed; {inherited_failure_count} inherited baseline-red failure(s) were reproduced on the immutable base and accepted: {}",
-            promotion.deterministic_gates.len(),
-            inherited_gates.join("; ")
         )
     };
     // A shared repository can register more than one component against the
@@ -3580,8 +3504,8 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
             (receipt, reverification_skip.clone()),
         )
     };
-    if explicit_scope {
-        return partial_publication::prepare_publication_scope(
+    let result = if explicit_scope {
+        partial_publication::prepare_publication_scope(
             &run_id,
             &recipe,
             request,
@@ -3590,14 +3514,15 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
             lifecycle_store,
             &proof,
             &mut publish,
-        );
-    }
-    let result = publish(preflight, None);
+        )
+    } else {
+        publish(preflight, None)
+    };
     if !preflight {
         if let Some(url) = result
             .as_ref()
             .ok()
-            .filter(|_| verify_ci)
+            .filter(|_| !explicit_scope && verify_ci)
             .and_then(|value| value["pr_url"].as_str())
         {
             super::cook_ci::save(
@@ -4341,9 +4266,6 @@ fn cook_review_dossier_with_stores_and_review_form(
                 }
             })
             .collect(),
-        inherited_failures: crate::agent_task_review_dossier::inherited_failures_from_promotion(
-            verification_promotion,
-        ),
         self_review: recorded_self_review(lifecycle_store, successful_run_id, promotion),
         changed_public_contracts: Vec::new(),
         public_contract_evidence: None,
@@ -5565,16 +5487,6 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 GateVerdict::GateFailed,
             ))
     });
-    let baseline_red_refusal = delivery
-        .as_ref()
-        .filter(|delivery| {
-            delivery.blocker_code() == Some(super::CookDeliveryBlockerCode::GateBaselineRed)
-        })
-        .and_then(|_| promotion.clone())
-        .and_then(|promotion| serde_json::from_value(promotion).ok())
-        .map(|report: AgentTaskPromotionReport| {
-            super::cook_recovery::baseline_red_refusal(cook_id, &report)
-        });
     let cook_status = CookStatus::from_status(status).or_else(|| {
         record.as_ref().and_then(|record| {
             agent_task_lifecycle::CookRunState::of(record)
@@ -5637,19 +5549,23 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 })
             })
     });
-    let pre_provider_cause =
-        lifecycle_store
-            .read_aggregate(record_run_id)
-            .ok()
-            .and_then(|aggregate| {
-                pre_provider_diagnostic_cause(
-                    provider_executions_consumed,
-                    aggregate
-                        .outcomes
-                        .iter()
-                        .flat_map(|outcome| &outcome.diagnostics),
-                )
-            });
+    let aggregate = lifecycle_store.read_aggregate(record_run_id).ok();
+    let rejected_lab_git_label = provider_executions_consumed == 0
+        && aggregate.as_ref().is_some_and(|aggregate| {
+            aggregate
+                .outcomes
+                .iter()
+                .any(crate::agent_task::AgentTaskOutcome::rejected_lab_git_materialization_label)
+        });
+    let pre_provider_cause = aggregate.as_ref().and_then(|aggregate| {
+        pre_provider_diagnostic_cause(
+            provider_executions_consumed,
+            aggregate
+                .outcomes
+                .iter()
+                .flat_map(|outcome| &outcome.diagnostics),
+        )
+    });
     let stranded_job = record.as_ref().and_then(|record| {
         super::cook_recipe::stranded_continuation_job(lifecycle_store.job_ledger().as_ref(), record)
     });
@@ -5722,19 +5638,6 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 .unwrap_or("promotion_rejected")
                 .to_string(),
             Some(diagnostic.clone()),
-        )
-    } else if let Some(refusal) = baseline_red_refusal {
-        // Re-running gates that fail on base cannot verify the candidate;
-        // name that instead of a generic gate failure (#20291).
-        (
-            "deterministic_gate".to_string(),
-            super::CookDeliveryBlockerCode::GateBaselineRed
-                .as_str()
-                .to_string(),
-            Some(json!({
-                "class": "agent_task.gate_baseline_red",
-                "message": refusal,
-            })),
         )
     } else if promotion_gate_failed
         || cook_status.is_some_and(|status| status.is_gate_failure())
@@ -5962,13 +5865,14 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 blocking_claim.is_some(),
                 pending_operator_feedback,
                 feedback_handoff.as_deref(),
-                if provider_outcome_missing || pending_operator_feedback {
+                if provider_outcome_missing || pending_operator_feedback || rejected_lab_git_label {
                     retry_admitted
                 } else {
                     continuation_admitted
                 },
                 retry_refusal.as_deref(),
                 involuntary_cancellation_retry_admitted,
+                rejected_lab_git_label,
                 exact_checkpoint_candidate_mismatch(&diagnostic),
                 settlement.as_ref().is_some_and(|s| s.failed()),
                 settlement.as_ref().is_some_and(|s| s.completed()),
@@ -6518,7 +6422,6 @@ struct DeliveredCandidateFacts {
     candidate_code_gate_failure: bool,
     /// Why every gate blocking the applied candidate also fails on the
     /// immutable base, when it does (#20291).
-    baseline_red: Option<String>,
     /// An applied immutable candidate can be checked out even when regate
     /// refuses because the destination no longer matches the checkpoint.
     failed_candidate_checkout: bool,
@@ -6610,17 +6513,16 @@ fn delivered_candidate_facts(
     // candidate is re-gated first, and the review-form path stays open (#17802).
     use crate::agent_task_gate::{AgentTaskGateFailureClassification, AgentTaskGateStatus};
     let regate_ready = applied_gate_failure
-        && (super::promotion_blocked_only_by_known_flakes(&promotion)
-            || promotion.finalization_blocking_gates().all(|gate| {
-                matches!(
-                    gate.status,
-                    AgentTaskGateStatus::Deferred
-                        | AgentTaskGateStatus::Unavailable
-                        | AgentTaskGateStatus::Skipped
-                ) || gate.failure_evidence.as_ref().is_some_and(|evidence| {
-                    evidence.classification == AgentTaskGateFailureClassification::Environment
-                })
-            }));
+        && promotion.finalization_blocking_gates().all(|gate| {
+            matches!(
+                gate.status,
+                AgentTaskGateStatus::Deferred
+                    | AgentTaskGateStatus::Unavailable
+                    | AgentTaskGateStatus::Skipped
+            ) || gate.failure_evidence.as_ref().is_some_and(|evidence| {
+                evidence.classification == AgentTaskGateFailureClassification::Environment
+            })
+        });
     DeliveredCandidateFacts {
         applied_gate_failure,
         regate_ready,
@@ -6631,8 +6533,6 @@ fn delivered_candidate_facts(
                 .next()
                 .is_some(),
         failed_candidate_checkout: applied_gate_failure && promotion.candidate.is_some(),
-        baseline_red: (applied_gate_failure && promotion.blocked_only_by_baseline_red())
-            .then(|| super::cook_recovery::baseline_red_cause(&promotion)),
         verified_unpublished,
     }
 }
@@ -6760,6 +6660,7 @@ fn cook_recovery_actions(
         retry_admitted,
         None,
         false,
+        false,
         exact_checkpoint_candidate_mismatch,
         false,
         false,
@@ -6789,6 +6690,7 @@ fn cook_recovery_actions_with_prefix(
     retry_admitted: bool,
     retry_refusal: Option<&str>,
     involuntary_cancellation_retry_admitted: bool,
+    rejected_lab_git_label: bool,
     exact_checkpoint_candidate_mismatch: bool,
     continuation_rearm_required: bool,
     continuation_completed: bool,
@@ -6819,6 +6721,7 @@ fn cook_recovery_actions_with_prefix(
             retry_admitted,
             retry_refusal,
             involuntary_cancellation_retry_admitted,
+            rejected_lab_git_label,
             exact_checkpoint_candidate_mismatch,
             continuation_rearm_required,
             continuation_completed,
@@ -6831,7 +6734,6 @@ fn cook_recovery_actions_with_prefix(
             applied_gate_failure: delivered_candidate.applied_gate_failure,
             regate_ready: delivered_candidate.regate_ready,
             candidate_code_gate_failure: delivered_candidate.candidate_code_gate_failure,
-            baseline_red: delivered_candidate.baseline_red.as_deref(),
             delivery_blocker: delivery_blocker.as_ref(),
             verified_unpublished: delivered_candidate.verified_unpublished,
             post_agent_failure,
@@ -7196,6 +7098,7 @@ mod recovery_action_tests {
                 None,
                 true,
                 None,
+                false,
                 false,
                 false,
                 false,

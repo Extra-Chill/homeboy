@@ -1466,7 +1466,7 @@ mod referential_integrity_tests {
         store
             .connection
             .execute(
-                "INSERT INTO control_plane_event_appends(run_id, idempotency_digest, request_digest, event_id, sequence, event_json, created_at) VALUES (?1, ?2, ?3, ?4, 1, '{}', 'now')",
+                "INSERT INTO control_plane_event_appends(run_id, idempotency_digest, request_digest, event_id, sequence, event_json, in_window, created_at) VALUES (?1, ?2, ?3, ?4, 1, '{}', 1, 'now')",
                 rusqlite::params![&run.id, "a".repeat(64), "b".repeat(64), format!("{}:event:1", run.id)],
             )
             .expect("record control-plane event");

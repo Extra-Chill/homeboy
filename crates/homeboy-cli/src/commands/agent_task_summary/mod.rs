@@ -1148,44 +1148,6 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
     {
         lines.push(format!("Warning: {warning}"));
     }
-    let base_check = resolved.pointer("/gates/base_check");
-    if let Some(reason) = base_check
-        .filter(|check| check["status"] == "deferred")
-        .and_then(|check| check["reason"].as_str())
-    {
-        lines.push(format!("Base gates: deferred ({reason})"));
-    } else if let Some(check) = base_check {
-        let gates = check["gates"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let green = gates
-            .iter()
-            .filter(|gate| gate["status"] == "passed")
-            .count();
-        let count = if green == gates.len() {
-            format!("{green} green")
-        } else {
-            format!("{green}/{} green", gates.len())
-        };
-        lines.push(format!(
-            "Base gates: {count} on {} ({}) in {}ms",
-            check["base"].as_str().unwrap_or("base"),
-            check["base_sha"].as_str().unwrap_or("unresolved"),
-            check["duration_ms"].as_u64().unwrap_or(0)
-        ));
-        for gate in gates {
-            let Some(command) = gate["command"].as_str() else {
-                continue;
-            };
-            let status = gate["status"].as_str().unwrap_or("inconclusive");
-            let detail = gate["summary_line"]
-                .as_str()
-                .map(|line| format!(": {line}"))
-                .unwrap_or_default();
-            lines.push(format!("  {status}: {command}{detail}"));
-        }
-    }
     if let Some(skipped) = resolved
         .pointer("/gates/skipped_component_defaults")
         .and_then(Value::as_array)
@@ -1683,10 +1645,7 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         } else {
             lines.push(format!("Blocker: {blocker}"));
         }
-        if payload["blocker"]["code"] == crate::commands::cook_verdict::BASELINE_STOP_CODE {
-            lines.extend(baseline_stop_output_lines(&payload["blocker"]));
-        // A blocker excerpt may repeat recorded per-gate output above.
-        } else if let Some(output) = string_value(payload, &["blocker", "output"])
+        if let Some(output) = string_value(payload, &["blocker", "output"])
             .filter(|output| !output.trim().is_empty())
             .filter(|_| {
                 payload["gate_failures"]
@@ -1907,10 +1866,6 @@ fn render_diagnosis(payload: &Value) -> Option<String> {
     lines.extend(continuation_deadline_line(payload));
     lines.extend(gate_admission_line(payload));
     lines.extend(feedback_refusal_lines(payload));
-    if let Some(remedy) = string_value(payload, &["baseline_stop_remedy"]) {
-        lines.push(format!("Next: {remedy}"));
-        return Some(lines.join("\n"));
-    }
     if let Some(class) = string_value(payload, &["root_cause", "class"]) {
         if !summary.contains(class) {
             lines.push(format!("Root cause: {class}"));
@@ -1946,13 +1901,6 @@ fn render_diagnosis(payload: &Value) -> Option<String> {
         lines.push(format!("Next: {command}"));
     }
     Some(lines.join("\n"))
-}
-
-pub(crate) fn baseline_stop_output_lines(blocker: &Value) -> Vec<String> {
-    gate_output_lines(&serde_json::json!({
-        "output_tail": blocker["output"],
-        "log_artifact": blocker["details"]["log_artifact"],
-    }))
 }
 
 /// Render the excerpt and a full output retrieval command, when recorded.

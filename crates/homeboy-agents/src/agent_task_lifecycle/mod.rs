@@ -38,7 +38,6 @@ pub(crate) mod artifact_materialization;
 mod cancellation;
 mod control_plane_identities;
 mod conversion;
-mod cook_base_gate;
 mod cook_baselines;
 mod cook_continuation;
 mod cook_delivery_writer;
@@ -64,6 +63,7 @@ mod lifecycle_runner_projection;
 mod lifecycle_transport_proxy;
 mod logs_projection;
 mod private_attachment;
+mod promotion_state;
 mod record_rebase;
 mod records;
 mod run_cancellation;
@@ -94,7 +94,6 @@ pub use control_plane_identities::{
     canonical_fanout_mission, canonical_mission, split_transport_retry_suffix,
     CanonicalControlPlaneIdentities,
 };
-pub use cook_base_gate::*;
 pub use cook_continuation::*;
 pub use cook_effects::*;
 pub use cook_liveness::*;
@@ -135,6 +134,11 @@ pub(crate) use lifecycle_store::{snapshot_from_run, AgentTaskRecordPageRecord, S
 pub use lifecycle_transport_proxy::*;
 pub use logs_projection::*;
 pub use private_attachment::*;
+pub use promotion_state::{PromotionProgress, PromotionProgressFrame};
+pub(crate) use promotion_state::{
+    ReplacementGateExecution, ReplacementGateFence, ReplacementGateFenceSupersession,
+    ReplacementGateJob, ReplacementGateJobAdoption,
+};
 pub use records::*;
 pub use run_cancellation::*;
 pub use run_owner::{DaemonJobOwner, ProcessOwner, RunOwnerRole, StoredRunOwner};

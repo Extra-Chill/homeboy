@@ -1,3 +1,8 @@
+use super::promotion_state::{
+    GateRestarts, PromotionGateJob, PromotionGateKey, PublicationReverificationProgress,
+};
+use super::PromotionProgress;
+use super::SealedWrite;
 use super::*;
 use homeboy_control_plane_contract::{
     ControlPlaneError, ControlPlaneErrorClass, ControlPlaneEventAppendRequest,
@@ -216,14 +221,12 @@ pub(crate) fn prepared_progress_events(
 /// Where a gate process sits in its promotion round: `gate 2/3` of the
 /// declared gates, and whether it is the immutable-base replay of a failed
 /// gate rather than the candidate's own run (#19676).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PromotionGatePosition {
     /// One-based position among the declared gates, when the command is one.
     pub ordinal: Option<usize>,
     /// Number of declared gates in the round.
     pub total: usize,
-    /// The process replays a failed gate on the immutable base.
-    pub base_replay: bool,
 }
 
 pub fn record_promotion_progress_in_store(
@@ -247,10 +250,6 @@ pub fn record_promotion_progress_in_store(
     )
 }
 
-/// The promotion-progress field naming the publication re-verification a
-/// live driver runs (#20562).
-pub(crate) const PUBLICATION_REVERIFICATION_KEY: &str = "publication_reverification";
-
 /// Open `run_id`'s promotion progress as a publication re-verification of
 /// the candidate on the moved target `target_sha`, placed on `lab_runner`.
 /// The gate progress that follows carries it until the gates close it.
@@ -268,22 +267,25 @@ pub(crate) fn begin_publication_reverification_in_store(
         Some("re-verifying gates on the moved target"),
         None,
     )?;
-    let reverification = json!({
-        "target_sha": target_sha,
-        "lab_runner": lab_runner,
-        "started_at": now_timestamp(),
-    });
-    lifecycle_store.advance_when(run_id, AgentTaskAdvance::PromotionProgress, |record, _| {
-        let Some(progress) = record
-            .metadata
-            .get_mut("promotion_progress")
-            .filter(|progress| progress["active"] == true)
-        else {
-            return false;
-        };
-        progress[PUBLICATION_REVERIFICATION_KEY] = reverification.clone();
-        true
-    })?;
+    let reverification = PublicationReverificationProgress {
+        target_sha: target_sha.to_owned(),
+        lab_runner: lab_runner.map(str::to_owned),
+        started_at: now_timestamp(),
+    };
+    lifecycle_store.advance_when(
+        run_id,
+        AgentTaskAdvance::PromotionProgress,
+        |record, write| {
+            let Some(progress) = record
+                .promotion_progress_mut(write)
+                .filter(|progress| progress.active)
+            else {
+                return false;
+            };
+            progress.publication_reverification = Some(reverification.clone());
+            true
+        },
+    )?;
     Ok(())
 }
 
@@ -297,26 +299,27 @@ pub(crate) fn orphaned_promotion_progress(record: &AgentTaskRunRecord) -> bool {
     // The live-phase verdict owns "is anything carrying this": a live
     // continuation claim, or a live promotion or runner owner.
     record.state().is_terminal()
-        && record.metadata["promotion_progress"]["active"] == true
+        && record.active_promotion_progress().is_some()
         && super::cook_live_phase(record).is_some_and(|live| !live.owner_live)
 }
 
 /// Mark `record`'s active promotion progress ended with `detail`. Returns
 /// whether it was active.
-pub(crate) fn close_promotion_progress(record: &mut AgentTaskRunRecord, detail: &str) -> bool {
+pub(crate) fn close_promotion_progress(
+    record: &mut AgentTaskRunRecord,
+    write: &SealedWrite,
+    detail: &str,
+) -> bool {
     let Some(progress) = record
-        .metadata
-        .get_mut("promotion_progress")
-        .filter(|progress| progress["active"] == true)
+        .promotion_progress_mut(write)
+        .filter(|progress| progress.active)
     else {
         return false;
     };
-    let now = now_timestamp();
-    progress["active"] = json!(false);
-    progress["phase"] = json!("terminal");
-    progress["detail"] = json!(detail);
-    progress["last_progress"] = json!(detail);
-    progress["updated_at"] = json!(now);
+    progress.active = false;
+    progress.phase = "terminal".into();
+    progress.detail = Some(detail.to_owned());
+    progress.updated_at = Some(now_timestamp());
     true
 }
 
@@ -331,8 +334,8 @@ pub(crate) fn end_promotion_progress_in_store(
     let closed = lifecycle_store.advance_when(
         run_id,
         AgentTaskAdvance::PromotionProgress,
-        |record, _| {
-            if !ended(record) || !close_promotion_progress(record, detail) {
+        |record, write| {
+            if !ended(record) || !close_promotion_progress(record, write, detail) {
                 return false;
             }
             record.updated_at = Some(now_timestamp());
@@ -485,7 +488,7 @@ pub(crate) fn record_promotion_gate_heartbeat_in_store(
 }
 
 /// Record a gate process start with its position in the round, so status
-/// can say `gate 2/3 npm test, base replay` while the gate runs (#19676).
+/// can say `gate 2/3 npm test` while the gate runs (#19676).
 pub fn record_promotion_gate_start_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
@@ -525,109 +528,59 @@ fn write_promotion_progress_in_store(
             AgentTaskAdvance::PromotionProgress,
             |record, write| {
                 let now = now_timestamp();
-                let previous = record
-                    .metadata
-                    .get("promotion_progress")
-                    .filter(|progress| progress["active"] == true)
-                    .cloned();
-                // A heartbeat names no gate; it continues the gate its phase
-                // last started rather than erasing it.
-                let continued = previous
-                    .as_ref()
-                    .filter(|progress| progress["phase"].as_str() == Some(phase));
-                let gate = gate.map(str::to_string).or_else(|| {
-                    continued
-                        .and_then(|progress| progress["gate"].as_str())
-                        .map(str::to_string)
-                });
+                let previous = record.active_promotion_progress();
+                // A heartbeat continues the gate its phase last started.
+                let continued = previous.filter(|progress| progress.phase == phase);
+                let gate = gate
+                    .map(str::to_owned)
+                    .or_else(|| continued.and_then(|p| p.gate.clone()));
                 let gate_started = position.is_some();
-                let position = match position {
-                    Some(position) => json!({
-                        "ordinal": position.ordinal,
-                        "total": position.total,
-                        "base_replay": position.base_replay,
-                    }),
-                    None => continued
-                        .filter(|progress| progress["gate"].as_str() == gate.as_deref())
-                        .and_then(|progress| progress.get("gate_position"))
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                };
+                let same_gate = continued.filter(|p| p.gate == gate);
+                let position = position.or_else(|| same_gate.and_then(|p| p.gate_position));
+                let phase_started_at = same_gate
+                    .filter(|p| !gate_started && p.gate_position == position)
+                    .and_then(|p| p.phase_started_at.clone())
+                    .unwrap_or_else(|| now.clone());
                 let started_at = previous
-                    .as_ref()
-                    .and_then(|progress| progress.get("started_at"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(&now)
-                    .to_string();
-                // A gate start opens a new phase even when it reruns the
-                // command the phase last ran.
-                let phase_started_at = continued
-                    .filter(|_| !gate_started)
-                    .filter(|progress| progress["gate"].as_str() == gate.as_deref())
-                    .filter(|progress| progress.get("gate_position") == Some(&position))
-                    .and_then(|progress| progress["phase_started_at"].as_str())
-                    .unwrap_or(&now)
-                    .to_string();
-                let elapsed_seconds = chrono::DateTime::parse_from_rfc3339(&started_at)
-                    .ok()
-                    .map(|started| {
-                        chrono::Utc::now()
-                            .signed_duration_since(started.with_timezone(&chrono::Utc))
-                            .num_seconds()
-                            .max(0) as u64
-                    })
-                    .unwrap_or(0);
-                // The pass deadline counts execution only: a heartbeat that
-                // waits for admission pauses the pass clock (#20227).
-                let mut execution_clock: homeboy_core::execution_clock::RecordedExecutionClock =
-                    previous
-                        .as_ref()
-                        .and_then(|progress| progress.get("execution_clock"))
-                        .and_then(|clock| serde_json::from_value(clock.clone()).ok())
-                        .unwrap_or_default();
+                    .and_then(|p| p.started_at.clone())
+                    .unwrap_or_else(|| now.clone());
+                // The pass deadline counts execution only (#20227).
+                let mut execution_clock = previous
+                    .map(|p| p.execution_clock.clone())
+                    .unwrap_or_default();
                 execution_clock.observe(admission_wait.is_some(), chrono::Utc::now());
                 let (runner_job_id, lab_run_id) = runner_job.unzip();
-                let gate_key = match lab_run_id.flatten() {
-                    Some(lab_run_id) => json!([gate, position, lab_run_id]),
-                    None => json!([gate, position]),
-                };
                 let (gate_job, restarts, restarted) = observe_gate_runner_job(
-                    previous.as_ref(),
-                    gate_key,
+                    previous,
+                    PromotionGateKey {
+                        command: gate.clone(),
+                        position,
+                        lab_run_id: lab_run_id.flatten().map(str::to_owned),
+                    },
                     gate_started,
                     runner_job_id,
                     &now,
                 );
                 gate_restarted = restarted;
-                let progress = json!({
-                    "schema": "homeboy/agent-task-promotion-progress/v1",
-                    "active": phase != "terminal",
-                    "phase": phase,
-                    "gate": gate,
-                    "gate_position": position,
-                    "runner_job_id": runner_job_id,
-                    "admission_wait": admission_wait,
-                    "last_progress": detail,
-                    "detail": detail,
-                    "output_tail": output_tail,
-                    "started_at": started_at,
-                    "phase_started_at": phase_started_at,
-                    "updated_at": now,
-                    "elapsed_seconds": elapsed_seconds,
-                    "execution_clock": execution_clock,
-                    "gate_runner_job": gate_job,
-                    "gate_restarts": restarts,
-                });
-                let mut progress = progress;
-                // Gate progress inside a publication re-verification keeps
-                // naming it, so status reads it while its gates queue and run.
-                if let Some(reverification) = previous
-                    .as_ref()
-                    .and_then(|progress| progress.get(PUBLICATION_REVERIFICATION_KEY))
-                {
-                    progress[PUBLICATION_REVERIFICATION_KEY] = reverification.clone();
-                }
-                record.metadata["promotion_progress"] = progress;
+                let progress = PromotionProgress {
+                    active: phase != "terminal",
+                    phase: phase.to_owned(),
+                    gate,
+                    gate_position: position,
+                    runner_job_id: runner_job_id.map(str::to_owned),
+                    admission_wait: admission_wait.cloned(),
+                    detail: detail.map(str::to_owned),
+                    output_tail: output_tail.clone(),
+                    started_at: Some(started_at),
+                    phase_started_at: Some(phase_started_at),
+                    updated_at: Some(now.clone()),
+                    execution_clock,
+                    gate_runner_job: Some(gate_job),
+                    gate_restarts: restarts,
+                    publication_reverification: previous
+                        .and_then(|p| p.publication_reverification.clone()),
+                };
+                record.set_promotion_progress(write, Some(progress));
                 record.hand_run_owner_to_current_process(write, super::RunOwnerRole::Promotion);
                 record.updated_at = Some(now);
                 true
@@ -661,9 +614,8 @@ fn write_promotion_progress_in_store(
             "phase": phase,
             "gate": gate.or_else(|| {
                 record
-                    .metadata
-                    .pointer("/promotion_progress/gate")
-                    .and_then(Value::as_str)
+                    .promotion_progress()
+                    .and_then(|p| p.gate.as_deref())
             }),
             "heartbeat_at": record.updated_at,
             "output_tail": output_tail,
@@ -708,29 +660,26 @@ fn write_promotion_progress_in_store(
 /// is a different gate rather than a restart. Returns the job to carry, the
 /// pass's restart summary, and the restart this observation records.
 fn observe_gate_runner_job(
-    previous: Option<&Value>,
-    gate: Value,
+    previous: Option<&PromotionProgress>,
+    gate: PromotionGateKey,
     gate_started: bool,
     runner_job_id: Option<&str>,
     now: &str,
-) -> (Value, Value, Option<Value>) {
+) -> (PromotionGateJob, GateRestarts, Option<Value>) {
     let mut restarts = previous
-        .and_then(|progress| progress.get("gate_restarts"))
-        .filter(|restarts| restarts.is_object())
-        .cloned()
-        .unwrap_or_else(|| json!({ "count": 0 }));
+        .map(|p| p.gate_restarts.clone())
+        .unwrap_or_default();
     let carried = previous
-        .and_then(|progress| progress.get("gate_runner_job"))
-        .filter(|job| job["gate"] == gate);
-    let old_job = carried.and_then(|job| job["job_id"].as_str());
-    let attempt = carried.and_then(|job| job["attempt"].as_u64()).unwrap_or(1);
-    let rerun =
-        carried.is_some_and(|job| job["rerun"] == true) || (carried.is_some() && gate_started);
+        .and_then(|p| p.gate_runner_job.as_ref())
+        .filter(|job| job.gate == gate);
+    let old_job = carried.and_then(|job| job.job_id.as_deref());
+    let attempt = carried.map_or(1, |job| job.attempt);
+    let rerun = carried.is_some_and(|job| job.rerun || gate_started);
     // A known Lab submission is the logical execution. Following its
     // successor is neither a new execution nor a restart. Distinct Lab
-    // submissions (another gate, base replay or retry) never share this key.
+    // submissions (another gate or retry) never share this key.
     let restarted = match (old_job, runner_job_id) {
-        (_, _) if gate[2].is_string() => None,
+        (_, _) if gate.lab_run_id.is_some() => None,
         (Some(old), Some(new)) if old != new => {
             let (reason, cause) = if rerun {
                 (
@@ -743,12 +692,12 @@ fn observe_gate_runner_job(
                     "the runner job changed while the gate ran",
                 )
             };
-            let label = gate[0].as_str().unwrap_or("deterministic gate");
+            let label = gate.command.as_deref().unwrap_or("deterministic gate");
             Some(json!({
                 "event": "gate_restarted",
                 "attempt": attempt + 1,
-                "gate": gate[0],
-                "gate_position": gate[1],
+                "gate": gate.command,
+                "gate_position": gate.position,
                 "old_runner_job_id": old,
                 "new_runner_job_id": new,
                 "reason": reason,
@@ -762,21 +711,16 @@ fn observe_gate_runner_job(
         _ => None,
     };
     if let Some(restart) = &restarted {
-        restarts["count"] = json!(restarts["count"].as_u64().unwrap_or(0) + 1);
-        restarts["last"] = restart.clone();
+        restarts.count += 1;
+        restarts.last = Some(restart.clone());
     }
     // `rerun` remembers a gate restart until the next job is observed.
-    let job = match (&restarted, runner_job_id.or(old_job)) {
-        (_, None) => json!({ "gate": gate, "attempt": attempt, "rerun": rerun }),
-        (Some(_), Some(job_id)) => {
-            json!({ "gate": gate, "job_id": job_id, "attempt": attempt + 1, "rerun": false })
-        }
-        (None, Some(job_id)) => json!({
-            "gate": gate,
-            "job_id": job_id,
-            "attempt": attempt,
-            "rerun": old_job.is_some() && rerun,
-        }),
+    let job_id = runner_job_id.or(old_job).map(str::to_owned);
+    let job = PromotionGateJob {
+        gate,
+        attempt: attempt + u64::from(restarted.is_some()),
+        rerun: restarted.is_none() && (job_id.is_none() || old_job.is_some()) && rerun,
+        job_id,
     };
     (job, restarts, restarted)
 }
@@ -1361,17 +1305,28 @@ mod promotion_heartbeat_throttle_tests {
     #[test]
     fn lab_job_id_changes_do_not_imply_a_gate_restart() {
         use super::observe_gate_runner_job;
-        use serde_json::json;
 
-        let scope = json!(["cargo test", null, "lab-gate-one"]);
+        let scope = super::PromotionGateKey {
+            command: Some("cargo test".into()),
+            position: None,
+            lab_run_id: Some("lab-gate-one".into()),
+        };
         let (job, restarts, _) =
             observe_gate_runner_job(None, scope.clone(), false, Some("old"), "now");
-        let previous = json!({ "gate_runner_job": job, "gate_restarts": restarts });
-        for submission in [scope, json!(["cargo test", null, "lab-gate-two"])] {
+        let previous = super::PromotionProgress {
+            gate_runner_job: Some(job),
+            gate_restarts: restarts,
+            ..Default::default()
+        };
+        let other = super::PromotionGateKey {
+            lab_run_id: Some("lab-gate-two".into()),
+            ..scope.clone()
+        };
+        for submission in [scope, other] {
             let (job, restarts, restart) =
                 observe_gate_runner_job(Some(&previous), submission, false, Some("new"), "now");
-            assert_eq!(job["job_id"], "new");
-            assert_eq!(restarts["count"], 0);
+            assert_eq!(job.job_id.as_deref(), Some("new"));
+            assert_eq!(restarts.count, 0);
             assert!(restart.is_none());
         }
     }

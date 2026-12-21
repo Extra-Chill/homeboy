@@ -268,8 +268,8 @@ fn seed_run_children(tx: &rusqlite::Transaction<'_>, run_id: &str) {
     let digest = format!("{:0>64}", run_id.len());
     let rows = [
         "INSERT INTO artifacts(id, run_id, kind, path, created_at, artifact_type, url) VALUES (?1 || ':artifact', ?1, 'report', 'https://example.test/r', '2000-01-01T00:00:00Z', 'url', 'https://example.test/r')",
-        "INSERT INTO control_plane_action_claims(run_id, idempotency_digest, request_digest, state, owner_pid, accepted_at) VALUES (?1, ?2, ?2, 'completed', 1, '2000-01-01T00:00:00Z')",
-        "INSERT INTO control_plane_event_appends(run_id, idempotency_digest, request_digest, event_id, sequence, created_at) VALUES (?1, ?2, ?2, ?1 || ':event', 1, '2000-01-01T00:00:00Z')",
+        "INSERT INTO control_plane_action_claims(run_id, idempotency_digest, request_digest, state, owner_pid, accepted_at, outbox_state, terminal_json) VALUES (?1, ?2, ?2, 'completed', 1, '2000-01-01T00:00:00Z', 'terminal', '{}')",
+        "INSERT INTO control_plane_event_appends(run_id, idempotency_digest, request_digest, event_id, sequence, created_at, event_json, durable) VALUES (?1, ?2, ?2, ?1 || ':event', 1, '2000-01-01T00:00:00Z', '{}', 1)",
         "INSERT INTO control_plane_work_intents(id, run_id, kind, version, payload_json, created_at) VALUES (?1 || ':intent', ?1, 'test', 1, '{}', '2000-01-01T00:00:00Z')",
         "INSERT INTO findings(id, run_id, tool, message, created_at) VALUES (?1 || ':finding', ?1, 'lint', 'm', '2000-01-01T00:00:00Z')",
         "INSERT INTO trace_spans(id, run_id, span_id, status) VALUES (?1 || ':span', ?1, 'span', 'pass')",

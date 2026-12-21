@@ -14,7 +14,7 @@ test-threads = 8
 slow-timeout = { period = "30s", terminate-after = 4 }
 
 [[profile.default.overrides]]
-filter = 'binary(cook_lab_handoff_test) | binary(execution_step_chaos) | binary(daemon_ensure_running_cli) | test(cli_binary::daemon_chaos::) | test(repository_cleanliness_fixture_cook_leaves_only_the_provider_edit)'
+filter = 'binary(cook_lab_handoff_test) | binary(execution_step_chaos) | binary(daemon_ensure_running_cli) | test(cli_binary::daemon_chaos::) | test(repository_cleanliness_fixture_cook_leaves_only_the_provider_edit) | test(cook_preview_lifecycle::cook_ship_rearms_after_feedback)'
 test-group = "live-daemons"
 
 # The same-child recovery proof owns two local Cook daemons, a live provider,
@@ -25,6 +25,13 @@ test-group = "live-daemons"
 filter = 'test(public_continuation_resumes_terminal_child_while_real_sibling_provider_remains_live)'
 threads-required = "num-cpus"
 slow-timeout = { period = "180s", terminate-after = 4 }
+
+# This fixture starts a daemon, publishes a Cook, then publishes again after
+# feedback. Reserve the runner and leave room for both bounded CI-poll waits.
+[[profile.default.overrides]]
+filter = 'test(=cook_preview_lifecycle::cook_ship_rearms_after_feedback)'
+threads-required = "num-cpus"
+slow-timeout = { period = "90s", terminate-after = 4 }
 
 # The fast-exiting wrapper burst spawns ~2,000 short-lived shell processes
 # (16 concurrent wrappers x 128 rounds). Reserve the runner so its process load

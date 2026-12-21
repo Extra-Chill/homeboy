@@ -883,7 +883,7 @@ fn split_placement_coordinator_label(command: &Commands) -> Option<&'static str>
 /// Preserve durable Cook admission when no provider route is currently
 /// executable. Automatic local execution under pressure needs the separately
 /// audited local-capacity fallback; a stale or failed runner refresh is not it.
-fn cook_requires_unmaterialized_admission(
+pub(crate) fn cook_requires_unmaterialized_admission(
     cli: &Cli,
     preflight: &homeboy::core::parsed_command_preflight::ParsedCommandPreflightResult,
 ) -> bool {
@@ -1286,6 +1286,12 @@ fn report_unmaterialized_cook_admission(
         output["waiting_for"] = blocker["waiting_for"].clone();
         output["blocker"] = blocker;
     }
+    if let Some(reason) = homeboy::agents::agent_task_service::cook_controller_behind_wait(
+        record,
+        &output["admission_wait"],
+    ) {
+        output["waiting_for"] = serde_json::json!(reason);
+    }
     let stdout = serde_json::to_string_pretty(&output).map_err(|error| {
         Error::internal_json(
             error.to_string(),
@@ -1470,7 +1476,7 @@ fn stage_cook_admission_inputs(
             }
             if matches!(
                 flag,
-                "--prompt" | "--verify" | "--verify-require-pass" | "--private-verify" | "--repro"
+                "--prompt" | "--verify" | "--private-verify" | "--repro"
             ) {
                 let (replacement_flag, reference) =
                     snapshot_admission_input(&root, flag, value, input_refs.len(), stdin_prompt)?;
@@ -1516,7 +1522,7 @@ fn stage_cook_admission_inputs(
         }
         if matches!(
             arg.as_str(),
-            "--prompt" | "--verify" | "--verify-require-pass" | "--private-verify" | "--repro"
+            "--prompt" | "--verify" | "--private-verify" | "--repro"
         ) {
             let value = require_admission_value(normalized_args, index, arg)?;
             let (replacement_flag, reference) =
@@ -1703,7 +1709,6 @@ fn admission_file_reference_flag(flag: &str) -> bool {
         "--provider-config"
             | "--client-context"
             | "--verify-file"
-            | "--verify-require-pass-file"
             | "--private-verify-file"
             | "--repro-file"
     )
@@ -1802,11 +1807,6 @@ fn snapshot_admission_input(
             },
         ),
         "--verify" => ("--verify-file", "verify", value.to_string()),
-        "--verify-require-pass" => (
-            "--verify-require-pass-file",
-            "verify-require-pass",
-            value.to_string(),
-        ),
         "--private-verify" => ("--private-verify-file", "private-verify", value.to_string()),
         "--repro" => ("--repro-file", "repro", value.to_string()),
         _ => unreachable!("snapshot input flag is closed"),
@@ -3105,8 +3105,7 @@ fn defer_until_runner_eligible(
         not_before: None,
         runner_eligible: Some(runner_id.clone()),
     });
-    let client =
-        homeboy::core::daemon::LocalControllerJobClient::connect_current_build_recovering_idle()?;
+    let client = homeboy::core::daemon::LocalControllerJobClient::connect_current_build()?;
     let job_id = local_detach::submit_step(&client, &request)?;
     let job = client.status(&job_id)?;
     let mut handoff = serde_json::json!({

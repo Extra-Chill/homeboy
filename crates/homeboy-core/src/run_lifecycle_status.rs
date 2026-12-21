@@ -59,7 +59,6 @@ mod tests {
                 "gate_environment_unavailable",
                 State::CandidateRecoverable,
             ),
-            (BaselineRed, "baseline_red", State::PartialFailure),
             (FinalizationFailed, "finalization_failed", State::Failed),
             (
                 GateDeclarationInvalid,

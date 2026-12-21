@@ -910,6 +910,16 @@ pub(super) fn attach_lab_admission_wait(
     if let Some(wait) = &step_wait {
         value["execution_step_wait"] = wait.clone();
     }
+    if let Some(reason) = agent_task_service::cook_controller_behind_wait(
+        record,
+        step_wait.as_ref().unwrap_or(&Value::Null),
+    ) {
+        value["waiting_for"] = json!(reason);
+        value["reason"] = json!(reason);
+        value["blocker_summary"] = json!(reason);
+        value["next_commands"] = json!(["homeboy upgrade"]);
+        return;
+    }
     if let Some(wait) = step_wait
         .as_ref()
         .filter(|wait| wait["runner_eligible"].is_string())
@@ -945,8 +955,8 @@ pub(super) fn attach_lab_admission_wait(
 }
 
 /// What a non-terminal Cook is doing before its provider starts (#19554):
-/// readiness probes, baseline gate admission (or another Cook's base-gate
-/// lock), Lab source materialization, or any other controller startup phase.
+/// readiness probes, repro checks, Lab source materialization, or another
+/// controller startup phase.
 /// A more specific wait already attached (Lab admission, local pressure,
 /// operator) keeps its `waiting_for`; the structured `wait` is still shown.
 pub(super) fn attach_pre_provider_wait(value: &mut Value, record: &AgentTaskRunRecord) {

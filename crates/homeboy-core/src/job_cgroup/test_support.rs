@@ -158,6 +158,7 @@ pub fn run_in_delegated_scope(test_path: &str, env: &[(&str, &str)]) {
     let output = output.expect("inner test completes");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    eprint!("{stderr}");
     assert!(
         output.status.success() && stdout.contains("1 passed"),
         "{test_path} failed in a delegated scope ({:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",

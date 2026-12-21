@@ -61,6 +61,13 @@ impl AdmissionVerdict {
         };
         match readiness.state.as_str() {
             "connected_ready" => Self::Admit,
+            "stale"
+                if readiness.reasons.iter().any(|reason| {
+                    crate::substrate_wait::controller_behind_wait(reason).is_some()
+                }) =>
+            {
+                Self::Wait { reason }
+            }
             "capacity_blocked" | "connected_ineligible" | READINESS_UNOBSERVED
                 if !readiness
                     .reasons
