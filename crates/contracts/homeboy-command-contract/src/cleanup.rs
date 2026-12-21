@@ -106,7 +106,7 @@ pub enum CleanupCommand {
     RetainedStorage(CleanupRetainedStorageArgs),
     /// Run one configured, bounded retention pass
     AutomaticRetention,
-    /// Enable incremental vacuum; legacy stores require a full offline rewrite
+    /// Reclaim observation-store space and enable incremental vacuum (offline)
     CompactStore,
     /// Read compact durable progress for an asynchronous cleanup apply
     Status(CleanupJobArgs),

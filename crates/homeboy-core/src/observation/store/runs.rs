@@ -2304,22 +2304,25 @@ impl ObservationStore {
         Ok(removed)
     }
 
-    /// Enable incremental vacuum on an existing store. Converting a legacy
-    /// store can rewrite the entire file and must only run during explicit
-    /// offline maintenance. Returns whether the mode changed.
-    pub fn enable_incremental_vacuum(&self) -> Result<bool> {
-        const OPERATION: &str = "enable incremental observation store vacuum";
+    /// Reclaim the freelist and leave incremental vacuum enabled. This can
+    /// rewrite the entire file and must only run during explicit offline
+    /// maintenance. Returns whether the auto-vacuum mode changed.
+    pub fn compact_store(&self) -> Result<bool> {
+        const OPERATION: &str = "compact observation store";
         let mode: i64 = self
             .connection
             .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
             .map_err(sqlite_error(OPERATION))?;
-        if mode == 2 {
-            return Ok(false);
-        }
-        self.connection
-            .pragma_update(None, "auto_vacuum", "INCREMENTAL")
+        let free_pages: i64 = self
+            .connection
+            .pragma_query_value(None, "freelist_count", |row| row.get(0))
             .map_err(sqlite_error(OPERATION))?;
-        if mode == 0 {
+        if mode != 2 {
+            self.connection
+                .pragma_update(None, "auto_vacuum", "INCREMENTAL")
+                .map_err(sqlite_error(OPERATION))?;
+        }
+        if mode == 0 || free_pages > 0 {
             self.connection
                 .execute_batch("VACUUM")
                 .map_err(sqlite_error(OPERATION))?;
@@ -2329,7 +2332,7 @@ impl ObservationStore {
                 .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
                 .map_err(sqlite_error(OPERATION))?;
         }
-        Ok(true)
+        Ok(mode != 2)
     }
 
     /// Reclaim only a small page budget, not the entire multi-GB freelist.
@@ -3736,7 +3739,7 @@ mod tests {
                 0,
                 "normal opens do not convert"
             );
-            assert!(store.enable_incremental_vacuum().unwrap());
+            assert!(store.compact_store().unwrap());
             let mut wal = store.path.clone().into_os_string();
             wal.push("-wal");
             assert_eq!(
@@ -3744,7 +3747,7 @@ mod tests {
                 0,
                 "conversion returns the VACUUM's WAL space"
             );
-            assert!(!store.enable_incremental_vacuum().unwrap());
+            assert!(!store.compact_store().unwrap());
             assert_eq!(pragma(&store, "auto_vacuum"), 2);
             let padding = "x".repeat(64 * 1024);
             let ids: Vec<String> = (0..32).map(|index| format!("retained-{index}")).collect();
@@ -3790,6 +3793,8 @@ mod tests {
             )
             .expect("reclaim even with no rows to delete");
             assert!((1..=32).contains(&(free - pragma(&store, "freelist_count"))));
+            assert!(!store.compact_store().unwrap(), "already incremental");
+            assert_eq!(pragma(&store, "freelist_count"), 0);
         });
     }
 

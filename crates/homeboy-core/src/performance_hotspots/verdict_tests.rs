@@ -160,7 +160,7 @@ fn malformed_phase_rows_are_logged_and_skipped_readonly() {
     let path = dir.path().join("runs.sqlite");
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection.execute(
-        "UPDATE control_plane_event_appends SET durable_event_json = json_set(durable_event_json, '$.data.spans', 'malformed') WHERE run_id = (SELECT id FROM runs WHERE homeboy_version = '0.2.0' LIMIT 1)",
+        "UPDATE control_plane_event_appends SET event_json = json_set(event_json, '$.data.spans', 'malformed') WHERE run_id = (SELECT id FROM runs WHERE homeboy_version = '0.2.0' LIMIT 1)",
         [],
     ).unwrap();
     drop(connection);
