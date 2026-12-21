@@ -117,8 +117,7 @@ use policy::{preflight_remote_argv, remote_execution_preflight};
 use daemon::*;
 use daemon_api::*;
 pub(crate) use daemon_api::{
-    daemon_api_get_for_session, daemon_api_get_for_session_with_timeout,
-    daemon_api_post_json_for_session_with_broker_token,
+    daemon_api_get_for_session, daemon_api_post_json_for_session_with_broker_token,
     daemon_api_post_json_for_session_with_timeout,
 };
 use failure::*;
@@ -138,7 +137,9 @@ pub(crate) use daemon::{
     reserve_daemon_admission_with_recovery, result_event_data, DaemonAdmissionReservation,
     DaemonTerminalObservation, DAEMON_TERMINAL_WAIT_MAX_BACKOFF,
 };
-pub use daemon_api::{canonical_daemon_body, daemon_api_get};
+pub use daemon_api::{
+    canonical_daemon_body, daemon_api_get, daemon_api_get_for_session_with_timeout,
+};
 pub(crate) use failure::{
     append_failure_context_error_summary, runner_exec_failure_context_from_output,
     runner_exec_failure_context_remediation_hint,

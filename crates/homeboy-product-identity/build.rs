@@ -13,13 +13,11 @@ fn main() {
     let manifest = root.join("Cargo.toml");
 
     println!("cargo:rerun-if-changed=../../Cargo.toml");
-    println!(
-        "cargo:rustc-env=HOMEBOY_PRODUCT_VERSION={}",
-        root_package_version(&manifest)
-    );
+    let version = root_package_version(&manifest);
+    println!("cargo:rustc-env=HOMEBOY_PRODUCT_VERSION={version}");
     println!("cargo:rerun-if-env-changed=HOMEBOY_PRODUCT_GIT_COMMIT");
     println!("cargo:rerun-if-env-changed=HOMEBOY_PRODUCT_GIT_DIRTY");
-    emit_git_identity(root);
+    emit_git_identity(root, &format!("v{version}"));
 }
 
 fn root_package_version(manifest: &Path) -> String {
@@ -63,7 +61,7 @@ fn rerun_if_changed_when_present(root: &Path, path: &Path) {
     }
 }
 
-fn emit_git_identity(root: &Path) {
+fn emit_git_identity(root: &Path, release_tag: &str) {
     let git_dir = resolve_git_dir(root).unwrap_or_else(|| root.join(".git"));
     // Ask Git where each shared ref lives without resolving repository identity
     // in this build script (which runs before homeboy-core can be built).
@@ -74,7 +72,8 @@ fn emit_git_identity(root: &Path) {
     };
     let head_path = git_dir.join("HEAD");
     rerun_if_changed_when_present(root, &head_path);
-    for name in ["packed-refs", "refs/notes/homeboy-snapshot"] {
+    let release_ref = format!("refs/tags/{release_tag}");
+    for name in ["packed-refs", "refs/notes/homeboy-snapshot", &release_ref] {
         rerun_if_changed_when_present(root, &git_path(name));
     }
     if let Ok(head) = fs::read_to_string(head_path) {
@@ -106,14 +105,34 @@ fn emit_git_identity(root: &Path) {
         println!("cargo:rustc-env=HOMEBOY_PRODUCT_GIT_COMMIT={commit}");
         println!("cargo:rustc-env=HOMEBOY_PRODUCT_GIT_DIRTY={dirty}");
     } else {
-        if let Some(commit) = git_output(root, &["rev-parse", "HEAD"]) {
+        let commit = git_output(root, &["rev-parse", "HEAD"]);
+        if let Some(commit) = &commit {
             println!("cargo:rustc-env=HOMEBOY_PRODUCT_GIT_COMMIT={commit}");
         }
         if let Some(status) = git_output(root, &["status", "--porcelain"]) {
-            println!(
-                "cargo:rustc-env=HOMEBOY_PRODUCT_GIT_DIRTY={}",
-                if status.is_empty() { "false" } else { "true" }
-            );
+            let dirty = !status.is_empty();
+            println!("cargo:rustc-env=HOMEBOY_PRODUCT_GIT_DIRTY={dirty}");
+            if commit.is_some()
+                && git_output(
+                    root,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        &format!("{release_ref}^{{commit}}"),
+                    ],
+                ) == commit
+            {
+                // At a release tag, invalidate this safety stamp on tracked worktree
+                // edits too. Non-tag dev builds keep the cheap provenance policy above.
+                if let Some(files) = git_output_raw(root, &["ls-files", "-z"]) {
+                    for file in files.split_terminator('\0') {
+                        println!("cargo:rerun-if-changed=../../{file}");
+                    }
+                    if !dirty {
+                        println!("cargo:rustc-env=HOMEBOY_PRODUCT_CLEAN_RELEASE=1");
+                    }
+                }
+            }
         }
     }
 }

@@ -121,6 +121,7 @@ pub(crate) fn open_ledger_readonly(path: &Path) -> Result<Option<Connection>> {
             error
         })?
         .is_some();
+    crate::observation::store::reject_newer_schema(&connection, path)?;
     Ok(initialized.then_some(connection))
 }
 

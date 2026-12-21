@@ -117,7 +117,15 @@ pub fn report(
             .clone()
             .or_else(|| common::remote_line(client, "command -v homeboy")),
     };
-    if let Some(status) = persisted_status.filter(|status| status.session.is_some()) {
+    if let Some((status, session)) =
+        persisted_status.and_then(|status| status.session.as_ref().map(|session| (status, session)))
+    {
+        checks.push(super::store_schema::probe(
+            client,
+            runner_id,
+            homeboy_command,
+            session,
+        ));
         match runner::runner_capability_handshake(runner, status, homeboy_command) {
             Ok(handshake) => {
                 checks.extend(checks::homeboy_version_skew_checks(

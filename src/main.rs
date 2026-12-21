@@ -24,6 +24,23 @@ fn main() -> std::process::ExitCode {
         );
         return std::process::ExitCode::SUCCESS;
     }
+    // Read migration metadata even when this binary cannot open that schema.
+    if let [_, flag, path] = args.as_slice() {
+        if flag == "--recorded-observation-schema-version" {
+            return match homeboy_core::observation::store::status_at_path(std::path::Path::new(
+                path,
+            )) {
+                Ok(status) => {
+                    println!("{}", status.schema_version);
+                    std::process::ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
+    }
     if args.get(1).map(String::as_str) == Some("__homeboy_status_probe") {
         return homeboy::commands::project::run_status_probe_child(args.get(2));
     }

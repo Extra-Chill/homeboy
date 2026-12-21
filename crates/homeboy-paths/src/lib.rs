@@ -335,6 +335,11 @@ pub fn homeboy_data() -> Result<PathBuf> {
         }
     }
 
+    default_homeboy_data()
+}
+
+/// Data root without the Homeboy-specific override.
+pub fn default_homeboy_data() -> Result<PathBuf> {
     #[cfg(windows)]
     {
         let base = env::var("LOCALAPPDATA")

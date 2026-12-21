@@ -58,11 +58,10 @@ pub use work_intents::{WorkIntent, WorkIntentDeferral, WorkIntentRetry};
 pub(crate) use helpers::*;
 pub(crate) use schema::{
     open_initialized_connection, open_readonly_connection, read_only_busy_evidence,
+    reject_newer_schema,
 };
 
-/// The only schema version this binary creates or opens.
-///
-/// Older stores are refused rather than migrated (#15742).
+/// The schema version this binary creates. v32 to v33 is the only in-place upgrade.
 pub const CURRENT_SCHEMA_VERSION: i64 = schema::SCHEMA_VERSION;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -100,7 +99,7 @@ pub struct ObservationStore {
 pub use crate::paths::observation_db as database_path;
 
 /// Read local observation-store status without creating the database.
-pub use schema::status;
+pub use schema::{status, status_at_path};
 
 #[cfg(test)]
 #[path = "../../../../../tests/core/observation/store_test.rs"]

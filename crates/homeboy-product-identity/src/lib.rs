@@ -19,6 +19,11 @@ pub fn build_identity() -> BuildIdentity {
     )
 }
 
+/// Whether this binary was built from a clean checkout of its release tag.
+pub fn is_clean_release_build() -> bool {
+    !cfg!(debug_assertions) && option_env!("HOMEBOY_PRODUCT_CLEAN_RELEASE") == Some("1")
+}
+
 pub const fn product_version() -> &'static str {
     env!("HOMEBOY_PRODUCT_VERSION")
 }

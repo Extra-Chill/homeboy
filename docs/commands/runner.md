@@ -277,6 +277,12 @@ on stderr, or `--full` without `--human` for complete JSON evidence.
 `status: "error"` means the runner is not ready and exits with status `1`; `ok`
 and non-blocking `warn` reports exit `0`. The command has no report-only mode.
 
+On a connected Linux runner, `homeboy.observation_schema` compares the schema
+recorded in the daemon's store with the running daemon executable and the
+configured `homeboy_path`. Either mismatch fails the check and recommends
+refreshing the runner with a compatible controller build. Missing evidence is
+reported as unverified, not as a match.
+
 Use `doctor` before `connect` when you need to know whether Homeboy, Git, SSH,
 and the configured workspace root are usable on the target machine.
 

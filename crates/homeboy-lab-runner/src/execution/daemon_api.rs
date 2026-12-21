@@ -59,7 +59,7 @@ pub(crate) fn daemon_api_get_for_session(session: &RunnerSession, path: &str) ->
 
 /// Query a known daemon generation under the caller's remaining wall-clock
 /// budget rather than allocating a fresh per-request timeout.
-pub(crate) fn daemon_api_get_for_session_with_timeout(
+pub fn daemon_api_get_for_session_with_timeout(
     session: &RunnerSession,
     path: &str,
     timeout: Duration,

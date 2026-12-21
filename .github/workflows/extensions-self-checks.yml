@@ -117,6 +117,17 @@ jobs:
         working-directory: extensions/wordpress/toolchains/wp-scripts
         run: npm install
 
+      - name: Isolate the source-built Homeboy runtime
+        shell: bash
+        run: |
+          root=$(mktemp -d "${RUNNER_TEMP}/homeboy-self-checks.XXXXXX")
+          {
+            echo "HOMEBOY_CONFIG_ROOT=$root/config"
+            echo "HOMEBOY_DATA_DIR=$root/data"
+            echo "HOMEBOY_ARTIFACT_ROOT=$root/artifacts"
+            echo "HOMEBOY_DAEMON_STATE_DIR=$root/daemon"
+          } >> "$GITHUB_ENV"
+
       - name: Run lint self-checks
         env:
           HOMEBOY_SELF_CHECK_SKIP: ${{ matrix.self_check_skip }}

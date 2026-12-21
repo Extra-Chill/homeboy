@@ -739,23 +739,19 @@ fn run_verified_target_admission(candidate: &Path) -> Result<()> {
 }
 
 fn ensure_candidate_schema(schema: Option<i64>) -> Result<()> {
-    if schema == Some(homeboy_core::observation::store::CURRENT_SCHEMA_VERSION) {
+    let path = homeboy_core::paths::observation_db()?;
+    let recorded = homeboy_core::observation::store::status_at_path(&path)?.schema_version;
+    if recorded > 0 && schema == Some(recorded) {
         return Ok(());
     }
     let mut live = super::admission::with_controller_upgrade_admission(|provider| {
         provider.non_terminal_work()
     })?;
-    let path = homeboy_core::paths::observation_db()?;
-    if homeboy_core::api_jobs::JobStore::exists_at_path(&path) {
-        let store = homeboy_core::api_jobs::JobStore::open_without_reconciliation(path)?;
-        live.extend(
-            store
-                .list()
-                .into_iter()
-                .filter(|job| !job.status.is_terminal())
-                .map(|job| format!("{} ({})", job.id, job.operation)),
-        );
-    }
+    live.extend(
+        homeboy_core::api_jobs::JobStore::non_terminal_jobs_at_path(&path)?
+            .into_iter()
+            .map(|job| format!("{} ({})", job.id, job.operation)),
+    );
     schema_change_admission(schema, live)
 }
 

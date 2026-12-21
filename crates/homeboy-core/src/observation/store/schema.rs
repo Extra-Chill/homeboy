@@ -476,7 +476,17 @@ static SCHEMA_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 /// Read local observation-store status without creating the database.
 pub fn status() -> Result<ObservationDbStatus> {
     let path = paths::observation_db()?;
-    if !path.exists() {
+    status_at_path(&path)
+}
+
+/// Inspect migration metadata without opening the store for application queries.
+pub fn status_at_path(path: &Path) -> Result<ObservationDbStatus> {
+    if !path.try_exists().map_err(|error| {
+        crate::Error::internal_io(
+            error.to_string(),
+            Some(format!("locate observation store {}", path.display())),
+        )
+    })? {
         return Ok(ObservationDbStatus {
             path: path.to_string_lossy().to_string(),
             exists: false,
@@ -486,8 +496,8 @@ pub fn status() -> Result<ObservationDbStatus> {
         });
     }
 
-    let connection = open_readonly_connection(&path)?;
-    status_for_open_connection(&connection, path, true)
+    let connection = open_readonly_connection(path)?;
+    status_for_open_connection(&connection, path.to_path_buf(), true)
 }
 
 /// Create the baseline schema in an empty store, or accept a store already at
@@ -516,7 +526,10 @@ pub(crate) fn ensure_schema(connection: &Connection, path: &Path) -> Result<()> 
             record_schema_version(&tx)?;
             super::cook_scheduler_migration::mark_repaired(&tx)?;
         }
-        StoreState::UpgradeV32 => upgrade_v32(&tx)?,
+        StoreState::UpgradeV32 => {
+            allow_v32_migration(path)?;
+            upgrade_v32(&tx)?;
+        }
         StoreState::Unsupported(found) => return Err(unsupported_store_error(path, found)),
     }
     tx.commit()
@@ -548,12 +561,53 @@ fn store_state(connection: &Connection) -> Result<StoreState> {
     let version = current_schema_version(connection)?;
     Ok(match version {
         SCHEMA_VERSION => StoreState::Current,
-        PREVIOUS_SCHEMA_VERSION => StoreState::UpgradeV32,
+        PREVIOUS_SCHEMA_VERSION if SCHEMA_VERSION == 33 => StoreState::UpgradeV32,
         _ => StoreState::Unsupported(Some(version)),
     })
 }
 
+fn allow_v32_migration(path: &Path) -> Result<()> {
+    if homeboy_product_identity::is_clean_release_build()
+        || std::env::var("HOMEBOY_ALLOW_DEV_STORE_MIGRATION").as_deref() == Ok("1")
+    {
+        return Ok(());
+    }
+    let default_path = paths::observation_db_in_root(&paths::default_homeboy_data()?);
+    if default_path.try_exists().map_err(|error| {
+        crate::Error::internal_io(error.to_string(), Some(default_path.display().to_string()))
+    })? && canonical_database_path(&default_path)? == canonical_database_path(path)?
+    {
+        return Err(crate::Error::new(
+            crate::ErrorCode::ConfigInvalidValue,
+            format!("Development builds cannot migrate the operator observation store at {}", path.display()),
+            serde_json::json!({"path": path.to_string_lossy()}),
+        )
+        .with_hint("Set HOMEBOY_DATA_DIR to an isolated directory for development and testing. Use a release build to migrate the operator store, or explicitly set HOMEBOY_ALLOW_DEV_STORE_MIGRATION=1."));
+    }
+    Ok(())
+}
+
+pub(crate) fn reject_newer_schema(connection: &Connection, path: &Path) -> Result<()> {
+    let found = current_schema_version(connection)?;
+    if found > SCHEMA_VERSION {
+        return Err(unsupported_store_error(path, Some(found)));
+    }
+    Ok(())
+}
+
 fn unsupported_store_error(path: &Path, found: Option<i64>) -> crate::Error {
+    if let Some(found) = found.filter(|&version| version > SCHEMA_VERSION) {
+        return crate::Error::new(
+            crate::ErrorCode::ObservationStoreNewerSchema,
+            format!("Observation store {} records schema version {found}, newer than this Homeboy supports (version {SCHEMA_VERSION})", path.display()),
+            serde_json::json!({
+                "path": path.to_string_lossy(),
+                "found_schema_version": found,
+                "required_schema_version": SCHEMA_VERSION,
+            }),
+        )
+        .with_hint("Run `homeboy upgrade`, or upgrade the controller and run `homeboy runner refresh-homeboy <runner>` for a runner store.");
+    }
     let found_label = found.map_or_else(
         || "an unversioned schema".to_string(),
         |version| format!("schema version {version}"),
@@ -593,10 +647,17 @@ pub(crate) fn open_initialized_connection(path: &Path) -> Result<Connection> {
         initialized.remove(&canonical);
     }
     if initialized.contains(&canonical) {
-        return open_connection(path);
+        let connection = open_connection(path)?;
+        reject_newer_schema(&connection, path)?;
+        return Ok(connection);
     }
     let connection = with_initialization_lock(path, || {
         let connection = open_connection(path)?;
+        match store_state(&connection)? {
+            StoreState::Unsupported(found) => return Err(unsupported_store_error(path, found)),
+            StoreState::UpgradeV32 => allow_v32_migration(path)?,
+            _ => {}
+        }
         ensure_incremental_auto_vacuum(&connection)?;
         ensure_wal_journal_mode(&connection)?;
         ensure_schema(&connection, path)?;
@@ -843,6 +904,7 @@ pub(crate) fn open_bounded_writer_connection(path: &Path) -> Result<Connection> 
         path.display()
     )))?;
     super::install_control_plane_busy_wait(&connection)?;
+    reject_newer_schema(&connection, path)?;
     enforce_foreign_keys(&connection)?;
     Ok(connection)
 }
@@ -859,6 +921,7 @@ pub(crate) fn open_maintenance_connection(path: &Path) -> Result<Connection> {
         .map_err(sqlite_error(
             "configure observation maintenance busy timeout",
         ))?;
+    reject_newer_schema(&connection, path)?;
     enforce_foreign_keys(&connection)?;
     Ok(connection)
 }
@@ -928,8 +991,16 @@ fn table_exists(connection: &Connection, table: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn store_file_name_keeps_the_v32_ledger_in_place() {
-        assert_eq!(crate::paths::OBSERVATION_DB_FILENAME, "homeboy-v32.sqlite");
+    fn api_jobs_observation_store_filename_tracks_incompatible_schema() {
+        let file_version = if SCHEMA_VERSION == 33 {
+            32
+        } else {
+            SCHEMA_VERSION
+        };
+        assert_eq!(
+            crate::paths::OBSERVATION_DB_FILENAME,
+            format!("homeboy-v{file_version}.sqlite")
+        );
     }
 
     use super::*;
@@ -1211,6 +1282,84 @@ mod tests {
             !error.hints.is_empty(),
             "the refusal carries a recovery hint"
         );
+    }
+
+    #[test]
+    fn api_jobs_newer_store_is_refused_without_a_deletion_hint() {
+        use crate::observation::ObservationStore;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(crate::paths::OBSERVATION_DB_FILENAME);
+        drop(ObservationStore::open_initialized_at(&path).unwrap());
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (?1, 'fixture')",
+                [SCHEMA_VERSION + 1],
+            )
+            .unwrap();
+        // Make at least one ordinary application query fail if the open guard is bypassed.
+        connection
+            .execute_batch("ALTER TABLE runs RENAME COLUMN status TO future_status;")
+            .unwrap();
+        drop(connection);
+        let errors = [
+            ObservationStore::open_initialized_at(&path)
+                .err()
+                .expect("cached writer open"),
+            ObservationStore::open_readonly_at(&path)
+                .err()
+                .expect("read-only open"),
+            crate::api_jobs::JobStore::open_without_reconciliation(&path).unwrap_err(),
+        ];
+        for error in errors {
+            assert_eq!(error.code, crate::ErrorCode::ObservationStoreNewerSchema);
+            assert_eq!(error.details["found_schema_version"], SCHEMA_VERSION + 1);
+            assert_eq!(error.details["required_schema_version"], SCHEMA_VERSION);
+            let hints = serde_json::to_string(&error.hints).unwrap();
+            assert!(hints.contains("homeboy upgrade"));
+            assert!(!hints.contains("delete") && !hints.contains("Move"));
+        }
+        assert_eq!(
+            status_at_path(&path).unwrap().schema_version,
+            SCHEMA_VERSION + 1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn api_jobs_development_migration_requires_isolation_or_opt_in() {
+        use crate::test_support::{with_isolated_home, EnvVarGuard};
+        with_isolated_home(|home| {
+            let _no_opt_in = EnvVarGuard::unset("HOMEBOY_ALLOW_DEV_STORE_MIGRATION");
+            let operator = paths::observation_db_in_root(&paths::default_homeboy_data().unwrap());
+            let scratch_root = home.path().join("isolated-data");
+            let _data = EnvVarGuard::set(paths::HOMEBOY_DATA_DIR_ENV, &scratch_root);
+            let scratch = paths::observation_db().unwrap();
+            assert_ne!(operator, scratch);
+            for path in [&operator, &scratch] {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                seed_schema_version(&Connection::open(path).unwrap(), PREVIOUS_SCHEMA_VERSION);
+            }
+            let before = std::fs::read(&operator).unwrap();
+            let error = open_initialized_connection(&operator).unwrap_err();
+            assert!(error.message.contains("cannot migrate the operator"));
+            assert!(serde_json::to_string(&error.hints)
+                .unwrap()
+                .contains("HOMEBOY_DATA_DIR"));
+            assert_eq!(std::fs::read(&operator).unwrap(), before);
+
+            open_initialized_connection(&scratch).unwrap();
+            assert_eq!(
+                status_at_path(&scratch).unwrap().schema_version,
+                SCHEMA_VERSION
+            );
+            let _opt_in = EnvVarGuard::set("HOMEBOY_ALLOW_DEV_STORE_MIGRATION", "1");
+            open_initialized_connection(&operator).unwrap();
+            assert_eq!(
+                status_at_path(&operator).unwrap().schema_version,
+                SCHEMA_VERSION
+            );
+        });
     }
 
     /// A store already at the current version, with its rows, opens without a

@@ -997,6 +997,15 @@ impl JobStore {
         sql_store::sql_store_initialized(path).unwrap_or(false)
     }
 
+    /// Non-terminal jobs across all daemon scopes, without initialization or reconciliation.
+    pub fn non_terminal_jobs_at_path(path: &Path) -> Result<Vec<Job>> {
+        Ok(sql_store::read_active_jobs_readonly(path)?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|stored| stored.job)
+            .collect())
+    }
+
     /// Exact private controller authorization, read without migration or writes.
     pub fn controller_checkpoint_at_path(
         path: &Path,
