@@ -5356,7 +5356,10 @@ fn diagnose_projects_missing_runner_pid_without_an_aggregate_and_keeps_replay_re
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.set_state_for_test(RunExecutionState::Cancelled);
             record.metadata["runner_id"] = json!("homeboy-lab");
-            record.metadata["cancel_reason"] = json!("missing_runner_pid");
+            record.set_cancellation_for_test(agent_task_lifecycle::RunCancellation {
+                reason: Some("missing_runner_pid".into()),
+                ..Default::default()
+            });
             record.metadata["runner_execution_record"] = json!({
                 "status": "planned",
                 "runner_id": "homeboy-lab"
@@ -7788,7 +7791,7 @@ fn cancel_command_marks_queued_run_cancelled() {
         );
         let record = agent_task_lifecycle::status("run-cli-cancel").expect("record");
         assert_eq!(record.tasks[0].state(), ControlPlaneState::Cancelled);
-        assert_eq!(record.metadata["cancel_reason"], json!("not selected"));
+        assert_eq!(record.cancellation_reason(), Some("not selected"));
     });
 }
 

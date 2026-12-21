@@ -2767,7 +2767,7 @@ fn accepted_lab_job_keeps_one_identity_through_reads_and_cancellation() {
         .expect("canonical cancellation reaches the runner job");
         assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
         assert_eq!(
-            cancelled.metadata["live_cancellation"]["cancellation"],
+            cancelled.cancellation().unwrap().live.as_ref().unwrap()["cancellation"],
             "runner_job_cancel"
         );
     }
@@ -4057,7 +4057,12 @@ fn cancel_run_emits_recovery_commands_for_runner_backed_run() {
 
     assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
     assert_eq!(cancelled.tasks[0].state(), ControlPlaneState::Cancelled);
-    let unsupported = &cancelled.metadata["live_cancellation_unsupported"];
+    let unsupported = cancelled
+        .cancellation()
+        .unwrap()
+        .live_unsupported
+        .as_ref()
+        .unwrap();
     assert!(unsupported.is_object());
     assert_eq!(unsupported["runner_id"], json!("lab-a"));
     assert_eq!(unsupported["runner_job_id"], json!("job-123"));
@@ -4072,7 +4077,10 @@ fn cancel_run_emits_recovery_commands_for_runner_backed_run() {
         .expect("command string")
         .contains("homeboy runner exec lab-a"));
     // No real local process was signalled.
-    assert!(cancelled.metadata.get("live_cancellation").is_none());
+    assert!(cancelled
+        .cancellation()
+        .and_then(|c| c.live.as_ref())
+        .is_none());
 }
 
 #[test]

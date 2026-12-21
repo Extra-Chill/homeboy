@@ -197,8 +197,8 @@ pub(crate) fn prepared_progress_events(
     // The receipt is minted only by the commit that cancels the run; the
     // single write path refuses provenance on any other state (#15718).
     if let Some(provenance) = record
-        .metadata
-        .get("cancellation_provenance")
+        .cancellation()
+        .and_then(|c| c.provenance.as_ref())
         .and_then(Value::as_object)
         .filter(|_| record.state() == RunExecutionState::Cancelled)
     {

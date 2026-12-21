@@ -45,7 +45,7 @@ run_resolve() {
 env_file="$(run_resolve env GITHUB_EVENT_NAME=push SCOPE_INPUT=auto)"
 assert_env_contains "${env_file}" "SCOPE_MODE=full" "auto push uses full scope"
 
-for event in pull_request pull_request_target; do
+for event in pull_request pull_request_target merge_group; do
   env_file="$(run_resolve env GITHUB_EVENT_NAME="${event}" SCOPE_INPUT=full BASE_SHA="${base_sha}")"
   assert_env_contains "${env_file}" "SCOPE_MODE=full" "explicit full ${event} keeps full candidate scope"
   assert_env_contains "${env_file}" "SCOPE_BASE_REF=${base_sha}" "explicit full ${event} resolves baseline ref"
@@ -83,7 +83,7 @@ git -c user.name=Test -c user.email=test@example.com commit -q --allow-empty -m 
 base_tip="$(git rev-parse HEAD)"
 git checkout -q --detach "${candidate_sha}"
 [ "${base_tip}" != "${base_sha}" ]
-for event in pull_request pull_request_target; do
+for event in pull_request pull_request_target merge_group; do
   for scope in auto changed full; do
     env_file="$(run_resolve env GITHUB_EVENT_NAME="${event}" SCOPE_INPUT="${scope}" BASE_SHA="${base_tip}")"
     assert_env_contains "${env_file}" "SCOPE_BASE_REF=${base_sha}" "${scope} ${event} uses merge base, not advanced base tip"

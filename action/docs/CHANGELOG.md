@@ -2,6 +2,11 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.30.0] - 2026-12-21
+
+### Added
+- support merge_group events
+
 ## [2.29.4] - 2026-12-20
 
 ### Fixed

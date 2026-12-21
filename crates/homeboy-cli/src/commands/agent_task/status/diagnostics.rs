@@ -848,7 +848,7 @@ pub(super) fn current_lifecycle_status(record: &AgentTaskRunRecord) -> Option<Co
 pub(super) fn runner_cancellation_diagnostic(
     record: &AgentTaskRunRecord,
 ) -> Option<CollectedDiagnostic> {
-    let reason = record.metadata.get("cancel_reason")?.as_str()?;
+    let reason = record.cancellation_reason()?;
     if reason != "missing_runner_pid" {
         return None;
     }

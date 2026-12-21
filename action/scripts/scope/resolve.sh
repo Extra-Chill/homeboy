@@ -31,7 +31,8 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../core/command-categories
 # ── Step 1: Determine execution context ──
 
 case "${GITHUB_EVENT_NAME:-}" in
-  pull_request|pull_request_target)
+  pull_request|pull_request_target|merge_group)
+    # A merge-queue entry is a PR candidate: same diff scope and baselines.
     SCOPE_CONTEXT="pr"
     ;;
   push)
