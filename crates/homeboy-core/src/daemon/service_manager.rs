@@ -69,6 +69,17 @@ pub(super) fn record_owner(manager: DaemonServiceManager) -> crate::error::Resul
 }
 
 pub(super) fn refuse_managed_spawn() -> crate::error::Result<()> {
+    if let Some(peer) = super::store_peers::store_peers()
+        .into_iter()
+        .find(|peer| peer.service.is_some())
+    {
+        return Err(crate::error::Error::internal_unexpected(format!(
+            "{} (pid {}) already serves this Homeboy store; refusing to spawn another daemon",
+            peer.service.as_deref().unwrap_or("runner service"),
+            peer.pid
+        ))
+        .with_hint("Use the Lab runner connection to reach the service daemon"));
+    }
     let path = crate::paths::daemon_state_file()?.with_file_name("service-manager-owner");
     match std::fs::read_to_string(&path) {
         Ok(manager) => Err(crate::error::Error::internal_unexpected(format!(

@@ -596,6 +596,7 @@ fn public_candidate_adoption_gate_progress_is_durable() {
             lab_run_id: None,
             admission_wait: None,
             elapsed_ms: 42,
+            queued_ms: None,
             last_progress_ms_ago: Some(7),
             progress: Some(homeboy_engine_primitives::command::CommandProgress {
                 phase: "tests".to_string(),
@@ -673,6 +674,7 @@ fn private_candidate_adoption_gate_progress_is_redacted_before_persistence() {
             lab_run_id: None,
             admission_wait: None,
             elapsed_ms: 42,
+            queued_ms: None,
             last_progress_ms_ago: Some(7),
             progress: Some(homeboy_engine_primitives::command::CommandProgress {
                 phase: "private-phase-secret".to_string(),
