@@ -1416,6 +1416,7 @@ mod tests {
                 stage,
                 retries: 0,
                 generation: 0,
+                verified_rearms: 0,
             }),
             scheduler: None,
         };

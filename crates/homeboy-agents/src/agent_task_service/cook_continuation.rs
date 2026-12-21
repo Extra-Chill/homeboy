@@ -60,15 +60,15 @@ pub fn run_terminal_cook_continuation(
                 CookContinuationState::Completed => Ok(WorkJobStep::Complete(
                     serde_json::json!({ "claimed": false, "completed": true }),
                 )),
-                CookContinuationState::Failed => {
-                    announce_failed_terminal_continuation(store, cook_id, run_id);
-                    Err(Error::internal_unexpected(format!(
-                        "terminal Cook continuation is {state:?} without a claim"
-                    )))
+                CookContinuationState::Failed | CookContinuationState::Absent => {
+                    // A rearmed continuation is claimed by this job's next poll.
+                    settle_unclaimed_terminal_continuation(store, cook_id, run_id, state)?;
+                    Ok(WorkJobStep::Continue {
+                        checkpoint,
+                        progress,
+                        wait: Duration::from_millis(250),
+                    })
                 }
-                CookContinuationState::Absent => Err(Error::internal_unexpected(format!(
-                    "terminal Cook continuation is {state:?} without a claim"
-                ))),
             };
         }
     };
@@ -251,6 +251,45 @@ fn terminal_continuation_failure_step(
     }
 }
 
+/// Settle a terminal continuation this job found neither claimable nor live.
+///
+/// A failed continuation whose candidate already passed its gates is rearmed,
+/// so the next pass publishes from the recorded verification without a regate
+/// (#20960). Anything else stops with a typed, recoverable failure naming the
+/// exact `recover` command, never `internal.unexpected`.
+fn settle_unclaimed_terminal_continuation(
+    store: &CookRecipeStore,
+    cook_id: &str,
+    run_id: &str,
+    state: super::CookContinuationState,
+) -> Result<()> {
+    use super::CookContinuationState;
+
+    if state == CookContinuationState::Failed {
+        if store.rearm_verified_terminal_continuation(cook_id, run_id)? {
+            return Ok(());
+        }
+        announce_failed_terminal_continuation(store, cook_id, run_id);
+    }
+    let command = super::cook_recovery_command_in_store(
+        &store.lifecycle_store(),
+        run_id,
+        &["recover", cook_id],
+    );
+    let mut error = Error::validation_invalid_argument(
+        "cook_continuation.state",
+        format!(
+            "Cook `{cook_id}` attempt `{run_id}` terminal continuation is {state:?} without a claim and cannot be rearmed automatically; recover it with `{command}`"
+        ),
+        Some(run_id.to_string()),
+        Some(vec![command.clone()]),
+    );
+    error.details["class"] = serde_json::json!("agent_task.unclaimed_continuation");
+    error.details["continuation_state"] = serde_json::json!(format!("{state:?}"));
+    error.details["repair_command"] = serde_json::json!(command);
+    Err(error)
+}
+
 /// Announce a failed terminal continuation. The alert describes the Cook, so
 /// an attempt a successor run already replaced stays silent (#20238).
 pub fn announce_failed_terminal_continuation(
@@ -294,10 +333,9 @@ pub fn terminal_cook_supervision_step(
             )));
         }
         ScheduledContinuationGate::Settled(state) => {
-            announce_failed_terminal_continuation(store, cook_id, run_id);
-            return Err(Error::internal_unexpected(format!(
-                "terminal Cook continuation is {state:?} without a claim"
-            )));
+            // A rearmed continuation is ready for a worker to claim.
+            settle_unclaimed_terminal_continuation(store, cook_id, run_id, state)?;
+            return Ok(None);
         }
         ScheduledContinuationGate::Ready => return Ok(None),
     };
