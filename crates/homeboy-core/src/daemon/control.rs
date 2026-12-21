@@ -179,18 +179,6 @@ pub struct ArtifactFetchOutcome {
 /// restarted in place, re-adopting running work from the same store.
 pub fn ensure_running(addr: &str) -> Result<DaemonStartResult> {
     let status = read_status()?;
-    // A drain fences roots, not access to the lease: owned continuations and
-    // read/cancel clients must still reach its per-request admission gate.
-    if defers_to_drain(&status) {
-        if let Some(state) = status.state {
-            return Ok(DaemonStartResult {
-                pid: state.pid,
-                address: state.address,
-                state_path: state.state_path,
-                lease_id: state.lease_id,
-            });
-        }
-    }
     match stale_daemon_action(&status) {
         // A service manager starts the replacement itself; spawning one here
         // would race it for the owner lock (#17387).
@@ -203,15 +191,6 @@ pub fn ensure_running(addr: &str) -> Result<DaemonStartResult> {
         None => {}
     }
     ensure_running_locked(addr)
-}
-
-/// Keep routing to an explicitly draining daemon only while its build is current.
-fn defers_to_drain(status: &super::DaemonStatus) -> bool {
-    status.running
-        && status.reachable
-        && status.draining()
-        && status.fresh
-        && !controller_build_differs(status)
 }
 
 /// Return a daemon running this client's exact build, for callers that hand

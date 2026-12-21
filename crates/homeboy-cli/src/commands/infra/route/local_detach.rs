@@ -475,8 +475,9 @@ fn intercept_local_detached_cook_once(
         &admission.launcher_id,
         &job_id,
     )?;
-    // A draining daemon persists the step in `pending_resource_admission`; the
-    // replacement daemon starts it, and its child binds this handoff (#17707).
+    // A held admission (a reservation) persists the step in
+    // `pending_resource_admission`; the daemon starts it once released, and
+    // its child binds this handoff.
     if cook.detach {
         if submission.pending_admission.is_none() {
             admission.record(controller_client.start(&job_id))?;
@@ -487,17 +488,14 @@ fn intercept_local_detached_cook_once(
     }
     if let Some(reason) = submission.pending_admission {
         admission.release();
-        let envelope = homeboy::core::pending_admission::PendingAdmission {
-            waiting_for: Some("daemon_replacement".to_string()),
-            ..homeboy::core::pending_admission::PendingAdmission::held(Some(reason))
-        }
-        .record(json!({
-            "schema": HANDOFF_SCHEMA,
-            "cook_id": cook_id,
-            "controller_job": { "state": "queued", "job_id": job_id },
-            "status_command": format!("homeboy agent-task status {cook_id}"),
-            "cancel_command": format!("homeboy agent-task cancel {cook_id}"),
-        }));
+        let envelope = homeboy::core::pending_admission::PendingAdmission::held(Some(reason))
+            .record(json!({
+                "schema": HANDOFF_SCHEMA,
+                "cook_id": cook_id,
+                "controller_job": { "state": "queued", "job_id": job_id },
+                "status_command": format!("homeboy agent-task status {cook_id}"),
+                "cancel_command": format!("homeboy agent-task cancel {cook_id}"),
+            }));
         print!("{}", finalize_handoff_envelope(&envelope, output_file)?);
         return Ok(Some(0));
     }
@@ -557,9 +555,6 @@ fn intercept_local_detached_cook_once(
         );
         if let Ok(status) = homeboy::core::daemon::read_status() {
             envelope["daemon_admission"] = status.admission_report();
-            if status.draining() {
-                eprintln!("{}", status.render_summary());
-            }
         }
         let stdout = finalize_handoff_envelope(&envelope, output_file)?;
         // `--output` owns the serialized acknowledgement until this point. Emit

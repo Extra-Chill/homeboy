@@ -360,9 +360,11 @@ pub enum DaemonActiveJobRecoveryDisposition {
     TerminalEvidence,
     DeadChild,
     ReusedChildPid,
-    /// The controller driver resumes this job from its durable checkpoint:
-    /// either no external execution remains, or the driver re-adopts the live
-    /// detached process it supervises.
+    /// Startup resumes this job from its durable record: a controller driver
+    /// resumes its checkpoint (no external execution remains, or the driver
+    /// re-adopts the live detached process it supervises), or work held for
+    /// admission with no claim or child reservation is re-admitted from its
+    /// durable request.
     DriverRecovery,
     /// Startup adopts the child or collects its durable exit result.
     ChildAdoption,
@@ -373,9 +375,6 @@ pub enum DaemonActiveJobRecoveryDisposition {
     NeedsAttestation,
     ProtectedLive,
     BlockingAmbiguous,
-    /// Held for admission with no claim or child reservation; the successor
-    /// can re-admit it from its durable request.
-    QueuedForReplacement,
 }
 
 impl DaemonActiveJobRecoveryDisposition {
@@ -391,18 +390,6 @@ impl DaemonActiveJobRecoveryDisposition {
                 | Self::NeedsAttestation
                 | Self::DriverRecovery
                 | Self::ChildAdoption
-                | Self::QueuedForReplacement
-        )
-    }
-
-    /// Whether this job is work in flight on its daemon: anything but durable
-    /// terminal evidence, a dead generation awaiting attestation, or a root
-    /// queued for the replacement. A driver-recovery job is in flight; it is
-    /// only restart-safe if a successor actually resumes it.
-    pub fn in_flight(self) -> bool {
-        !matches!(
-            self,
-            Self::TerminalEvidence | Self::NeedsAttestation | Self::QueuedForReplacement
         )
     }
 }

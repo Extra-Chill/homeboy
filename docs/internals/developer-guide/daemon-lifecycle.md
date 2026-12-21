@@ -15,13 +15,13 @@ One daemon serves one state directory (`HOMEBOY_DAEMON_STATE_DIR`, normally
 | --- | --- | --- |
 | `owner.lock` | the serving daemon | Held for the daemon's whole life. Records the holder's PID, process start identity, and startup token. |
 | `state.json` | the serving daemon, while holding `owner.lock` | The lease: lease ID, PID, build identity, endpoint, service manager. |
-| `state.drain` | `daemon recover --drain` | The lease ID being drained on request. |
 | `admission.lock` | admissions and lifecycle commands | Fences admission while a lifecycle change runs. |
 | `termination.json` | `serve` and `daemon stop` | The last termination evidence. |
 
 At startup, `serve` holds `owner.lock` and sweeps superseded job-store and
 legacy generation files before publishing its lease. This also clears abandoned
-lease-write temporaries without racing a heartbeat. The sweep skips the old
+lease-write temporaries and the retired `state.drain` marker without racing a
+heartbeat. The sweep skips the old
 layout if its registry lock or a nested generation's owner lock is held.
 
 ## Decisions and their owners
@@ -37,7 +37,7 @@ ask it rather than re-deriving the answer.
 | What happens to a ledger job across restart? | `JobStore::restart_disposition` (`api_jobs/store/restart_disposition.rs`) supplies startup recovery and status evidence from the same ownership rules. |
 | Can it admit new root work? | `DaemonStatus::admits_work`. |
 | Does a live daemon need replacement? | `stale_daemon_action` (`daemon/control.rs`), independent of the active job count. |
-| Is it draining? | `DaemonStatus::draining` for status readers; `intake_draining` inside the serving daemon. |
+| Is it shutting down? | The `serve` shutdown flag (SIGINT/SIGTERM or a requested stop). Once set, the daemon stops accepting connections, marks its lease stopping (`replacement_stop`), and workflow drivers yield at the next step boundary for the successor. |
 | What should recovery do next? | `recovery_actions::plan_recovery`, named on the wire as a `lifecycle_plan::Plan`. |
 | Which recovery commands exist? | `recovery_actions`, which defines each `homeboy daemon *` invocation once, as argv. |
 | When does an idle daemon stop itself? | `lifetime.rs`. |
@@ -60,36 +60,27 @@ lease answers only for jobs with no lease. A dead generation's in-scope job
 awaiting attestation is always reported, because only this scope can attest
 it. Those answered-for jobs, and nothing else, count against capacity.
 
-## Draining and replacement
+## Replacement
 
 Upgrade restarts the exact stale lease without waiting for work to finish.
-The successor uses the ledger's restart verdict to re-adopt verified runner
-children, resume controller checkpoints, and fail work it cannot continue.
-A service manager, when one owns the daemon, starts the replacement instead
-of Homeboy spawning another daemon.
+There is no drain mode: the old daemon stops through the same shutdown path
+SIGTERM uses, and the successor uses the ledger's restart verdict to re-adopt
+verified runner children, resume controller checkpoints, re-admit unstarted
+work held for admission when it has the durable request, and fail work it
+cannot continue. A service manager, when one owns the daemon, starts the
+replacement instead of Homeboy spawning another daemon.
 
-Drain and in-place runner refresh use the same ledger evidence for startup
-handoff. A successor can also re-admit an unstarted job held for admission
-when it has the durable request.
+In-place runner refresh uses the same ledger evidence for startup handoff.
 
-A daemon drains only when `daemon recover --drain` writes its lease ID to
-`state.drain`. This explicit recovery option is separate from upgrade.
-
-While draining, the daemon serves only work it already owns. A POST to `/jobs`,
-`/exec`, `/runner/jobs`, `/admissions`, or `/v1/control-plane/runs` is admitted
-only if it continues a durable run this lease owns; anything else is refused
-with `daemon_draining`. A new controller job is admitted durably and waits for
-the replacement. Status reports `waiting_for: daemon_replacement`.
-
-Once its owned jobs finish, the draining daemon idles out. On that self-stop it
-releases its lease and owner lock, then launches `daemon ensure-running` from
-the installed binary if admissions or workflows are waiting and no service
-manager owns the daemon.
+A daemon whose executable an upgrade replaced stops itself once idle. On that
+self-stop it releases its lease and owner lock, then launches `daemon
+ensure-running` from the installed binary if admissions or workflows are
+waiting and no service manager owns the daemon.
 
 ## Recovery
 
 `plan_recovery` reads one `DaemonStatus` and returns both the executable
-repair steps and the next lifecycle action: `Blocked`, `Wait`, `Draining`,
+repair steps and the next lifecycle action: `Blocked`, `Wait`,
 `NeedsAttestation`, `Transition`, or `Converged`. `daemon plan`, `daemon
 recover`, and status repair text use that verdict. Startup recovery does not
 wait for operator attestation: jobs without a recoverable owner, checkpoint,
