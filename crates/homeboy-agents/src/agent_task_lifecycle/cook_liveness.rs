@@ -71,8 +71,7 @@ pub struct CookLivePhase {
     pub owner_live: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission_wait: Option<crate::agent_task_gate::GateAdmissionWait>,
-    /// `gate queued on homeboy-lab 151m: held by homeboy-lab pressure (…)`
-    /// while the gate waits for daemon admission (#20561).
+    /// Queue duration, blocker and observed standing while the gate waits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission_wait_summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

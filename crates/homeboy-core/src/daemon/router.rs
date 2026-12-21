@@ -105,6 +105,10 @@ where
             }),
             artifact: None,
         },
+        ("GET", "/store-peers") => daemon_endpoint_response(
+            "daemon.store_peers",
+            json!({"peers": super::store_peers::store_peers()}),
+        ),
         ("GET", "/exec-owners") => daemon_endpoint_response(
             "daemon.exec_owners",
             json!({"jobs": job_store.attached_exec_diagnostics()}),

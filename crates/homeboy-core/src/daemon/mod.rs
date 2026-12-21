@@ -74,6 +74,7 @@ pub mod stale_capability;
 pub mod step_job;
 mod stop;
 pub mod storage_maintenance;
+pub mod store_peers;
 pub mod workflow_cadence;
 mod workflow_exec_logs;
 mod workflow_failure;
