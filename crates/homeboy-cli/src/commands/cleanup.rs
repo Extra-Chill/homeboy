@@ -7246,6 +7246,11 @@ mod tests {
                 let (page, _) = prune_automatic_workspace_page("deadline-test", options).unwrap();
                 assert!(started.elapsed() < Duration::from_secs(10));
                 let removed = page.removed.len();
+                assert!(
+                    page.skipped.is_empty(),
+                    "skipped workspaces: {:?}",
+                    page.skipped
+                );
                 save_remote_workspace_cursors(
                     &mut pass,
                     &[remote_workspace_category(page, true).unwrap()],
