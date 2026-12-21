@@ -505,7 +505,7 @@ mod redaction_tests {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
-    use crate::api_jobs::{DaemonScope, JobEventKind, JobStatus, LocalChildStartDiscriminator};
+    use crate::api_jobs::{DaemonScope, JobEventKind, JobStatus};
     use crate::test_support::with_isolated_home;
     use std::time::Instant;
 
@@ -548,9 +548,7 @@ mod tests {
                 job.id,
                 identity.pid,
                 identity.process_group_id,
-                LocalChildStartDiscriminator::ProcessStartIdentity {
-                    identity: identity.start_identity.unwrap(),
-                },
+                identity.start_identity.unwrap().into(),
             )
             .unwrap();
         custody.abandon();

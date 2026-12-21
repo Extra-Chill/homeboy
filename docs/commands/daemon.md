@@ -208,7 +208,12 @@ whose lease is not its own:
 - jobs the successor cannot continue fail with a durable cause. Failure to
   verify a process does not authorize signaling it.
 
-Jobs of another daemon scope in the shared ledger are never touched.
+Jobs of another daemon scope in the shared ledger are never touched. The
+ledger accepts unrecognized child start discriminator kinds but cannot use
+those records to re-adopt or signal a child. New Linux children use the same
+start-tick format as older daemons. If an already-installed older daemon
+rejects a stored `process_start_identity`, update the daemon binary before
+retrying recovery; do not delete the ledger.
 
 A dead daemon is therefore repaired by starting its successor: the next
 daemon-backed command does it, `homeboy daemon recover --yes` does it at once
