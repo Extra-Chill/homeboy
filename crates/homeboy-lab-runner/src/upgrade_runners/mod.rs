@@ -2,8 +2,8 @@
 //!
 //! Every SSH runner's binary converges through the same decision
 //! `runner connect` makes (`connection::binary_convergence`), aimed at the
-//! controller the upgrade installed. Only a converged or already-current
-//! binary is followed by extension sync and service-binary convergence.
+//! controller the upgrade installed. Only a changed binary is followed by
+//! extension sync and service refresh; current binaries are reported as-is.
 
 mod commands;
 mod extensions;
@@ -68,13 +68,25 @@ impl RunnerUpgradeProvider for RunnerUpgrade {
                 .iter()
                 .map(|runner| {
                     scope.spawn(|| {
+                        let Some(pin) = configured_binary_pin(runner) else {
+                            return Ok(None);
+                        };
+                        if runner.kind != crate::RunnerKind::Ssh
+                            || runner_binary_is_current(runner, pin, tag)
+                        {
+                            return Ok(None);
+                        }
                         crate::homeboy_refresh::acquire_release_slot(&runner.id, tag)
-                            .map(|prefetched| (runner.id.clone(), prefetched))
+                            .map(|prefetched| Some((runner.id.clone(), prefetched)))
                     })
                 })
                 .collect::<Vec<_>>()
                 .into_iter()
-                .map(|job| job.join().expect("runner release acquisition panicked"))
+                .filter_map(|job| {
+                    job.join()
+                        .expect("runner release acquisition panicked")
+                        .transpose()
+                })
                 .collect()
         })
     }
