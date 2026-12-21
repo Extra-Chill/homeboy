@@ -3895,7 +3895,7 @@ mod lab_gate_binding_tests {
                         weight_source: None,
                         runner_id: None,
                         detail: None,
-                        waiting_since: None,
+                        ..Default::default()
                     }),
                     runner_job_id: Some("job-queued".to_string()),
                     ..Default::default()
@@ -4025,7 +4025,7 @@ mod lab_gate_binding_tests {
                 .expect("live phase while re-verifying");
             assert!(
                 live.summary
-                    .contains("gate queued: queued_for_runner_capacity"),
+                    .contains("gate queued=unknown (queued_for_runner_capacity) ran=0s"),
                 "{}",
                 live.summary
             );
@@ -4077,7 +4077,7 @@ mod lab_gate_binding_tests {
                         weight_source: None,
                         runner_id: None,
                         detail: None,
-                        waiting_since: None,
+                        ..Default::default()
                     }),
                     runner_job_id: Some("job-held".to_string()),
                     ..Default::default()
