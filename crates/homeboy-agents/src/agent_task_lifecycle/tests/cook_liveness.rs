@@ -93,7 +93,7 @@ fn chatty_long_gate_heartbeat_tracks_its_last_output_and_is_not_stalled() {
     let live = cook_live_phase_at(&record, now).expect("live phase");
     assert_eq!(
         live.last_progress.as_deref(),
-        Some("gate elapsed=894909ms last-progress=41000ms")
+        Some("gate queued=unknown ran=14m54s last-progress=41000ms")
     );
     assert!(cook_continuation_stall_at(&record, now).is_none());
 
@@ -103,7 +103,7 @@ fn chatty_long_gate_heartbeat_tracks_its_last_output_and_is_not_stalled() {
     let record = store.read_record(run_id).expect("record");
     assert_eq!(
         record.promotion_progress().unwrap().detail.as_deref(),
-        Some("gate elapsed=894909ms")
+        Some("gate queued=unknown ran=14m54s")
     );
 }
 
@@ -210,7 +210,7 @@ fn heartbeat(
                 weight_source: None,
                 runner_id: None,
                 detail: None,
-                waiting_since: None,
+                ..Default::default()
             }),
             output_tail: "running".into(),
             ..Default::default()
@@ -643,6 +643,7 @@ fn queued_gate_live_phase_names_runner_duration_and_daemon_hold() {
                         .into(),
                 ),
                 waiting_since: Some(now - chrono::Duration::minutes(151)),
+                ..Default::default()
             }),
             ..Default::default()
         },
@@ -650,7 +651,7 @@ fn queued_gate_live_phase_names_runner_duration_and_daemon_hold() {
     .expect("gate heartbeat");
     let record = store.read_record(run_id).expect("record");
     let live = cook_live_phase_at(&record, now).expect("live phase");
-    let expected = "gate queued on homeboy-lab 151m: held by homeboy-lab pressure (observed load 1.02/CPU ≥ budget 1.00/CPU)";
+    let expected = "gate queued=151m0s (held by homeboy-lab pressure (observed load 1.02/CPU ≥ budget 1.00/CPU); source: homeboy-lab) ran=0s";
     assert_eq!(live.admission_wait_summary.as_deref(), Some(expected));
     assert!(live.summary.contains(expected), "{}", live.summary);
 }
