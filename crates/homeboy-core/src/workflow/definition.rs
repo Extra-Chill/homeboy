@@ -245,6 +245,9 @@ pub struct StepDefinition {
     /// capacity slot behind heavy work (default: `slot`).
     #[serde(default, skip_serializing_if = "StepCapacity::is_slot")]
     pub capacity: StepCapacity,
+    /// Whole CPUs requested by this step on a CPU-delegated daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cook: Option<Map<String, Value>>,
     /// Treat a rendered Cook prompt as content, not a file or stdin reference.

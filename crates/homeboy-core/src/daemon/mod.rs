@@ -3829,6 +3829,7 @@ fn enqueue_exec_request(
             None,
         ));
     }
+    let requested_cpus = dispatch.cpus;
     let submission_key = request.submission_key.clone();
     let prepare_request = runner_exec_driver::RunnerExecPrepareRequest {
         runner_id: dispatch.runner_id.clone(),
@@ -4074,7 +4075,12 @@ fn enqueue_exec_request(
             local_request,
             capacity,
             existing_job,
-            move |job| work.run(job),
+            requested_cpus,
+            move |job, cgroup| {
+                let mut work = work;
+                work.plan.job_cgroup = cgroup.map(std::sync::Arc::new);
+                work.run(job)
+            },
         ) {
         Ok(runner) => runner,
         Err(mut error) => {
@@ -4506,6 +4512,7 @@ mod tests {
             let mut envelope = RunnerExecutionEnvelope::planned("staged-recovery", "test");
             envelope.dispatch = Some(homeboy_runner_contract::RunnerExecutionDispatch {
                 runner_id: "lab".to_string(),
+                cpus: None,
                 project_id: None,
                 operation: "runner_staged_execution".to_string(),
                 command: vec!["true".to_string()],

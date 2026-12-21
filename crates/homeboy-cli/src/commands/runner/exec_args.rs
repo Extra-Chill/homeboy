@@ -120,6 +120,10 @@ pub(crate) struct RunnerExecArgs {
     #[arg(long)]
     pub(super) allow_concurrent: bool,
 
+    /// Whole CPUs to reserve on a runner with cgroup v2 CPU delegation.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub(super) cpus: Option<u64>,
+
     /// Treat this exec as a read-only retrieval of evidence the runner
     /// already retains (for example, hydrating a completed run's artifact).
     /// Routes through the runner's current daemon session and never rotates the shared tunnel, so a stale admission daemon does not
@@ -203,6 +207,7 @@ impl From<RunnerExecArgs> for super::exec::RunnerExecInput {
             print_handoff: false,
             detach: args.detach,
             allow_concurrent: args.allow_concurrent,
+            cpus: args.cpus,
             extension_env_providers: args.extension_env_providers,
         }
     }
