@@ -239,7 +239,19 @@ pub(super) fn select_gate_environment(
         input.verify(&path)?;
         values.insert(input.env.clone(), path.display().to_string());
     }
+    #[cfg(unix)]
+    let npm_cache = if executes_workload && !matches!(verdict::injected_data_root(), Some(None)) {
+        isolated_home
+            .as_deref()
+            .map(|home| configure_npm_cache(home, &mut values, &mut report))
+            .transpose()?
+            .flatten()
+    } else {
+        None
+    };
     Ok(SelectedGateEnvironment {
+        #[cfg(unix)]
+        _npm_cache: npm_cache,
         report,
         values,
         hydrate_rust_cache: policy.hydrate_rust_cache,
@@ -257,6 +269,50 @@ pub(super) fn select_gate_environment(
         _scratch: scratch,
         _lookup_root: lookup_root,
     })
+}
+
+pub(super) const PRIVATE_NPM_CACHE: &str = "~/.npm";
+
+#[cfg(unix)]
+fn configure_npm_cache(
+    home: &Path,
+    values: &mut BTreeMap<String, String>,
+    report: &mut AgentTaskGateEnvironment,
+) -> Result<Option<homeboy_core::engine::temp::SharedRuntimeCache>> {
+    const CACHE: &str = "npm_config_cache";
+    // An explicit gate mapping still wins, including npm's uppercase spelling.
+    if values.keys().any(|name| name.eq_ignore_ascii_case(CACHE)) {
+        return Ok(None);
+    }
+    // npm derives _npx and _logs from its cache setting, so sharing that
+    // directory would share executable installs and logs. Share only cacache.
+    let cache = homeboy_core::engine::temp::SharedRuntimeCache::acquire("gate-npm")?;
+    let private = home.join(".npm");
+    let link = private.join("_cacache");
+    fs::create_dir(&private)
+        .and_then(|()| std::os::unix::fs::symlink(cache.path().canonicalize()?, &link))
+        .map_err(|error| Error::from_io_error(&error, Some(format!("link {}", link.display()))))?;
+    for (name, fallback) in [
+        (CACHE, PathBuf::from(PRIVATE_NPM_CACHE)),
+        ("npm_config_logs_dir", private.join("_logs")),
+        ("npm_config_userconfig", home.join(".npmrc")),
+    ] {
+        if !values.keys().any(|key| key.eq_ignore_ascii_case(name)) {
+            for key in std::env::vars_os().filter_map(|(key, _)| key.into_string().ok()) {
+                if key.eq_ignore_ascii_case(name) && !(name == CACHE && key == CACHE) {
+                    report.sanitized.push(AgentTaskGateEnvironmentVariable {
+                        name: key,
+                        value: fallback.display().to_string(),
+                    });
+                }
+            }
+        }
+    }
+    // Let npm default logs and userconfig to private locations; dependency
+    // hydration may still inject an explicitly declared userconfig for auth.
+    // npm expands ~/ against HOME, keeping the cache envelope per-gate.
+    set_isolated_environment_variable(report, values, CACHE, PRIVATE_NPM_CACHE.into());
+    Ok(Some(cache))
 }
 
 /// Homeboy-managed browser cache under the runner HOME. Checked before the

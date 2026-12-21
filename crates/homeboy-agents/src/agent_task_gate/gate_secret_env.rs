@@ -382,6 +382,96 @@ pub(super) fn is_cook_base_diff_review(program: &str, base_sha: Option<&str>) ->
             .any(|arg| arg.strip_prefix("--changed-since=").is_some_and(is_base))
 }
 
+/// Project the commands that need eager hydration from Cook's generated
+/// changed-component loop. Only review lint/test can hydrate themselves if a
+/// previous branch changes their scope after this probe. Fall back to the
+/// original program for arbitrary branches (e.g. component-owned defaults).
+pub(super) fn changed_component_hydration_commands(cwd: &Path, argv: &[String]) -> Option<String> {
+    use Token::{Op, Word};
+    let tokens = tokenize(shell_script(argv)?);
+    let mut remaining = tokens.strip_prefix(&[Op("(")])?.strip_suffix(&[Op(")")])?;
+    let mut commands = Vec::new();
+    let failure_guard =
+        tokenize("then :; else changed=$?; if [ \"$changed\" -gt 1 ]; then exit \"$changed\"; fi;");
+    let branch_end = tokenize("|| exit $?; fi");
+    while !remaining.is_empty() {
+        let [Word(if_word), Word(git), diff_args @ ..] = remaining else {
+            return None;
+        };
+        let diff_args = diff_args
+            .strip_prefix(&[Word("--no-optional-locks".into())])
+            .unwrap_or(diff_args);
+        let [Word(diff), Word(quiet), Word(no_renames), Word(base), Word(separator), Word(pathspec), Op(";"), rest @ ..] =
+            diff_args
+        else {
+            return None;
+        };
+        if [if_word, git, diff, quiet, no_renames, separator].map(String::as_str)
+            != ["if", "git", "diff", "--quiet", "--no-renames", "--"]
+            || !matches!(base.len(), 40 | 64)
+            || !base.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let path = pathspec.strip_prefix(":(literal)")?;
+        if path.is_empty()
+            || !Path::new(path)
+                .components()
+                .all(|part| matches!(part, PathPart::Normal(_) | PathPart::CurDir))
+        {
+            return None;
+        }
+        let branch = rest.strip_prefix(failure_guard.as_slice())?;
+        let end = branch
+            .windows(branch_end.len())
+            .position(|tokens| tokens == branch_end)?;
+        let body = &branch[..end];
+        let review = matches!(body,
+            [Word(command), Word(placement), Word(local), Word(review), Word(check), args @ ..]
+            if command == "homeboy" && placement == "--placement" && local == "local"
+                && review == "review" && matches!(check.as_str(), "lint" | "test")
+                && args.iter().all(|token| matches!(token, Word(_))))
+            || matches!(body,
+            [Word(assignment), Word(command), Word(placement), Word(local), Word(review), Word(check), args @ ..]
+            if assignment.strip_prefix("HOMEBOY_LINT_BASE=") == Some(base.as_str())
+                && command == "homeboy" && placement == "--placement" && local == "local"
+                && review == "review" && check == "lint"
+                && args.iter().all(|token| matches!(token, Word(_))));
+        let scoped_review = review && body.windows(2).any(|pair| {
+            matches!(pair, [Word(flag), Word(value)] if flag == "--path" && value == path)
+        });
+        if !scoped_review {
+            return None;
+        }
+        if !homeboy_core::git::run_git_output(
+            cwd,
+            &[
+                "--no-optional-locks",
+                "diff",
+                "--quiet",
+                "--no-renames",
+                base,
+                "--",
+                pathspec,
+            ],
+            "scope Cook gate dependency hydration",
+        )
+        .is_ok_and(|output| output.status.success())
+        {
+            commands.push(path);
+            commands.extend(body.iter().filter_map(|token| match token {
+                Word(word) => Some(word.as_str()),
+                Op(_) => None,
+            }));
+        }
+        remaining = &branch[end + branch_end.len()..];
+        if !remaining.is_empty() {
+            remaining = remaining.strip_prefix(&[Op(";")])?;
+        }
+    }
+    Some(commands.join(" "))
+}
+
 fn scan_script(cwd: &Path, script: &str, visit: &mut dyn FnMut(&Path, &[String])) {
     let mut dir = cwd.to_path_buf();
     let mut subshells = Vec::new();
