@@ -69,11 +69,9 @@ pub fn gate_placement_override_source(
 /// driver's latest heartbeat names the job and the admission it waits for.
 pub fn queued_lab_gate(record: &AgentTaskRunRecord) -> Option<QueuedLabGate> {
     let owner = live_gate_owner(record)?;
-    let progress = record.metadata.get("promotion_progress")?;
-    let runner_job_id = progress["runner_job_id"].as_str()?.to_string();
-    let waiting_for = progress["admission_wait"]["waiting_for"]
-        .as_str()?
-        .to_string();
+    let progress = record.promotion_progress()?;
+    let runner_job_id = progress.runner_job_id.as_deref()?.to_string();
+    let waiting_for = progress.admission_wait.as_ref()?.waiting_for.clone();
     Some(QueuedLabGate {
         runner_job_id,
         waiting_for,

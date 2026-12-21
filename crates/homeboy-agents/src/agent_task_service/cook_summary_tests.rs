@@ -391,23 +391,26 @@ fn status_renders_the_reverifying_line_while_the_driver_reverifies() {
         }])),
     }));
     verified["cook_id"] = json!("cook-gated");
-    verified["promotion_progress"] = json!({
-        "active": true,
-        "phase": "gate",
-        "gate": "cargo test",
-        "admission_wait": {
-            "waiting_for": "queued_for_runner_capacity",
-            "next_check_at": now.to_rfc3339(),
-        },
-        "started_at": (now - chrono::Duration::minutes(12)).to_rfc3339(),
-        "updated_at": now.to_rfc3339(),
-        "publication_reverification": {
-            "target_sha": "693009d07d01bbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "lab_runner": "lab-1",
-            "started_at": (now - chrono::Duration::minutes(12)).to_rfc3339(),
-        },
-    });
     let mut record = declaring(record(RunExecutionState::Succeeded, verified));
+    record.set_promotion_progress_for_test(Some(
+        serde_json::from_value(json!({
+            "active": true,
+            "phase": "gate",
+            "gate": "cargo test",
+            "admission_wait": {
+                "waiting_for": "queued_for_runner_capacity",
+                "next_check_at": now.to_rfc3339(),
+            },
+            "started_at": (now - chrono::Duration::minutes(12)).to_rfc3339(),
+            "updated_at": now.to_rfc3339(),
+            "publication_reverification": {
+                "target_sha": "693009d07d01bbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "lab_runner": "lab-1",
+                "started_at": (now - chrono::Duration::minutes(12)).to_rfc3339(),
+            },
+        }))
+        .unwrap(),
+    ));
     record.set_run_owner_for_test(crate::agent_task_lifecycle::StoredRunOwner::for_test(
         crate::agent_task_lifecycle::RunOwnerRole::Promotion,
         std::process::id(),

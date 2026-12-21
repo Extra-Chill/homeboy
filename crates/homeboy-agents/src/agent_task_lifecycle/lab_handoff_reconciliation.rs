@@ -358,12 +358,9 @@ pub(crate) fn reconcile_live_gate_job_in_store(
     store: &AgentTaskLifecycleStore,
     record: &AgentTaskRunRecord,
 ) -> Result<Option<Value>> {
-    let progress = &record.metadata["promotion_progress"];
-    if progress["active"] != true {
-        return Ok(None);
-    }
-    let Some((job_id, owner)) = progress["runner_job_id"]
-        .as_str()
+    let Some((job_id, owner)) = record
+        .active_promotion_progress()
+        .and_then(|progress| progress.runner_job_id.as_deref())
         .and_then(|id| record.owned_gate_jobs.get_key_value(id))
     else {
         return Ok(None);
@@ -375,8 +372,11 @@ pub(crate) fn reconcile_live_gate_job_in_store(
         return Ok(None);
     }
     let current = store.read_record(&record.run_id)?;
-    let progress = &current.metadata["promotion_progress"];
-    if progress["active"] != true || progress["runner_job_id"].as_str() != Some(job_id) {
+    if current
+        .active_promotion_progress()
+        .and_then(|progress| progress.runner_job_id.as_deref())
+        != Some(job_id)
+    {
         return Ok(None);
     }
     // Receipt verification stays with the owner. Wait briefly for its

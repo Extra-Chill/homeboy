@@ -3961,21 +3961,22 @@ mod lab_gate_binding_tests {
             // Re-verification ended, so its progress no longer reads live
             // (#20411); the wait it recorded stays as evidence.
             let ended = fixture.lifecycle_store.read_record(fixture.run_id).unwrap();
-            let progress = &ended.metadata["promotion_progress"];
-            assert_eq!(progress["active"], false, "{progress}");
+            let progress = ended.promotion_progress().unwrap();
+            assert!(!progress.active, "{progress:?}");
             assert_eq!(
-                progress["admission_wait"]["waiting_for"],
+                progress.admission_wait.as_ref().unwrap().waiting_for,
                 "queued_for_runner_capacity"
             );
 
             let record = WAITING_RECORD.lock().unwrap().take().expect("queued gate");
-            let progress = &record.metadata["promotion_progress"];
+            let progress = record.promotion_progress().unwrap();
             assert_eq!(
-                progress["admission_wait"]["waiting_for"], "queued_for_runner_capacity",
-                "{progress}"
+                progress.admission_wait.as_ref().unwrap().waiting_for,
+                "queued_for_runner_capacity",
+                "{progress:?}"
             );
             let heartbeat_at = chrono::DateTime::parse_from_rfc3339(
-                progress["updated_at"].as_str().expect("progress timestamp"),
+                progress.updated_at.as_deref().expect("progress timestamp"),
             )
             .unwrap()
             .with_timezone(&chrono::Utc);
@@ -4134,7 +4135,13 @@ mod lab_gate_binding_tests {
             // The wait was recorded while it lasted, so status named it.
             let record = fixture.lifecycle_store.read_record(fixture.run_id).unwrap();
             assert_eq!(
-                record.metadata["promotion_progress"]["admission_wait"]["waiting_for"],
+                record
+                    .promotion_progress()
+                    .unwrap()
+                    .admission_wait
+                    .as_ref()
+                    .unwrap()
+                    .waiting_for,
                 "queued_for_runner_capacity"
             );
         });

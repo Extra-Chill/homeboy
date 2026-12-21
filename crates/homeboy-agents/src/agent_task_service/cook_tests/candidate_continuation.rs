@@ -576,9 +576,11 @@ fn stalled_continuation_owner_is_fenced_so_recovery_takes_it_over() {
                 *owner_pid = stale_owner.id();
             }
             record.set_cook_continuation_for_test(Some(continuation));
-            let progress = &mut record.metadata["promotion_progress"];
-            progress["updated_at"] = serde_json::json!(silent_since);
-            progress["phase_started_at"] = serde_json::json!(silent_since);
+            let progress = record
+                .promotion_progress_mut(&agent_task_lifecycle::SealedWrite::for_test())
+                .unwrap();
+            progress.updated_at = Some(silent_since.clone());
+            progress.phase_started_at = Some(silent_since.clone());
             record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
                 agent_task_lifecycle::RunOwnerRole::Promotion,
                 stale_owner.id(),
@@ -604,17 +606,18 @@ fn stalled_continuation_owner_is_fenced_so_recovery_takes_it_over() {
         let _ = stale_owner.wait();
 
         let record = store.read_record(run).unwrap();
-        let progress = &record.metadata["promotion_progress"];
-        assert_eq!(progress["active"], false);
+        let progress = record.promotion_progress().unwrap();
+        assert!(!progress.active);
         assert_eq!(
-            progress["detail"]
-                .as_str()
+            progress
+                .detail
+                .as_deref()
                 .map(|detail| detail.starts_with(&format!(
                     "stalled continuation owner fenced by recover: {}",
                     fenced.message
                 ))),
             Some(true),
-            "{progress}"
+            "{progress:?}"
         );
         assert!(crate::agent_task_service::cook_recipe::abandoned_cook_continuation(&record));
         assert_eq!(
@@ -667,7 +670,10 @@ fn live_owner_past_the_continuation_deadline_is_fenced_and_settles_recoverable()
             }
             record.set_cook_continuation_for_test(Some(continuation));
             // Still making progress: only the deadline is exceeded.
-            record.metadata["promotion_progress"]["started_at"] = serde_json::json!(started);
+            record
+                .promotion_progress_mut(&agent_task_lifecycle::SealedWrite::for_test())
+                .unwrap()
+                .started_at = Some(started.clone());
             record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
                 agent_task_lifecycle::RunOwnerRole::Promotion,
                 live_owner.id(),
@@ -689,7 +695,7 @@ fn live_owner_past_the_continuation_deadline_is_fenced_and_settles_recoverable()
 
         let record = store.read_record(run).unwrap();
         assert_eq!(record.candidate, before.candidate, "candidate retained");
-        assert_eq!(record.metadata["promotion_progress"]["active"], false);
+        assert!(!record.promotion_progress().unwrap().active);
         let failure = &record.metadata["cook_controller_failure"];
         assert_eq!(failure["error_code"], "deadline_exceeded", "{failure}");
         assert_eq!(failure["next_action"], verdict.next_action.as_str());

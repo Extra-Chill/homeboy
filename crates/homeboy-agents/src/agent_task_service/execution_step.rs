@@ -527,7 +527,7 @@ pub fn reconcile_recovery_runner_step(run_id: &str) -> Result<Option<Value>> {
         return Ok(None);
     };
     if super::live_cook_continuation(&record).is_some()
-        && record.metadata["promotion_progress"]["active"] == true
+        && record.active_promotion_progress().is_some()
     {
         return lifecycle::reconcile_live_gate_job_in_store(&store, &record);
     }
