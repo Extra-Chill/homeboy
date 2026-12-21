@@ -18443,6 +18443,69 @@ fn cook_commit_subject_respects_explicit_message_or_form_title() {
 }
 
 #[test]
+fn cook_preserves_harvest_failure_and_recovery_restages_the_attempt() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let cook_id = "cook-harvest-mode";
+        let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        options.identity.initial_run_id = format!("{cook_id}-attempt-1");
+        options.retry_policy.max_attempts = 1;
+        let run_id = options.identity.initial_run_id.clone();
+        super::super::persist_initial_recipe(&options).unwrap();
+        super::super::materialize_initial_cook_attempt(&options).unwrap();
+        let lifecycle = test_lifecycle_store();
+        let mut aggregate = review_form_aggregate(&options.identity.initial_plan);
+        let outcome = &mut aggregate.outcomes[0];
+        outcome.status = crate::agent_task::AgentTaskOutcomeStatus::Failed;
+        outcome.outputs = serde_json::Value::Null;
+        outcome.metadata = serde_json::Value::Null;
+        let command = "verify Lab snapshot harvest provenance";
+        let stderr = "has untrusted workspace materialization mode `controller_bundle`";
+        let message = format!("committed-change harvest failed while running {command}: {stderr}");
+        outcome
+            .diagnostics
+            .push(crate::agent_task::AgentTaskDiagnostic {
+                class: "agent_task.committed_harvest_git_failed".into(),
+                message: message.clone(),
+                data: serde_json::json!({"command": command, "stderr": stderr}),
+            });
+        outcome.summary = Some(message);
+        aggregate.totals.succeeded = 0;
+        aggregate.totals.failed = 1;
+        lifecycle
+            .record_run_aggregate(&run_id, &options.identity.initial_plan, &aggregate)
+            .unwrap();
+
+        let recipes = CookRecipeStore::from_current_data_root().unwrap();
+        let result = CookService::run(
+            options,
+            CookRuntime::production(Arc::new(UnusedExecutor), &recipes, &lifecycle),
+        )
+        .unwrap();
+        let reason = result.value.stop_reason.as_deref().unwrap();
+        assert!(
+            reason.contains("agent_task.committed_harvest_git_failed"),
+            "{reason}"
+        );
+        assert!(!reason.contains("Promotion failed"), "{reason}");
+        let (recovery, _) = crate::agent_task_service::recover_cook(
+            cook_id,
+            crate::agent_task_service::CookRecoveryRequest {
+                preflight: true,
+                ..Default::default()
+            },
+            &ReplacementOnlyRecoveryPerformer,
+        )
+        .unwrap();
+        assert_eq!(
+            recovery.step,
+            crate::agent_task_service::CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            }
+        );
+    });
+}
+
+#[test]
 fn recover_retries_a_runner_cancelled_cook_but_not_an_operator_cancelled_one() {
     for (cook_id, provenance, expected) in [
         (

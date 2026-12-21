@@ -407,7 +407,16 @@ fn prepare_lab_offload_workspace_stage_inner(
                         .string("local_path", &synced.local_path)
                         .string("remote_path", &remote_cwd)
                         .json("materialization_plan", &synced.materialization_plan)
-                        .string("mode", &lab_materialization_mode)
+                        // A snapshot-git overlay uses snapshot verification even
+                        // when its Git metadata arrived via a bundle or cache.
+                        .string(
+                            "mode",
+                            if sync_mode == RunnerWorkspaceSyncMode::SnapshotGit {
+                                sync_mode.as_str()
+                            } else {
+                                lab_materialization_mode.as_str()
+                            },
+                        )
                         .json(
                             "allow_dirty_lab_workspace",
                             request.allow_dirty_lab_workspace,
@@ -1347,7 +1356,7 @@ fn preflight_agent_task_secret_env_before_workspace_stage(
     )
 }
 
-fn snapshot_for_workspace_stage(
+pub(crate) fn snapshot_for_workspace_stage(
     runner_id: &str,
     transfer_path: &Path,
     synced: &RunnerWorkspaceSyncOutput,
@@ -1363,7 +1372,7 @@ fn snapshot_for_workspace_stage(
     if synced.sync_mode == RunnerWorkspaceSyncMode::Git {
         snapshot
             .sync_excludes
-            .retain(|exclude| exclude != ".git" && exclude != ".git/**");
+            .retain(|exclude| !matches!(exclude.as_str(), ".git" | ".git/" | ".git/**"));
     }
     snapshot.workspace_snapshot_identity = Some(synced.snapshot_identity.clone());
     snapshot.synthetic_checkout_commit = synced.current_workspace.synthetic_checkout_commit.clone();
