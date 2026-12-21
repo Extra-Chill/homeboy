@@ -5601,14 +5601,18 @@ mod tests {
         .unwrap();
         let age_pass = |elapsed| {
             lifecycle
-                .mutate_record("run", |record| {
-                    let now = chrono::Utc::now();
-                    let progress = &mut record.metadata["promotion_progress"];
-                    progress["started_at"] =
-                        serde_json::json!((now - chrono::Duration::seconds(elapsed)).to_rfc3339());
-                    progress["updated_at"] = serde_json::json!(now.to_rfc3339());
-                    true
-                })
+                .advance_when(
+                    "run",
+                    agent_task_lifecycle::AgentTaskAdvance::PromotionProgress,
+                    |record, write| {
+                        let now = chrono::Utc::now();
+                        let progress = record.promotion_progress_mut(write).unwrap();
+                        progress.started_at =
+                            Some((now - chrono::Duration::seconds(elapsed)).to_rfc3339());
+                        progress.updated_at = Some(now.to_rfc3339());
+                        true
+                    },
+                )
                 .unwrap()
                 .unwrap()
         };

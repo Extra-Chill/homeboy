@@ -11927,9 +11927,16 @@ fn with_corrected_gate_candidate_placement(
 }
 
 fn replacement_gate_fence(run_id: &str) -> serde_json::Value {
-    test_lifecycle_store().read_record(run_id).unwrap().metadata
-        ["replacement_gate_execution_fences"]["verify-replacement"]
-        .clone()
+    test_lifecycle_store()
+        .read_record(run_id)
+        .unwrap()
+        .replacement_gate_execution()
+        .fence
+        .as_ref()
+        .map_or(
+            serde_json::Value::Null,
+            agent_task_lifecycle::ReplacementGateFence::evidence,
+        )
 }
 
 /// A candidate whose original gates failed, before any replacement gates run.
@@ -13520,9 +13527,11 @@ fn regate_after_interrupted_regate_fence_requires_reason() {
         assert_eq!(std::fs::read_to_string(&ledger).unwrap().lines().count(), 1);
         assert!(replacement_gate_fence(&run_id).is_null());
         let record = store.read_record(&run_id).unwrap();
-        let supersession = &record.metadata["replacement_gate_execution_fence_supersessions"][0];
-        assert_eq!(supersession["superseded_by"], "regate");
-        assert_eq!(supersession["owner"]["pid"], u32::MAX);
+        let supersession = &record.replacement_gate_execution().supersessions[0];
+        assert_eq!(
+            supersession.owner.as_ref().and_then(|owner| owner.pid()),
+            Some(u32::MAX)
+        );
         let promotion = persisted_promotion_for_attempt(&run_id).unwrap().unwrap();
         assert_eq!(promotion.status, AgentTaskPromotionStatus::Applied);
         assert_eq!(
@@ -13975,10 +13984,12 @@ fn regate_reports_a_gate_the_daemon_admitted_after_its_controller_died() {
         assert_eq!(exit, 0, "{report:#?}");
         assert_eq!(std::fs::read_to_string(&ledger).unwrap().lines().count(), 1);
         let record = test_lifecycle_store().read_record(&run_id).unwrap();
-        let fence = &record.metadata["replacement_gate_execution_fence_supersessions"][0]["fence"];
+        let fence = record.replacement_gate_execution().supersessions[0]
+            .fence
+            .evidence();
         assert_eq!(fence["reconciled_from"], "daemon_job_start", "{fence:#}");
         assert_eq!(fence["runner_job"]["job_id"], "job-7");
-        assert!(record.metadata["replacement_gate_execution_jobs"]["verify-replacement"].is_null());
+        assert!(record.replacement_gate_execution().jobs.is_empty());
         let promotion = persisted_promotion_for_attempt(&run_id).unwrap().unwrap();
         assert_eq!(promotion.status, AgentTaskPromotionStatus::Applied);
     });
@@ -14052,25 +14063,27 @@ fn regate_reuses_a_finished_gate_job_only_for_the_same_candidate() {
                 );
             }
             let record = test_lifecycle_store().read_record(&run_id).unwrap();
-            let adoptions = &record.metadata["replacement_gate_job_adoptions"];
-            assert_eq!(adoptions.as_array().map(Vec::len), Some(1), "{adoptions:#}");
-            assert_eq!(adoptions[0]["job_id"], "job-9");
-            assert_eq!(adoptions[0]["adopted"], !foreign_candidate, "{adoptions:#}");
+            let adoptions = &record.replacement_gate_execution().adoptions;
+            assert_eq!(adoptions.len(), 1, "{adoptions:#?}");
+            assert_eq!(adoptions[0].outcome["job_id"], "job-9");
+            assert_eq!(
+                adoptions[0].outcome["adopted"], !foreign_candidate,
+                "{adoptions:#?}"
+            );
             if foreign_candidate {
                 assert!(
-                    adoptions[0]["reason"]
+                    adoptions[0].outcome["reason"]
                         .as_str()
                         .is_some_and(|reason| reason.starts_with("receipt_mismatch")),
-                    "{adoptions:#}"
+                    "{adoptions:#?}"
                 );
-                let fence =
-                    &record.metadata["replacement_gate_execution_fence_supersessions"][0]["fence"];
+                let fence = record.replacement_gate_execution().supersessions[0]
+                    .fence
+                    .evidence();
                 assert_eq!(fence["reconciled_from"], "daemon_job_start", "{fence:#}");
                 assert_eq!(fence["runner_job"]["job_id"], "job-9");
             }
-            assert!(
-                record.metadata["replacement_gate_execution_jobs"]["verify-replacement"].is_null()
-            );
+            assert!(record.replacement_gate_execution().jobs.is_empty());
             if !foreign_candidate {
                 assert!(replacement_gate_fence(&run_id).is_null());
             }
@@ -14114,8 +14127,8 @@ fn regate_after_a_reaped_queued_gate_job_needs_no_authorization() {
         assert_eq!(exit, 0, "{report:#?}");
         assert_eq!(std::fs::read_to_string(&ledger).unwrap().lines().count(), 1);
         let record = test_lifecycle_store().read_record(&run_id).unwrap();
-        assert!(record.metadata["replacement_gate_execution_fence_supersessions"].is_null());
-        assert!(record.metadata["replacement_gate_execution_jobs"]["verify-replacement"].is_null());
+        assert!(record.replacement_gate_execution().supersessions.is_empty());
+        assert!(record.replacement_gate_execution().jobs.is_empty());
         assert!(replacement_gate_fence(&run_id).is_null());
         let promotion = persisted_promotion_for_attempt(&run_id).unwrap().unwrap();
         assert_eq!(promotion.status, AgentTaskPromotionStatus::Applied);

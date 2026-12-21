@@ -12,8 +12,6 @@ pub const IDLE_TIMEOUT_ENV: &str = "HOMEBOY_DAEMON_IDLE_TIMEOUT_SECS";
 /// been unlinked or replaced (for example by a Homeboy self-upgrade).
 pub const DELETED_EXECUTABLE_SUFFIX: &str = " (deleted)";
 pub(super) const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
-/// Idle time before a daemon whose binary was replaced stops itself.
-const REPLACED_BINARY_STOP_AFTER: Duration = Duration::from_secs(30);
 const LAUNCHER_ENV: &str = "HOMEBOY_DAEMON_LAUNCHER_IDENTITY";
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -188,9 +186,8 @@ pub fn launchable_executable() -> std::io::Result<std::path::PathBuf> {
 /// True when the file at this process's executable path is no longer the image
 /// this process started from, because an upgrade or installer replaced it.
 ///
-/// A daemon on a replaced binary serves stale code and fails admissions that
-/// pin its own executable, so an idle one should exit promptly and let the next
-/// command start the installed binary instead of waiting out its idle window.
+/// A daemon on a replaced binary yields promptly so the installed build can
+/// re-adopt its work.
 pub(super) fn running_executable_replaced() -> bool {
     RUNNING_EXECUTABLE
         .get()
@@ -231,7 +228,7 @@ pub(super) fn owned_idle_lifetime(
     let startup_token = std::env::var(super::DAEMON_STARTUP_TOKEN_ENV).unwrap_or_default();
     if !owns_lifetime(&startup_token, service_manager) {
         // Resident foreground daemons have no ordinary idle timeout,
-        // but must still yield a replaced executable after owned work ends.
+        // but still yield to a replaced executable.
         return Ok(IdleLifetime::new(None, Instant::now()));
     }
     Ok(IdleLifetime::new(
@@ -271,8 +268,8 @@ pub(super) enum LifetimeDecision {
     Continue,
     /// Stop without the lifecycle lock, which lived in the removed directory.
     StopNow,
-    /// Stop only if the lifecycle lock is free and the daemon is still idle.
-    StopIfStillIdle(SelfStopReason),
+    /// Stop if the lifecycle locks are free and the reason still holds.
+    StopUnderLock(SelfStopReason),
 }
 
 /// Why an idle daemon stopped itself, carried to its termination evidence so
@@ -281,8 +278,8 @@ pub(super) enum LifetimeDecision {
 pub(super) enum SelfStopReason {
     /// The configured idle window lapsed with no work.
     IdleTimeout(Duration),
-    /// The executable was replaced and the daemon stayed idle this long.
-    ReplacedBinary(Duration),
+    /// The executable was replaced; the successor takes custody of work.
+    ReplacedBinary,
 }
 
 impl SelfStopReason {
@@ -292,10 +289,9 @@ impl SelfStopReason {
                 "idle self-stop: no active jobs or pending admissions for the {}s idle window",
                 window.as_secs()
             ),
-            Self::ReplacedBinary(settle) => format!(
-                "replaced-binary self-stop: the executable was replaced and the daemon stayed idle for {}s",
-                settle.as_secs()
-            ),
+            Self::ReplacedBinary => {
+                "replaced-binary self-stop: yielding to the installed build".to_string()
+            }
         }
     }
 }
@@ -321,6 +317,9 @@ impl IdleLifetime {
         if observation.state_dir_removed {
             return LifetimeDecision::StopNow;
         }
+        if observation.own_lease && observation.binary_replaced {
+            return LifetimeDecision::StopUnderLock(SelfStopReason::ReplacedBinary);
+        }
         // An unpublished or foreign lease is not this daemon idling.
         if !observation.own_lease || observation.busy {
             self.last_activity = now;
@@ -331,19 +330,13 @@ impl IdleLifetime {
             idle_for.min(now.saturating_duration_since(last))
         });
         let reason = match self.timeout {
-            Some(timeout) if request_idle_for >= timeout => SelfStopReason::IdleTimeout(timeout),
-            // An idle daemon whose binary was replaced stops after a short
-            // settle instead of serving stale code until its idle window
-            // lapses; the next command starts the installed binary (#15403).
-            _ if observation.binary_replaced && idle_for >= REPLACED_BINARY_STOP_AFTER => {
-                SelfStopReason::ReplacedBinary(REPLACED_BINARY_STOP_AFTER)
-            }
+            Some(timeout) if request_idle_for >= timeout => timeout,
             _ => return LifetimeDecision::Continue,
         };
         // A stop that cannot proceed now is retried after another complete
         // idle window, not on every poll.
         self.last_activity = now;
-        LifetimeDecision::StopIfStillIdle(reason)
+        LifetimeDecision::StopUnderLock(SelfStopReason::IdleTimeout(reason))
     }
 }
 
@@ -375,8 +368,8 @@ pub(super) fn spawn_lifetime_monitor(
                         shutdown.store(true, Ordering::Release);
                         true
                     }
-                    LifetimeDecision::StopIfStillIdle(reason) => {
-                        stop_if_still_idle(&shutdown, &held, reason, observe)
+                    LifetimeDecision::StopUnderLock(reason) => {
+                        stop_under_lock(&shutdown, &held, reason, observe)
                     }
                 };
                 if stopped {
@@ -411,10 +404,7 @@ fn observe_lifetime(
     LifetimeObservation {
         state_dir_removed: state_dir_removed(state_path),
         own_lease,
-        // Queued roots belong to the replacement, not the stale lease.
-        busy: active_jobs
-            || (!binary_replaced && pending_admission())
-            || launcher.is_some_and(LauncherIdentity::is_live),
+        busy: active_jobs || pending_admission() || launcher.is_some_and(LauncherIdentity::is_live),
         binary_replaced,
         last_request: *LAST_CONTROLLER_REQUEST
             .lock()
@@ -422,21 +412,7 @@ fn observe_lifetime(
     }
 }
 
-/// After releasing the old lease, arrange scheduling of queued roots on the
-/// installed build. A service manager owns its own replacement launch.
-pub(super) fn handoff_pending_admissions(
-    replacing: bool,
-    service_manager: Option<super::DaemonServiceManager>,
-    pending: bool,
-    start: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    if replacing && service_manager.is_none() && pending {
-        start()?;
-    }
-    Ok(())
-}
-
-/// An idle self-stop in progress: its reason, for termination evidence, and
+/// A self-stop in progress: its reason, for termination evidence, and
 /// the lifecycle lock and admission fence it holds until `serve` has drained
 /// and released its lease.
 pub(super) struct SelfStop {
@@ -446,15 +422,15 @@ pub(super) struct SelfStop {
 
 pub(super) type SelfStopGuards = Arc<std::sync::Mutex<Option<SelfStop>>>;
 
-/// Serialize an idle self-stop with lifecycle commands, as `daemon stop` does.
-/// A busy lock or admission fence means a lifecycle command or an admission
-/// owns this moment; the caller retries after another idle window.
+/// Serialize a self-stop with lifecycle commands and in-flight admissions.
+/// Replacement retries on the next poll; ordinary idle retirement waits for
+/// another idle window.
 ///
 /// On success the guards move into `held`, which `serve` drops only after its
 /// teardown. Like `daemon stop`, which holds both until the daemon exits, this
 /// keeps a concurrent `ensure-running` or admission from finding the draining
 /// daemon's still-published lease.
-fn stop_if_still_idle(
+fn stop_under_lock(
     shutdown: &AtomicBool,
     held: &SelfStopGuards,
     reason: SelfStopReason,
@@ -467,16 +443,20 @@ fn stop_if_still_idle(
         return false;
     };
     let observation = observe();
-    if observation.state_dir_removed || !observation.own_lease || observation.busy {
+    if observation.state_dir_removed || !observation.own_lease {
         return false;
     }
-    if let SelfStopReason::IdleTimeout(window) = reason {
-        if observation
-            .last_request
-            .is_some_and(|last| last.elapsed() < window)
+    match reason {
+        SelfStopReason::ReplacedBinary if !observation.binary_replaced => return false,
+        SelfStopReason::IdleTimeout(window)
+            if observation.busy
+                || observation
+                    .last_request
+                    .is_some_and(|last| last.elapsed() < window) =>
         {
-            return false;
+            return false
         }
+        _ => {}
     }
     *held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(SelfStop {
         reason,
@@ -615,9 +595,7 @@ mod tests {
         );
         assert_eq!(
             idle.decide(start + Duration::from_secs(300), &IDLE),
-            LifetimeDecision::StopIfStillIdle(SelfStopReason::IdleTimeout(Duration::from_secs(
-                300
-            )))
+            LifetimeDecision::StopUnderLock(SelfStopReason::IdleTimeout(Duration::from_secs(300)))
         );
         // Service-managed policy uses the same public decision boundary.
         for (busy, request_age, expected_stop) in [
@@ -635,7 +613,7 @@ mod tests {
             assert_eq!(
                 service.decide(now, &observation),
                 if expected_stop {
-                    LifetimeDecision::StopIfStillIdle(SelfStopReason::IdleTimeout(
+                    LifetimeDecision::StopUnderLock(SelfStopReason::IdleTimeout(
                         Duration::from_secs(21_600),
                     ))
                 } else {
@@ -651,9 +629,7 @@ mod tests {
         );
         assert_eq!(
             idle.decide(start + Duration::from_secs(600), &IDLE),
-            LifetimeDecision::StopIfStillIdle(SelfStopReason::IdleTimeout(Duration::from_secs(
-                300
-            )))
+            LifetimeDecision::StopUnderLock(SelfStopReason::IdleTimeout(Duration::from_secs(300)))
         );
     }
 
@@ -675,7 +651,7 @@ mod tests {
         );
         assert_eq!(
             idle.decide(start + Duration::from_secs(1010), &IDLE),
-            LifetimeDecision::StopIfStillIdle(SelfStopReason::IdleTimeout(Duration::from_secs(10)))
+            LifetimeDecision::StopUnderLock(SelfStopReason::IdleTimeout(Duration::from_secs(10)))
         );
     }
 
@@ -695,82 +671,46 @@ mod tests {
     }
 
     #[test]
-    fn a_replaced_binary_stops_an_idle_daemon_early_but_waits_for_work() {
+    fn a_replaced_binary_yields_promptly_even_with_work() {
         let start = Instant::now();
         let mut idle = IdleLifetime::new(None, start);
         let replaced = LifetimeObservation {
             binary_replaced: true,
             ..IDLE
         };
-        assert_eq!(
-            idle.decide(start + REPLACED_BINARY_STOP_AFTER / 2, &replaced),
-            LifetimeDecision::Continue
-        );
-        assert_eq!(
-            idle.decide(start + REPLACED_BINARY_STOP_AFTER, &replaced),
-            LifetimeDecision::StopIfStillIdle(SelfStopReason::ReplacedBinary(
-                REPLACED_BINARY_STOP_AFTER
-            ))
-        );
-        let busy = LifetimeObservation {
-            busy: true,
-            ..replaced
-        };
-        let later = start + REPLACED_BINARY_STOP_AFTER * 10;
-        assert_eq!(idle.decide(later, &busy), LifetimeDecision::Continue);
+        for busy in [false, true] {
+            assert_eq!(
+                idle.decide(start, &LifetimeObservation { busy, ..replaced }),
+                LifetimeDecision::StopUnderLock(SelfStopReason::ReplacedBinary)
+            );
+        }
         // A resident daemon (no idle window) never stops for idleness alone.
         assert_eq!(
-            idle.decide(later + REPLACED_BINARY_STOP_AFTER * 10, &IDLE),
+            idle.decide(start + Duration::from_secs(300), &IDLE),
             LifetimeDecision::Continue
         );
     }
 
     #[test]
-    fn replaced_daemon_hands_pending_roots_to_installed_build_after_owned_jobs_finish() {
-        let start = Instant::now();
-        let mut idle = IdleLifetime::new(None, start);
+    fn replaced_daemon_hands_off_while_busy() {
         let replaced = LifetimeObservation {
             binary_replaced: true,
             ..IDLE
         };
-        assert_eq!(
-            idle.decide(
-                start,
-                &LifetimeObservation {
-                    busy: true,
-                    ..replaced
-                }
-            ),
-            LifetimeDecision::Continue
-        );
-        let decision = idle.decide(start + REPLACED_BINARY_STOP_AFTER, &replaced);
-        assert!(matches!(
-            decision,
-            LifetimeDecision::StopIfStillIdle(SelfStopReason::ReplacedBinary(_))
-        ));
+        let replaced = LifetimeObservation {
+            busy: true,
+            ..replaced
+        };
         crate::test_support::with_isolated_home(|_| {
             let shutdown = AtomicBool::new(false);
             let held = SelfStopGuards::default();
-            let LifetimeDecision::StopIfStillIdle(reason) = decision else {
-                unreachable!()
-            };
-            assert!(stop_if_still_idle(&shutdown, &held, reason, || replaced));
+            assert!(stop_under_lock(
+                &shutdown,
+                &held,
+                SelfStopReason::ReplacedBinary,
+                || replaced
+            ));
             assert!(shutdown.load(Ordering::Acquire));
-            drop(held);
-            let mut starts = 0;
-            handoff_pending_admissions(true, None, true, || {
-                starts += 1;
-                Ok(())
-            })
-            .unwrap();
-            assert_eq!(starts, 1);
-            handoff_pending_admissions(
-                true,
-                Some(super::super::DaemonServiceManager::Systemd),
-                true,
-                || panic!("manager owns replacement"),
-            )
-            .unwrap();
         });
     }
 
@@ -833,7 +773,7 @@ mod tests {
             let shutdown = AtomicBool::new(false);
             let held = SelfStopGuards::default();
             let reason = SelfStopReason::IdleTimeout(Duration::from_secs(300));
-            assert!(stop_if_still_idle(&shutdown, &held, reason, || IDLE));
+            assert!(stop_under_lock(&shutdown, &held, reason, || IDLE));
             assert!(shutdown.load(Ordering::Acquire));
             let evidence = held.lock().unwrap().as_ref().unwrap().reason.os_evidence();
             assert!(evidence.starts_with("idle self-stop"), "{evidence}");

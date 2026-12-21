@@ -1312,6 +1312,12 @@ fn report_unmaterialized_cook_admission(
         output["waiting_for"] = blocker["waiting_for"].clone();
         output["blocker"] = blocker;
     }
+    if let Some(reason) = homeboy::agents::agent_task_service::cook_controller_behind_wait(
+        record,
+        &output["admission_wait"],
+    ) {
+        output["waiting_for"] = serde_json::json!(reason);
+    }
     let stdout = serde_json::to_string_pretty(&output).map_err(|error| {
         Error::internal_json(
             error.to_string(),
@@ -3125,8 +3131,7 @@ fn defer_until_runner_eligible(
         not_before: None,
         runner_eligible: Some(runner_id.clone()),
     });
-    let client =
-        homeboy::core::daemon::LocalControllerJobClient::connect_current_build_recovering_idle()?;
+    let client = homeboy::core::daemon::LocalControllerJobClient::connect_current_build()?;
     let job_id = local_detach::submit_step(&client, &request)?;
     let job = client.status(&job_id)?;
     let mut handoff = serde_json::json!({

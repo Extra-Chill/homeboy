@@ -1639,9 +1639,12 @@ fn await_wait_with(
                 if blocked_since.is_some_and(|since| now() + prior_elapsed >= since + budget)
                     && runner_wait_is_bounded(reason)
                 {
-                    let mut error = Error::internal_unexpected(format!(
-                        "runner {runner} eligibility wait budget exhausted: {reason}"
-                    ));
+                    let message = crate::substrate_wait::controller_behind_wait(reason)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            format!("runner {runner} eligibility wait budget exhausted: {reason}")
+                        });
+                    let mut error = Error::internal_unexpected(message);
                     error.details["step_outcome"] = json!("runner_eligibility_timeout");
                     error.details["runner_id"] = json!(runner);
                     error.details["wait_reason"] = json!(reason);

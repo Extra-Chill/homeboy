@@ -1346,10 +1346,8 @@ pub fn live_owner_continuation_denial(
         return None;
     }
     let phase = record
-        .metadata
-        .get("promotion_progress")
-        .and_then(|progress| progress.get("phase"))
-        .and_then(Value::as_str)
+        .promotion_progress()
+        .map(|progress| progress.phase.as_str())
         .or_else(|| {
             record
                 .metadata
@@ -1476,9 +1474,8 @@ pub fn cook_continuation_owner_denial(
         return Ok(None);
     };
     let phase = record
-        .metadata
-        .pointer("/promotion_progress/phase")
-        .and_then(Value::as_str)
+        .promotion_progress()
+        .map(|progress| progress.phase.as_str())
         .or_else(|| {
             record
                 .metadata
@@ -2002,12 +1999,12 @@ mod cook_deadline_tests {
                 "plan_id": "plan",
                 "state": "candidate_recoverable",
                 "submitted_at": "2026-01-01T00:00:00Z",
-                "plan_path": "/plan",
-                "metadata": {
-                    "promotion_progress": { "active": true, "phase": "gate" }
-                }
+                "plan_path": "/plan"
             }))
             .expect("record");
+        record.set_promotion_progress_for_test(Some(
+            serde_json::from_value(serde_json::json!({ "active": true, "phase": "gate" })).unwrap(),
+        ));
         record.set_runner_pid_for_test(coordinator.0.id());
         record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
             agent_task_lifecycle::RunOwnerRole::Promotion,

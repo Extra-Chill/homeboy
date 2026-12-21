@@ -83,12 +83,20 @@ pub fn runner_reconnect_warranted<'a>(
     not_connected
 }
 
+/// A runner admission reason with an observed controller-behind diagnosis.
+pub const CONTROLLER_BEHIND: &str = "controller_behind";
+
+pub fn controller_behind_wait(reason: &str) -> Option<&str> {
+    reason.strip_prefix(CONTROLLER_BEHIND)?.strip_prefix(": ")
+}
+
 /// The operator action that clears a runner wait with this reason.
 pub fn runner_wait_next_action(runner: &str, reason: &str) -> String {
     match reason {
         "daemon_incompatible" | "daemon_not_fresh" => {
             format!("homeboy runner refresh-homeboy {runner} --reconnect")
         }
+        reason if controller_behind_wait(reason).is_some() => "homeboy upgrade".to_string(),
         "stale_jobs" => format!("homeboy runner reconcile {runner}"),
         "capacity_reached" => "wait for runner capacity to become available".to_string(),
         "pressure" => "wait for runner resource pressure to subside".to_string(),

@@ -269,17 +269,6 @@ impl LocalControllerJobClient {
         Ok(client)
     }
 
-    /// Connect to the current daemon build, first applying its canonical idle
-    /// restart when authoritative status proves that no durable jobs are active.
-    ///
-    /// The lease-bound stop is a compare-and-swap on the daemon observed by the
-    /// report. A concurrent replacement causes the stop to refuse rather than
-    /// terminating an unobserved owner; connection rechecks compatibility.
-    pub fn connect_current_build_recovering_idle() -> Result<Self> {
-        let _ = converge_current_build_idle_daemon()?;
-        Self::connect_current_build()
-    }
-
     /// Connect to the daemon serving the store that holds `job_id`.
     ///
     /// Observation and cancellation read the serving lease rather than calling
@@ -668,77 +657,14 @@ impl LocalControllerJobClient {
     }
 }
 
-/// Rotate a stale resident daemon only when its authoritative status permits
-/// the canonical idle restart, then prove the replacement runs this build.
-///
-/// Unlike [`LocalControllerJobClient::connect_current_build_recovering_idle`],
-/// this does not start a daemon when none is resident. Controller upgrades use
-/// it to converge an existing daemon before reporting success.
-pub fn converge_current_build_idle_daemon() -> Result<bool> {
-    converge_idle_daemon(read_status()?)
-}
-
-/// A draining daemon replaces itself once its owned jobs finish, so there is
-/// nothing to converge and nothing to refuse.
-fn converge_idle_daemon(status: DaemonStatus) -> Result<bool> {
-    if !status.running || status.fresh || status.draining() {
-        return Ok(false);
+/// Converge an existing stale daemon without starting one on an idle host.
+pub fn converge_current_build_daemon() -> Result<()> {
+    let status = read_status()?;
+    if control::stale_daemon_action(&status).is_some() {
+        lifecycle_plan::ensure_mutation_allowed("controller upgrade")?;
+        ensure_running_current_build(DEFAULT_ADDR)?;
     }
-
-    if !recovery_actions::authorizes_automatic_idle_restart(&status) {
-        let plan = recovery_actions::plan_recovery(&status);
-        let recovery_command = if plan.executable && plan.required_confirmations.is_empty() {
-            "homeboy daemon recover --yes".to_string()
-        } else {
-            plan.steps
-                .first()
-                .map(|step| step.command.clone())
-                .unwrap_or_else(|| "homeboy daemon status".to_string())
-        };
-        let mut error = Error::validation_invalid_argument(
-            "daemon_build_identity",
-            "controller upgrade left a resident daemon that cannot be automatically converged",
-            status.freshness.daemon_build_identity,
-            Some(vec![format!("Run: {recovery_command}")]),
-        );
-        error.details["restart_required"] = serde_json::Value::Bool(true);
-        error.details["protected_job_count"] = serde_json::json!(status.freshness.active_jobs);
-        error.details["recovery_command"] = serde_json::Value::String(recovery_command);
-        return Err(error);
-    }
-
-    // The lifecycle plan is the shared gate (#15557 C4): never rotate beside
-    // a live workload process or an unleased daemon that may own the store.
-    if let Some(reason) = lifecycle_plan::mutation_refusal(&lifecycle_plan::plan_local()) {
-        let mut error = Error::validation_invalid_argument(
-            "daemon_build_identity",
-            format!(
-                "controller upgrade left a resident daemon that cannot be automatically converged: {reason}"
-            ),
-            status.freshness.daemon_build_identity,
-            Some(vec!["Run: homeboy daemon recover --dry-run".to_string()]),
-        );
-        error.details["restart_required"] = serde_json::Value::Bool(true);
-        error.details["protected_job_count"] = serde_json::json!(status.freshness.active_jobs);
-        error.details["recovery_command"] =
-            serde_json::Value::String("homeboy daemon recover --dry-run".to_string());
-        return Err(error);
-    }
-
-    replace_daemon(&status)?;
-
-    let converged = read_status()?;
-    if converged.fresh {
-        return Ok(true);
-    }
-
-    Err(Error::internal_unexpected(format!(
-        "controller upgrade restarted the resident daemon but it did not converge to the invoking build: {}",
-        converged
-            .stale_reason
-            .as_deref()
-            .unwrap_or("daemon status remains stale")
-    )))
+    Ok(())
 }
 
 /// Replace the resident daemon from this process, under its lease.
@@ -908,19 +834,6 @@ impl DaemonStatus {
                 .active_job_recovery_evidence
                 .iter()
                 .any(|job| job.disposition.blocks_daemon_replacement())
-    }
-
-    /// The jobs in flight on this daemon. A client running a different build
-    /// never replaces a compatible daemon while any remain: the daemon can
-    /// keep serving, so a build difference alone is no reason to interrupt
-    /// work its successor may not resume. It drains instead, or the client is
-    /// refused, and is replaced once idle.
-    pub fn in_flight_job_ids(&self) -> Vec<Uuid> {
-        self.active_job_recovery_evidence
-            .iter()
-            .filter(|evidence| evidence.disposition.in_flight())
-            .map(|evidence| evidence.job_id)
-            .collect()
     }
 
     /// Whether this lease can admit new root work. Stale and explicitly
@@ -1518,9 +1431,8 @@ pub fn read_status_at_paths(path: PathBuf, jobs_path: PathBuf) -> Result<DaemonS
     };
     let active_job_recovery_evidence =
         job_store.active_daemon_job_recovery_evidence(validation.live_lease_id());
-    // Restart-safe jobs (terminal evidence, awaiting attestation, driver
-    // recovery) are reported as evidence but do not protect the daemon from
-    // replacement; see `blocks_daemon_replacement`.
+    // Preserve the protected-work count used by manual drain and idle repair.
+    // It does not gate build replacement.
     let blocking_active_jobs = active_job_recovery_evidence
         .iter()
         .filter(|evidence| evidence.disposition.blocks_daemon_replacement())
@@ -1550,7 +1462,7 @@ pub fn read_status_at_paths(path: PathBuf, jobs_path: PathBuf) -> Result<DaemonS
         .and_then(|holder| read_owner_contender_at(&path, holder));
     // A stale or dead daemon with an authorized repair plan (a restart, or a
     // start whose startup recovery reconciles the dead generation) can be
-    // replaced through that plan. A stale daemon with no plan — protected active jobs, a corrupt
+    // replaced through that plan. A stale daemon with no plan — a corrupt
     // lease, an unreachable transport, or an owner lock held without a live
     // lease — has its replacement blocked, with the blocker named in evidence terms.
     let replacement_blocked = !freshness.fresh && freshness.repair_plan.is_empty();
@@ -3631,11 +3543,9 @@ fn enqueue_exec_job(
 ///
 /// Staged direct `runner.exec` handoffs run first: no child ever existed, so
 /// they are requeued under this generation. Runner exec children are then
-/// re-adopted, including ones that already exited. The store reconciles the
-/// rest: a running child is protected, a dead child is terminalized with its
-/// evidence, controller jobs are left to `recover_controller_jobs` for resume,
-/// and a running job with no child identity is left untouched for
-/// `homeboy daemon recover --attest-absent`.
+/// re-adopted, including ones that already exited. For the remaining jobs,
+/// reconciliation preserves recoverable controller work and valid remote
+/// claims, settles retained results, and fails work that cannot continue.
 fn recover_dead_generations(
     job_store: &JobStore,
     current_lease_id: &str,
@@ -3657,21 +3567,8 @@ fn recover_dead_generations_with(
     // A runner exec child that exited while no daemon supervised it left an
     // exit record that only re-adoption reads. Re-adopt before reconciling, so
     // the job settles with its real result instead of a dead lease (#18109).
-    runner_exec_job::recover_runner_exec_jobs(job_store);
-    let diagnostics = reconcile(job_store, current_lease_id)?;
-    if !diagnostics.needs_attestation_job_ids.is_empty() {
-        eprintln!(
-            "daemon startup recovery left {} dead-generation job(s) without child identity; run `homeboy daemon recover --attest-absent <job-id>...` once their workload is gone: {}",
-            diagnostics.needs_attestation_job_ids.len(),
-            diagnostics
-                .needs_attestation_job_ids
-                .iter()
-                .map(Uuid::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
-    Ok(diagnostics)
+    runner_exec_job::recover_runner_exec_jobs(job_store)?;
+    reconcile(job_store, current_lease_id)
 }
 
 fn recover_staged_direct_jobs_after_owner_death(
@@ -8201,15 +8098,6 @@ fn daemon_admission_fence_timeout_error_at(path: &Path, wait: Duration) -> Error
         "wait_ms": wait.as_millis(),
         "lifecycle_mutation": "not_started",
     });
-    // A held admission fence is not itself proof of deferred replacement.
-    // Require a resident daemon with protected work before classifying it so.
-    if let Some(status) = status {
-        if status.running && !status.fresh && status.freshness.active_jobs > 0 {
-            error.details["restart_required"] = serde_json::json!(true);
-            error.details["protected_job_count"] = serde_json::json!(status.freshness.active_jobs);
-            error.details["recovery_command"] = serde_json::json!("homeboy daemon ensure-running");
-        }
-    }
     error
 }
 
@@ -8253,8 +8141,8 @@ fn daemon_unavailable_error(
 
 const DAEMON_REPAIR_COMMAND: &str = "homeboy daemon ensure-running";
 
-/// One ownership rule for automatic replacement and manual drain. Only a
-/// controller continuation linked to an active run of this lease may enter.
+/// During manual drain, only a controller continuation linked to an active
+/// run of this lease may enter.
 fn post_admits_owned_work(path: &str, body: Option<&serde_json::Value>, store: &JobStore) -> bool {
     if !intake_draining() {
         return true;
@@ -8356,7 +8244,6 @@ mod owned_admission_tests {
 
     #[test]
     fn root_and_continuation_admission_table() {
-        // Automatic stale drain and explicit recover --drain use the same rule.
         for (state, draining) in [("admitting", false), ("draining", true)] {
             for (linked, expected) in [
                 (None, !draining),

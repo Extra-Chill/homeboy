@@ -31,8 +31,11 @@ fn gating_record(store: &AgentTaskLifecycleStore, run_id: &str) -> AgentTaskRunR
 
 fn progress_at(record: &AgentTaskRunRecord) -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::parse_from_rfc3339(
-        record.metadata["promotion_progress"]["updated_at"]
-            .as_str()
+        record
+            .promotion_progress()
+            .unwrap()
+            .updated_at
+            .as_deref()
             .expect("progress timestamp"),
     )
     .expect("rfc3339")
@@ -99,8 +102,8 @@ fn chatty_long_gate_heartbeat_tracks_its_last_output_and_is_not_stalled() {
     (supervision.on_heartbeat)(&heartbeat("lab-job-2", None)).expect("new runner job persists");
     let record = store.read_record(run_id).expect("record");
     assert_eq!(
-        record.metadata["promotion_progress"]["detail"],
-        "gate elapsed=894909ms"
+        record.promotion_progress().unwrap().detail.as_deref(),
+        Some("gate elapsed=894909ms")
     );
 }
 
@@ -162,11 +165,7 @@ fn terminal_continuation_distinguishes_pending_progress_and_stall() {
     let store = AgentTaskLifecycleStore::new(context.path_roots());
     let mut record = gating_record(&store, "continuation-phase");
     let start = progress_at(&record);
-    record
-        .metadata
-        .as_object_mut()
-        .unwrap()
-        .remove("promotion_progress");
+    record.set_promotion_progress_for_test(None);
     record.updated_at = Some(start.to_rfc3339());
     record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Succeeded);
     for (claimed, seconds, phase, stalled) in [
@@ -231,14 +230,22 @@ fn admission_queue_time_never_spends_the_continuation_deadline() {
     gating_record(&store, run_id);
     // Queued for runner capacity from one minute into the pass until now.
     heartbeat(&store, run_id, Some("job-queued"), true);
-    let mut record = store.read_record(run_id).expect("record");
     let wall = DEFAULT_COOK_CONTINUATION_DEADLINE_SECONDS as i64 + 3600;
     let started = chrono::Utc::now() - chrono::Duration::seconds(wall);
-    let progress = &mut record.metadata["promotion_progress"];
-    progress["started_at"] = json!(started.to_rfc3339());
-    progress["execution_clock"]["queued_since"] =
-        json!((started + chrono::Duration::seconds(60)).to_rfc3339());
-    store.write_record(&record).expect("aged queued pass");
+    store
+        .advance_when(
+            run_id,
+            AgentTaskAdvance::PromotionProgress,
+            |record, write| {
+                let progress = record.promotion_progress_mut(write).unwrap();
+                progress.started_at = Some(started.to_rfc3339());
+                progress.execution_clock.queued_since =
+                    Some((started + chrono::Duration::seconds(60)).to_rfc3339());
+                true
+            },
+        )
+        .expect("aged queued pass");
+    let record = store.read_record(run_id).expect("record");
 
     let now = chrono::Utc::now();
     assert!(cook_live_phase_at(&record, now)
@@ -253,18 +260,24 @@ fn admission_queue_time_never_spends_the_continuation_deadline() {
     heartbeat(&store, run_id, Some("job-queued"), false);
     let record = store.read_record(run_id).expect("record");
     assert!(
-        record.metadata["promotion_progress"]["execution_clock"]["queued_seconds"]
-            .as_u64()
-            .is_some_and(|queued| queued as i64 >= wall - 120),
-        "{}",
-        record.metadata["promotion_progress"]
+        record
+            .promotion_progress()
+            .unwrap()
+            .execution_clock
+            .queued_seconds as i64
+            >= wall - 120,
+        "{:?}",
+        record.promotion_progress()
     );
     assert!(cook_continuation_stall_at(&record, chrono::Utc::now()).is_none());
     assert!(record.metadata.get("cook_controller_failure").is_none());
 
     // The same wall time spent executing is past the deadline.
     let mut executing = record.clone();
-    executing.metadata["promotion_progress"]["execution_clock"] = json!({});
+    executing
+        .promotion_progress_mut(&SealedWrite::for_test())
+        .unwrap()
+        .execution_clock = Default::default();
     let stall = cook_continuation_stall_at(&executing, chrono::Utc::now()).expect("deadline");
     assert_eq!(stall.reason, CookStallReason::DeadlineExceeded);
 }
@@ -495,12 +508,9 @@ fn dead_pid() -> u32 {
 
 fn assert_promotion_ended(store: &AgentTaskLifecycleStore, run_id: &str) {
     let record = store.read_record(run_id).expect("record");
-    assert_eq!(
-        record.metadata["promotion_progress"]["active"], false,
-        "{run_id}: {}",
-        record.metadata["promotion_progress"]
-    );
-    assert_eq!(record.metadata["promotion_progress"]["phase"], "terminal");
+    let progress = record.promotion_progress().unwrap();
+    assert!(!progress.active, "{run_id}: {progress:?}");
+    assert_eq!(record.promotion_progress().unwrap().phase, "terminal");
     assert!(
         cook_live_phase(&record).is_none(),
         "{run_id}: {:?}",

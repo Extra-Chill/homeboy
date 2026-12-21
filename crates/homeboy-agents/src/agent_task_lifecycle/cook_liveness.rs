@@ -125,10 +125,7 @@ pub fn cook_live_phase_at(
     let claim_owner = continuation_owner_pid(record);
     let driver = pending_driver_pid(record);
     let continuation_owner = claim_owner.or(driver);
-    let promotion = record
-        .metadata
-        .get("promotion_progress")
-        .filter(|progress| progress["active"] == true);
+    let promotion = record.active_promotion_progress();
     if continuation_owner.is_none()
         && promotion.is_none()
         && !CookRunState::of(record).phase.is_in_flight()
@@ -139,16 +136,21 @@ pub fn cook_live_phase_at(
         .metadata
         .get("cook_progress")
         .filter(|progress| progress.is_object());
-    let empty = Value::Null;
-    let source = promotion.or(cook).or(continuation_owner.map(|_| &empty))?;
-    let text = |progress: &Value, key: &str| {
-        progress[key]
-            .as_str()
+    if promotion.is_none() && cook.is_none() && continuation_owner.is_none() {
+        return None;
+    }
+    let text = |value: Option<&str>| {
+        value
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(str::to_string)
+            .map(str::to_owned)
     };
-    let raw_phase = text(source, "phase").unwrap_or_else(|| "continuing".into());
+    let phase_text = |promotion_value, key: &str| match promotion {
+        Some(_) => text(promotion_value),
+        None => text(cook.and_then(|p| p[key].as_str())),
+    };
+    let raw_phase = phase_text(promotion.map(|p| p.phase.as_str()), "phase")
+        .unwrap_or_else(|| "continuing".into());
     let phase = match (promotion.is_some(), raw_phase.as_str()) {
         (false, _) if driver.is_some() => "waiting_for_cook_driver".to_string(),
         (true, "gate") => "gating".to_string(),
@@ -158,33 +160,35 @@ pub fn cook_live_phase_at(
         (true, "cleanup") => "cleaning_up".to_string(),
         _ => raw_phase,
     };
-    let gate = promotion.and_then(|progress| text(progress, "gate"));
-    let position = promotion.map(|progress| &progress["gate_position"]);
-    let gate_ordinal = position.and_then(|position| position["ordinal"].as_u64());
-    let gate_total = position.and_then(|position| position["total"].as_u64());
-    let phase_started_at = text(source, "phase_started_at");
+    let gate = text(promotion.and_then(|p| p.gate.as_deref()));
+    let position = promotion.and_then(|p| p.gate_position);
+    let gate_ordinal = position.and_then(|p| p.ordinal).map(|n| n as u64);
+    let gate_total = position.map(|p| p.total as u64);
+    let phase_started_at = phase_text(
+        promotion.and_then(|p| p.phase_started_at.as_deref()),
+        "phase_started_at",
+    );
     // Claiming advances the record timestamp before promotion can report
     // progress, including while reconstructing the attempt request.
     let claim_progress = claim_owner.and(record.updated_at.as_ref());
-    let continuation_started_at = promotion
-        .and_then(|progress| text(progress, "started_at"))
-        .or_else(|| claim_progress.cloned());
-    // The pass deadline reads execution time: admission-queue intervals the
-    // promotion recorded never count (#20227).
-    let execution_clock: homeboy_core::execution_clock::RecordedExecutionClock = promotion
-        .and_then(|progress| serde_json::from_value(progress["execution_clock"].clone()).ok())
+    let continuation_started_at =
+        text(promotion.and_then(|p| p.started_at.as_deref())).or_else(|| claim_progress.cloned());
+    let execution_clock = promotion
+        .map(|p| p.execution_clock.clone())
         .unwrap_or_default();
     let continuation_elapsed_seconds = continuation_started_at
         .as_deref()
         .and_then(parse)
         .map(|started| execution_clock.elapsed_seconds(started, now));
-    let last_progress_at = [promotion, cook]
-        .into_iter()
-        .flatten()
-        .filter_map(|progress| text(progress, "updated_at"))
-        .chain(claim_progress.filter(|_| promotion.is_none()).cloned())
-        .max_by_key(|at| parse(at));
-    let last_progress = text(source, "detail");
+    let last_progress_at = [
+        text(promotion.and_then(|p| p.updated_at.as_deref())),
+        text(cook.and_then(|p| p["updated_at"].as_str())),
+        claim_progress.filter(|_| promotion.is_none()).cloned(),
+    ]
+    .into_iter()
+    .flatten()
+    .max_by_key(|at| parse(at));
+    let last_progress = phase_text(promotion.and_then(|p| p.detail.as_deref()), "detail");
     let owner = record
         .run_owner(RunOwnerRole::Promotion)
         .or_else(|| record.run_owner(RunOwnerRole::Runner));
@@ -192,8 +196,7 @@ pub fn cook_live_phase_at(
     let owner_live = continuation_owner.is_some()
         || owner.is_some_and(|owner| owner.liveness() == super::run_owner::OwnerLiveness::Live);
     let phase_elapsed_seconds = seconds_since(phase_started_at.as_deref(), now);
-    let admission_wait: Option<crate::agent_task_gate::GateAdmissionWait> = promotion
-        .and_then(|progress| serde_json::from_value(progress["admission_wait"].clone()).ok());
+    let admission_wait = promotion.and_then(|p| p.admission_wait.clone());
     // A publication re-verification names its runner, target and queue
     // time instead of a generic gate phase (#20562).
     let reverifying = super::cook_run_state::publication_reverification_at(record, now);
@@ -214,13 +217,9 @@ pub fn cook_live_phase_at(
     if let (Some(wait), Some(line)) = (&admission_wait, &admission_wait_summary) {
         summary.push_str(&format!("; {line} (check by {})", wait.next_check_at));
     }
-    let restarts = promotion
-        .map(|progress| &progress["gate_restarts"])
-        .filter(|restarts| restarts["count"].as_u64().unwrap_or(0) > 0);
-    let gate_restart_count = restarts.and_then(|restarts| restarts["count"].as_u64());
-    let last_gate_restart = restarts
-        .map(|restarts| restarts["last"].clone())
-        .filter(|last| !last.is_null());
+    let restarts = promotion.map(|p| &p.gate_restarts).filter(|r| r.count > 0);
+    let gate_restart_count = restarts.map(|r| r.count);
+    let last_gate_restart = restarts.and_then(|r| r.last.clone());
     if let (Some(count), Some(last)) = (gate_restart_count, &last_gate_restart) {
         summary.push_str(&format!(
             "; gate restarted {count}x, last: {}",
@@ -249,7 +248,7 @@ pub fn cook_live_phase_at(
         admission_wait,
         admission_wait_summary,
         runner_job_id: if let Some(progress) = promotion {
-            text(progress, "runner_job_id")
+            text(progress.runner_job_id.as_deref())
         } else if continuation_owner.is_none() {
             record.runner_job_id().map(str::to_string)
         } else {
