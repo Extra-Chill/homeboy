@@ -69,10 +69,10 @@ A daemon is draining when either:
   still has active jobs, or
 - `daemon recover --drain` wrote its lease ID to `state.drain`.
 
-The ledger's restart verdict distinguishes work a successor can continue from
-work that permits immediate replacement. For example, a runner child with a
-verified start identity can be re-adopted, but a live child still holds the
-current daemon during drain.
+Drain and in-place runner refresh use the same ledger evidence for startup
+handoff. A successor can re-admit an unstarted job held for admission when it
+has the durable request, resume a recoverable controller, or adopt a runner
+child with a verified start identity.
 
 A compatible daemon (same lease schema and Lab contract) is never stopped
 because a client of another build connected while it has work in flight,

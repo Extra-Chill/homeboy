@@ -794,7 +794,10 @@ impl JobStore {
             .filter(|stored| matches!(stored.job.status, JobStatus::Queued | JobStatus::Running))
             .filter(|stored| self.executes_lease(stored.job.daemon_lease_id.as_deref()))
             .map(|stored| {
-                let re_adoptable = self.restart_disposition(stored).continues_after_restart();
+                let re_adoptable = self
+                    .restart_disposition(stored)
+                    .replacement_handoff()
+                    .is_some_and(|handoff| !handoff.blocks_daemon_replacement());
                 stored
                     .remote_runner
                     .as_ref()
