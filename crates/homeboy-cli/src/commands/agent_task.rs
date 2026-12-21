@@ -536,7 +536,6 @@ pub(crate) fn run_with_cook_progress_and_provenance(
                     &gates.gate_package_artifacts,
                 )?
             };
-            report.baseline_policy = Some(gates.gate_baseline_policy(declared.map(String::as_str)));
             let exit = if report.status == agent_task_gate::AgentTaskGateStatus::Succeeded {
                 0
             } else {

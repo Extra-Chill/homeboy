@@ -3,7 +3,7 @@ use crate::agent_task_gate::is_materialized_label;
 use serde_json::{json, Value};
 
 /// Project the first rejecting gate, including native Lab execution evidence.
-/// Successful reports (including accepted inherited failures) are not failures.
+/// Successful reports are not failures.
 ///
 /// `cancellation` is the Cook's mission cancellation fence
 /// ([`crate::agent_task_lifecycle::cook_cancellation_fence`]). A gate that
@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 /// its environment.
 pub fn gate_failure_projection(promotion: &Value, cancellation: Option<&Value>) -> Option<Value> {
     let (index, gate) = first_rejecting_gate(promotion)?;
-    Some(project_gate(promotion, index, gate, cancellation))
+    Some(project_gate(index, gate, cancellation))
 }
 
 /// Name the mutation independently of the process exit code or output tail.
@@ -51,15 +51,14 @@ pub fn first_rejecting_gate(promotion: &Value) -> Option<(usize, &Value)> {
             matches!(
                 gate["status"].as_str(),
                 Some("failed" | "failure" | "unavailable" | "deferred")
-            ) || (gate["status"] == "accepted_inherited_failure"
-                && workspace_mutation_summary(gate).is_some())
+            )
         })
 }
 
 const GATE_FAILURE_TAIL_LINES: usize = 20;
 const GATE_FAILURE_LINE_CHARS: usize = 300;
 
-/// Every failed or `accepted_inherited_failure` gate, projected like
+/// Every failed gate, projected like
 /// [`gate_failure_projection`] but bounded to what a status line needs: the
 /// gate, its reason, exit code, a short output tail and the artifact handle
 /// of its full output (#19838).
@@ -70,14 +69,9 @@ pub fn gate_failure_summaries(promotion: &Value) -> Vec<Value> {
         .into_iter()
         .flatten()
         .enumerate()
-        .filter(|(_, gate)| {
-            matches!(
-                gate["status"].as_str(),
-                Some("failed" | "failure" | "accepted_inherited_failure")
-            )
-        })
+        .filter(|(_, gate)| matches!(gate["status"].as_str(), Some("failed" | "failure")))
         .map(|(index, gate)| {
-            let failure = project_gate(promotion, index, gate, None);
+            let failure = project_gate(index, gate, None);
             let mut output = json!({
                 "gate": failure["gate"],
                 "reason": failure["reason"],
@@ -98,14 +92,8 @@ pub fn gate_failure_summaries(promotion: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn project_gate(
-    promotion: &Value,
-    index: usize,
-    gate: &Value,
-    cancellation: Option<&Value>,
-) -> Value {
+fn project_gate(index: usize, gate: &Value, cancellation: Option<&Value>) -> Value {
     let text = |path: &str| gate.pointer(path).and_then(Value::as_str);
-    let inherited = text("/status") == Some("accepted_inherited_failure");
     let unavailable = matches!(text("/status"), Some("unavailable" | "deferred"));
     // A gate whose environment failed before a verdict (a Homeboy setup error,
     // a missing tool, disk exhaustion) is infrastructure, not a candidate
@@ -129,12 +117,6 @@ fn project_gate(
         "gate_environment_unavailable"
     } else if matches!(termination, "timed_out" | "no_progress" | "cancelled") {
         termination
-    } else if inherited {
-        "accepted_inherited_failure"
-    } else if text("/baseline_comparison/result") == Some("baseline_red")
-        || promotion["reason_code"] == "baseline_red"
-    {
-        "baseline_red"
     } else {
         "gate_failed"
     };
@@ -231,17 +213,9 @@ fn project_gate(
             if let Some(summary) = &mutation {
                 Some(summary.clone())
             } else {
-                let summary = text("/failure_evidence/summary")
+                text("/failure_evidence/summary")
                     .filter(|summary| !summary.trim().is_empty())
-                    .map(homeboy_core::redaction::redact_string);
-                // An accepted inherited failure is one the baseline shares.
-                match (inherited, summary) {
-                    (true, Some(summary)) => {
-                        Some(format!("the baseline failed the same way: {summary}"))
-                    }
-                    (true, None) => Some("the baseline failed the same way".to_string()),
-                    (false, summary) => summary,
-                }
+                    .map(homeboy_core::redaction::redact_string)
             }
         }
     };
@@ -307,30 +281,6 @@ pub(super) fn first_error_line(output: &str) -> Option<String> {
         .find(|line| is_failure_output_line(line))
         .or_else(|| lines().find(|line| reads_as_error(line)))
         .or_else(|| lines().last())?;
-    Some(homeboy_engine_primitives::text::truncate_chars(
-        line,
-        GATE_ERROR_LINE_MAX_CHARS,
-        "…",
-    ))
-}
-
-pub(super) fn gate_notification_error(output: &str) -> Option<String> {
-    first_error_line(&clean_gate_output(output))
-}
-
-/// The first line that reads as a failure or error, without falling back to
-/// the last output line, so callers can prefer their own fallback.
-pub(super) fn recognized_gate_error(output: &str) -> Option<String> {
-    let output = clean_gate_output(output);
-    let lines = || {
-        output
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-    };
-    let line = lines()
-        .find(|line| is_failure_output_line(line))
-        .or_else(|| lines().find(|line| reads_as_error(line)))?;
     Some(homeboy_engine_primitives::text::truncate_chars(
         line,
         GATE_ERROR_LINE_MAX_CHARS,

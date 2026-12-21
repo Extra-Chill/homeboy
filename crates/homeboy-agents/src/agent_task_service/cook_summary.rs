@@ -218,14 +218,10 @@ pub fn cook_status_summary(id: &str) -> homeboy_core::Result<CookStatusSummary> 
     let stop_reason = if state.is_provisional() {
         None
     } else {
-        crate::orchestration::baseline_stop_blocker(&record)
-            .map(|blocker| blocker.message)
-            .or_else(|| {
-                delivery
-                    .as_ref()
-                    .and_then(|delivery| delivery.blocker.as_ref())
-                    .map(|blocker| format!("{}: {}", blocker.code.as_str(), blocker.message))
-            })
+        delivery
+            .as_ref()
+            .and_then(|delivery| delivery.blocker.as_ref())
+            .map(|blocker| format!("{}: {}", blocker.code.as_str(), blocker.message))
             .or_else(|| {
                 publication
                     .is_none()
@@ -287,11 +283,7 @@ fn project_summary(record: &AgentTaskRunRecord) -> CookSummary {
         .map(str::to_string);
     let terminal = !state.is_provisional();
     let why_no_pr = (terminal && pr_url.is_none())
-        .then(|| {
-            crate::orchestration::baseline_stop_blocker(record)
-                .map(|blocker| blocker.message)
-                .or_else(|| why_no_pr(&state, delivery.as_ref()))
-        })
+        .then(|| why_no_pr(&state, delivery.as_ref()))
         .flatten();
     CookSummary {
         schema: COOK_SUMMARY_SCHEMA.to_string(),
@@ -411,31 +403,7 @@ fn summary_gates(
     delivery: Option<&CookDelivery>,
 ) -> Vec<CookSummaryGate> {
     let Some(delivery) = delivery.filter(|delivery| !delivery.gates.is_empty()) else {
-        return record.metadata["cook_gate_baseline"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .take(COOK_SUMMARY_GATE_LIMIT)
-            .filter_map(|gate| {
-                Some(CookSummaryGate {
-                    name: gate["label"]
-                        .as_str()
-                        .or_else(|| gate["gate"].as_str())?
-                        .to_owned(),
-                    state: gate["status"].as_str()?.to_owned(),
-                    failing_tests: gate["failing_tests"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .take(COOK_SUMMARY_FAILING_TEST_LIMIT)
-                        .map(str::to_owned)
-                        .collect(),
-                    reason: super::cook_baseline::baseline_failure_error(gate),
-                    bench_compare: None,
-                })
-            })
-            .collect();
+        return Vec::new();
     };
     // Resolve an externalized report: the raw artifact is then only a
     // payload reference with no gates in it.

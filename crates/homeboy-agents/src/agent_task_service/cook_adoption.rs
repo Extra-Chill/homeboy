@@ -4,7 +4,7 @@
 //! externally prepared immutable commit into a durable cook, plus the adoption
 //! resolution helpers (`resolve_cook_adoption_attempt_in_store`/`resolve_adoption_target`/
 //! `candidate_adoption_source`/`concrete_adoption_ai_model`) and gate-failure
-//! comparison (`compare_adoption_gate_failures_to_base`). Adoption never replays
+//! verification. Adoption never replays the original provider attempt.
 //! provider work — it replaces provider artifact harvesting while the source
 //! recipe stays authoritative for repository, base, gates, and finalization.
 //! This is the cluster the recent adoption-gate and candidate-recovery fixes
@@ -512,69 +512,6 @@ pub fn adopt_cook_candidate(
     if lifecycle_store.candidate_adoption_cancel_requested(&record.run_id)? {
         return Err(Error::validation_invalid_argument(
             "run_id",
-            "candidate adoption was cancelled before baseline verification",
-            Some(record.run_id.clone()),
-            None,
-        ));
-    }
-    let candidate_base_sha = promotion.provenance["base_ref"]
-        .as_str()
-        .or_else(|| {
-            promotion
-                .verified_base
-                .as_ref()
-                .map(|base| base.sha.as_str())
-        })
-        .map(str::to_string)
-        .ok_or_else(|| {
-            Error::validation_invalid_argument(
-                "promotion.provenance.base_ref",
-                "candidate adoption requires the resolved immutable candidate base for baseline-aware verification",
-                None,
-                None,
-            )
-        })?;
-    let admitted_component_id = options
-        .gates
-        .gate_environment
-        .admitted_component_id
-        .clone()
-        .or_else(|| {
-            super::cook::cook_repository_identity_component_id(&options.identity.initial_plan)
-        });
-    let gate_root = promotion
-        .target
-        .path
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or(source_worktree);
-    // The differential replays run after the adoption gates' supervision scope
-    // closed. Reopen the declared scope so a Lab runner enforces the declared
-    // gate budgets instead of its defaults (#15856).
-    crate::agent_task_promotion::with_gate_supervision(
-        options.gates.declared_supervision(),
-        || {
-            super::cook_baseline::compare_gate_failures_to_verified_base(
-                &lifecycle_store.open_observation_initialized()?,
-                &mut promotion,
-                &options.gates,
-                &gate_root,
-                &candidate_base_sha,
-                options.gates.gate_timeout(),
-                admitted_component_id.as_deref(),
-                |compared, total| {
-                    lifecycle_store.checkpoint_candidate_adoption(
-                        &record.run_id,
-                        "baseline_verification",
-                        &format!("baseline gate {compared}/{total}"),
-                    )
-                },
-            )
-        },
-    )?;
-    if lifecycle_store.candidate_adoption_cancel_requested(&record.run_id)? {
-        return Err(Error::validation_invalid_argument(
-            "run_id",
             "candidate adoption was cancelled before promotion could finalize",
             Some(record.run_id.clone()),
             None,
@@ -588,7 +525,7 @@ pub fn adopt_cook_candidate(
         "candidate_ref": candidate_sha,
         "source_worktree_path": options.workspace.source_worktree_path,
         "recorded_task_base": options.workspace.task_base_sha,
-        "candidate_base": candidate_base_sha,
+        "candidate_base": promotion.verified_base.as_ref().map(|base| &base.sha),
         "recovery": recovery,
         "ai_model": adoption_ai_model,
         "ai_model_source": ai_model_source,
@@ -777,20 +714,6 @@ pub fn adopt_cook_candidate(
                 Ok(report)
             }
         };
-    }
-    if feedback.status == AgentTaskCookLoopStatus::BaselineRed {
-        let reason = super::cook_recovery::baseline_red_refusal(cook_id, &promotion);
-        lifecycle_store.finish_candidate_adoption(&record.run_id, Some(reason.clone()), false)?;
-        return Ok(stores.report(CookReportInput {
-            cook_id: cook_id.to_string(),
-            status: homeboy_core::cook_status::CookStatus::BaselineRed,
-            disposition: CookDisposition::Terminal,
-            attempts: vec![attempt],
-            finalization: None,
-            stop_reason: Some(reason),
-            exit_code: 1,
-            invocation_latest_run_id: Some(record.run_id.as_str()),
-        }));
     }
     if feedback.status != AgentTaskCookLoopStatus::GreenCompleted {
         // Name the verdict the feedback actually reached. Only a red declared

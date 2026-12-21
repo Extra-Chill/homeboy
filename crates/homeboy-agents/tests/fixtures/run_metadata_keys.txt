@@ -141,7 +141,6 @@ decisional cook_continuation_admission
 decisional cook_continuation_workspace
 decisional cook_delivery
 decisional cook_dispatch_acceptance_receipts
-decisional cook_gate_baseline
 decisional cook_id
 decisional cook_index
 decisional cook_initial_candidate_baseline

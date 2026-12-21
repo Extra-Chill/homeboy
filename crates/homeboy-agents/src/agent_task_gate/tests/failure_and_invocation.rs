@@ -608,26 +608,14 @@ fn missing_gate_executables_are_environment_failures() {
             .agent_feedback
             .contains("Environment failure, not candidate-code feedback"));
         assert!(evidence.agent_feedback.contains("preserved candidate"));
-        let mut report = AgentTaskGateReport::skipped(
-            "gate-1",
-            vec![command.to_string()],
-            AgentTaskGateVisibility::Visible,
-            AgentTaskGateRevealPolicy::FullEvidence,
-            "fixture",
-        );
-        report.status = AgentTaskGateStatus::Failed;
-        report.failure_evidence = Some(evidence);
-        report.accept_inherited_failure();
-        assert_eq!(report.status, AgentTaskGateStatus::Failed, "{command}");
     }
 }
 
 #[test]
-fn composer_missing_dev_tool_cannot_be_accepted_as_inherited() {
+fn composer_missing_dev_tool_is_environment_failure() {
     let temp = tempfile::tempdir().unwrap();
     let command = "printf '%s\\n' 'sh: 1: phpcs: not found' 'Script phpcs --standard=phpcs.xml.dist handling the lint:php event returned with error code 127' >&2; exit 1";
-    let mut report = run_gate_command(temp.path(), 1, command).unwrap();
-    report.accept_inherited_failure();
+    let report = run_gate_command(temp.path(), 1, command).unwrap();
     assert_eq!(report.status, AgentTaskGateStatus::Failed);
     let evidence = report.failure_evidence.unwrap();
     assert_eq!(
@@ -670,40 +658,6 @@ fn ordinary_gate_failures_stay_candidate_code() {
             "exit {exit_code} stderr {stderr:?}"
         );
     }
-}
-
-/// An inconclusive comparison round-trips the reason it could not conclude;
-/// a conclusive one omits the field, and reports persisted before the field
-/// existed still decode.
-#[test]
-fn baseline_comparison_diagnostic_is_optional_on_the_wire() {
-    let legacy: AgentTaskGateBaselineComparison = serde_json::from_value(serde_json::json!({
-        "base_ref": "abc",
-        "exit_code": 124,
-        "failure_fingerprint": "",
-        "matches_candidate_failure": false,
-        "result": "inconclusive"
-    }))
-    .expect("deserialize legacy report");
-    assert_eq!(legacy.diagnostic, None);
-    assert!(serde_json::to_value(&legacy)
-        .unwrap()
-        .get("diagnostic")
-        .is_none());
-
-    let comparison = AgentTaskGateBaselineComparison {
-        base_ref: "abc".to_string(),
-        exit_code: 124,
-        failure_fingerprint: String::new(),
-        matches_candidate_failure: false,
-        result: AgentTaskGateDifferentialResult::Inconclusive,
-        diagnostic: Some("baseline replay failed: boom".to_string()),
-        failure_attribution: None,
-    };
-    let json = serde_json::to_value(&comparison).expect("serialize");
-    assert_eq!(json["diagnostic"], "baseline replay failed: boom");
-    let back: AgentTaskGateBaselineComparison = serde_json::from_value(json).expect("deserialize");
-    assert_eq!(back, comparison);
 }
 
 /// `--gate-no-progress-timeout-seconds` (and the wall-clock budget) must

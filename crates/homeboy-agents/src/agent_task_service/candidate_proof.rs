@@ -57,7 +57,6 @@ pub enum CandidateProofRefusal {
     UnprovenGates {
         run_id: String,
         blocking_gate: Option<String>,
-        baseline_red: bool,
     },
     /// Durable state could not be read.
     Store(Error),
@@ -81,19 +80,9 @@ impl From<CandidateProofRefusal> for Error {
             CandidateProofRefusal::UnprovenGates {
                 run_id,
                 blocking_gate,
-                baseline_red,
             } => {
-                let (regate, alternative) = if baseline_red {
-                    (
-                        Some(super::baseline_red_regate_command(&run_id)),
-                        format!(
-                            "homeboy agent-task recover {} --regate --reason '<TEXT>'",
-                            homeboy_core::error::posix_quote_arg(&run_id)
-                        ),
-                    )
-                } else {
-                    super::CookRecoveryStep::candidate_regate_actions(&run_id)
-                };
+                let (regate, alternative) =
+                    super::CookRecoveryStep::candidate_regate_actions(&run_id);
                 let mut suggestions: Vec<_> = regate
                     .into_iter()
                     .chain(std::iter::once(alternative))
@@ -137,7 +126,6 @@ pub(crate) fn candidate_gate_proof(
     if !promotion.finalization_eligible() {
         return Err(CandidateProofRefusal::UnprovenGates {
             run_id: run_id.to_string(),
-            baseline_red: promotion.baseline_red_gates().next().is_some(),
             blocking_gate: promotion
                 .finalization_blocking_gates()
                 .next()

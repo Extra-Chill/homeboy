@@ -80,11 +80,6 @@ pub enum AgentTaskCookLoopStatus {
     /// the task incomplete. The candidate is kept for recovery and never
     /// published (#16051).
     AgentReportedIncomplete,
-    /// The candidate and immutable baseline failed identically. The candidate
-    /// is not a regression, but required verification is still red.
-    BaselineRed,
-    /// Immutable-base replay could not establish whether the candidate failed
-    /// differently, so provider remediation is intentionally withheld.
     IntentionalNoChange,
     /// The declared gate itself was invalid or selected an inadmissible test
     /// population. This is operator remediation, never candidate-code retry.
@@ -226,12 +221,7 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
     let failed_gates: Vec<AgentTaskCookLoopGateFailure> = options
         .promotion_report
         .finalization_blocking_gates()
-        .filter(|gate| {
-            matches!(
-                gate.status,
-                AgentTaskGateStatus::Failed | AgentTaskGateStatus::AcceptedInheritedFailure
-            )
-        })
+        .filter(|gate| gate.status == AgentTaskGateStatus::Failed)
         .map(|gate| gate_failure(gate, options.source_run_id.as_deref()))
         .collect();
     let failed_gate_results: Vec<HomeboyGateResult> = options
@@ -242,11 +232,6 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
         .filter(|gate| gate.status == HomeboyGateStatus::Failed)
         .collect();
     let retry_budget_remaining = options.max_attempts.saturating_sub(options.attempt);
-    let baseline_red = options
-        .promotion_report
-        .baseline_red_gates()
-        .next()
-        .is_some();
     let intentional_no_change = (options.promotion_report.status
         == AgentTaskPromotionStatus::VerifiedNoChanges)
         .then(|| {
@@ -300,44 +285,25 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
     if let Some(reason) = &environment_failure {
         quality.summary = reason.clone();
     }
-    let known_flaky_candidate = options.promotion_report.candidate.is_some()
-        && crate::agent_task_service::promotion_blocked_only_by_known_flakes(
-            &options.promotion_report,
-        );
     let unavailable = failed_gates
         .iter()
         .any(|gate| gate.classification == AgentTaskGateFailureClassification::Environment);
-    let should_retry = !unavailable && environment_failure.is_none()
-        && !known_flaky_candidate
+    let should_retry = !unavailable
+        && environment_failure.is_none()
         && !gate_budget_exceeded
-        && options.promotion_report.status == AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
+        && options.promotion_report.status
+            == AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
         && !failed_gates.is_empty()
-        // A candidate-code label describes the candidate-side observation; it is
-        // not remediation authority until immutable-base replay proves a delta.
-        // This prevents a shared path or environment failure from consuming a
-        // provider attempt before it can be classified as inherited.
         && options
             .promotion_report
             .deterministic_gates
             .iter()
-            .filter(|gate| {
-                matches!(
-                    gate.status,
-                    AgentTaskGateStatus::Failed | AgentTaskGateStatus::AcceptedInheritedFailure
-                )
-            })
+            .filter(|gate| gate.status == AgentTaskGateStatus::Failed)
             .all(|gate| {
-                gate.failure_evidence
-                    .as_ref()
-                    .is_some_and(|evidence| {
-                        evidence.classification == AgentTaskGateFailureClassification::CandidateCode
-                    })
-                    && gate.baseline_comparison.as_ref().is_some_and(|comparison| {
-                        comparison.result
-                            == crate::agent_task_gate::AgentTaskGateDifferentialResult::CandidateRegression
-                    })
+                gate.failure_evidence.as_ref().is_some_and(|evidence| {
+                    evidence.classification == AgentTaskGateFailureClassification::CandidateCode
+                })
             })
-        && !baseline_red
         && retry_budget_remaining > 0;
     let invalid_gate_declaration = failed_gates.iter().any(|gate| {
         matches!(
@@ -417,13 +383,6 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
         AgentTaskCookLoopStatus::IntentionalNoChange
     } else if quality.classification == AgentTaskCookLoopQualityClassification::NoChanges {
         AgentTaskCookLoopStatus::Gate(GateVerdict::NoChanges)
-    } else if baseline_red && failed_gate_results.is_empty() {
-        AgentTaskCookLoopStatus::BaselineRed
-    } else if baseline_red {
-        // The inherited failure is evidence, not the verdict on a later regression.
-        AgentTaskCookLoopStatus::Gate(GateVerdict::GateFailed)
-    } else if known_flaky_candidate {
-        AgentTaskCookLoopStatus::Gate(GateVerdict::GateFailed)
     } else if !failed_gates.is_empty() {
         AgentTaskCookLoopStatus::RetriesExhausted
     } else {
@@ -447,7 +406,6 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
         metadata: report_metadata(
             options.metadata,
             &failure_progression,
-            baseline_red,
             no_change_gap
                 .then(|| source_gate_guided_candidate(&options.source_request))
                 .flatten(),
@@ -1151,7 +1109,6 @@ fn restore_homeboy_facts(request: &mut AgentTaskRequest, facts: Value) {
 fn report_metadata(
     metadata: Value,
     progression: &AgentTaskCookLoopFailureProgression,
-    baseline_red: bool,
     unchanged_candidate: Option<Value>,
 ) -> Value {
     let mut metadata = metadata.as_object().cloned().unwrap_or_default();
@@ -1161,13 +1118,6 @@ fn report_metadata(
         // `no_change` relative to that candidate, which stays the Cook's best
         // candidate (#18916).
         metadata.insert("no_change_relative_to_candidate".to_string(), candidate);
-    }
-    if baseline_red {
-        metadata.insert("baseline_red".to_string(), Value::Bool(true));
-        metadata.insert(
-            "failure_origin".to_string(),
-            Value::String("inherited_infrastructure".to_string()),
-        );
     }
     Value::Object(metadata)
 }
@@ -1917,7 +1867,6 @@ mod tests {
                 let mut gate = gate.clone();
                 gate.failure_evidence.as_mut().unwrap().classification =
                     AgentTaskGateFailureClassification::CandidateCode;
-                gate.baseline_comparison = failed_gate().baseline_comparison;
                 let mut promotion = promotion_report(
                     if unchanged {
                         AgentTaskPromotionStatus::Gate(GateVerdict::NoChangesGateFailed)
@@ -1988,78 +1937,6 @@ mod tests {
 
         assert_eq!(report.status, AgentTaskCookLoopStatus::RetriesExhausted);
         assert!(report.follow_up_request.is_none());
-    }
-
-    #[test]
-    fn intrinsic_failures_cannot_be_accepted_or_finalized_from_a_red_baseline() {
-        for classification in [
-            AgentTaskGateFailureClassification::GateDeclaration,
-            AgentTaskGateFailureClassification::ZeroTestsSelected,
-        ] {
-            let mut gate = failed_gate();
-            gate.failure_evidence
-                .as_mut()
-                .expect("failure evidence")
-                .classification = classification;
-            gate.baseline_comparison
-                .as_mut()
-                .expect("comparison")
-                .result = crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed;
-            gate.baseline_comparison
-                .as_mut()
-                .expect("comparison")
-                .matches_candidate_failure = true;
-            gate.accept_inherited_failure();
-            assert_eq!(gate.status, AgentTaskGateStatus::Failed);
-
-            // Defend persisted reports too: a malformed historical status cannot
-            // make an intrinsic failure eligible for explicit acceptance.
-            gate.status = AgentTaskGateStatus::AcceptedInheritedFailure;
-            let promotion = promotion_report(
-                AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed),
-                vec![gate],
-            );
-            assert!(!promotion.finalization_eligible());
-        }
-    }
-
-    /// An inconclusive baseline must not retry and must not excuse the
-    /// candidate. `should_retry` already refuses to spend an attempt unless
-    /// every failed gate proved `CandidateRegression`, so the run is terminal
-    /// on that alone -- it does not need a status of its own, and giving it one
-    /// reported a red candidate gate as broken infrastructure. The specific
-    /// reason now travels on `baseline_comparison.diagnostic`.
-    #[test]
-    fn inconclusive_baseline_replay_is_terminal_without_excusing_the_candidate() {
-        let mut gate = failed_gate();
-        gate.baseline_comparison
-            .as_mut()
-            .expect("comparison")
-            .result = crate::agent_task_gate::AgentTaskGateDifferentialResult::Inconclusive;
-        let report = evaluate_cook_loop(AgentTaskCookLoopOptions {
-            source_request: source_request(),
-            promotion_report: promotion_report(
-                AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed),
-                vec![gate],
-            ),
-            attempt: 1,
-            max_attempts: 3,
-            source_run_id: Some("run-inconclusive".to_string()),
-            current_diff: String::new(),
-            review_form: None,
-            metadata: Value::Null,
-        });
-
-        // Terminal: no attempt is spent on a comparison that proved nothing.
-        assert!(report.follow_up_request.is_none());
-        // The candidate gate is red and stays the candidate's problem.
-        assert_eq!(report.status, AgentTaskCookLoopStatus::RetriesExhausted);
-        // No infrastructure remediation is asserted, because none was proven.
-        assert!(report.metadata.get("baseline_inconclusive").is_none());
-        assert_ne!(
-            report.metadata["failure_origin"],
-            "baseline_replay_inconclusive"
-        );
     }
 
     #[test]
@@ -2184,24 +2061,11 @@ mod tests {
     /// The declaration is what is broken, so it must not read as an
     /// inherited `baseline_red` (Extra-Chill/homeboy#15305).
     #[test]
-    fn shell_rejected_gate_reports_declaration_not_baseline_red() {
+    fn shell_rejected_gate_reports_declaration_failure() {
         let mut rejected = failed_gate();
         if let Some(evidence) = rejected.failure_evidence.as_mut() {
             evidence.classification = AgentTaskGateFailureClassification::GateDeclaration;
         }
-        rejected.baseline_comparison =
-            Some(crate::agent_task_gate::AgentTaskGateBaselineComparison {
-                base_ref: "base".to_string(),
-                exit_code: 2,
-                failure_fingerprint: "sh: 1: set: Illegal option -o pipefail".to_string(),
-                matches_candidate_failure: true,
-                result: crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed,
-                diagnostic: None,
-                failure_attribution: None,
-            });
-        // The baseline replay's matching failure must not convert a broken
-        // declaration into an accepted inherited failure.
-        rejected.accept_inherited_failure();
         assert_eq!(rejected.status, AgentTaskGateStatus::Failed);
         let report = evaluate_cook_loop(AgentTaskCookLoopOptions {
             source_request: source_request(),
@@ -2221,80 +2085,6 @@ mod tests {
             AgentTaskCookLoopStatus::GateDeclarationInvalid
         );
         assert!(report.follow_up_request.is_none());
-    }
-
-    #[test]
-    fn accepted_inherited_failure_reports_baseline_red_without_retrying() {
-        let mut inherited = failed_gate();
-        inherited.status = AgentTaskGateStatus::AcceptedInheritedFailure;
-        inherited.baseline_comparison =
-            Some(crate::agent_task_gate::AgentTaskGateBaselineComparison {
-                base_ref: "base".to_string(),
-                exit_code: 1,
-                failure_fingerprint: "rustup unavailable".to_string(),
-                matches_candidate_failure: true,
-                result: crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed,
-                diagnostic: None,
-                failure_attribution: None,
-            });
-        let baseline_red = evaluate_cook_loop(AgentTaskCookLoopOptions {
-            source_request: source_request(),
-            promotion_report: promotion_report(
-                AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed),
-                vec![inherited],
-            ),
-            attempt: 1,
-            max_attempts: 3,
-            source_run_id: Some("run-inherited".to_string()),
-            current_diff: String::new(),
-            review_form: None,
-            metadata: Value::Null,
-        });
-        assert_eq!(baseline_red.status, AgentTaskCookLoopStatus::BaselineRed);
-        assert_eq!(baseline_red.failed_gates.len(), 1);
-        assert!(baseline_red.follow_up_request.is_none());
-        assert_eq!(
-            baseline_red.metadata["failure_origin"],
-            "inherited_infrastructure"
-        );
-    }
-
-    #[test]
-    fn ordered_fail_fast_inherited_then_regression_is_not_a_baseline_red_verdict() {
-        let mut inherited = failed_gate();
-        inherited.baseline_comparison =
-            Some(crate::agent_task_gate::AgentTaskGateBaselineComparison {
-                base_ref: "base".to_string(),
-                exit_code: 1,
-                failure_fingerprint: "shared failure".to_string(),
-                matches_candidate_failure: true,
-                result: crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed,
-                diagnostic: None,
-                failure_attribution: None,
-            });
-        inherited.accept_inherited_failure();
-        let mut regression = failed_gate();
-        regression.id = "gate-2".to_string();
-        let feedback = evaluate_cook_loop(AgentTaskCookLoopOptions {
-            source_request: source_request(),
-            promotion_report: promotion_report(
-                AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed),
-                vec![inherited, regression],
-            ),
-            attempt: 1,
-            max_attempts: 1,
-            source_run_id: None,
-            current_diff: String::new(),
-            review_form: None,
-            metadata: Value::Null,
-        });
-        assert_eq!(
-            feedback.status,
-            AgentTaskCookLoopStatus::Gate(GateVerdict::GateFailed)
-        );
-        assert_eq!(feedback.metadata["baseline_red"], true);
-        assert_eq!(feedback.failed_gate_results.len(), 1);
-        assert_eq!(feedback.failed_gate_results[0].id, "gate-2");
     }
 
     #[test]
@@ -3133,49 +2923,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn gate_feedback_does_not_dispatch_for_known_flakes_only() {
-        use crate::agent_task_gate::{AgentTaskGateFailureAttribution, AgentTaskGateFailureOrigin};
-
-        let mut gate = failed_gate();
-        gate.stdout = "test suite::flaky ... FAILED\n".into();
-        gate.baseline_comparison
-            .as_mut()
-            .unwrap()
-            .failure_attribution = Some(AgentTaskGateFailureAttribution {
-            classification: AgentTaskGateFailureOrigin::CandidateBrokeGate,
-            base_failures: vec![],
-            head_failures: vec!["test:suite::flaky".into()],
-            inherited_failures: vec![],
-            new_failures: vec!["test:suite::flaky".into()],
-            flaky_failures: vec!["test:suite::flaky".into()],
-        });
-        let evaluate = |gate| {
-            evaluate_cook_loop(AgentTaskCookLoopOptions {
-                source_request: source_request(),
-                promotion_report: promotion_report(
-                    AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed),
-                    vec![gate],
-                ),
-                attempt: 1,
-                max_attempts: 2,
-                source_run_id: Some("agent-task-run-1".into()),
-                current_diff: String::new(),
-                review_form: None,
-                metadata: Value::Null,
-            })
-        };
-        let flaky = evaluate(gate.clone());
-        assert_eq!(
-            flaky.status,
-            AgentTaskCookLoopStatus::Gate(GateVerdict::GateFailed)
-        );
-        assert!(flaky.follow_up_request.is_none());
-
-        gate.stdout.push_str("test suite::regression ... FAILED\n");
-        assert!(evaluate(gate).follow_up_request.is_some());
-    }
-
     fn failed_gate() -> AgentTaskGateReport {
         let mut gate = AgentTaskGateReport::new(
             "gate-1",
@@ -3202,15 +2949,6 @@ mod tests {
             AgentTaskGateRevealPolicy::FullEvidence,
             AgentTaskGateEnvironment::default(),
         );
-        gate.baseline_comparison = Some(crate::agent_task_gate::AgentTaskGateBaselineComparison {
-            base_ref: "base".to_string(),
-            exit_code: 0,
-            failure_fingerprint: String::new(),
-            matches_candidate_failure: false,
-            result: crate::agent_task_gate::AgentTaskGateDifferentialResult::CandidateRegression,
-            diagnostic: None,
-            failure_attribution: None,
-        });
         gate
     }
 
@@ -3279,15 +3017,6 @@ mod tests {
             reveal_policy,
             AgentTaskGateEnvironment::default(),
         );
-        gate.baseline_comparison = Some(crate::agent_task_gate::AgentTaskGateBaselineComparison {
-            base_ref: "base".to_string(),
-            exit_code: 0,
-            failure_fingerprint: String::new(),
-            matches_candidate_failure: false,
-            result: crate::agent_task_gate::AgentTaskGateDifferentialResult::CandidateRegression,
-            diagnostic: None,
-            failure_attribution: None,
-        });
         gate
     }
 }

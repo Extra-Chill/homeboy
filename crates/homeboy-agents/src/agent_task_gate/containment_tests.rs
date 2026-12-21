@@ -1,4 +1,3 @@
-use super::failure_fingerprint;
 #[cfg(unix)]
 use super::{
     run_gate_command_with_timeout, AgentTaskGateEnvironmentPolicy, AgentTaskGateRevealPolicy,
@@ -10,162 +9,9 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
-
-#[test]
-fn javascript_run_totals_and_failure_durations_are_normalized() {
-    for (base, candidate) in [
-        (
-            "Test Files 2 failed | 81 passed (83)",
-            "Test Files 2 failed | 82 passed (84)",
-        ),
-        (
-            "Tests 2 failed | 1204 passed (1206)",
-            "Tests 2 failed | 1205 passed (1207)",
-        ),
-    ] {
-        assert_eq!(
-            super::normalize_failure_record(base),
-            super::normalize_failure_record(candidate)
-        );
-    }
-    for marker in ["×", "✕"] {
-        assert_eq!(
-            super::failure_records(&format!("{marker} keeps hero fluid (12 ms)"), ""),
-            vec!["test:keeps hero fluid"],
-        );
-    }
-}
-
-#[test]
-fn failure_fingerprint_distinguishes_exit_codes_and_ignores_volatile_reordered_output() {
-    let baseline = failure_fingerprint(
-        1,
-        "error E42 at 2026-08-04T12:00:00Z\nworker 0xabc failed\n",
-        "",
-        &[],
-    );
-    let reordered = failure_fingerprint(
-        1,
-        "worker 0xdef failed\nerror E42 at 2027-01-01T00:00:00Z\n",
-        "",
-        &[],
-    );
-    let divergent_exit = failure_fingerprint(
-        2,
-        "worker 0xdef failed\nerror E42 at 2027-01-01T00:00:00Z\n",
-        "",
-        &[],
-    );
-
-    assert_eq!(baseline, reordered);
-    assert_ne!(baseline, divergent_exit);
-}
-
-fn cargo_failure_output(
-    root: &str,
-    tmp: &str,
-    thread_id: u32,
-    seconds: &str,
-    filtered: u32,
-    hash: &str,
-    failing: &[&str],
-) -> (String, String) {
-    let mut stdout = String::from("\nrunning 724 tests\n");
-    for name in failing {
-        stdout.push_str(&format!("test {name} ... FAILED\n"));
-    }
-    stdout.push_str("test agent_task_gate::ok_one ... ok\n\nfailures:\n\n");
-    for name in failing {
-        stdout.push_str(&format!(
-                "---- {name} stdout ----\n\nthread '{name}' ({thread_id}) panicked at crates/homeboy-agents/src/agent_task_gate.rs:120:9:\nfixture missing at {tmp}/fixture.json\nnote: run with `RUST_BACKTRACE=1`\n\n"
-            ));
-    }
-    stdout.push_str("failures:\n");
-    for name in failing {
-        stdout.push_str(&format!("    {name}\n"));
-    }
-    stdout.push_str(&format!(
-            "\ntest result: FAILED. 720 passed; {} failed; 1 ignored; 0 measured; {filtered} filtered out; finished in {seconds}\n",
-            failing.len()
-        ));
-    let stderr = format!(
-            "   Compiling homeboy-agents v0.1.0 ({root}/crates/homeboy-agents)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 03s\n     Running unittests src/lib.rs ({root}/target/debug/deps/homeboy_agents-{hash})\nerror: test failed, to rerun pass `-p homeboy-agents --lib`\n"
-        );
-    (stdout, stderr)
-}
-
-const FOUR_FAILURES: &[&str] = &[
-    "agent_task_gate::tests::alpha",
-    "agent_task_gate::tests::beta",
-    "agent_task_gate::tests::gamma",
-    "agent_task_gate::tests::delta",
-];
-
-#[test]
-fn cargo_failure_fingerprint_ignores_workspace_but_not_an_extra_failing_test() {
-    let (base_out, base_err) = cargo_failure_output(
-        "/home/chubes/Developer/_lab_workspaces/abc123",
-        "/tmp/.homeboy-test-tmp/run.RdkCCB/.tmpdIljrU",
-        1175443,
-        "113.75s",
-        1889,
-        "0f3a9b2c4d5e6f70",
-        FOUR_FAILURES,
-    );
-    let candidate = |failing: &[&str]| {
-        cargo_failure_output(
-            "/home/other/work/_lab_workspaces/zz-999",
-            "/tmp/.homeboy-test-tmp/run.Xy12ab/.tmpQQ99zz",
-            42,
-            "7.01s",
-            12,
-            "1234567890abcdef",
-            failing,
-        )
-    };
-    let baseline = failure_fingerprint(101, &base_out, &base_err, &[]);
-
-    // Exercise normalization through the fingerprint comparison, not the internal
-    // spelling of placeholders for thread IDs, workspace paths, and hashes.
-    let (same_out, same_err) = candidate(FOUR_FAILURES);
-    assert_eq!(
-        baseline,
-        failure_fingerprint(101, &same_out, &same_err, &[])
-    );
-
-    let mut five = FOUR_FAILURES.to_vec();
-    five.push("agent_task_gate::tests::epsilon");
-    let (extra_out, extra_err) = candidate(&five);
-    assert_ne!(
-        baseline,
-        failure_fingerprint(101, &extra_out, &extra_err, &[])
-    );
-}
-
-fn clippy_output(root: &str, seconds: &str, line: u32) -> String {
-    format!(
-            "    Checking homeboy-agents v0.1.0 ({root}/crates/homeboy-agents)\nerror: this `if` has identical blocks\n  --> {root}/crates/homeboy-agents/src/agent_task_gate.rs:{line}:5\n   |\n{line} |     if x {{ a }} else {{ a }}\n   |\nerror[E0425]: cannot find value `foo` in this scope\n  --> crates/homeboy-agents/src/lib.rs:10:1\nerror: could not compile `homeboy-agents` (lib) due to 2 previous errors\n    Finished in {seconds}\n"
-        )
-}
-
-#[test]
-fn same_clippy_error_from_different_workspaces_has_equal_fingerprints() {
-    let base = clippy_output("/home/chubes/Developer/_lab_workspaces/abc123", "3.2s", 77);
-    let candidate = clippy_output("/srv/ci/workspace", "12.9s", 77);
-    let moved = clippy_output("/srv/ci/workspace", "12.9s", 78);
-    assert_eq!(
-        failure_fingerprint(101, "", &base, &[]),
-        failure_fingerprint(101, "", &candidate, &[])
-    );
-    assert_ne!(
-        failure_fingerprint(101, "", &base, &[]),
-        failure_fingerprint(101, "", &moved, &[])
-    );
-}
-
 #[cfg(unix)]
 #[test]
-fn bounded_baseline_gate_reaps_background_descendants_before_reader_join() {
+fn bounded_gate_reaps_background_descendants_before_reader_join() {
     let temp = tempfile::tempdir().expect("tempdir");
     let pid_file = temp.path().join("descendant.pid");
     // Publish the pid atomically: `>` creates the file before `echo` writes
@@ -205,7 +51,7 @@ fn bounded_baseline_gate_reaps_background_descendants_before_reader_join() {
         .expect("numeric descendant pid");
     assert!(
         !homeboy_engine_primitives::command::process_is_running(descendant_pid as u32),
-        "bounded baseline gate left descendant {descendant_pid} runnable"
+        "bounded gate left descendant {descendant_pid} runnable"
     );
     let processes = Command::new("ps")
         .args(["-A", "-o", "pid=,args="])
@@ -219,7 +65,7 @@ fn bounded_baseline_gate_reaps_background_descendants_before_reader_join() {
         .collect();
     assert!(
         survivors.is_empty(),
-        "bounded baseline gate left marked descendants running: {survivors:?}"
+        "bounded gate left marked descendants running: {survivors:?}"
     );
 }
 
@@ -273,7 +119,7 @@ fn killing_the_gate_controller_reaps_its_background_descendant() {
     let mut worker = Command::new(&test_binary)
         .args([
             "--exact",
-            "agent_task_gate::baseline_tests::gate_process_containment_worker",
+            "agent_task_gate::containment_tests::gate_process_containment_worker",
         ])
         .env(
             "HOMEBOY_GATE_CONTAINMENT_WORKER_DIR",

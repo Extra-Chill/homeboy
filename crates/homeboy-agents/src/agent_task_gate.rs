@@ -136,9 +136,6 @@ struct GateExecution<'a> {
 /// field group lives in exactly one place.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VerifyGateOptions {
-    /// Default baseline policy for gates without an explicit override.
-    #[serde(default)]
-    pub baseline_policy: BaselinePolicy,
     /// Defer full verification to required PR checks after local gates pass.
     #[serde(default)]
     pub verify_ci: bool,
@@ -218,19 +215,6 @@ pub struct VerifyGateOptions {
     pub linked_components: Option<crate::agent_task_linked_components::AgentTaskLinkedComponents>,
 }
 
-/// Admission policy for known failures on the immutable Cook base.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum BaselinePolicy {
-    Strict,
-    #[default]
-    NewFailuresOnly,
-    /// Observe and compare the base, but never accept a candidate failure as
-    /// inherited: every gate must pass on the candidate.
-    RequirePass,
-}
-
-/// Controller-captured provenance for an inline or file-backed gate program.
 /// Private sources intentionally retain only path-independent metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentTaskGateInputSource {
@@ -244,16 +228,6 @@ pub struct AgentTaskGateInputSource {
     /// Reviewer-chosen gate name declared with `--verify-label`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Require this visible gate program to pass on the candidate, without a base prerequisite.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub require_pass: bool,
-    /// This controller-generated program only checks changes since the Cook base.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub cook_base_diff_only: bool,
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 impl AgentTaskGateInputSource {
@@ -282,21 +256,6 @@ impl AgentTaskGateInputSource {
 
     fn describes_program(&self, program: &str) -> bool {
         self.sha256 == format!("sha256:{:x}", Sha256::digest(program.as_bytes()))
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn must_pass_source(program: &str) -> AgentTaskGateInputSource {
-    AgentTaskGateInputSource {
-        visibility: AgentTaskGateVisibility::Visible,
-        source_kind: "inline".into(),
-        path: None,
-        sha256: format!("sha256:{:x}", Sha256::digest(program.as_bytes())),
-        size_bytes: program.len() as u64,
-        redaction_policy: AgentTaskGateRevealPolicy::FullEvidence,
-        label: None,
-        require_pass: true,
-        cook_base_diff_only: false,
     }
 }
 
@@ -760,39 +719,6 @@ impl VerifyGateOptions {
         }
     }
 
-    /// Whether this gate measures only changes since the immutable Cook base.
-    pub(crate) fn gate_empty_on_base(
-        &self,
-        program: &str,
-        visibility: AgentTaskGateVisibility,
-        base_sha: Option<&str>,
-    ) -> bool {
-        self.input_sources.iter().any(|source| {
-            source.cook_base_diff_only
-                && source.visibility == visibility
-                && source.describes_program(program)
-        }) || gate_secret_env::is_cook_base_diff_review(program, base_sha)
-    }
-
-    /// Effective policy for a gate, using its declaration before command binding.
-    pub fn gate_baseline_policy(&self, visible_program: Option<&str>) -> BaselinePolicy {
-        self.gate_baseline_override(visible_program)
-            .unwrap_or(self.baseline_policy)
-    }
-
-    /// Explicit baseline override, if declared for this visible program.
-    pub fn gate_baseline_override(&self, visible_program: Option<&str>) -> Option<BaselinePolicy> {
-        visible_program
-            .is_some_and(|program| {
-                self.input_sources.iter().any(|source| {
-                    source.require_pass
-                        && source.visibility == AgentTaskGateVisibility::Visible
-                        && source.describes_program(program)
-                })
-            })
-            .then_some(BaselinePolicy::RequirePass)
-    }
-
     /// Advisory only: extension lint contracts can change, and `--locked` or
     /// workspace selection may be stronger than the extension's clippy gate.
     /// Never disclose private gate commands in an admission warning.
@@ -966,7 +892,6 @@ impl VerifyGateOptions {
                 .position(|declared| declared == command)
                 .map(|index| index + 1 + plan_gates),
             total: self.verify.len() + self.private_verify.len() + plan_gates,
-            base_replay: execution_start::base_replay_active(),
         }
     }
 
@@ -1122,7 +1047,6 @@ fn npm_run_script(command: &str) -> Option<&str> {
 impl Default for VerifyGateOptions {
     fn default() -> Self {
         Self {
-            baseline_policy: BaselinePolicy::default(),
             verify_ci: false,
             verify: Vec::new(),
             private_verify: Vec::new(),
@@ -1220,19 +1144,6 @@ pub struct AgentTaskGateReport {
     /// downstream consumers do not have to infer skipped work from a missing row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_reason: Option<AgentTaskGateSkipReason>,
-    /// This visible gate is the candidate copy of an admission repro.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) repro_candidate: bool,
-    /// Effective baseline policy for this declared gate.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub baseline_policy: Option<BaselinePolicy>,
-    /// The same command's result against the immutable base when candidate
-    /// adoption needs to distinguish inherited failures from regressions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub baseline_comparison: Option<AgentTaskGateBaselineComparison>,
-    /// Why no new primary baseline run was needed for this gate.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub baseline_status: Option<String>,
     /// Immutable checkout identity used for this gate when verification runs
     /// against a materialized candidate rather than the promotion destination.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1299,72 +1210,6 @@ pub struct AgentTaskGateCandidateCheckout {
     pub schema: String,
     pub commit: String,
     pub tree: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgentTaskGateBaselineComparison {
-    pub base_ref: String,
-    pub exit_code: i32,
-    pub failure_fingerprint: String,
-    pub matches_candidate_failure: bool,
-    #[serde(default)]
-    pub result: AgentTaskGateDifferentialResult,
-    /// Why the comparison could not conclude.
-    ///
-    /// Carries the baseline replay error forward so an `Inconclusive` result
-    /// names what was actually wrong instead of only telling the operator to
-    /// "repair the gate baseline setup". Conclusive results leave it `None`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diagnostic: Option<String>,
-    /// Machine-readable attribution of the candidate's failures against the
-    /// immutable baseline: whether the candidate broke the gate or the gate
-    /// was already red, and which failure identities are inherited or new.
-    /// Present only when the baseline run produced a conclusive comparison.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure_attribution: Option<AgentTaskGateFailureAttribution>,
-}
-
-/// Who owns a failing gate once it has been reproduced on the immutable base.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentTaskGateFailureOrigin {
-    /// The candidate introduced at least one failure the baseline does not have.
-    CandidateBrokeGate,
-    /// Every candidate failure already exists on the baseline.
-    GateAlreadyRedOnBaseline,
-}
-
-/// Per-failure attribution recorded in the gate receipt so an operator can
-/// tell inherited breakage from candidate regressions without reading logs.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgentTaskGateFailureAttribution {
-    pub classification: AgentTaskGateFailureOrigin,
-    /// Complete failure identities on each side (fingerprints for opaque gates).
-    #[serde(default)]
-    pub base_failures: Vec<String>,
-    #[serde(default)]
-    pub head_failures: Vec<String>,
-    /// Candidate failures that also fail on the baseline.
-    #[serde(default)]
-    pub inherited_failures: Vec<String>,
-    /// Candidate failures absent from the baseline. These block promotion.
-    #[serde(default)]
-    pub new_failures: Vec<String>,
-    /// Failures seen in only one of the two runs on either side.
-    #[serde(default)]
-    pub flaky_failures: Vec<String>,
-}
-
-/// The durable outcome of replaying a candidate gate against its immutable base.
-/// `InheritedRed` is deliberately distinct from a passing gate.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentTaskGateDifferentialResult {
-    BaselineRed,
-    CandidateRegression,
-    CandidateImprovement,
-    #[default]
-    Inconclusive,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1478,40 +1323,6 @@ pub struct AgentTaskGateArtifactPathProvenance {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
-}
-
-impl AgentTaskGateEnvironment {
-    /// Reconstruct the candidate's package inputs for immutable-base replay.
-    /// A replay never broadens to new ambient input: source mappings remain
-    /// explicit, while fixed mappings retain their recorded resolved value.
-    pub(crate) fn package_artifact_replay_requirements(
-        &self,
-    ) -> Option<Vec<AgentTaskGatePackageArtifactRequirement>> {
-        self.package_artifacts
-            .iter()
-            .map(|artifact| {
-                (!artifact.artifacts.is_empty()
-                    && artifact.artifacts.iter().all(|path| path.sha256.is_some()))
-                .then(|| AgentTaskGatePackageArtifactRequirement {
-                    id: artifact.id.clone(),
-                    environment: AgentTaskGateArtifactEnvironmentMapping {
-                        name: artifact.environment.clone(),
-                        source: artifact.source.clone(),
-                        default: artifact.source.is_none().then(|| artifact.value.clone()),
-                    },
-                    required_paths: artifact
-                        .artifacts
-                        .iter()
-                        .map(|path| AgentTaskGateArtifactPathRequirement {
-                            path: path.path.clone(),
-                            sha256: path.sha256.clone(),
-                        })
-                        .collect(),
-                    remediation: artifact.remediation.clone(),
-                })
-            })
-            .collect()
-    }
 }
 
 /// Identity and source provenance for an extension directory made available to
@@ -1633,9 +1444,6 @@ pub enum AgentTaskGateStatus {
     Succeeded,
     Failed,
     Skipped,
-    /// The candidate command failed, but the identical failure was reproduced
-    /// against the controller-recorded immutable baseline.
-    AcceptedInheritedFailure,
     /// The gate command declared a portable Lab route and could not execute
     /// under the resolved placement (e.g. no ready Lab runner), so it deferred
     /// rather than running. This is neither a pass nor a candidate-attributable
@@ -1850,9 +1658,6 @@ impl From<AgentTaskGateStatus> for HomeboyGateStatus {
             AgentTaskGateStatus::Deferred | AgentTaskGateStatus::Unavailable => {
                 HomeboyGateStatus::Blocked
             }
-            AgentTaskGateStatus::AcceptedInheritedFailure => {
-                HomeboyGateStatus::AcceptedInheritedFailure
-            }
         }
     }
 }
@@ -2000,42 +1805,6 @@ const MAX_GATE_DIAGNOSTIC_SIDECAR_BYTES: u64 = 64 * 1024;
 const MAX_CARGO_SELECTION_RECOVERY_CANDIDATES: usize = 8;
 
 impl AgentTaskGateReport {
-    /// A structured test runner's failed count, retained separately from its
-    /// potentially huge stdout envelope. Older and ordinary shell gates have
-    /// no structured count contract.
-    pub(crate) fn structured_test_failure_count(&self) -> Option<usize> {
-        use homeboy_core::extension::test::failure_digest::TEST_FAILURE_COUNT_PREFIX;
-        self.stderr.lines().rev().find_map(|line| {
-            line.trim()
-                .strip_prefix(TEST_FAILURE_COUNT_PREFIX)?
-                .parse()
-                .ok()
-        })
-    }
-
-    /// A complete bounded digest, not just a sample of failed tests.
-    pub(crate) fn complete_structured_test_failures(&self) -> bool {
-        use homeboy_core::extension::test::failure_digest::{
-            parse_test_failure_digest, TEST_FAILURES_HEADER_PREFIX, TEST_FAILURE_COUNT_PREFIX,
-        };
-        self.structured_test_failure_count().is_some_and(|count| {
-            let mut lines = self.stderr.lines().map(str::trim);
-            let mut headers = lines
-                .clone()
-                .filter(|line| line.starts_with(TEST_FAILURES_HEADER_PREFIX));
-            let header = format!("{TEST_FAILURES_HEADER_PREFIX} {count} failed test(s)");
-            count > 0
-                && headers.next() == Some(header.as_str())
-                && headers.next().is_none()
-                && lines
-                    .by_ref()
-                    .filter(|line| line.starts_with(TEST_FAILURE_COUNT_PREFIX))
-                    .count()
-                    == 1
-                && parse_test_failure_digest(&self.stderr).len() == count
-        })
-    }
-
     /// The gate's reviewer-facing name: its [`gate_label`], else its
     /// positional id (`gate-N`).
     pub fn display_name(&self) -> &str {
@@ -2116,9 +1885,7 @@ impl AgentTaskGateReport {
             id.clone(),
             "agent_task.gate",
             match status {
-                AgentTaskGateStatus::Succeeded | AgentTaskGateStatus::AcceptedInheritedFailure => {
-                    PlanStepStatus::Success
-                }
+                AgentTaskGateStatus::Succeeded => PlanStepStatus::Success,
                 AgentTaskGateStatus::Failed => PlanStepStatus::Failed,
                 AgentTaskGateStatus::Skipped
                 | AgentTaskGateStatus::Deferred
@@ -2157,10 +1924,6 @@ impl AgentTaskGateReport {
             test_result: None,
             cargo_selection: None,
             skip_reason: None,
-            repro_candidate: false,
-            baseline_policy: None,
-            baseline_comparison: None,
-            baseline_status: None,
             candidate_checkout: None,
             environment,
             setup: Vec::new(),
@@ -2235,10 +1998,6 @@ impl AgentTaskGateReport {
             test_result: None,
             cargo_selection: None,
             skip_reason: Some(skip_reason),
-            repro_candidate: false,
-            baseline_policy: None,
-            baseline_comparison: None,
-            baseline_status: None,
             candidate_checkout: None,
             environment: AgentTaskGateEnvironment::default(),
             setup: Vec::new(),
@@ -2392,50 +2151,6 @@ impl AgentTaskGateReport {
                 evidence.classification == AgentTaskGateFailureClassification::CandidateCode
             })
     }
-
-    pub(crate) fn accept_inherited_failure(&mut self) {
-        // Only a candidate-code failure can be explained by an identical base
-        // replay. Gate declarations and invalid focused selections are intrinsic
-        // policy failures, even when the base has the same bad configuration.
-        // A stalled dependency setup never reached a candidate verdict, so an
-        // identical stall on the baseline proves nothing about either (#17423).
-        if self.repro_candidate
-            || self.setup_stalled()
-            || !self.failure_evidence.as_ref().is_some_and(|evidence| {
-                evidence.classification == AgentTaskGateFailureClassification::CandidateCode
-            })
-        {
-            return;
-        }
-        self.status = AgentTaskGateStatus::AcceptedInheritedFailure;
-        let gate_result = HomeboyGateResult::new(
-            self.id.clone(),
-            self.id.clone(),
-            HomeboyGateKind::Command,
-            HomeboyGateStatus::AcceptedInheritedFailure,
-        )
-        .summary(
-            "candidate failure matches the immutable baseline; accepted as non-regressing (baseline red)",
-        )
-        .visibility(self.visibility)
-        .reveal_policy(self.reveal_policy)
-        .retryable(false);
-        self.step = homeboy_core::plan::PlanStepBuilder::new(
-            self.id.clone(),
-            "agent_task.gate",
-            PlanStepStatus::Success,
-        )
-        .inputs(PlanValues::new().json("command", &self.command))
-        .output_value("exit_code", serde_json::json!(self.exit_code))
-        .output_value("accepted_inherited_failure", serde_json::json!(true))
-        .output_value("baseline_red", serde_json::json!(true))
-        .output_value(
-            "failure_origin",
-            serde_json::json!("inherited_infrastructure"),
-        )
-        .gate_result(gate_result)
-        .build();
-    }
 }
 
 impl AgentTaskGateReport {
@@ -2443,10 +2158,7 @@ impl AgentTaskGateReport {
     /// step stalling or timing out (for example `composer install stopped
     /// making progress`) rather than a verdict on the candidate (#17423).
     pub(crate) fn setup_stalled(&self) -> bool {
-        if !matches!(
-            self.status,
-            AgentTaskGateStatus::Failed | AgentTaskGateStatus::AcceptedInheritedFailure
-        ) {
+        if self.status != AgentTaskGateStatus::Failed {
             return false;
         }
         let stalled_outcome = self.setup.iter().any(|outcome| {
@@ -2474,8 +2186,7 @@ impl AgentTaskGateReport {
 
     /// Reclassify a stalled gate setup as the infrastructure fault it is: the
     /// gate is `Unavailable` (Cook status `gate_environment_unavailable`), so
-    /// recovery re-runs it instead of counting a required-gate failure or an
-    /// inherited baseline failure. Returns whether the gate changed.
+    /// recovery re-runs it instead of counting a required-gate failure.
     pub(crate) fn reclassify_setup_stall(&mut self) -> bool {
         if !self.setup_stalled() {
             return false;
@@ -2590,18 +2301,12 @@ mod diagnostics;
 pub(crate) use diagnostics::ingest_gate_diagnostic_sidecars;
 use diagnostics::*;
 
-mod failure_records;
-#[cfg(test)]
-use failure_records::*;
-pub(crate) use failure_records::{failure_fingerprint, failure_records};
-
 mod execution;
 mod shell_failure;
 use execution::*;
 pub(crate) use execution::{
-    cached_gate, run_declared_test_with_timeout,
-    run_gate_command_with_policy_and_runtime_tmpdir_and_environment, run_gate_command_with_timeout,
-    with_caller_regating_unavailable, with_recorded_base_failure, RecordedBaseFailure,
+    cached_gate, run_gate_command_with_policy_and_runtime_tmpdir_and_environment,
+    run_gate_command_with_timeout, with_caller_regating_unavailable,
 };
 pub use execution::{
     component_lint_base, run_declared_test_with_supervision, run_gate_command_with_supervision,
@@ -2655,8 +2360,8 @@ pub(crate) use execution::{
 mod gate_runtime;
 
 #[cfg(test)]
-#[path = "agent_task_gate/baseline_tests.rs"]
-mod baseline_tests;
+#[path = "agent_task_gate/containment_tests.rs"]
+mod containment_tests;
 
 #[cfg(test)]
 #[path = "agent_task_gate/toolchain_requirement_serde_tests.rs"]
