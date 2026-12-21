@@ -11927,9 +11927,16 @@ fn with_corrected_gate_candidate_placement(
 }
 
 fn replacement_gate_fence(run_id: &str) -> serde_json::Value {
-    test_lifecycle_store().read_record(run_id).unwrap().metadata
-        ["replacement_gate_execution_fences"]["verify-replacement"]
-        .clone()
+    test_lifecycle_store()
+        .read_record(run_id)
+        .unwrap()
+        .replacement_gate_execution()
+        .fence
+        .as_ref()
+        .map_or(
+            serde_json::Value::Null,
+            agent_task_lifecycle::ReplacementGateFence::evidence,
+        )
 }
 
 /// A candidate whose original gates failed, before any replacement gates run.
@@ -13520,9 +13527,11 @@ fn regate_after_interrupted_regate_fence_requires_reason() {
         assert_eq!(std::fs::read_to_string(&ledger).unwrap().lines().count(), 1);
         assert!(replacement_gate_fence(&run_id).is_null());
         let record = store.read_record(&run_id).unwrap();
-        let supersession = &record.metadata["replacement_gate_execution_fence_supersessions"][0];
-        assert_eq!(supersession["superseded_by"], "regate");
-        assert_eq!(supersession["owner"]["pid"], u32::MAX);
+        let supersession = &record.replacement_gate_execution().supersessions[0];
+        assert_eq!(
+            supersession.owner.as_ref().and_then(|owner| owner.pid()),
+            Some(u32::MAX)
+        );
         let promotion = persisted_promotion_for_attempt(&run_id).unwrap().unwrap();
         assert_eq!(promotion.status, AgentTaskPromotionStatus::Applied);
         assert_eq!(
@@ -13975,10 +13984,12 @@ fn regate_reports_a_gate_the_daemon_admitted_after_its_controller_died() {
         assert_eq!(exit, 0, "{report:#?}");
         assert_eq!(std::fs::read_to_string(&ledger).unwrap().lines().count(), 1);
         let record = test_lifecycle_store().read_record(&run_id).unwrap();
-        let fence = &record.metadata["replacement_gate_execution_fence_supersessions"][0]["fence"];
+        let fence = record.replacement_gate_execution().supersessions[0]
+            .fence
+            .evidence();
         assert_eq!(fence["reconciled_from"], "daemon_job_start", "{fence:#}");
         assert_eq!(fence["runner_job"]["job_id"], "job-7");
-        assert!(record.metadata["replacement_gate_execution_jobs"]["verify-replacement"].is_null());
+        assert!(record.replacement_gate_execution().jobs.is_empty());
         let promotion = persisted_promotion_for_attempt(&run_id).unwrap().unwrap();
         assert_eq!(promotion.status, AgentTaskPromotionStatus::Applied);
     });
@@ -14052,25 +14063,27 @@ fn regate_reuses_a_finished_gate_job_only_for_the_same_candidate() {
                 );
             }
             let record = test_lifecycle_store().read_record(&run_id).unwrap();
-            let adoptions = &record.metadata["replacement_gate_job_adoptions"];
-            assert_eq!(adoptions.as_array().map(Vec::len), Some(1), "{adoptions:#}");
-            assert_eq!(adoptions[0]["job_id"], "job-9");
-            assert_eq!(adoptions[0]["adopted"], !foreign_candidate, "{adoptions:#}");
+            let adoptions = &record.replacement_gate_execution().adoptions;
+            assert_eq!(adoptions.len(), 1, "{adoptions:#?}");
+            assert_eq!(adoptions[0].outcome["job_id"], "job-9");
+            assert_eq!(
+                adoptions[0].outcome["adopted"], !foreign_candidate,
+                "{adoptions:#?}"
+            );
             if foreign_candidate {
                 assert!(
-                    adoptions[0]["reason"]
+                    adoptions[0].outcome["reason"]
                         .as_str()
                         .is_some_and(|reason| reason.starts_with("receipt_mismatch")),
-                    "{adoptions:#}"
+                    "{adoptions:#?}"
                 );
-                let fence =
-                    &record.metadata["replacement_gate_execution_fence_supersessions"][0]["fence"];
+                let fence = record.replacement_gate_execution().supersessions[0]
+                    .fence
+                    .evidence();
                 assert_eq!(fence["reconciled_from"], "daemon_job_start", "{fence:#}");
                 assert_eq!(fence["runner_job"]["job_id"], "job-9");
             }
-            assert!(
-                record.metadata["replacement_gate_execution_jobs"]["verify-replacement"].is_null()
-            );
+            assert!(record.replacement_gate_execution().jobs.is_empty());
             if !foreign_candidate {
                 assert!(replacement_gate_fence(&run_id).is_null());
             }
@@ -14114,8 +14127,8 @@ fn regate_after_a_reaped_queued_gate_job_needs_no_authorization() {
         assert_eq!(exit, 0, "{report:#?}");
         assert_eq!(std::fs::read_to_string(&ledger).unwrap().lines().count(), 1);
         let record = test_lifecycle_store().read_record(&run_id).unwrap();
-        assert!(record.metadata["replacement_gate_execution_fence_supersessions"].is_null());
-        assert!(record.metadata["replacement_gate_execution_jobs"]["verify-replacement"].is_null());
+        assert!(record.replacement_gate_execution().supersessions.is_empty());
+        assert!(record.replacement_gate_execution().jobs.is_empty());
         assert!(replacement_gate_fence(&run_id).is_null());
         let promotion = persisted_promotion_for_attempt(&run_id).unwrap().unwrap();
         assert_eq!(promotion.status, AgentTaskPromotionStatus::Applied);
@@ -15745,6 +15758,7 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
 /// Publishes through the capture GitHub backend; every provider step panics.
 struct CapturePublishRecoveryPerformer {
     gate_proof: AgentTaskPromotionReport,
+    live_base: Option<String>,
     created: std::cell::Cell<bool>,
     pushed: std::cell::Cell<bool>,
     draft: std::cell::Cell<bool>,
@@ -15758,6 +15772,7 @@ impl CapturePublishRecoveryPerformer {
     fn new(gate_proof: AgentTaskPromotionReport) -> Self {
         Self {
             gate_proof,
+            live_base: None,
             created: Default::default(),
             pushed: Default::default(),
             draft: Default::default(),
@@ -15802,9 +15817,25 @@ impl crate::agent_task_service::CookRecoveryPerformer for CapturePublishRecovery
     ) -> Result<(serde_json::Value, i32)> {
         let mut backend = CaptureBackend {
             synthetic_gate_proof: Some(self.gate_proof.clone()),
+            live_base: self.live_base.clone(),
+            committed_sha: self.live_base.as_ref().and_then(|_| {
+                self.gate_proof
+                    .candidate
+                    .as_ref()
+                    .map(|candidate| candidate.candidate_sha.clone())
+            }),
             ..Default::default()
         };
-        let value = test_publish_with_review_inputs(run_id, request, preflight, &mut backend)?;
+        let value = test_publish_recovery(run_id, request, preflight, &mut backend, &mut |args| {
+            assert!(request.partial, "unexpected tracker call {args:?}");
+            match args[1] {
+                "list" => Ok("[]".into()),
+                "create" => Ok("https://github.com/o/tracker/issues/2".into()),
+                "view" => Ok(r#"{"comments":[]}"#.into()),
+                "comment" => Ok(String::new()),
+                other => panic!("unexpected tracker operation {other}"),
+            }
+        })?;
         self.created.set(self.created.get() || backend.created);
         self.pushed.set(self.pushed.get() || backend.pushed);
         self.draft.set(self.draft.get() || backend.draft);
@@ -20957,7 +20988,7 @@ fn gated_policy_failure_candidate_publishes_instead_of_retrying() {
 }
 
 #[test]
-fn cook_recovery_repairs_a_recorded_target_move_conflict_on_its_tip() {
+fn status_and_recovery_repairs_moved_target_and_publishes_partial() {
     recover_recorded_target_move_conflict(TargetMoveFixture::Retained);
 }
 
@@ -20983,6 +21014,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
     use crate::agent_task_finalization::{PublicationTarget, PublicationTargetKind, TargetMove};
     use crate::agent_task_service::CookRecoveryStep;
 
+    const REMAINING: &str = "Six remaining files need migration.";
     struct RepairExecutor(String, Arc<AtomicUsize>);
     impl AgentTaskExecutorAdapter for RepairExecutor {
         fn execute(
@@ -21003,7 +21035,9 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
             )
             .unwrap();
             self.1.fetch_add(1, Ordering::SeqCst);
-            ImmediateSuccessExecutor.execute(request, context)
+            let mut outcome = ImmediateSuccessExecutor.execute(request, context);
+            outcome.outputs = serde_json::json!({"review_form": test_review_form()});
+            outcome
         }
     }
 
@@ -21047,41 +21081,85 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
         options.identity.initial_plan.tasks[0].workspace.root =
             Some(options.workspace.to_worktree.clone());
         options.gates.verify.push("test -f conflict.txt".into());
+        options.workspace.source_refs = vec!["https://github.com/o/tracker/issues/1".into()];
+        options.identity.initial_plan.tasks[0].executor.model = Some("fixture-model".into());
         let run_id = &options.identity.initial_run_id;
         persist_initial_recipe(&options).unwrap();
         super::super::materialize_initial_cook_attempt(&options).unwrap();
-        seed_substantive_candidate_aggregate(
-            run_id, &options.identity.initial_plan, &repo.path().join(".git/candidate.patch"),
-            "diff --git a/conflict.txt b/conflict.txt\n--- a/conflict.txt\n+++ b/conflict.txt\n@@ -1 +1 @@\n-old\n+candidate\n",
-        );
+        let store = test_lifecycle_store();
+        let legacy = !matches!(fixture, TargetMoveFixture::Retained);
+        let partial = || super::super::CookRecoveryRequest {
+            publish: super::super::CookPublishRequest {
+                partial: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         let mut promotion = promotion_with_existing_path(run_id, &destination);
+        promotion
+            .verified_base
+            .as_mut()
+            .unwrap()
+            .sha
+            .clone_from(&base);
+        promotion.changed_files = vec!["conflict.txt".into()];
         promotion.candidate = Some(crate::agent_task::AgentTaskCandidate {
             base_sha: base,
             candidate_sha: candidate.clone(),
             tree_sha: tree,
         });
-        agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(promotion).unwrap())
-            .unwrap();
-        let error = TargetMove::Conflict {
-            tip: tip.clone(),
-            paths: vec!["conflict.txt".into()],
+        let mut aggregate = review_form_aggregate(&options.identity.initial_plan);
+        aggregate.outcomes[0].candidate = promotion.candidate.clone();
+        if !legacy {
+            aggregate.outcomes[0].outputs["review_form"]["completion"] = Value::from("incomplete");
+            aggregate.outcomes[0].outputs["review_form"]["incomplete_reason"] =
+                Value::from(REMAINING);
         }
-        .refusal(
-            &PublicationTarget {
-                kind: PublicationTargetKind::BaseBranch,
-                branch: "main".into(),
-                live_sha: Some(tip.clone()),
-                behind_by: Some(1),
-                ahead: Some(0),
-            },
-            &candidate,
-            run_id,
-        )
-        .unwrap();
-        let mut blocker = super::super::CookDeliveryBlocker::from_target_move(&error).unwrap();
-        let legacy = !matches!(fixture, TargetMoveFixture::Retained);
-        if legacy {
+        store
+            .record_run_aggregate(run_id, &options.identity.initial_plan, &aggregate)
+            .unwrap();
+        agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(&promotion).unwrap())
+            .unwrap();
+        if !legacy {
+            agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+                record.set_state_for_test(RunExecutionState::CandidateRecoverable);
+            })
+            .unwrap();
+            let mut performer = CapturePublishRecoveryPerformer::new(promotion);
+            performer.live_base = Some(tip.clone());
+            let (report, exit) =
+                super::super::recover_cook(cook_id, partial(), &performer).unwrap();
+            assert_eq!(exit, 1, "{report:?}");
+            let failure = report.failure.unwrap();
+            assert_eq!(
+                failure["details"]["target_move"]["cause"], "target_move.conflict",
+                "{failure}"
+            );
+            assert_eq!(
+                failure["details"]["next_command"],
+                format!("homeboy agent-task recover {run_id}")
+            );
+            assert!(!performer.pushed.get());
+        } else {
+            let error = TargetMove::Conflict {
+                tip: tip.clone(),
+                paths: vec!["conflict.txt".into()],
+            }
+            .refusal(
+                &PublicationTarget {
+                    kind: PublicationTargetKind::BaseBranch,
+                    branch: "main".into(),
+                    live_sha: Some(tip.clone()),
+                    behind_by: Some(1),
+                    ahead: Some(0),
+                },
+                &candidate,
+                run_id,
+            )
+            .unwrap();
+            let mut blocker = super::super::CookDeliveryBlocker::from_target_move(&error).unwrap();
             blocker.target_move = None;
+            store.record_cook_delivery_blocker(run_id, blocker).unwrap();
         }
         let tip = match fixture {
             TargetMoveFixture::LegacyLive => {
@@ -21097,17 +21175,8 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
             }
             TargetMoveFixture::Retained => tip,
         };
-        let store = test_lifecycle_store();
-        let blocked = store.record_cook_delivery_blocker(run_id, blocker).unwrap();
-        if legacy {
-            let recorded = &blocked.metadata["cook_delivery"]["delivery"]["blocker"];
-            assert_eq!(recorded["code"], "base_conflict");
-            assert_eq!(recorded["cause"], "target_move.conflict");
-            assert_eq!(recorded["paths"], serde_json::json!(["conflict.txt"]));
-            assert!(recorded.get("target_move").is_none());
-        }
         let (report, code) = super::super::recover_cook(
-            cook_id,
+            run_id,
             Default::default(),
             &crate::recovery_action::ControlPlaneRecoveryPerformer,
         )
@@ -21155,7 +21224,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
         );
         assert_eq!(
             exit,
-            0,
+            i32::from(!legacy),
             "{}",
             store.read_record(&successor.run_id).unwrap().metadata["cook_controller_failure"]
         );
@@ -21180,15 +21249,46 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
             .unwrap()
             .unwrap();
         assert!(repaired.applied_with_passing_verdict());
-        let candidate = repaired.candidate.unwrap();
+        let candidate = repaired.candidate.as_ref().unwrap();
         assert_eq!(candidate.base_sha, tip);
-        // The repair runs from the pinned tip, then --no-finalize delivers
-        // the verified repair to the local branch instead of leaving it staged.
-        for reference in ["HEAD", "refs/heads/cook"] {
-            assert_eq!(
-                homeboy_test_support::git::output(&destination, &["rev-parse", reference]),
-                candidate.candidate_sha
+        if legacy {
+            // --no-finalize delivers the complete repair to the local branch.
+            for reference in ["HEAD", "refs/heads/cook"] {
+                assert_eq!(
+                    homeboy_test_support::git::output(&destination, &["rev-parse", reference]),
+                    candidate.candidate_sha
+                );
+            }
+        }
+        // The fixture runs the detached controller in this process, so
+        // release its runner ownership to model that controller exiting.
+        agent_task_lifecycle::rewrite_record_for_test(&successor.run_id, |record| {
+            record.release_run_owner(
+                &agent_task_lifecycle::SealedWrite::for_test(),
+                agent_task_lifecycle::RunOwnerRole::Runner,
             );
+        })
+        .unwrap();
+        let mut performer = CapturePublishRecoveryPerformer::new(repaired);
+        performer.live_base = Some(tip);
+        let request = if legacy {
+            super::super::CookRecoveryRequest {
+                publish: super::super::CookPublishRequest {
+                    publish: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        } else {
+            partial()
+        };
+        let (report, exit) = super::super::recover_cook(cook_id, request, &performer).unwrap();
+        assert_eq!(report.run_id, successor.run_id);
+        assert_eq!(exit, 0, "{:?}", report.failure);
+        assert!(performer.created.get());
+        if !legacy {
+            assert_eq!(report.result.unwrap()["status"], "succeeded_partial");
+            assert!(performer.body.borrow().contains(REMAINING));
         }
     });
 }

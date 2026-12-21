@@ -80,7 +80,10 @@ pub(crate) fn continuation_child_owner(record: &AgentTaskRunRecord) -> Option<u3
         })
         .then(|| live_run_owner_pid(record, RunOwnerRole::Provider))
         .flatten();
-    let child_gate_owner_pid = (record.metadata["promotion_progress"]["active"] == true)
+    // Missing typed progress does not prove the recorded owner stopped.
+    let child_gate_owner_pid = record
+        .promotion_progress()
+        .is_none_or(|progress| progress.active)
         .then(|| live_run_owner_pid(record, RunOwnerRole::Promotion))
         .flatten();
     child_provider_owner_pid.or(child_gate_owner_pid)
@@ -141,8 +144,8 @@ pub(crate) fn live_gate_owner_at(
     record: &AgentTaskRunRecord,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<LiveGateOwner> {
-    let progress = record.metadata.get("promotion_progress")?;
-    if progress["active"] != true || progress["phase"] != "gate" {
+    let progress = record.promotion_progress()?;
+    if !progress.active || progress.phase != "gate" {
         return None;
     }
     if !crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
@@ -151,15 +154,16 @@ pub(crate) fn live_gate_owner_at(
         return None;
     }
     let owner_pid = live_run_owner_pid(record, RunOwnerRole::Promotion)?;
-    let heartbeat_at = progress["updated_at"].as_str()?.to_string();
+    let heartbeat_at = progress.updated_at.clone()?;
     let heartbeat = chrono::DateTime::parse_from_rfc3339(&heartbeat_at).ok()?;
     if (now - heartbeat.with_timezone(&chrono::Utc)).num_seconds()
         > LIVE_GATE_HEARTBEAT_WINDOW_SECONDS
     {
         return None;
     }
-    let elapsed_seconds = progress["started_at"]
-        .as_str()
+    let elapsed_seconds = progress
+        .started_at
+        .as_deref()
         .and_then(|started| chrono::DateTime::parse_from_rfc3339(started).ok())
         .map(|started| {
             (now - started.with_timezone(&chrono::Utc))
@@ -168,8 +172,9 @@ pub(crate) fn live_gate_owner_at(
         });
     Some(LiveGateOwner {
         owner_pid,
-        gate: progress["gate"]
-            .as_str()
+        gate: progress
+            .gate
+            .as_deref()
             .map(str::trim)
             .filter(|gate| !gate.is_empty())
             .map(str::to_string),
@@ -220,20 +225,16 @@ pub(crate) fn publication_reverification_at(
     record: &AgentTaskRunRecord,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<PublicationReverification> {
-    let progress = record
-        .metadata
-        .get("promotion_progress")
-        .filter(|progress| progress["active"] == true)?;
-    let reverification = progress.get(super::durable_progress::PUBLICATION_REVERIFICATION_KEY)?;
+    let progress = record.active_promotion_progress()?;
+    let reverification = progress.publication_reverification.as_ref()?;
     let owner_pid = live_run_owner_pid(record, RunOwnerRole::Promotion)?;
     Some(PublicationReverification {
         owner_pid,
-        target_sha: reverification["target_sha"].as_str()?.to_string(),
-        lab_runner: reverification["lab_runner"].as_str().map(str::to_string),
-        queued: !progress["admission_wait"].is_null(),
-        elapsed_seconds: reverification["started_at"]
-            .as_str()
-            .and_then(|started| chrono::DateTime::parse_from_rfc3339(started).ok())
+        target_sha: reverification.target_sha.clone(),
+        lab_runner: reverification.lab_runner.clone(),
+        queued: progress.admission_wait.is_some(),
+        elapsed_seconds: chrono::DateTime::parse_from_rfc3339(&reverification.started_at)
+            .ok()
             .map(|started| {
                 (now - started.with_timezone(&chrono::Utc))
                     .num_seconds()
@@ -873,7 +874,9 @@ impl CookRunState {
     /// leaving on its own error must not report such a run as stopped; that
     /// owner decides the outcome (#20241).
     pub(crate) fn carried_by_another_process(record: &AgentTaskRunRecord) -> Option<u32> {
-        let promoting = record.metadata["promotion_progress"]["active"] == true;
+        let promoting = record
+            .promotion_progress()
+            .is_none_or(|progress| progress.active);
         [
             crate::agent_task_service::live_cook_continuation(record)
                 .and_then(super::CookContinuationWork::owner_pid),
@@ -1762,13 +1765,6 @@ mod tests {
         let gating_with = |promotion: &str, phase: &str, pid: u64, heartbeat_age: i64| {
             let mut metadata = serde_json::json!({
                 "cook_id": "cook",
-                "promotion_progress": {
-                    "active": true,
-                    "phase": phase,
-                    "gate": "cargo check",
-                    "started_at": (now - chrono::Duration::seconds(204)).to_rfc3339(),
-                    "updated_at": (now - chrono::Duration::seconds(heartbeat_age)).to_rfc3339(),
-                },
             });
             set_cook_delivery_artifact_for_test(
                 &mut metadata,
@@ -1776,6 +1772,16 @@ mod tests {
                 serde_json::json!({ "status": promotion }),
             );
             let mut record = record(RunExecutionState::CandidateRecoverable, metadata);
+            record.set_promotion_progress_for_test(Some(
+                serde_json::from_value(serde_json::json!({
+                    "active": true,
+                    "phase": phase,
+                    "gate": "cargo check",
+                    "started_at": (now - chrono::Duration::seconds(204)).to_rfc3339(),
+                    "updated_at": (now - chrono::Duration::seconds(heartbeat_age)).to_rfc3339(),
+                }))
+                .unwrap(),
+            ));
             record.set_run_owner_for_test(super::super::StoredRunOwner::for_test(
                 RunOwnerRole::Promotion,
                 u32::try_from(pid).unwrap(),

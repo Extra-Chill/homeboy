@@ -3077,12 +3077,7 @@ impl JobStore {
             let repeat_recovery_is_safe = recovery
                 && inner.jobs.get(&job_id).is_some_and(|stored| {
                     let ownership = stored_job_execution_liveness(stored, &local_child_liveness);
-                    (ownership.driver_owned
-                        && matches!(
-                            ownership.state,
-                            Some(LocalChildLiveness::Dead | LocalChildLiveness::IdentityMismatch)
-                        ))
-                        || ownership.driver_supervises_live(stored.local_child.is_some())
+                    ownership.allows_repeat_recovery(stored.local_child.is_some())
                 });
             let stored = inner
                 .jobs
@@ -3345,11 +3340,12 @@ impl JobStore {
         request: LocalRunnerJobRequest,
         capacity: usize,
         existing_job: Option<(Job, bool)>,
+        requested_cpus: Option<u64>,
         run: F,
     ) -> Result<(JobRunner, bool)>
     where
         T: Serialize + Send + 'static,
-        F: FnOnce(JobHandle) -> Result<T> + Send + 'static,
+        F: FnOnce(JobHandle, Option<crate::job_cgroup::JobCgroup>) -> Result<T> + Send + 'static,
     {
         let (job, created) = match existing_job {
             Some(job) => job,
@@ -3377,7 +3373,7 @@ impl JobStore {
                 store: handle_store,
                 job_id,
             };
-            loop {
+            let cgroup = loop {
                 if job_handle.is_cancelled() {
                     return;
                 }
@@ -3412,6 +3408,27 @@ impl JobStore {
                         return;
                     }
                 }
+                use crate::job_cgroup::CpuAdmission;
+                let cgroup =
+                    match crate::job_cgroup::try_admit_cpu(&job_id.to_string(), requested_cpus) {
+                        Ok(CpuAdmission::Unavailable) => None,
+                        Ok(CpuAdmission::Granted(group)) => Some(group),
+                        Ok(CpuAdmission::Waiting) => {
+                            if worker_store
+                                .set_direct_pending_admission(job_id, Some("cpu_capacity".into()))
+                                .is_err()
+                            {
+                                return;
+                            }
+                            thread::sleep(std::time::Duration::from_secs(1));
+                            continue;
+                        }
+                        Err(error) => {
+                            let _ = worker_store
+                                .fail(job_id, format!("CPU grant admission failed: {error}"));
+                            return;
+                        }
+                    };
                 match worker_store.reserve_local_child_with_runner_capacity(
                     job_id,
                     &request
@@ -3421,8 +3438,11 @@ impl JobStore {
                         .runner_id,
                     capacity,
                 ) {
-                    Ok(true) => break,
-                    Ok(false) => thread::sleep(std::time::Duration::from_millis(10)),
+                    Ok(true) => break cgroup,
+                    Ok(false) => {
+                        drop(cgroup);
+                        thread::sleep(std::time::Duration::from_millis(10));
+                    }
                     Err(error) => {
                         // A successor generation re-admitted this job (#18147);
                         // it owns the job now, so this stale waiter stands down.
@@ -3432,11 +3452,12 @@ impl JobStore {
                         return;
                     }
                 }
-            }
+            };
             let _ = job_handle.progress(serde_json::json!({
                 "phase": "local_child_worker_started",
+                "cpu_grant": cgroup.as_ref().map(|group| group.cpu_grant()).unwrap_or_default(),
             }));
-            match run(job_handle) {
+            match run(job_handle, cgroup) {
                 Ok(output) => {
                     let _ = worker_store.complete(job_id, serde_json::to_value(output).ok());
                 }
@@ -3575,7 +3596,9 @@ impl JobStore {
         }
         let admitted = pressure.admission_reason.is_none();
         // The wait is recorded once when it starts, not on every probe.
-        if previous == pressure.admission_reason {
+        if previous == pressure.admission_reason
+            || (admitted && previous.as_deref() == Some("cpu_capacity"))
+        {
             return Ok(admitted);
         }
         self.set_direct_pending_admission(job_id, pressure.admission_reason.clone())?;
@@ -4628,6 +4651,15 @@ struct JobExecutionLiveness {
 }
 
 impl JobExecutionLiveness {
+    fn allows_repeat_recovery(&self, has_local_child: bool) -> bool {
+        (self.driver_owned
+            && matches!(
+                self.state,
+                Some(LocalChildLiveness::Dead | LocalChildLiveness::IdentityMismatch)
+            ))
+            || self.driver_supervises_live(has_local_child)
+    }
+
     /// A detached process supervised from its driver's checkpoint outlives
     /// the daemon, unlike a daemon-managed spawn record.
     fn driver_supervises_live(&self, has_local_child: bool) -> bool {
@@ -5336,11 +5368,8 @@ mod local_child_tests {
         );
     }
 
-    /// Without a start-time discriminator, PID liveness is the only proof: a
-    /// live PID blocks recovery (once, without repeated diagnostics) and an
-    /// absent PID terminalizes the job.
     #[test]
-    fn unsupported_identity_follows_pid_liveness() {
+    fn unsupported_identity_is_terminalized_without_signaling_the_pid() {
         for (pid, pid_alive) in [(std::process::id(), true), (u32::MAX, false)] {
             let store = JobStore::default().with_daemon_lease("dead-lease".to_string());
             let job = store.create("runner.exec");
@@ -5362,19 +5391,15 @@ mod local_child_tests {
             let first = store
                 .reconcile_dead_generation_jobs("successor-lease")
                 .expect("first recovery");
-            if !pid_alive {
-                assert!(first.protected_job_ids.is_empty());
-                assert_eq!(store.get(job.id).expect("job").status, JobStatus::Failed);
-                continue;
+            assert_eq!(first.terminalized_count(), 1);
+            let failed = store.get(job.id).expect("job");
+            assert_eq!(failed.status, JobStatus::Failed);
+            if pid_alive {
+                assert!(failed
+                    .stale_reason
+                    .unwrap()
+                    .contains("identity could not be verified"));
             }
-            let event_count = store.events(job.id).expect("events").len();
-            let second = store
-                .reconcile_dead_generation_jobs("successor-lease")
-                .expect("repeated recovery stays blocked");
-            assert_eq!(first.protected_job_ids, vec![job.id]);
-            assert_eq!(second.protected_job_ids, vec![job.id]);
-            assert_eq!(store.events(job.id).expect("events").len(), event_count);
-            assert_eq!(store.get(job.id).expect("job").status, JobStatus::Running);
         }
     }
 

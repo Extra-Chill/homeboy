@@ -1819,13 +1819,18 @@ candidate and gate commands (green publishes, red records the gate
 failure); `--preflight` reports this as `result.gate_job_adoption`. A receipt
 that cannot be read or names another candidate or command is not
 adopted: a fresh gate requires `--reason`, and the receipt rejection
-is recorded in `replacement_gate_job_adoptions`.
+is recorded in the run’s replacement-gate execution history.
+
+Promotion progress and replacement-gate execution state are owned by the
+run lifecycle, not by run metadata. After upgrading, use
+`homeboy agent-task recover` for interrupted runs; old metadata is not used
+as evidence that a gate is safe to repeat.
 
 `status` and `diagnose` use the Cook recovery plan for their next action. For a retained candidate-code verdict, `homeboy agent-task recover <run>` submits the failure as candidate-bound Cook feedback to start a provider repair. A concrete environment failure (such as a missing Playwright browser, rejected credentials, or failed runner workspace materialization) stops Cook as `blocked_environment`, separate from a candidate verdict or a transient runner outage. Repair the environment named in the diagnostic, then run `homeboy agent-task recover <run>` (`--regate` for explicit gate recovery). Gate recovery keeps the same candidate and attempt, reuses passing evidence for the unchanged gate contract, and does not dispatch the agent again. If credentials were rejected before the provider could do work, recovery retries that provider step on the same Cook attempt. Use `--regate` to re-verify with corrected gate commands or budgets; `--gate-no-progress-timeout-seconds 0` disables the no-progress limit. A Lab gate job cancelled on the runner never judged the candidate: it leaves the Cook `candidate_recoverable` with that gate unavailable (`runner.job_cancelled`), not blocked on Lab transport. Other supervision stops (`no_progress`) can also call for re-gating.
 
 If the recorded destination for a rebased PR continuation is back at the exact, clean PR head it started from, recovery reapplies the attempt's harvested candidate before running gates. It does not reset a dirty destination or a destination that moved to another branch or commit.
 
-A recorded delivery conflict or a red re-verification on a moved publication target starts a repair attempt with the retained blocker as feedback. That attempt keeps the Cook's gates and uses the exact target tip that produced the verdict; a harvest replay conflict instead uses the recorded Cook base. If re-verification could not reach a verdict, recovery retries publication, but the no-progress guard stops an unchanged repeat.
+A recorded delivery conflict or a red re-verification on a moved publication target starts a repair attempt with the retained blocker as feedback. That attempt keeps the Cook's gates and uses the exact target tip that produced the verdict; a harvest replay conflict instead uses the recorded Cook base. For a moved-target conflict, run the `homeboy agent-task recover <attempt>` command named in the error, without a publication flag. Repair preserves the agent's completion verdict, so a green repair can be published with `--publish-partial` if incomplete or `--publish` if complete. If re-verification could not reach a verdict, recovery retries publication, but the no-progress guard stops an unchanged repeat.
 
 If an older controller stopped a Lab Cook with `agent_task.committed_harvest_git_failed` because `controller_bundle` or `runner_origin_fetch` was reported as untrusted, upgrade Homeboy and run `homeboy agent-task recover <cook-id>`. For this pre-provider refusal, recovery stages a replacement of the same numbered attempt rather than trying to promote or re-gate a candidate that was never harvested.
 

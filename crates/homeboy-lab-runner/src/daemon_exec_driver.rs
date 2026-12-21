@@ -313,6 +313,7 @@ fn execute_daemon_exec(
             .map(super::staged_workspace::StagedWorkspaceDirectory::fd),
         prepared.output_dir.as_deref(),
         prepared.cpus.as_deref(),
+        prepared.job_cgroup.clone(),
     )?;
     let (stdout, stderr) = super::execution::redaction::redact_runner_exec_streams(
         output.stdout,

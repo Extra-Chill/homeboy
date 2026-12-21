@@ -3819,16 +3819,19 @@ impl CancellationAttempt {
                 .map(|phase| phase.step)
                 .or_else(|| {
                     record
-                        .metadata
-                        .pointer("/promotion_progress/phase")
-                        .or_else(|| record.metadata.pointer("/cook_progress/phase"))
-                        .and_then(Value::as_str)
+                        .promotion_progress()
+                        .map(|progress| progress.phase.as_str())
+                        .or_else(|| {
+                            record
+                                .metadata
+                                .pointer("/cook_progress/phase")
+                                .and_then(Value::as_str)
+                        })
                         .map(str::to_owned)
                 });
         let gate_job = record
-            .metadata
-            .pointer("/promotion_progress/runner_job_id")
-            .and_then(Value::as_str)
+            .promotion_progress()
+            .and_then(|progress| progress.runner_job_id.as_deref())
             .and_then(|id| record.owned_gate_jobs.get_key_value(id))
             .or_else(|| {
                 (record.owned_gate_jobs.len() == 1)
@@ -5301,10 +5304,8 @@ pub(crate) fn phase(record: &AgentTaskRunRecord) -> Option<String> {
         return Some("provider_execution".to_string());
     }
     if record.owner_process_is_running() {
-        if let Some(progress) = record.metadata.get("promotion_progress") {
-            if let Some(phase) = progress.get("phase").and_then(Value::as_str) {
-                return Some(bounded(phase, STATE_BOUND));
-            }
+        if let Some(progress) = record.promotion_progress() {
+            return Some(bounded(&progress.phase, STATE_BOUND));
         }
         if record.metadata["cook_progress"]["phase"] == "provider_execution" {
             return Some("provider_execution".to_string());
@@ -6021,27 +6022,23 @@ fn live_promotion_progress(record: &AgentTaskRunRecord, now: DateTime<Utc>) -> O
 
 /// The recorded promotion progress as one line, without checking its owner.
 fn promotion_progress_line(record: &AgentTaskRunRecord, now: DateTime<Utc>) -> Option<String> {
-    let progress = record.metadata.get("promotion_progress")?;
-    if progress.get("active").and_then(Value::as_bool) != Some(true) {
+    let progress = record.promotion_progress()?;
+    if !progress.active {
         return None;
     }
-    let text = |key: &str| {
-        progress
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-    };
-    let subject = text("gate").or_else(|| text("phase"))?;
-    let latest = text("output_tail")
+    fn text(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|value| !value.is_empty())
+    }
+    let subject = text(progress.gate.as_deref()).or_else(|| text(Some(&progress.phase)))?;
+    let latest = text(progress.output_tail.as_deref())
         .and_then(|tail| {
             tail.lines()
                 .rev()
                 .map(str::trim)
                 .find(|line| !line.is_empty())
         })
-        .or_else(|| text("detail"));
-    let elapsed = text("started_at")
+        .or_else(|| text(progress.detail.as_deref()));
+    let elapsed = text(progress.started_at.as_deref())
         .and_then(|started| DateTime::parse_from_rfc3339(started).ok())
         .map(|started| (now - started.with_timezone(&Utc)).num_seconds().max(0) as u64);
     let mut line = match latest {
@@ -6064,9 +6061,8 @@ fn heartbeat_at(record: &AgentTaskRunRecord) -> Option<String> {
         .filter(|value| !value.trim().is_empty())
         .or_else(|| {
             record
-                .metadata
-                .pointer("/promotion_progress/updated_at")
-                .and_then(Value::as_str)
+                .promotion_progress()
+                .and_then(|progress| progress.updated_at.as_deref())
                 .map(str::to_string)
         })
         .or_else(|| {
@@ -6161,9 +6157,8 @@ fn gates(
         .collect();
     if record.owner_process_is_running() {
         if let Some(gate) = record
-            .metadata
-            .pointer("/promotion_progress/gate")
-            .and_then(Value::as_str)
+            .promotion_progress()
+            .and_then(|progress| progress.gate.as_deref())
             .filter(|gate| !gate.trim().is_empty())
         {
             if !gates
@@ -7520,14 +7515,17 @@ mod tests {
         let mut record = live_gate_driver_candidate();
         let now = chrono::Utc::now();
         record.metadata["cook_id"] = json!(AGENT_TASK_COOK);
-        record.metadata["promotion_progress"] = json!({
-            "active": true,
-            "phase": "gate",
-            "gate": "cargo check",
-            "detail": "gate elapsed=204000ms last-progress=100ms",
-            "started_at": (now - chrono::Duration::seconds(204)).to_rfc3339(),
-            "updated_at": now.to_rfc3339(),
-        });
+        record.set_promotion_progress_for_test(Some(
+            serde_json::from_value(json!({
+                "active": true,
+                "phase": "gate",
+                "gate": "cargo check",
+                "detail": "gate elapsed=204000ms last-progress=100ms",
+                "started_at": (now - chrono::Duration::seconds(204)).to_rfc3339(),
+                "updated_at": now.to_rfc3339(),
+            }))
+            .unwrap(),
+        ));
         let promotion_owner = |pid| {
             crate::agent_task_lifecycle::StoredRunOwner::for_test(
                 crate::agent_task_lifecycle::RunOwnerRole::Promotion,

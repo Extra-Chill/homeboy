@@ -587,10 +587,9 @@ fn dead_generation_reconciliation_recovers_results_and_only_fails_unfinished_dea
 }
 
 /// An unstamped active job has no live owner either: while the successor holds
-/// the owner lock it is a dead generation's work, reported for attestation
-/// because it recorded no child.
+/// the owner lock it is a dead generation's work and cannot be resumed.
 #[test]
-fn unstamped_active_job_is_a_dead_generation_job_needing_attestation() {
+fn unstamped_active_job_fails_on_restart() {
     let temp = tempfile::tempdir().expect("temp dir");
     let path = temp.path().join(crate::paths::OBSERVATION_DB_FILENAME);
     let legacy = JobStore::open_without_reconciliation(&path).expect("open legacy store");
@@ -602,41 +601,11 @@ fn unstamped_active_job_is_a_dead_generation_job_needing_attestation() {
         .reconcile_dead_generation_jobs("lease-live")
         .expect("reconcile dead generations");
 
-    assert_eq!(diagnostics.needs_attestation_job_ids, vec![legacy_job.id]);
+    assert_eq!(diagnostics.terminalized_count(), 1);
     assert_eq!(
         store.get(legacy_job.id).expect("legacy job").status,
-        JobStatus::Running
+        JobStatus::Failed
     );
-}
-
-#[test]
-fn dead_lease_reconciliation_follows_recorded_child_liveness() {
-    for (child_alive, expected_status) in [(true, JobStatus::Running), (false, JobStatus::Failed)] {
-        let store = JobStore::default().with_daemon_lease("lease-dead".to_string());
-        let job = store.create("runner.exec");
-        record_test_local_child(&store, job.id, 4242);
-
-        let diagnostics = store
-            .reconcile_dead_generation_jobs_with_child_liveness("lease-live", |pid| {
-                child_alive && pid == 4242
-            })
-            .expect("reconcile dead lease");
-
-        assert_eq!(
-            diagnostics.protected_job_ids,
-            if child_alive { vec![job.id] } else { vec![] }
-        );
-        assert_eq!(diagnostics.terminalized_count(), usize::from(!child_alive));
-        assert_eq!(store.get(job.id).expect("job").status, expected_status);
-        if child_alive {
-            assert!(store.events(job.id).expect("events").iter().all(|event| {
-                event
-                    .data
-                    .as_ref()
-                    .is_none_or(|data| data["reason"] != json!("dead_daemon_lease"))
-            }));
-        }
-    }
 }
 
 #[test]
@@ -661,10 +630,8 @@ fn child_identity_is_durable_before_a_job_becomes_running() {
     }));
 }
 
-/// #15556 chaos case 2: a running job with no recorded child is left exactly
-/// as it was and reported; nothing in process can prove its workload is gone.
 #[test]
-fn missing_child_identity_is_left_untouched_and_reported_for_attestation() {
+fn missing_child_identity_is_a_durable_restart_failure() {
     let temp = tempfile::tempdir().expect("temp dir");
     let path = temp.path().join(crate::paths::OBSERVATION_DB_FILENAME);
     let store = JobStore::open_without_reconciliation(&path)
@@ -672,15 +639,18 @@ fn missing_child_identity_is_left_untouched_and_reported_for_attestation() {
         .with_daemon_lease("lease-dead".to_string());
     let job = store.create("runner.exec");
     store.start(job.id).expect("start pid-less job");
-    let before = super::durable_snapshot(&path);
-
     let diagnostics = store
         .reconcile_dead_generation_jobs("lease-live")
         .expect("reconcile dead generations");
 
-    assert_eq!(diagnostics.needs_attestation_job_ids, vec![job.id]);
-    assert_eq!(diagnostics.terminalized_count(), 0);
-    assert_eq!(super::durable_snapshot(&path), before);
+    assert_eq!(diagnostics.terminalized_count(), 1);
+    let reopened = JobStore::open_without_reconciliation(&path).unwrap();
+    let failed = reopened.get(job.id).unwrap();
+    assert_eq!(failed.status, JobStatus::Failed);
+    assert!(failed
+        .stale_reason
+        .unwrap()
+        .contains("no recorded execution identity"));
 }
 
 /// `--attest-absent` checks every named job before it mutates any: a refused

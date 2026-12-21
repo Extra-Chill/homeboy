@@ -191,7 +191,8 @@ pub use cook_recovery::{
 #[cfg(test)]
 pub(crate) use cook_recovery::{cook_recovery_step, CookRecoveryInputs};
 pub(crate) use cook_recovery::{
-    incomplete_review_recovery_command, record_base_conflict, regate_recovery_command,
+    incomplete_review_recovery_command, record_base_conflict, recorded_delivery_blocker,
+    regate_recovery_command,
 };
 pub use cook_task_pr::COOK_TASK_PR_FIELDS;
 

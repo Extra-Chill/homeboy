@@ -4737,12 +4737,6 @@ mod tests {
                 CookRecoveryStep::RepairTarget,
             ),
             (
-                Code::BaseConflict,
-                "target_move.conflict",
-                true,
-                CookRecoveryStep::RepairTarget,
-            ),
-            (
                 Code::Gate(GateVerdict::GateFailed),
                 "target_move.red",
                 true,

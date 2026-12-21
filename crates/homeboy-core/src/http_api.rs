@@ -674,11 +674,36 @@ where
             }
             body
         }
-        HttpEndpoint::Job { id } => json!({
-            "command": "api.jobs.show",
-            "job": job_store.read_local_runner_job(parse_job_id(id)?)?,
-            "admission": job_store.pending_admission_report(parse_job_id(id)?)?,
-        }),
+        HttpEndpoint::Job { id } => {
+            let job_id = parse_job_id(id)?;
+            let job = job_store.read_local_runner_job(job_id)?;
+            let cpu_grant = if job.operation == "runner.exec" {
+                crate::job_cgroup::live_cpu_grant(job_id).or_else(|| {
+                    job_store
+                        .events(job_id)
+                        .ok()?
+                        .iter()
+                        .rev()
+                        .find_map(|event| {
+                            let data = event.data.as_ref()?;
+                            let grant = data.pointer("/metrics/usage/cpu_grant").or_else(|| {
+                                (data["phase"] == "local_child_worker_started")
+                                    .then(|| data.get("cpu_grant"))
+                                    .flatten()
+                            })?;
+                            serde_json::from_value(grant.clone()).ok()
+                        })
+                })
+            } else {
+                None
+            };
+            json!({
+                "command": "api.jobs.show",
+                "job": job,
+                "admission": job_store.pending_admission_report(job_id)?,
+                "cpu_grant": cpu_grant,
+            })
+        }
         HttpEndpoint::JobEvents { id } => json!({
             "command": "api.jobs.events",
             "job_id": id,

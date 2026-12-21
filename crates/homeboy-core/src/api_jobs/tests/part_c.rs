@@ -216,7 +216,8 @@ fn new_daemon_lease_recovers_adopted_pre_worker_job_once() {
             request,
             1,
             Some((recovered, true)),
-            |handle| {
+            None,
+            |handle, _| {
                 handle.start_with_reserved_child_identity(
                     std::process::id(),
                     None,
@@ -526,7 +527,8 @@ fn live_worker_slower_than_the_reservation_lease_still_spawns() {
             request,
             1,
             None,
-            move |handle| {
+            None,
+            move |handle, _| {
                 reserved_tx.send(()).expect("signal reserved");
                 // Pre-spawn preparation stalls here, past the lease.
                 release_rx.recv().expect("release worker");

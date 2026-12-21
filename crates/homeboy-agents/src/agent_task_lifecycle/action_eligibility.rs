@@ -735,8 +735,11 @@ mod tests {
                 }
             }
             RunOwnerRole::ReplacementGate => {
-                record.metadata["replacement_gate_execution_fences"] =
-                    json!({ "verify-replacement": { "state": "started" } });
+                record
+                    .replacement_gate_execution_mut(
+                        &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                    )
+                    .fence = Some(crate::agent_task_lifecycle::ReplacementGateFence::Controller);
                 match replacement_gate_execution_owner_live(record) {
                     Some(true) => OwnerLiveness::Live,
                     _ => OwnerLiveness::Dead,

@@ -390,7 +390,6 @@ fn complete_without_controller_replacement(
         runners_skipped,
         // No binary swap happened, so resident services already run the
         // current binary and need no restart.
-        daemon_pending_restart: None,
         services_restarted: Vec::new(),
         services_pending_restart: Vec::new(),
         operation_id: None,
@@ -400,8 +399,7 @@ fn complete_without_controller_replacement(
         result.extension_skips.extend(orphan_extension_warnings());
         report_host_runner_service(&mut result);
     }
-    result.daemon_pending_restart =
-        converge_resident_daemon_after_controller_reconciliation(&completion)?;
+    converge_resident_daemon_after_controller_reconciliation(&completion)?;
     if completion.superseded {
         invalidate_superseded_evidence(&mut result);
     }
@@ -903,8 +901,7 @@ fn run_controller_upgrade_with_operation(
                 restart_resident_services_after_reconciliation(completion_superseded, || {
                     restart_resident_services_after_swap(success, skip_services)
                 });
-            let daemon_pending_restart =
-                converge_resident_daemon_after_controller_reconciliation(&completion)?;
+            converge_resident_daemon_after_controller_reconciliation(&completion)?;
 
             let runner_disposition = runner_convergence_disposition(
                 runner_completion_is_skipped(upgrade_completed, completion_superseded),
@@ -990,7 +987,6 @@ fn run_controller_upgrade_with_operation(
                 // exits immediately afterwards. Re-execing only `--version` skips the
                 // normal completion path and provides no lifecycle benefit.
                 restart_required: false,
-                daemon_pending_restart,
                 extensions_unrefreshed: warn_unrefreshed_symlinked_extensions(&extensions_updated),
                 extensions_updated,
                 extensions_skipped: extension_skips
@@ -1052,7 +1048,6 @@ fn source_upgrade_noop_result(
         partial: false,
         // No upgrade occurred, so there is no runner-convergence claim to make.
         runner_convergence: None,
-        daemon_pending_restart: None,
         message: decision.no_op_message(),
         restart_required: false,
         extensions_updated: Vec::new(),
@@ -1128,7 +1123,6 @@ fn runner_preflight_failure_result(
         )),
         partial: true,
         runner_convergence: Some(RunnerConvergenceDisposition::Partial),
-        daemon_pending_restart: None,
         message: "runner_preflight_failed: controller was not updated".to_string(),
         restart_required: false,
         extensions_updated: Vec::new(),
@@ -1189,7 +1183,6 @@ fn extension_preflight_failure_result(
         )),
         partial: true,
         runner_convergence: None,
-        daemon_pending_restart: None,
         message,
         restart_required: false,
         extensions_updated: Vec::new(),
@@ -1574,7 +1567,6 @@ fn run_targeted_runner_upgrade(
     })?;
 
     Ok(UpgradeResult {
-        daemon_pending_restart: None,
         command: "upgrade".to_string(),
         token_source: crate::upgrade::github_api::token_source(),
         install_method,
@@ -2135,16 +2127,16 @@ const INSTALLED_DAEMON_START_WAIT: Duration = Duration::from_secs(45);
 /// Lab Cook timeout for a daemon that already matches the installed binary.
 fn converge_resident_daemon_after_controller_reconciliation(
     completion: &ControllerCompletionIdentity,
-) -> Result<Option<DaemonPendingRestart>> {
+) -> Result<()> {
     #[cfg(test)]
     if TEST_SKIP_DAEMON_CONVERGENCE.get() {
-        return Ok(None);
+        return Ok(());
     }
     if completion.superseded {
-        return Ok(None);
+        return Ok(());
     }
     let Some(installed_identity) = completion.build_identity.as_deref() else {
-        return converge_invoking_daemon();
+        return homeboy_core::daemon::converge_current_build_daemon();
     };
     let invoking = build_identity::current().display;
     let status = homeboy_core::daemon::read_status()?;
@@ -2160,19 +2152,18 @@ fn converge_resident_daemon_after_controller_reconciliation(
         daemon_identity,
         status.freshness.lease_id.as_deref().is_some(),
     ) {
-        PromotedDaemonStart::InProcess => converge_invoking_daemon(),
-        PromotedDaemonStart::AlreadyInstalled => Ok(None),
-        PromotedDaemonStart::PendingRestart => {
-            daemon_convergence_result(Err(upgrade_daemon_start_required(
-                "the stale resident daemon has no exact lease identity to stop safely",
-            )))
-        }
+        PromotedDaemonStart::InProcess => homeboy_core::daemon::converge_current_build_daemon(),
+        PromotedDaemonStart::AlreadyInstalled => Ok(()),
+        PromotedDaemonStart::MissingLease => Err(upgrade_daemon_start_error(
+            "the stale resident daemon has no exact lease identity to stop safely",
+        )),
         PromotedDaemonStart::InstalledBinary => {
-            daemon_convergence_result(start_installed_daemon(installed_identity, None))
+            start_installed_daemon(installed_identity, None).map(|_| ())
         }
-        PromotedDaemonStart::RestartInstalledBinary => daemon_convergence_result(
-            start_installed_daemon(installed_identity, status.freshness.lease_id.as_deref()),
-        ),
+        PromotedDaemonStart::RestartInstalledBinary => {
+            start_installed_daemon(installed_identity, status.freshness.lease_id.as_deref())
+                .map(|_| ())
+        }
     }
 }
 
@@ -2182,7 +2173,7 @@ enum PromotedDaemonStart {
     AlreadyInstalled,
     InstalledBinary,
     RestartInstalledBinary,
-    PendingRestart,
+    MissingLease,
 }
 
 fn promoted_daemon_start(
@@ -2204,34 +2195,13 @@ fn promoted_daemon_start(
         return PromotedDaemonStart::AlreadyInstalled;
     }
     if !has_lease {
-        PromotedDaemonStart::PendingRestart
+        PromotedDaemonStart::MissingLease
     } else {
         PromotedDaemonStart::RestartInstalledBinary
     }
 }
 
-fn converge_invoking_daemon() -> Result<Option<DaemonPendingRestart>> {
-    daemon_convergence_result(homeboy_core::daemon::converge_current_build_idle_daemon())
-}
-
-fn daemon_convergence_result(result: Result<bool>) -> Result<Option<DaemonPendingRestart>> {
-    match result {
-        Ok(_) => Ok(None),
-        Err(error) if error.details["restart_required"] == true => Ok(Some(DaemonPendingRestart {
-            reason: error.message,
-            recovery_command: error.details["recovery_command"]
-                .as_str()
-                .unwrap_or("homeboy daemon ensure-running")
-                .to_string(),
-            protected_job_count: error.details["protected_job_count"]
-                .as_u64()
-                .map(|count| count as usize),
-        })),
-        Err(error) => Err(error),
-    }
-}
-
-fn upgrade_daemon_start_required(cause: &str) -> Error {
+fn upgrade_daemon_start_error(cause: &str) -> Error {
     let command = homeboy_core::daemon::recovery_actions::ensure_running().render_command();
     let mut error = Error::validation_invalid_argument(
         "daemon_build_identity",
@@ -2241,7 +2211,6 @@ fn upgrade_daemon_start_required(cause: &str) -> Error {
         None,
         Some(vec![format!("Run: {command}")]),
     );
-    error.details["restart_required"] = serde_json::Value::Bool(true);
     error.details["recovery_command"] = serde_json::Value::String(command);
     error
 }
@@ -2271,17 +2240,11 @@ pub fn start_installed_daemon(
                         .is_some_and(|state| state.build_identity.display == installed_identity)
             })
             .map(|_| true)
-            .map_err(|error| upgrade_daemon_start_required(&error.message));
+            .map_err(|error| upgrade_daemon_start_error(&error.message));
         }
-        // A refused stop leaves the old daemon serving; starting a second one
-        // would only contend for its owner lock. Report it pending (#15436).
-        if let Err(error) = homeboy_core::daemon::stop_for_lease(lease_id) {
-            return Err(if error.details["restart_required"] == true {
-                error
-            } else {
-                upgrade_daemon_start_required(&error.message)
-            });
-        }
+        // Never start beside a daemon whose exact lease could not be stopped.
+        homeboy_core::daemon::stop_for_lease(lease_id)
+            .map_err(|error| upgrade_daemon_start_error(&error.message))?;
     }
     let binary = active_binary_path()?;
     let mut command = Command::new(&binary);
@@ -4755,7 +4718,6 @@ mod convergence_tests {
             runners: Some(component_status("partial", "stale runner evidence")),
             partial: true,
             runner_convergence: Some(RunnerConvergenceDisposition::Partial),
-            daemon_pending_restart: None,
             message: "stale runner and extension classifications".to_string(),
             restart_required: false,
             extensions_updated: vec![stale_extension],
@@ -5359,8 +5321,7 @@ mod pinned_release_tests {
 
 #[cfg(test)]
 mod promoted_daemon_tests {
-    use super::{promoted_daemon_start, upgrade_daemon_start_required, PromotedDaemonStart};
-    use homeboy_core::error::Error;
+    use super::{promoted_daemon_start, PromotedDaemonStart};
 
     const OLD: &str = "homeboy 0.391.1+old";
     const NEW: &str = "homeboy 0.391.2+new";
@@ -5405,7 +5366,7 @@ mod promoted_daemon_tests {
                 true,
                 Some(OLD),
                 false,
-                PromotedDaemonStart::PendingRestart,
+                PromotedDaemonStart::MissingLease,
             ),
         ] {
             assert_eq!(
@@ -5414,42 +5375,6 @@ mod promoted_daemon_tests {
                 "{invoking} {running} {resident:?} {lease}"
             );
         }
-    }
-
-    #[test]
-    fn protected_daemon_replacement_returns_a_successful_pending_note() {
-        let mut error = upgrade_daemon_start_required("protected jobs hold the daemon");
-        error.details["protected_job_count"] = serde_json::json!(15);
-        let pending = super::daemon_convergence_result(Err(error))
-            .unwrap()
-            .unwrap();
-        assert!(pending.reason.contains("protected jobs"));
-        assert_eq!(pending.recovery_command, "homeboy daemon ensure-running");
-        assert_eq!(pending.protected_job_count, Some(15));
-    }
-
-    #[test]
-    fn real_daemon_startup_failure_remains_an_error() {
-        let error = Error::internal_unexpected("daemon executable could not start");
-        assert!(super::daemon_convergence_result(Err(error)).is_err());
-    }
-
-    #[test]
-    fn startup_timeout_is_not_a_deferred_restart() {
-        let mut startup = Error::internal_unexpected(
-            "daemon startup did not reach a work-admitting lease before timeout: the daemon binary was stale (did not match this Homeboy build)",
-        );
-        startup.details = serde_json::json!({
-            "classification": "terminal_pre_provider_startup",
-            "safe_next_action": "Retry the same Lab Cook. Inspect `homeboy daemon status` if the failure repeats.",
-        });
-
-        let error = super::daemon_convergence_result(Err(startup)).unwrap_err();
-        assert_eq!(
-            error.details["classification"],
-            "terminal_pre_provider_startup"
-        );
-        assert_ne!(error.details["restart_required"], true);
     }
 }
 
