@@ -3504,8 +3504,8 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
             (receipt, reverification_skip.clone()),
         )
     };
-    if explicit_scope {
-        return partial_publication::prepare_publication_scope(
+    let result = if explicit_scope {
+        partial_publication::prepare_publication_scope(
             &run_id,
             &recipe,
             request,
@@ -3514,14 +3514,15 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
             lifecycle_store,
             &proof,
             &mut publish,
-        );
-    }
-    let result = publish(preflight, None);
+        )
+    } else {
+        publish(preflight, None)
+    };
     if !preflight {
         if let Some(url) = result
             .as_ref()
             .ok()
-            .filter(|_| verify_ci)
+            .filter(|_| !explicit_scope && verify_ci)
             .and_then(|value| value["pr_url"].as_str())
         {
             super::cook_ci::save(
