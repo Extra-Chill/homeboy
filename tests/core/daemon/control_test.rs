@@ -1092,27 +1092,18 @@ fn ensure_running_defers_a_stale_service_managed_daemon_to_its_manager() {
     assert_eq!(super::stale_daemon_action(&fresh), None);
 }
 
-/// An explicit drain does not keep a stale build running. The successor
-/// reconciles active jobs through `RestartDisposition`.
+/// Active jobs do not keep a stale build running. The successor reconciles
+/// them through `RestartDisposition`.
 #[test]
-fn ensure_running_restarts_a_stale_drain_even_with_active_jobs() {
-    with_isolated_home(|_| {
-        let mut stale = managed_status(Some(fake_daemon(4242, "lease-drain")), false);
-        stale.freshness.active_jobs = 1;
-        std::fs::write(
-            super::super::drain_path().expect("drain path"),
-            "lease-drain",
-        )
-        .expect("record drain marker");
-        assert!(stale.draining(), "the drain marker names this lease");
-        assert!(!super::defers_to_drain(&stale));
-        assert_eq!(
-            super::stale_daemon_action(&stale),
-            Some(super::StaleDaemonAction::RestartServiceManaged(
-                "lease-drain"
-            ))
-        );
-    });
+fn ensure_running_restarts_a_stale_daemon_even_with_active_jobs() {
+    let mut stale = managed_status(Some(fake_daemon(4242, "lease-busy")), false);
+    stale.freshness.active_jobs = 1;
+    assert_eq!(
+        super::stale_daemon_action(&stale),
+        Some(super::StaleDaemonAction::RestartServiceManaged(
+            "lease-busy"
+        ))
+    );
 }
 
 /// #17387: restarting a service-managed daemon signals the exact leased
@@ -1124,7 +1115,7 @@ fn service_managed_restart_waits_for_the_managers_replacement() {
     let new = fake_daemon(4343, "lease-new");
     let mut reads = VecDeque::from([
         managed_status(Some(old.clone()), false),
-        // The old daemon is still draining, then gone, then replaced.
+        // The old daemon is still stopping, then gone, then replaced.
         managed_status(Some(old.clone()), false),
         managed_status(None, false),
         managed_status(Some(new.clone()), true),

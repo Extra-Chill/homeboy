@@ -1049,12 +1049,11 @@ pub fn record_claimed_detached_cook_step_admission_in_store(
     cook_id: &str,
     launcher_id: &str,
     job_id: &str,
-    pending_reason: Option<&str>,
 ) -> Result<AgentTaskRunRecord> {
     apply_cook_handoff_event(
         lifecycle_store,
         &sanitize_run_id(cook_id),
-        CookHandoffEvent::Admit(launcher_id, job_id, pending_reason),
+        CookHandoffEvent::Admit(launcher_id, job_id),
     )
 }
 
@@ -1158,7 +1157,7 @@ pub(crate) enum CookHandoffEvent<'a> {
     /// `(launcher_id)` takes ownership of a pre-supervisor parent.
     Claim(&'a str),
     /// `(launcher_id, supervisor_job_id)` transfers custody before step start.
-    Admit(&'a str, &'a str, Option<&'a str>),
+    Admit(&'a str, &'a str),
     /// `(launcher_id, child_pid, child_start_identity, supervisor_job_id)`.
     Supervise(&'a str, u32, &'a ProcessStartIdentity, &'a str),
     /// `(attempt_run_id)` takes custody before its Cook index is published.
@@ -1199,7 +1198,7 @@ pub(crate) fn cook_handoff_event_admits(
                 && detached_cook_launcher_is_live(record, chrono::Utc::now()))
         }
         (PreSupervisor, FailClaimed(launcher_id, _))
-        | (PreSupervisor | StepAdmitted, Admit(launcher_id, ..) | Supervise(launcher_id, ..)) => {
+        | (PreSupervisor | StepAdmitted, Admit(launcher_id, _) | Supervise(launcher_id, ..)) => {
             live && handoff.launcher_id() == Some(launcher_id)
         }
         (_, Reserve(attempt_run_id)) if reserved.is_some() => reserved == Some(attempt_run_id),
@@ -1285,16 +1284,14 @@ pub(crate) fn apply_cook_handoff_event(
                         handoff.launcher_id = Some(launcher_id.to_owned());
                         record_launcher_custody(&mut handoff);
                     }
-                    Admit(_, job_id, pending_reason) => {
+                    Admit(_, job_id) => {
                         handoff.admission = DetachedAdmission::StepAdmitted;
-                        handoff.step_pending_reason = pending_reason.map(str::to_owned);
                         handoff.supervisor_job_id = Some(job_id.to_owned());
                         release_launcher_ownership(&mut prepared, write);
                     }
                     Supervise(_, pid, identity, job_id) => {
                         release_launcher_ownership(&mut prepared, write);
                         handoff.admission = DetachedAdmission::Supervising;
-                        handoff.step_pending_reason = None;
                         handoff.child = Some(ProcessOwner {
                             pid,
                             start_identity: Some(identity.clone()),
@@ -5432,7 +5429,18 @@ pub fn run_record_exists_resolved_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
 ) -> Result<bool> {
-    lifecycle_store.record_exists_readonly(&resolve_run_id_in_store(lifecycle_store, run_id)?)
+    let exact = sanitize_run_id(run_id);
+    // A Cook root can already be durable while its latest alias names an
+    // attempt the daemon has yet to materialize. The alias does not transfer
+    // the root's ownership to another placement.
+    if lifecycle_store.record_exists_readonly(&exact)? {
+        return Ok(true);
+    }
+    let resolved = resolve_run_id_in_store(lifecycle_store, &exact)?;
+    if resolved == exact {
+        return Ok(false);
+    }
+    lifecycle_store.record_exists_readonly(&resolved)
 }
 
 /// Stamp the resume request and re-enter Running inside an explicitly rooted

@@ -233,11 +233,7 @@ fn status_once(args: StatusArgs) -> CmdResult<Value> {
     }
     // Per-attempt wall time from recorded spans and gate reports (#17893).
     // An unreadable timeline is an absent observation, never a status error.
-    if let Ok(attempts) = agent_task_service::cook_attempt_timeline(&cook_id) {
-        if !attempts.is_empty() {
-            value["attempts"] = json!(attempts);
-        }
-    }
+    attach_attempt_timings(&mut value, &cook_id);
     attach_runner_skew(&mut value);
     super::prerequisites::attach_cook_prerequisites(
         &mut value,
@@ -399,17 +395,6 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
             }
         }
         value["recoverable"] = json!(recoverable);
-        if agent_task_lifecycle::is_unmaterialized_cook_admission(&record)
-            && matches!(value["state"].as_str(), Some("running" | "queued"))
-        {
-            if let Ok(status) = homeboy::core::daemon::read_status() {
-                let admission = status.admission_report();
-                if admission["waiting_for"] == "daemon_replacement" {
-                    value["waiting_for"] = admission["waiting_for"].clone();
-                    value["daemon_admission"] = admission;
-                }
-            }
-        }
         // A legacy retry reservation has neither an executable plan nor an
         // admission driver. Never present it as healthy capacity waiting.
         if record.state() == homeboy_lifecycle_contract::RunExecutionState::Queued
@@ -594,6 +579,14 @@ fn cook_outcome_record(
     bounded_exact_record(&selected.run_id)
         .ok()
         .filter(|record| homeboy::agents::agent_task_lifecycle::CookRunState::of(record).terminal)
+}
+
+fn attach_attempt_timings(value: &mut Value, cook_id: &str) {
+    if let Ok(attempts) = agent_task_service::cook_attempt_timeline(cook_id) {
+        if !attempts.is_empty() {
+            value["attempts"] = json!(attempts);
+        }
+    }
 }
 
 fn attach_live_cook_observation(value: &mut Value, record: &AgentTaskRunRecord) {

@@ -994,12 +994,6 @@ pub(super) fn prepare_reserved_cook_retry(
             None,
         ));
     }
-    agent_task_lifecycle::record_cook_attempt_in_store(
-        lifecycle_store,
-        &preparation.cook_id,
-        preparation.attempt,
-        run_id,
-    )?;
     let result = lifecycle_store.with_store_lock(|| {
         let recipes = super::CookRecipeStore::for_lifecycle_store(lifecycle_store);
         if source_recipe_revision(&recipes, &preparation.cook_id, &preparation.source_run_id)?
@@ -1077,7 +1071,11 @@ pub(super) fn prepare_reserved_cook_retry(
             error,
         )?;
     }
-    result
+    result?;
+    // Publish only recipe-bound attempts to the Cook index. A rejected
+    // reservation is still diagnosable by its own run ID.
+    lifecycle_store.record_cook_attempt(&preparation.cook_id, preparation.attempt, run_id)?;
+    Ok(())
 }
 
 /// Reservation metadata freezing the retry's preparation against its source
@@ -4167,7 +4165,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_preparation_failure_settles_observation_and_becomes_cook_status() {
+    fn retry_preparation_failure_settles_observation_without_advancing_cook_status() {
         homeboy_core::test_support::with_isolated_home(|_| {
             let (_context, store, _workspace, source) = reserved_retry_fixture();
             let retry = retryable_cook_attempt(&store, &source).unwrap().unwrap();
@@ -4214,12 +4212,18 @@ mod tests {
                 .unwrap();
             assert_eq!(row.status, "fail");
             assert!(row.finished_at.is_some());
-            let resolved =
-                agent_task_lifecycle::resolve_run_id_in_store(&store, "rooted-retry-cook").unwrap();
-            assert_eq!(resolved, reservation.run_id);
+            let recipes = super::super::CookRecipeStore::for_lifecycle_store(&store);
+            let subject = super::super::cook_recipe::resolve_cook_continuation_in_store(
+                &recipes,
+                &store,
+                "rooted-retry-cook",
+                &[],
+            )
+            .unwrap();
+            assert_eq!(subject.run_id, source.run_id);
             let status = agent_task_lifecycle::reconcile_status_in_store(
                 &store,
-                &resolved,
+                &reservation.run_id,
                 Default::default(),
                 false,
             )

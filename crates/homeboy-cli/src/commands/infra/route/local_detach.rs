@@ -496,10 +496,10 @@ fn intercept_local_detached_cook_once(
         &cook_id,
         &admission.launcher_id,
         &job_id,
-        submission.pending_admission.as_deref(),
     )?;
-    // A draining daemon persists the step in `pending_resource_admission`; the
-    // replacement daemon starts it, and its child binds this handoff (#17707).
+    // A held admission (a reservation) persists the step in
+    // `pending_resource_admission`; the daemon starts it once released, and
+    // its child binds this handoff.
     if cli.detach_after_handoff() {
         if let Some(guard) = key_guard {
             admission.record(guard.claim(&cook_id))?;
@@ -513,17 +513,14 @@ fn intercept_local_detached_cook_once(
     }
     if let Some(reason) = submission.pending_admission {
         admission.release();
-        let envelope = homeboy::core::pending_admission::PendingAdmission {
-            waiting_for: Some("daemon_replacement".to_string()),
-            ..homeboy::core::pending_admission::PendingAdmission::held(Some(reason))
-        }
-        .record(json!({
-            "schema": HANDOFF_SCHEMA,
-            "cook_id": cook_id,
-            "controller_job": { "state": "queued", "job_id": job_id },
-            "status_command": format!("homeboy agent-task status {cook_id}"),
-            "cancel_command": format!("homeboy agent-task cancel {cook_id}"),
-        }));
+        let envelope = homeboy::core::pending_admission::PendingAdmission::held(Some(reason))
+            .record(json!({
+                "schema": HANDOFF_SCHEMA,
+                "cook_id": cook_id,
+                "controller_job": { "state": "queued", "job_id": job_id },
+                "status_command": format!("homeboy agent-task status {cook_id}"),
+                "cancel_command": format!("homeboy agent-task cancel {cook_id}"),
+            }));
         print!("{}", finalize_handoff_envelope(&envelope, output_file)?);
         return Ok(Some(0));
     }
@@ -652,6 +649,7 @@ fn step_log_path(job_id: &str) -> PathBuf {
         .unwrap_or_default()
 }
 
+/// Stream the step's log until the step ends, returning the child's exit code.
 fn follow_step_log(
     client: &homeboy::core::daemon::LocalControllerJobClient,
     job_id: &str,
@@ -1036,9 +1034,6 @@ fn bound_child_diagnostic(value: &mut Value, depth: usize) {
     }
 }
 
-/// The launcher's only output: a bounded, machine-readable handoff naming the
-/// durable handle and the evidence needed to follow or stop the cook.
-#[allow(clippy::too_many_arguments)]
 #[cfg(test)]
 mod tests {
 
@@ -1413,8 +1408,6 @@ mod tests {
         assert_eq!(error.details["durable_agent_task_run"]["exists"], false);
     }
 
-    /// A launcher that dressed an unproven handoff as an accepted one would
-    /// reproduce the exact dishonesty this change exists to remove.
     #[test]
     fn output_file_receives_the_exact_stdout_handoff_envelope() {
         let directory = tempfile::tempdir().expect("output directory");

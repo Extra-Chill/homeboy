@@ -43,9 +43,11 @@ Preview never stages a Lab checkout or hydrates dependencies.
 because it has no qualifying gate, `data.resolved.gates.missing_gate_warning`
 explains what to add before running it for real.
 
-Preview does not execute verification gates. A live Cook runs ordinary gates
-only on the candidate. An explicit repro must fail on the pinned base before
-Cook starts the provider, then pass on the candidate.
+Preview does not execute verification gates. A live Cook compares supported
+[test gates](../agent-task-gate-verdicts.md#cook-gate-execution) against the
+pinned base and runs other ordinary gates only on the candidate. An explicit
+repro must fail on the pinned base before Cook starts the provider, then pass
+on the candidate.
 
 ### Issue and repository resolution
 
@@ -352,11 +354,13 @@ Cancellation requests and evidence are stored under `cancellation` on the run re
 
 On a terminal, or with `--human`, `agent-task status <id>` prints `id state phase placement elapsed pr-url` (`-` when a value is unavailable). A capacity-blocked Cook adds a `waiting:` line with the admission reason, queue position, ETA, and holder when observed. When stdout is piped, status prints the compact JSON envelope instead: `data.state`, `data.phase`, `data.reason`, `data.blocker`, and `data.wait_reason` (the reason the `waiting:` line prints, or `null`). Use `--json` for the full structured report, or `--output` to save a structured report to a file.
 
+`status` and `diagnose` show recorded wall time per attempt for admission, queue, materialization, base gates, agent execution, candidate gates, and publication. Unobserved phases are omitted. Gate progress separates `queued` from `ran`; a queued gate shows `ran=0s` and includes its blocker, queue position, and holders when known. If the current hold outlasts the gate's declared execution budget, `diagnose` identifies that hold as the root cause. This is diagnostic only: queue time does not spend the execution budget.
+
 While a provider is running, `status` shows its last recorded tool and worktree change count. `diagnose` reports the live phase rather than looking for a failure on a healthy run. The JSON `provider_activity` block also shows completed turns, tool calls, elapsed time by provider sub-phase, and the age of the last observed activity. File counts describe pending worktree edits, including untracked files.
 
 `agent-task status --summary` prints `state`, `phase`, `stop_reason`, `pr_url`, and `published_sha` (`-` when absent). It is a snapshot, not a live runner check. Use `--output` to save the structured fields as JSON.
 
-`agent-task list --task-url <url>` matches the original task URL or the URL of a PR the Cook published. `--repo` can narrow either search. `agent-task list --active` reads the same indexed active set as `runs list --kind agent-task --active` in one pass, without recomputing per-Cook status. Attempt records fold into the Cook named by their `cook_id`, so each row under `data.entities` is one Cook: `cook_id`, `repo`, `task_url`, the Cook `phase` (for example `gating`, `publishing`, or a controller setup phase such as `workspace_base_capture`) rather than the lifecycle state, `waiting_for` and `waiting_detail` when the Cook is held, `liveness`, the folded `attempts`, `age_seconds` since admission, and `last_update_age_seconds`. By default, each Cook prints as one status line, with any capacity wait appended on that line. `--limit N` selects the newest N matching Cooks. Use `--json` for the structured list.
+`agent-task list --task-url <url>` matches the original task URL or the URL of a PR the Cook published. `--repo` can narrow either search. `agent-task list --active` reads a bounded page of indexed active records on the controller, without recomputing per-Cook status or contacting runners. Attempt records fold into the Cook named by their `cook_id`, so each row under `data.entities` is one Cook: `cook_id`, `repo`, `task_url`, the Cook `phase` (for example `gating`, `publishing`, or a controller setup phase such as `workspace_base_capture`) rather than the lifecycle state, `waiting_for` and `waiting_detail` when the Cook is held, `liveness`, the folded `attempts`, `age_seconds` since admission, and `last_update_age_seconds`. By default, each Cook prints as one status line, with any capacity wait appended on that line. `--limit N` bounds the number of recent run records inspected (default 50, maximum 100). Filters and Cook folding apply within that window, so a page can have fewer matches or repeat a Cook from an earlier page. When `next_cursor` is present, pass its JSON value to `--cursor` to continue, even after an empty page. Use `--json` for the structured list.
 
 `agent-task history --task-url <url>` returns one entry per Cook record (`kind: "cook"`) and attempt (`kind: "attempt"`) with `cook_id`, `run_id`, `admitted_at`, `finished_at`, `state`, `outcome` (the terminal outcome kind, else the lifecycle state), `failure_class`, `candidate_head_sha`, `pr_url`, and a `summary` bounded to 280 characters. A PR URL also matches the Cook that published that PR, so `--task-url <pr>` returns the original Cook and every PR-task rework of it; cap rework from this count rather than from tracker comments. Detached Cooks are included, and only matching records count toward the page limit. `next_cursor` is present only when more matches remain; otherwise `search_status` is `complete`. Daemon clients read the same page over `GET /v1/control-plane/task-history?task_url=<url>[&limit=N][&cursor=C]`.
 
@@ -1850,6 +1854,8 @@ An admitted recovery (including `--regate`) names its controller daemon step job
 
 While a Cook attempt is still live, `status` and `diagnose` label the observation provisional and point to that attempt’s candidate, if one exists. A terminal provider execution can still have a live Cook continuation; status names the worker, continuation retry count, and active Lab gate job when available. `cancel <cook-or-attempt>` requests that worker to stop. `recover <id> --cancel-step` can stop the continuation without fencing the Cook or discarding its candidate.
 
+A gate-passed candidate whose Cook driver is still alive but has not recorded a publication receipt or refusal is not `publication_not_attempted`: `status` and `diagnose` report it as running with `publication: queued` (or `in_progress` once finalization starts), and `recover` refuses while the driver holds the Cook. Only after the driver exits does an unpublished, gate-passed candidate read as `candidate_recoverable` with `agent_task.publication_not_attempted`.
+
 Terminal non-success status uses the current delivery/controller blocker, or, when none exists, the first non-success aggregate outcome's recorded `failure_classification` and first diagnostic. The existing `blocker.message` carries that cause and `blocker.reason` carries its matching next action (timeout/route retry, credential repair, or candidate recovery); no parallel reason record is written. Missing diagnostics are reported explicitly rather than presented as a failure cause. Status reads the record and its aggregate from the run's single SQLite row; there is no separate run-directory aggregate file.
 
 A controller publication receipt proving `review_ready`, `draft_published` or `succeeded_partial` takes precedence over older terminal or promotion snapshots. Status reports success, the publication state and PR URL (number when no URL was recorded), with no stale failure blocker.
@@ -1895,6 +1901,8 @@ evidence cannot waive a code failure or timeout.
 For a green candidate whose agent explicitly declares `completion: incomplete`, use `homeboy agent-task recover <attempt> --publish-partial`. This preserves the recorded form, quotes its remaining scope in a draft PR, files a follow-up on the source task's GitHub tracker, and links the PR and both tracker entries. Status and batch summaries report `succeeded_partial`; the source task is referenced rather than closed unless the task explicitly requests closure. `--preflight` validates without publishing or filing issues. Both publication
 routes record their receipts only after the candidate and PR dossier pass
 validation and the body has rendered.
+
+When a remediation builds on an earlier Cook candidate, publication follows the recorded candidate lineage. The first contributing attempt with a valid review form supplies the default PR title and commit subject; the Summary, What changed, and Delivery sections include later remediation contributions. A later explicit delivery verdict replaces an earlier verdict for the same item. Completion and verification still come from the final attempt, and explicit operator titles and commit messages still take precedence.
 
 Once deterministic gates pass, a missing or failed review form never blocks publication: Cook opens a draft PR with deterministic task, diff-stat and gate evidence plus the review failure reason. `--publish-incomplete-draft` remains opt-in preservation for candidates that failed their gates.
 

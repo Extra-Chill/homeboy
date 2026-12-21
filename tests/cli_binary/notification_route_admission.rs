@@ -53,22 +53,24 @@ fn cook_preview_reports_default_resolver_match_and_missing_context() {
             let result: serde_json::Value =
                 serde_json::from_slice(&fs::read(&output_path).expect("Cook preview output"))
                     .expect("Cook preview JSON");
-            if placement == "local" {
-                assert!(output.status.success(), "{result}\n{stderr}");
-                let resolution = &result["data"]["resolved"]["notification_resolution"];
-                assert_eq!(resolution["resolver_transport"], "test.completed");
-                assert_eq!(
-                    resolution["classification"],
-                    if has_context {
-                        "resolver"
-                    } else {
-                        "route_less"
-                    }
-                );
-            } else {
-                // Without a Lab fixture, only assert caller-side resolution,
-                // before the expected placement refusal.
-                assert_eq!(result["diagnostics"]["details"]["field"], "placement");
+            assert!(output.status.success(), "{result}\n{stderr}");
+            let resolved = &result["data"]["resolved"];
+            assert_eq!(resolved["placement"]["selected"], placement, "{result}");
+            let resolution = &resolved["notification_resolution"];
+            assert_eq!(resolution["resolver_transport"], "test.completed");
+            assert_eq!(
+                resolution["classification"],
+                if has_context {
+                    "resolver"
+                } else {
+                    "route_less"
+                }
+            );
+            if placement == "lab" {
+                // No runner is configured: the Cook queues for Lab admission,
+                // and its gates are not probed on the controller.
+                assert_eq!(resolved["placement"]["admission"]["state"], "indeterminate");
+                assert_eq!(resolved["gates"]["preflight"]["status"], "deferred");
             }
             if has_context {
                 assert!(!stderr.contains("route is route-less"), "{stderr}");

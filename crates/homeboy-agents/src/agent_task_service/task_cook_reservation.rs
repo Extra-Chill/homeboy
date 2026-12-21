@@ -1,6 +1,6 @@
 //! Durable slice-head reservations per task URL (#20565).
 //!
-//! `agent-task cook --detach` returns before the detached Cook persists any
+//! `agent-task cook` returns before the detached Cook persists any
 //! record, so the persisted history cannot show a sibling launched seconds
 //! earlier. Task-URL admission therefore runs under one exclusive per-task-URL
 //! file lock, and every admitted Cook writes its slice identity here before the

@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "homeboy"
-version = "0.561.1"
+version = "0.561.6"
 dependencies = [
  "base64",
  "chrono",
@@ -1155,6 +1155,7 @@ dependencies = [
  "libc",
  "regex",
  "reqwest",
+ "rusqlite",
  "semver",
  "serde",
  "serde_json",

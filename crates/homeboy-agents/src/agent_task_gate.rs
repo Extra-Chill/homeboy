@@ -8,6 +8,7 @@ pub mod lint_scope;
 pub mod phases;
 pub mod placement;
 pub mod telemetry;
+pub(crate) mod test_delta;
 mod test_evidence;
 pub mod verdict;
 
@@ -1150,6 +1151,9 @@ pub struct AgentTaskGateReport {
     /// one re-run: durable flake evidence, not a refusal (#18300).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flaky: Option<AgentTaskGateFailureEvidence>,
+    /// Cook test failures classified against the immutable base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cook_test_delta: Option<test_delta::CookTestDelta>,
     /// The first run's evidence when supervision stopped this gate (wall-clock
     /// or no-progress limit), or its environment failed before a verdict, and
     /// Homeboy re-ran it once on the same candidate under the same budgets.
@@ -1537,7 +1541,7 @@ pub struct AgentTaskGateCapture {
     pub stderr: homeboy_engine_primitives::command::CaptureMetadata,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GateAdmissionWait {
     pub waiting_for: String,
     pub next_check_at: chrono::DateTime<chrono::Utc>,
@@ -1553,27 +1557,68 @@ pub struct GateAdmissionWait {
     /// `held by homeboy-lab pressure (observed load 1.02/CPU ≥ budget 1.00/CPU)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    /// When the gate was first observed queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_seconds: Option<u64>,
+    /// Start of the current hold, which can change without leaving the queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_since: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_position: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holders: Vec<String>,
+    /// When the gate entered the queue (first observation for local gates).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_since: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl GateAdmissionWait {
-    /// `gate queued on homeboy-lab 151m: held by homeboy-lab pressure (…)`:
-    /// where the gate waits, for how long, and on what (#20561).
+    /// Where the gate waits, for how long, and on what.
     pub fn status_line(&self, now: chrono::DateTime<chrono::Utc>) -> String {
-        let mut line = "gate queued".to_string();
+        let queued = self
+            .queued_ms(now)
+            .map_or_else(|| "unknown".into(), gate_duration);
+        let mut hold = self
+            .detail
+            .clone()
+            .unwrap_or_else(|| self.waiting_for.clone());
         if let Some(runner) = &self.runner_id {
-            line.push_str(&format!(" on {runner}"));
+            hold.push_str(&format!("; source: {runner}"));
         }
-        if let Some(since) = self.waiting_since {
-            line.push_str(&format!(" {}m", (now - since).num_minutes().max(0)));
+        if let Some(position) = self.queue_position {
+            hold.push_str(&format!("; position {position}"));
         }
-        line.push_str(&format!(
-            ": {}",
-            self.detail.as_deref().unwrap_or(&self.waiting_for)
-        ));
-        line
+        if !self.holders.is_empty() {
+            hold.push_str(&format!("; holders: {}", self.holders.join(", ")));
+        }
+        format!("gate queued={queued} ({hold}) ran=0s")
+    }
+
+    pub fn queued_ms(&self, now: chrono::DateTime<chrono::Utc>) -> Option<u128> {
+        self.waiting_since
+            .map(|since| (now - since).num_milliseconds().max(0) as u128)
+    }
+
+    pub fn over_budget(&self, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+        let budget = u128::from(self.budget_seconds?) * 1000;
+        let held_since = self.held_since.or(self.waiting_since)?;
+        ((now - held_since).num_milliseconds().max(0) as u128 > budget).then(|| {
+            format!(
+                "Gate admission wait exceeds its {} execution budget: {}",
+                gate_duration(budget),
+                self.status_line(now)
+            )
+        })
+    }
+}
+
+pub fn gate_duration(ms: u128) -> String {
+    let seconds = ms / 1000;
+    if seconds >= 60 {
+        format!("{}m{}s", seconds / 60, seconds % 60)
+    } else if ms > 0 && seconds == 0 {
+        format!("{ms}ms")
+    } else {
+        format!("{seconds}s")
     }
 }
 
@@ -1587,6 +1632,8 @@ pub struct AgentTaskGateLiveStatus {
     pub visibility: AgentTaskGateVisibility,
     pub reveal_policy: AgentTaskGateRevealPolicy,
     pub elapsed_ms: u128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_ms: Option<u128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_job_id: Option<String>,
     /// The `lab-gate-…` run that owns a Lab gate job, as `runs show` names it.
@@ -1604,15 +1651,25 @@ pub struct AgentTaskGateLiveStatus {
 
 impl AgentTaskGateLiveStatus {
     /// The durable progress detail of one gate heartbeat:
-    /// `gate elapsed=<n>ms last-progress=<n>ms`. `last-progress` is measured
+    /// `gate queued=<duration> ran=<duration>`. `last-progress` is measured
     /// from the gate's last output, so a gate that keeps printing reads as
     /// active however long it runs (#20241). An unobserved last output is
     /// left out rather than reported as the gate's elapsed time.
     pub fn progress_detail(&self) -> String {
-        match self.last_progress_ms_ago {
-            Some(ago) => format!("gate elapsed={}ms last-progress={ago}ms", self.elapsed_ms),
-            None => format!("gate elapsed={}ms", self.elapsed_ms),
+        if let Some(wait) = &self.admission_wait {
+            return wait.status_line(chrono::Utc::now());
         }
+        let queued = self
+            .queued_ms
+            .map_or_else(|| "unknown".into(), gate_duration);
+        let mut detail = format!(
+            "gate queued={queued} ran={}",
+            gate_duration(self.elapsed_ms)
+        );
+        if let Some(ago) = self.last_progress_ms_ago {
+            detail.push_str(&format!(" last-progress={ago}ms"));
+        }
+        detail
     }
 }
 
@@ -1910,6 +1967,7 @@ impl AgentTaskGateReport {
             workspace_mutation: None,
             label: None,
             flaky: None,
+            cook_test_delta: None,
             supervision_regate: None,
             bench_compare: None,
             cleanup_warning: None,
@@ -1984,6 +2042,7 @@ impl AgentTaskGateReport {
             workspace_mutation: None,
             label: None,
             flaky: None,
+            cook_test_delta: None,
             supervision_regate: None,
             bench_compare: None,
             cleanup_warning: None,

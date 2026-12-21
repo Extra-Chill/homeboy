@@ -250,42 +250,41 @@ pub(super) fn run_gate_argv_with_supervision(
 ) -> Result<AgentTaskGateReport> {
     let demand_key = super::gate_weight::demand_key(&command_vec, declared_plan, gate_environment);
     let run = || {
-        homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-            .time_with_outcome::<_, homeboy_core::Error>(
-                &format!("roundtrip.{}", gate_phase_name(None, command, index)),
-                || {
-                    run_gate_argv(
-                        cwd,
-                        index,
-                        command_vec.clone(),
-                        command,
-                        visibility,
-                        reveal_policy,
-                        GateExecution {
-                            runtime_tmpdir,
-                            timeout: supervision.map(|supervision| supervision.timeout),
-                            supervision,
-                            baseline_timeout_diagnostic: false,
-                            cpus: None,
-                            queued: Duration::ZERO,
-                        },
-                        gate_environment,
-                        package_artifacts,
-                        declared_plan,
-                    )
-                    .inspect(|report| {
-                        telemetry::record(report, demand_key.as_deref());
-                    })
-                },
-                |report| {
-                    matches!(
-                        report.status,
-                        AgentTaskGateStatus::Failed
-                            | AgentTaskGateStatus::Unavailable
-                            | AgentTaskGateStatus::Deferred
-                    )
-                },
+        let mut timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current().into_guard(
+            format!("roundtrip.{}", gate_phase_name(None, command, index)),
+        );
+        timing.observe();
+        let report = run_gate_argv(
+            cwd,
+            index,
+            command_vec.clone(),
+            command,
+            visibility,
+            reveal_policy,
+            GateExecution {
+                runtime_tmpdir,
+                timeout: supervision.map(|supervision| supervision.timeout),
+                supervision,
+                baseline_timeout_diagnostic: false,
+                cpus: None,
+                queued: Duration::ZERO,
+            },
+            gate_environment,
+            package_artifacts,
+            declared_plan,
+        )
+        .inspect(|report| {
+            telemetry::record(report, demand_key.as_deref());
+        });
+        timing.complete(report.as_ref().map_or(true, |report| {
+            matches!(
+                report.status,
+                AgentTaskGateStatus::Failed
+                    | AgentTaskGateStatus::Unavailable
+                    | AgentTaskGateStatus::Deferred
             )
+        }));
+        report
     };
     // Call sites that thread no explicit supervision still run inside the
     // declared scope a Lab request reads.
@@ -315,6 +314,21 @@ pub(crate) fn with_caller_regating_unavailable<T>(operation: impl FnOnce() -> T)
     }
     let _restore = Restore(CALLER_REGATES_UNAVAILABLE.with(|slot| slot.replace(true)));
     operation()
+}
+
+thread_local! {
+    static SUPPRESS_FAILURE_RERUN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn without_failure_rerun<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SUPPRESS_FAILURE_RERUN.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(SUPPRESS_FAILURE_RERUN.with(|flag| flag.replace(true)));
+    run()
 }
 
 fn caller_regates_unavailable() -> bool {
@@ -353,7 +367,10 @@ fn regate_after_supervision_stop(
         return Ok(report);
     }
     report.supervision_regate = supervision_regate;
-    if !report.reruns_on_failure() {
+    if SUPPRESS_FAILURE_RERUN.with(std::cell::Cell::get)
+        || !report.reruns_on_failure()
+        || cancelled()
+    {
         return Ok(report);
     }
     // A command that ran and failed is re-run once in the same workspace: a
@@ -564,7 +581,7 @@ pub(super) fn run_gate_argv(
         declared_plan,
         command,
         gate_environment,
-        homeboy_core::local_dispatch_admission::host_cpu_count(),
+        homeboy_core::host_load::host_cpu_count(),
     );
     let recheck = (gate_environment.auto_offload
         && !weight.light()
@@ -600,6 +617,7 @@ pub(super) fn run_gate_argv(
         "stage.local_gate_admission",
         || {
             let mut last = None::<(String, std::time::Instant)>;
+            let mut waiting_since = None;
             admission::acquire(
                 cwd,
                 index,
@@ -628,7 +646,13 @@ pub(super) fn run_gate_argv(
                                     weight_source: Some(weight.source),
                                     runner_id: None,
                                     detail: None,
-                                    waiting_since: None,
+                                    waiting_since: Some(
+                                        *waiting_since.get_or_insert_with(chrono::Utc::now),
+                                    ),
+                                    budget_seconds: Some(
+                                        execution.timeout.unwrap_or(policy.timeout).as_secs(),
+                                    ),
+                                    ..Default::default()
                                 }),
                                 ..Default::default()
                             })?;
@@ -931,6 +955,7 @@ pub(super) fn run_gate_argv_local(
                         reveal_policy,
                         admission_wait: None,
                         elapsed_ms: heartbeat.elapsed.as_millis(),
+                        queued_ms: Some(execution.queued.as_millis()),
                         runner_job_id: None,
                         lab_run_id: None,
                         last_progress_ms_ago: heartbeat

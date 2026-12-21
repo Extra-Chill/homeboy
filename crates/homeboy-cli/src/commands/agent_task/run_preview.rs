@@ -1458,9 +1458,15 @@ pub(super) fn apply_resolved_placement(policy: &mut Value) {
         return;
     };
     let directive = result.placement;
-    let selected = match directive.selected {
-        homeboy_lab_contract::EffectiveExecutionPlacement::Local => "local",
-        homeboy_lab_contract::EffectiveExecutionPlacement::Lab => "lab",
+    // An explicit Lab Cook never runs on the controller: with no ready runner
+    // it queues for one, so its gates and credentials stay runner-owned.
+    let selected = if directive.requested == homeboy_lab_contract::Placement::Lab {
+        "lab"
+    } else {
+        match directive.selected {
+            homeboy_lab_contract::EffectiveExecutionPlacement::Local => "local",
+            homeboy_lab_contract::EffectiveExecutionPlacement::Lab => "lab",
+        }
     };
     policy["selected"] = serde_json::json!(selected);
     if let Some(runner) = directive.runner.as_ref() {

@@ -5577,45 +5577,26 @@ fn scheduling_blocker_never_pairs_a_serving_daemon_with_a_replacement_error() {
         admits_work: true,
         summary: "daemon process is live and its API is reachable".into(),
     };
-    let serving_report = serde_json::json!({"state": "serving", "waiting_for": null});
     assert_eq!(
-        scheduling_daemon_blocker(
-            replacement_refused(),
-            Some(serving_report.clone()),
-            Some(serving.clone())
-        ),
+        scheduling_daemon_blocker(replacement_refused(), Some(serving.clone())),
         None
     );
-    assert_eq!(
-        scheduling_daemon_blocker(Ok(()), Some(serving_report), Some(serving)),
-        None
-    );
+    assert_eq!(scheduling_daemon_blocker(Ok(()), Some(serving)), None);
 
     // A daemon that cannot admit work is the one cause, with its start error.
     let unavailable = ControlPlaneBlockerDaemon {
         admits_work: false,
         summary: "no live daemon".into(),
     };
-    let blocker = scheduling_daemon_blocker(
-        replacement_refused(),
-        Some(serde_json::json!({"state": "unavailable", "waiting_for": null})),
-        Some(unavailable),
-    )
-    .expect("an unavailable daemon blocks scheduling");
+    let blocker = scheduling_daemon_blocker(replacement_refused(), Some(unavailable))
+        .expect("an unavailable daemon blocks scheduling");
     assert_eq!(blocker["daemon"]["admits_work"], false);
     assert_eq!(blocker["next_action"], "homeboy daemon recover");
     assert!(blocker["error"]
         .as_str()
         .unwrap()
         .contains("replacement daemon"));
-    let blocker = scheduling_daemon_blocker(replacement_refused(), None, None)
+    let blocker = scheduling_daemon_blocker(replacement_refused(), None)
         .expect("no daemon status blocks scheduling");
     assert!(blocker["daemon"].is_null());
-
-    // A draining daemon reports only its own replacement wait.
-    let draining = serde_json::json!({"state": "draining", "waiting_for": "daemon_replacement"});
-    assert_eq!(
-        scheduling_daemon_blocker(Ok(()), Some(draining.clone()), None),
-        Some(draining)
-    );
 }

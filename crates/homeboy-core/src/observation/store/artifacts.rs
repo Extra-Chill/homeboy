@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, params_from_iter, OptionalExtension};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -1748,9 +1748,28 @@ impl ObservationStore {
         filter: ArtifactCleanupFilter,
     ) -> Result<Vec<ArtifactCleanupCandidateRecord>> {
         let limit = filter.limit.unwrap_or(1000).clamp(1, 10_000);
+        let mut values = vec![
+            filter.run_id.as_deref(),
+            filter.kind.as_deref(),
+            filter.artifact_type.as_deref(),
+            filter.run_kind.as_deref(),
+            filter.component_id.as_deref(),
+        ];
+        // Keep reporting active rows as skips at the configured age; a
+        // terminal row must have a finish time to release its artifacts.
+        let age = filter.run_cutoffs.as_ref().map_or_else(
+            || "1".to_string(),
+            |cutoffs| {
+                cutoffs.sql_predicate(
+                    "r",
+                    "(CASE WHEN r.status = 'running' THEN a.created_at ELSE r.finished_at END)",
+                    &mut values,
+                )
+            },
+        );
         let mut statement = self
             .connection
-            .prepare(
+            .prepare(&format!(
                 r#"
                 SELECT a.id, a.run_id, a.kind, a.artifact_type, a.path, a.url,
                        a.public_url, a.viewer_url, a.viewer_links_json, a.sha256,
@@ -1758,30 +1777,19 @@ impl ObservationStore {
                        r.kind, r.component_id, r.started_at, r.status
                 FROM artifacts a
                 INNER JOIN runs r ON r.id = a.run_id
-                WHERE (?1 IS NULL OR a.created_at < ?1)
-                  AND (?2 IS NULL OR a.run_id = ?2)
-                  AND (?3 IS NULL OR a.kind = ?3)
-                  AND (?4 IS NULL OR a.artifact_type = ?4)
-                  AND (?5 IS NULL OR r.kind = ?5)
-                  AND (?6 IS NULL OR r.component_id = ?6)
+                WHERE (?1 IS NULL OR a.run_id = ?1)
+                  AND (?2 IS NULL OR a.kind = ?2)
+                  AND (?3 IS NULL OR a.artifact_type = ?3)
+                  AND (?4 IS NULL OR r.kind = ?4)
+                  AND (?5 IS NULL OR r.component_id = ?5)
+                  AND {age}
                 ORDER BY a.created_at ASC, a.id ASC
-                LIMIT ?7
+                LIMIT {limit}
                 "#,
-            )
+            ))
             .map_err(sqlite_error("prepare artifact cleanup candidates"))?;
         let rows = statement
-            .query_map(
-                params![
-                    filter.created_before.as_deref(),
-                    filter.run_id.as_deref(),
-                    filter.kind.as_deref(),
-                    filter.artifact_type.as_deref(),
-                    filter.run_kind.as_deref(),
-                    filter.component_id.as_deref(),
-                    limit,
-                ],
-                row_to_artifact_cleanup_candidate,
-            )
+            .query_map(params_from_iter(values), row_to_artifact_cleanup_candidate)
             .map_err(sqlite_error("list artifact cleanup candidates"))?;
 
         collect_rows(rows, "collect artifact cleanup candidates")

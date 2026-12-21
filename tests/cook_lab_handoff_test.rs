@@ -542,11 +542,34 @@ fn assert_detached_cook_materializes_attempt(force_pressure: bool) {
     // Hot pressure queues only behind a running local dispatch; this live
     // test process holds one for the Cook to wait behind.
     let _running_dispatch = force_pressure.then(|| {
-        homeboy_core::local_dispatch_admission::acquire_local_dispatch_lease(
-            &context.data_dir(),
-            "running-local-dispatch",
-        )
-        .expect("hold a running local dispatch")
+        use homeboy_core::lab_capacity::{gate_weight::GateWeight, LabPriority};
+        use homeboy_core::local_gate_admission::{
+            LocalGateClaim, LocalGateQueueObservation, Registry,
+        };
+        let permit = Registry::in_data_root(&context.data_dir())
+            .unwrap()
+            .enqueue(LocalGateClaim {
+                owner: "running-local-dispatch".into(),
+                cook_id: "running-local-dispatch".into(),
+                run_id: None,
+                gate: "provider".into(),
+                priority: LabPriority::Normal,
+                budget: Some(Duration::from_secs(600)),
+                daemon_job: None,
+                weight: GateWeight::derive(&[], Some(1), 1),
+            })
+            .unwrap();
+        assert!(matches!(
+            permit
+                .wait_with_recheck(
+                    || false,
+                    |_, _| Ok(()),
+                    None::<fn(LocalGateQueueObservation) -> Option<()>>,
+                )
+                .unwrap(),
+            std::ops::ControlFlow::Continue(Some(_))
+        ));
+        permit
     });
     if force_pressure {
         command.env("HOMEBOY_TEST_LOAD_AVERAGES", "1000000,1000000,1000000");
@@ -617,6 +640,14 @@ fn assert_detached_cook_materializes_attempt(force_pressure: bool) {
     assert!(status.status.success(), "{status_stdout}\n{status_stderr}");
     assert!(status_stdout.contains(&attempt_id), "{status_stdout}");
     assert!(!status_stdout.contains("\"tasks\": []"), "{status_stdout}");
+    let mut diagnose = context.command(TestBinary::HomeboyFixture);
+    diagnose.args(["agent-task", "diagnose", cook_id, "--json"]);
+    let diagnose = bounded_output(diagnose);
+    assert!(diagnose.status.success(), "{diagnose:?}");
+    assert!(
+        String::from_utf8_lossy(&diagnose.stdout).contains(cook_id),
+        "{diagnose:?}"
+    );
     let attempt_record = lifecycle_store
         .read_record(&attempt_id)
         .expect("read accepted attempt record");
@@ -683,6 +714,11 @@ fn assert_detached_cook_materializes_attempt(force_pressure: bool) {
         let stdout = String::from_utf8_lossy(&status.stdout);
         assert!(status.status.success(), "{stdout}");
         assert!(stdout.contains("queued_local_pressure"), "{stdout}");
+        let value: serde_json::Value = serde_json::from_str(&stdout).expect("status JSON");
+        let wait = &value["data"]["local_admission"];
+        assert_eq!(wait["queue_position"], 1, "{stdout}");
+        assert_eq!(wait["holders"][0]["cook_id"], "running-local-dispatch");
+        assert!(wait["eta_seconds"].as_u64().is_some(), "{stdout}");
     }
 
     // Cancel through the durable Cook alias, then wait on the returned attempt.
@@ -1619,6 +1655,81 @@ fn duplicate_cook_admission_key_reuses_pending_cook() {
     );
     let envelope: serde_json::Value = serde_json::from_str(stdout).expect("keyed Cook result JSON");
     assert_eq!(envelope["data"]["cook_id"], cook_id);
+}
+
+#[test]
+fn cook_list_pages_large_history_without_contacting_runner() {
+    use homeboy_core::observation::NewRunRecordBuilder;
+
+    let context = HermeticTestContext::new();
+    let store =
+        ObservationStore::open_initialized_for_lifecycle_in_roots(&context.path_roots()).unwrap();
+    let servers = context.config_dir().join("servers");
+    std::fs::create_dir_all(&servers).unwrap();
+    std::fs::write(servers.join("lab.json"), r#"{"host":"fixture.invalid","user":"fixture","runner":{"workspace_root":"/fixture","homeboy_path":"/fixture/homeboy"}}"#).unwrap();
+    let bin = context.root().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let marker = context.root().join("ssh-contacted");
+    homeboy_test_support::write_executable(
+        &bin.join("ssh"),
+        "#!/bin/sh\ntouch \"$COOK_LIST_SSH_MARKER\"\nexit 1\n",
+        0o755,
+    )
+    .unwrap();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    for i in 0..2_000 {
+        let id = format!("agent-task-list-{i:04}");
+        let record = agent_task_lifecycle::AgentTaskRunRecord::new_queued(
+            &id,
+            "test-plan",
+            "",
+            "2026-12-01T00:00:00Z",
+        );
+        store
+            .start_run_with_id(
+                NewRunRecordBuilder::new("agent-task")
+                    .metadata(serde_json::json!({"agent_task_run": record}))
+                    .build(),
+                id,
+            )
+            .unwrap();
+    }
+    let page = |cursor: Option<&serde_json::Value>| {
+        let mut command = context.command(TestBinary::HomeboyFixture);
+        command
+            .env("PATH", &path)
+            .env("COOK_LIST_SSH_MARKER", &marker)
+            .args(["--placement", "lab", "agent-task", "list", "--json"]);
+        if let Some(cursor) = cursor {
+            command.arg("--cursor").arg(cursor.to_string());
+        }
+        let started = Instant::now();
+        let output = bounded_output(command);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "list exceeded its latency budget"
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert!(!marker.exists(), "list contacted the runner");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["data"].clone()
+    };
+    let first = page(None);
+    assert_eq!(first["count"], 50, "{first}");
+    assert!(first["next_cursor"].is_object(), "{first}");
+    let second = page(Some(&first["next_cursor"]));
+    assert_eq!(second["count"], 50, "{second}");
+    assert!(first["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| second["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|other| row["cook_id"] != other["cook_id"])));
 }
 
 #[test]

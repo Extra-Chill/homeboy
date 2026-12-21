@@ -106,9 +106,20 @@ pub(crate) fn retain_log(
     );
     let id = format!("gate-log-{:x}", digest.finalize());
     if observations.get_artifact(&id)?.is_none() {
+        // Stage beside the run's durable artifacts, not under the ambient
+        // TMPDIR: a detached worker can outlive the temp root it inherited
+        // (#20937), and a reclaimed temp root must not fail a complete Cook.
+        let staging = observations.artifact_root()?.join(run_id);
+        std::fs::create_dir_all(&staging).map_err(|error| {
+            Error::internal_io(
+                error.to_string(),
+                Some(format!("create gate log staging {}", staging.display())),
+            )
+        })?;
         let mut file = tempfile::Builder::new()
+            .prefix(".gate-log-")
             .suffix(".log")
-            .tempfile()
+            .tempfile_in(&staging)
             .map_err(|error| {
                 Error::internal_io(error.to_string(), Some("create gate log".into()))
             })?;

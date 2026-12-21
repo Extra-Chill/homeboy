@@ -49,17 +49,6 @@ pub(super) fn dispatch<R>(
 where
     R: AnalysisJobRunner,
 {
-    if method == "POST"
-        && intake_draining()
-        && matches!(
-            path.split('?').next().unwrap_or(path),
-            // `/controller/jobs` queues for the replacement in admission.
-            "/jobs" | "/exec" | "/runner/jobs" | "/admissions" | "/v1/control-plane/runs"
-        )
-        && !post_admits_owned_work(path, body.as_ref(), job_store)
-    {
-        return error_response(503, daemon_draining_error());
-    }
     // Health must never reconcile or inspect the job ledger on a request worker.
     if method == "GET" && path.split('?').next() == Some("/health") {
         return health_response(job_store);
@@ -105,6 +94,10 @@ where
             }),
             artifact: None,
         },
+        ("GET", "/store-peers") => daemon_endpoint_response(
+            "daemon.store_peers",
+            json!({"peers": super::store_peers::store_peers()}),
+        ),
         ("GET", "/exec-owners") => daemon_endpoint_response(
             "daemon.exec_owners",
             json!({"jobs": job_store.attached_exec_diagnostics()}),

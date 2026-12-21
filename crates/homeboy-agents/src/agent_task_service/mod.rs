@@ -104,6 +104,7 @@ mod cook_repro;
 mod cook_review_continuation;
 mod cook_self_review;
 mod cook_task_pr;
+pub(crate) mod cook_test_baseline;
 pub use cook_repro::{CookReproBaseEvidence, CookReproBaseResult};
 mod cook_hydration_failure;
 mod cook_input_error;
@@ -214,14 +215,13 @@ pub fn scheduling_daemon_evidence(
 /// Start the local controller daemon that schedules queued work, as the
 /// submitter of daemon-scheduled work must under the on-demand model
 /// (#17506). `ensure_running` defers to a service manager and keeps routing to
-/// a busy older build. Reports replacement waiting without rejecting the
-/// durable submission, or the start error when unavailable. Status is read-only.
+/// a busy older build. Reports the start error when unavailable without
+/// rejecting the durable submission. Status is read-only.
 pub fn ensure_scheduling_daemon() -> Option<serde_json::Value> {
     let result = start_scheduling_daemon();
     let status = homeboy_core::daemon::read_status().ok();
     scheduling_daemon_blocker(
         result,
-        status.as_ref().map(|status| status.admission_report()),
         status.as_ref().map(
             |status| homeboy_control_plane_contract::ControlPlaneBlockerDaemon {
                 admits_work: status.admits_work(),
@@ -242,14 +242,8 @@ pub fn ensure_scheduling_daemon() -> Option<serde_json::Value> {
 /// replacement is surfaced by `homeboy daemon status`/`plan` instead.
 fn scheduling_daemon_blocker(
     start: homeboy_core::Result<()>,
-    admission_report: Option<serde_json::Value>,
     daemon: Option<homeboy_control_plane_contract::ControlPlaneBlockerDaemon>,
 ) -> Option<serde_json::Value> {
-    if let Some(report) = admission_report {
-        if report["waiting_for"] == "daemon_replacement" {
-            return Some(report);
-        }
-    }
     if daemon.as_ref().is_some_and(|daemon| daemon.admits_work) {
         return None;
     }

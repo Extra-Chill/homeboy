@@ -945,6 +945,11 @@ fn promote_candidate(
         super::candidate_bundle::validate_destination(&path, commit, feedback).map_err(
             |mut error| {
                 error.details["promotion_pre_apply_refusal"] = json!(true);
+                if error.details["field"] == "promotion.candidate.base_sha"
+                    && error.details["actual"].is_string()
+                {
+                    error.details["destination"] = json!(path);
+                }
                 let paths =
                     run_git_trimmed(&path, &["status", "--porcelain", "--untracked-files=all"])
                         .unwrap_or_default();
@@ -2213,7 +2218,7 @@ pub(crate) fn verify_publication_candidate(
         source_worktree_path: None,
         to_worktree: promotion.to_worktree.clone(),
         base_ref: None,
-        task_base_sha: None,
+        task_base_sha: Some(candidate.base_sha.clone()),
         candidate_ref: None,
         task_id: None,
         artifact_id: None,
@@ -2552,6 +2557,19 @@ fn run_promotion_gates_inner(
             .bind_programs(|command| linked.bind_placeholders(command, worktree_path));
     }
     let options = &bound_options;
+    // Only Cook-owned runs opt into baseline comparison. A standalone
+    // promotion still requires a clean command exit.
+    let cook_test_base = options.task_base_sha.as_deref().filter(|_| {
+        options.source_run_id.as_deref().is_some_and(|run_id| {
+            observation_store.data_root().is_some_and(|root| {
+                crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_data_root(
+                    root.to_path_buf(),
+                )
+                .read_record_bounded(run_id)
+                .is_ok_and(|record| record.metadata["cook_id"].is_string())
+            })
+        })
+    });
     emit_promotion_progress(
         "hydration",
         None,
@@ -2921,7 +2939,31 @@ fn run_promotion_gates_inner(
                     observation_store,
                 )
             };
-            let result = run();
+            use crate::agent_task_service::cook_test_baseline as test_base;
+            let result = match (cook_test_base, test_base::runner(&options.gates, command)) {
+                (Some(base), Some(runner)) => {
+                    let repo = options
+                        .source_worktree_path
+                        .as_deref()
+                        .unwrap_or(worktree_path);
+                    let baseline = test_base::measure(
+                        observation_store,
+                        repo,
+                        base,
+                        &options.gates,
+                        (index, command, runner),
+                        (visibility, reveal_policy),
+                    )?;
+                    crate::agent_task_gate::test_delta::compare(
+                        base,
+                        &baseline,
+                        runner,
+                        run,
+                        || promotion_cancellation()(),
+                    )
+                }
+                _ => run(),
+            };
             gate_dispatch_outcome(
                 result,
                 index,
@@ -3858,7 +3900,7 @@ mod lab_gate_binding_tests {
                         weight_source: None,
                         runner_id: None,
                         detail: None,
-                        waiting_since: None,
+                        ..Default::default()
                     }),
                     runner_job_id: Some("job-queued".to_string()),
                     ..Default::default()
@@ -3988,7 +4030,7 @@ mod lab_gate_binding_tests {
                 .expect("live phase while re-verifying");
             assert!(
                 live.summary
-                    .contains("gate queued: queued_for_runner_capacity"),
+                    .contains("gate queued=unknown (queued_for_runner_capacity) ran=0s"),
                 "{}",
                 live.summary
             );
@@ -4040,7 +4082,7 @@ mod lab_gate_binding_tests {
                         weight_source: None,
                         runner_id: None,
                         detail: None,
-                        waiting_since: None,
+                        ..Default::default()
                     }),
                     runner_job_id: Some("job-held".to_string()),
                     ..Default::default()
@@ -5496,8 +5538,7 @@ fn status_for_report(
 ) -> AgentTaskPromotionStatus {
     // A gate whose environment failed before reaching a verdict (a missing
     // tool, failed setup) is unavailable verification, not a candidate
-    // rejection (#20167). A gate the base also fails does not verify the
-    // candidate (#19943).
+    // rejection (#20167). Cook test deltas are settled before this projection.
     let has_gate_failure = gates
         .iter()
         .any(|gate| gate.status == AgentTaskGateStatus::Failed && !gate.environment_unavailable());

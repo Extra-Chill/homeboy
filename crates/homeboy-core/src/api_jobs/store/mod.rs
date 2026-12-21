@@ -389,8 +389,8 @@ pub(crate) struct ControllerJobState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) parent_job_id: Option<Uuid>,
     /// Why this admitted job waits in `pending_resource_admission` instead of
-    /// starting (`daemon_draining`). A draining lease never starts it; the
-    /// replacement daemon's startup admission clears it and starts the job.
+    /// starting (a held `reservation:<id>`). The daemon's admission pass
+    /// starts the job once the hold is released.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pending_admission_reason: Option<String>,
 }
@@ -1024,6 +1024,17 @@ impl JobStore {
     #[cfg(test)]
     pub(crate) fn ledger_snapshot_at_path(path: &Path) -> Result<Vec<u8>> {
         sql_store::ledger_snapshot(path)
+    }
+
+    /// Read non-terminal jobs across all daemon scopes without migrating or
+    /// reconciling the ledger.
+    pub fn active_jobs_at_path(path: &Path) -> Result<Vec<Job>> {
+        Ok(sql_store::read_active_jobs_readonly(path)?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|stored| stored.job)
+            .filter(|job| !job.status.is_terminal())
+            .collect())
     }
 
     /// Count non-terminal jobs without opening or reconciling the durable store.
@@ -3779,12 +3790,12 @@ impl JobStore {
         if stored.job.status != JobStatus::Queued {
             return Ok(Value::Null);
         }
-        let latest = stored
-            .events
-            .iter()
-            .rev()
-            .filter_map(|event| event.data.as_ref())
-            .find(|data| PendingAdmission::is_pending(data));
+        let latest = stored.events.iter().rev().find(|event| {
+            event.data.as_ref().is_some_and(|data| {
+                PendingAdmission::is_pending(data)
+                    && PendingAdmission::reason_of(data) == reason.map(String::as_str)
+            })
+        });
         let mut queued = inner
             .jobs
             .values()
@@ -3803,7 +3814,11 @@ impl JobStore {
             .filter_map(|event| event.data.as_ref())
             .find_map(|data| data.get("reservation_id"));
         let host = admission_host::AdmissionHost::of(&stored);
-        let recorded = |field: &str| latest.and_then(|data| data.get(field)).cloned();
+        let recorded = |field: &str| {
+            latest
+                .and_then(|event| event.data.as_ref()?.get(field))
+                .cloned()
+        };
         let wait = PendingAdmission {
             host: Some(host.id().to_string()),
             ..PendingAdmission::held(
@@ -3812,9 +3827,27 @@ impl JobStore {
                     .or_else(|| reservation.map(|_| "reservation")),
             )
         };
+        let gate_host = crate::lab_capacity::GateHost::observe();
+        let gate_weight = Self::gate_weight_evidence(&stored, &gate_host);
+        let mut holders = if gate_weight.is_null() {
+            Vec::new()
+        } else {
+            inner
+                .jobs
+                .values()
+                .filter(|candidate| {
+                    self.owns(candidate) && candidate.job.status == JobStatus::Running
+                })
+                .filter(|candidate| !Self::gate_weight_evidence(candidate, &gate_host).is_null())
+                .map(|candidate| candidate.job.id)
+                .collect::<Vec<_>>()
+        };
+        holders.sort_unstable();
+        holders.truncate(8);
         Ok(wait.record(serde_json::json!({
             "blocker": reservation,
-
+            "holders": holders,
+            "held_since_ms": latest.map(|event| event.timestamp_ms),
             "queue_position": position,
             "queue_length": queued.len(),
             "message": recorded("message").unwrap_or_else(|| host.default_message(reason.map(String::as_str)).into()),
@@ -3824,7 +3857,7 @@ impl JobStore {
             "pressure_summary": recorded("pressure_summary"),
             "load": recorded("load"),
             "budget": recorded("budget"),
-            "gate_weight": Self::gate_weight_evidence(&stored, &crate::lab_capacity::GateHost::observe()),
+            "gate_weight": gate_weight,
         })))
     }
 
@@ -3857,6 +3890,17 @@ impl JobStore {
         wait["reason"] = wait["pending_admission_reason"].clone();
         wait["job_id"] = serde_json::json!(job.id);
         wait["waiting_since"] = serde_json::json!(since);
+        if wait["host_role"] == "controller" && wait["reason"] == "pressure" {
+            // This is the daemon queue, before the step can join local work
+            // admission. Its load threshold can stay exceeded after all
+            // Homeboy holders finish, so their budgets cannot bound this ETA.
+            if let Ok(local) = crate::local_gate_admission::snapshot() {
+                wait["holders"] = local["holders"].clone();
+            }
+            wait["eta_unavailable_reason"] = serde_json::json!(
+                "controller pressure can persist after all Homeboy slot holders finish"
+            );
+        }
         Ok(Some(wait))
     }
 

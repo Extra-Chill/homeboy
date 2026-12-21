@@ -65,6 +65,18 @@ pub fn report(
     } else {
         default_artifact_root(client)
     };
+    if persisted_status.is_some_and(|status| status.is_connected()) {
+        if let Ok(response) = runner::daemon_api_get(runner_id, "/store-peers") {
+            let peers = response
+                .pointer("/body/peers")
+                .or_else(|| response.get("peers"));
+            if let Some(peers) =
+                peers.and_then(|peers| serde_json::from_value::<Vec<_>>(peers.clone()).ok())
+            {
+                checks.extend(checks::shared_daemon_store(&peers));
+            }
+        }
+    }
     if let Ok(owners) = runner::daemon_api_get(runner_id, "/exec-owners") {
         if let Some(jobs) = owners
             .pointer("/body/jobs")
@@ -117,6 +129,14 @@ pub fn report(
             .clone()
             .or_else(|| common::remote_line(client, "command -v homeboy")),
     };
+    if let Some(session) = persisted_status.and_then(|status| status.session.as_ref()) {
+        checks.push(store_schema::probe(
+            client,
+            runner_id,
+            session,
+            homeboy_command,
+        ));
+    }
     if let Some(status) = persisted_status.filter(|status| status.session.is_some()) {
         match runner::runner_capability_handshake(runner, status, homeboy_command) {
             Ok(handshake) => {

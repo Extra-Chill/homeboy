@@ -222,7 +222,12 @@ The daemon durable job store is the observation store
 (`homeboy-v32.sqlite` under the Homeboy data directory). Stop older Homeboy
 processes before upgrading: the first initialized open upgrades schema v32 to
 v33 in place, preserving daemon jobs and run history. Read-only opens do not
-perform the upgrade. The schema change needs temporary free disk space; run
+perform the upgrade. Development builds (anything other than a clean checkout
+of the release tag) refuse this migration on the default store unless
+`HOMEBOY_ALLOW_DEV_STORE_MIGRATION=1` is set. For development and testing, point
+`HOMEBOY_DATA_DIR` at an isolated directory instead. If the store is newer than
+the binary, upgrade the binary; keep the store and its history intact. The
+schema change needs temporary free disk space; run
 [`cleanup compact-store`](../commands/cleanup.md#homeboy-cleanup-compact-store)
 offline to return the freed pages to the filesystem. The ledger keeps
 bounded per-job events and supports restart recovery for queued staged jobs. It

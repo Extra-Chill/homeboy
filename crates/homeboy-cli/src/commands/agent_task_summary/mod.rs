@@ -462,13 +462,13 @@ fn capacity_reset_suffix(value: &Value) -> String {
 
 /// Holders of the host-wide local gate queue, one indented line each.
 fn render_local_holders(lines: &mut Vec<String>, local: &Value) {
-    for holder in local["holders"].as_array().into_iter().flatten() {
-        lines.push(format!(
-            "  holder: {} {} ({}s elapsed)",
-            holder["cook_id"].as_str().unwrap_or("unknown"),
-            holder["gate"].as_str().unwrap_or("unknown"),
-            holder["elapsed_seconds"].as_u64().unwrap_or(0)
-        ));
+    for holder in local["holders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(cook_lines::local_holder_label)
+    {
+        lines.push(format!("  holder: {holder}"));
     }
 }
 
@@ -1365,7 +1365,8 @@ fn local_pressure_hold_summary_names_the_winning_constraint() {
         "available": true, "active_slots": 1, "free_slots": 0, "slot_limit": 10,
         "admissible": false, "hold": hold,
         "pressure": {"load_average_1m": 26.77, "max_load": 18.0, "blocked": true},
-        "holders": [], "waiting": []
+        "holders": [{"cook_id": "cook-a", "gate": "gate-2", "elapsed_seconds": 30, "light": false}],
+        "waiting": [{"cook_id": "cook-b", "queue_position": 1, "eta_seconds": 90, "priority": "normal", "light": false, "hold_detail": hold}]
     });
     let capacity = serde_json::json!({"schema": "homeboy/agent-task-capacity/v1", "routes": [], "local_capacity": local});
     let summary = render_capacity_summary(&capacity).unwrap();
@@ -1375,10 +1376,10 @@ fn local_pressure_hold_summary_names_the_winning_constraint() {
         "{summary}"
     );
     assert!(summary.contains(expected), "{summary}");
-    let status = serde_json::json!({"schema": "homeboy/control-plane-run/v1", "run": "cook-b", "state": "running",
-        "local_admission": {"queue_position": 1, "priority": "normal", "hold": local["hold"], "holders": []}});
-    let summary = render_status_summary(&status).unwrap();
-    assert!(summary.contains(expected), "{summary}");
+    let wait = homeboy::core::local_gate_admission::waiting_cook(&local, &["cook-b"]).unwrap();
+    let status = serde_json::json!({"schema": "homeboy/control-plane-run/v1", "run": "cook-b", "state": "running", "local_admission": wait});
+    let summary = cook_lines::status(&status).unwrap();
+    assert!(summary.contains(&format!("{expected}; position 1; est. <= 90s from declared budgets; holder: cook-a gate-2 (30s elapsed)")), "{summary}");
 }
 
 #[test]
@@ -1546,16 +1547,17 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         lines.push(line);
     }
     if let Some(waiting) = payload.get("local_admission") {
-        let position = waiting["queue_position"].as_u64().unwrap_or(1);
-        let eta = waiting["eta_seconds"]
-            .as_u64()
-            .map(|seconds| format!(", ETA <= {seconds}s (estimate from declared budgets)"))
-            .unwrap_or_else(|| ", ETA unknown".to_string());
-        lines.push(format!(
-            "Local gate queue position {position} ({} lane, {} ahead){eta}",
-            waiting["priority"].as_str().unwrap_or("normal"),
-            position.saturating_sub(1),
-        ));
+        if let Some(position) = waiting["queue_position"].as_u64() {
+            let eta = waiting["eta_seconds"]
+                .as_u64()
+                .map(|seconds| format!(", ETA <= {seconds}s (estimate from declared budgets)"))
+                .unwrap_or_else(|| ", ETA unavailable (missing or exhausted budgets)".to_string());
+            lines.push(format!(
+                "Local gate queue position {position} ({} lane, {} ahead){eta}",
+                waiting["priority"].as_str().unwrap_or("normal"),
+                position.saturating_sub(1),
+            ));
+        }
         render_admission_hold(&mut lines, &waiting["hold"]);
         render_local_holders(&mut lines, waiting);
     }
@@ -1613,20 +1615,7 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         }
     }
     lines.extend(recorded_gate_and_hydration_lines(payload));
-    // One line per Cook attempt (#17893).
-    for attempt in payload
-        .get("attempts")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if let Ok(timing) = serde_json::from_value::<
-            homeboy::agents::agent_task_service::CookAttemptTiming,
-        >(attempt.clone())
-        {
-            lines.push(timing.summary_line());
-        }
-    }
+    lines.extend(attempt_timing_lines(payload));
     if let Some(progress) = string_value(payload, &["progress"]) {
         lines.push(format!("Progress: {progress}"));
     }
@@ -1660,9 +1649,6 @@ fn render_status_summary(payload: &Value) -> Option<String> {
     if let Some(details) = payload.pointer("/blocker/details") {
         if let Some(position) = details["queue_position"].as_u64() {
             lines.push(format!("Queue position: {position}"));
-        }
-        if let Some(policy) = details["queue_policy"].as_str() {
-            lines.push(format!("Queue position / ETA: unknown ({policy})"));
         }
         if let Some(time) = details["next_attempt_at"].as_str() {
             lines.push(format!("Next attempt: {time}"));
@@ -1852,6 +1838,23 @@ fn provider_activity_line(payload: &Value) -> Option<String> {
 fn gate_admission_line(payload: &Value) -> Option<String> {
     string_value(payload, &["live_phase", "admission_wait_summary"])
         .map(|wait| format!("Gate admission: {wait}"))
+        .or_else(|| {
+            string_value(payload, &["live_phase", "last_progress"])
+                .filter(|detail| detail.starts_with("gate queued="))
+                .map(|detail| format!("Gate: {detail}"))
+        })
+}
+
+fn attempt_timing_lines(payload: &Value) -> impl Iterator<Item = String> + '_ {
+    payload["attempts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|attempt| {
+            let timing: homeboy::agents::agent_task_service::CookAttemptTiming =
+                serde_json::from_value(attempt.clone()).ok()?;
+            timing.summary_line()
+        })
 }
 
 fn render_diagnosis(payload: &Value) -> Option<String> {
@@ -1865,6 +1868,7 @@ fn render_diagnosis(payload: &Value) -> Option<String> {
     lines.extend(provider_activity_line(payload));
     lines.extend(continuation_deadline_line(payload));
     lines.extend(gate_admission_line(payload));
+    lines.extend(attempt_timing_lines(payload));
     lines.extend(feedback_refusal_lines(payload));
     if let Some(class) = string_value(payload, &["root_cause", "class"]) {
         if !summary.contains(class) {

@@ -608,14 +608,9 @@ fn lab_gate_exec_options(
 /// written once, when the daemon first reports the job out of its queue,
 /// rather than at submission, so a client that never got capacity leaves no
 /// fence behind (#18042, the Lab half of #16283).
-///
-/// Gate elapsed time runs on the same boundary: it starts when the daemon
-/// spawns the job, never at submission, so a capacity or pressure wait in
-/// the runner queue is not gate time (#20227).
 struct GateJobStart<'a> {
     runner_id: &'a str,
     admitted: std::cell::Cell<bool>,
-    clock: std::cell::RefCell<homeboy_core::execution_clock::ExecutionClock>,
 }
 
 impl<'a> GateJobStart<'a> {
@@ -623,16 +618,7 @@ impl<'a> GateJobStart<'a> {
         Self {
             runner_id,
             admitted: std::cell::Cell::new(false),
-            clock: std::cell::RefCell::new(homeboy_core::execution_clock::ExecutionClock::queued()),
         }
-    }
-
-    /// Gate execution time through this observation, excluding every
-    /// interval the job spent queued for runner admission.
-    fn elapsed_through(&self, status: homeboy_core::api_jobs::JobStatus) -> std::time::Duration {
-        let mut clock = self.clock.borrow_mut();
-        clock.observe(status == homeboy_core::api_jobs::JobStatus::Queued);
-        clock.elapsed()
     }
 
     fn observe(
@@ -1523,7 +1509,7 @@ fn execute_owned(
     let mut followed_job_id = job_id.to_string();
     let previous_wait = std::cell::RefCell::new(None::<String>);
     let admission_wait = std::cell::RefCell::new(None::<(&'static str, _)>);
-    let waiting_since = std::cell::Cell::new(None::<chrono::DateTime<chrono::Utc>>);
+    let mut command_started_at = None;
     let activity = LabGateActivity::default();
     let mut runner_phase = None;
     let mut hydration = None;
@@ -1565,6 +1551,7 @@ fn execute_owned(
         if changed || waiting_for.is_some() {
             runner_phase = None;
             hydration = None;
+            command_started_at = None;
         }
         let previous_phase = runner_phase;
         runner_phase = events
@@ -1589,7 +1576,24 @@ fn execute_owned(
                 guard.complete(runner_phase != Some(true));
             }
         }
-        let elapsed = job_start.elapsed_through(job.status);
+        command_started_at = command_started_at.or_else(|| {
+            events
+                .iter()
+                .find(|event| {
+                    event.kind == homeboy_core::api_jobs::JobEventKind::Progress
+                        && event
+                            .data
+                            .as_ref()
+                            .is_some_and(|data| data["phase"] == "gate.lab.command")
+                })
+                .map(|event| event.timestamp_ms)
+        });
+        let now = chrono::Utc::now();
+        let elapsed_ms = gate_run_ms(
+            command_started_at,
+            job.finished_at_ms
+                .unwrap_or(now.timestamp_millis().max(0) as u64),
+        );
         if job.status == homeboy_core::api_jobs::JobStatus::Queued {
             let phase = lab_admission_wait_phase(request.preflight_only, waiting_for);
             let mut current = admission_wait.borrow_mut();
@@ -1603,13 +1607,11 @@ fn execute_owned(
                         .with_child_run(Some(run_id.to_string())),
                 ));
             }
-            if waiting_since.get().is_none() {
-                waiting_since.set(Some(chrono::Utc::now()));
-            }
         } else {
             drop(admission_wait.borrow_mut().take());
-            waiting_since.set(None);
         }
+        let waiting_for = (job.status == homeboy_core::api_jobs::JobStatus::Queued)
+            .then(|| waiting_for.unwrap_or("admission"));
         let last_progress_ms_ago = activity.last_progress_ms_ago(job, std::time::Instant::now());
         if let Some(policy) = supervision {
             if changed
@@ -1625,7 +1627,10 @@ fn execute_owned(
                     command_started: runner_phase == Some(true),
                     visibility: request.visibility,
                     reveal_policy: request.reveal_policy,
-                    elapsed_ms: elapsed.as_millis(),
+                    elapsed_ms: u128::from(elapsed_ms),
+                    queued_ms: job
+                        .started_at_ms
+                        .map(|start| u128::from(start.saturating_sub(job.created_at_ms))),
                     runner_job_id: Some(observed_id.clone()),
                     lab_run_id: Some(run_id.to_string()),
                     last_progress_ms_ago,
@@ -1639,7 +1644,20 @@ fn execute_owned(
                             weight_source: weight.as_ref().map(|weight| weight.source.clone()),
                             runner_id: Some(request.runner_id.clone()),
                             detail: lab_admission_wait_detail(admission),
-                            waiting_since: waiting_since.get(),
+                            waiting_since: i64::try_from(job.created_at_ms)
+                                .ok()
+                                .and_then(chrono::DateTime::from_timestamp_millis),
+                            budget_seconds: Some(request.timeout_seconds.max(1)),
+                            held_since: admission["held_since_ms"]
+                                .as_i64()
+                                .and_then(chrono::DateTime::from_timestamp_millis),
+                            queue_position: admission["queue_position"].as_u64(),
+                            holders: admission["holders"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|id| id.as_str().map(str::to_owned))
+                                .collect(),
                         }
                     }),
                     output_tail: String::new(),
@@ -1785,6 +1803,10 @@ fn execute_owned(
     candidate_workspace.settled_setup(&receipt.setup);
     resource_run.finish(true);
     Ok(receipt)
+}
+
+fn gate_run_ms(command_started_at: Option<u64>, through: u64) -> u64 {
+    command_started_at.map_or(0, |start| through.saturating_sub(start))
 }
 
 /// The phase a queued Lab gate's wait is timed under (#20561): a daemon hold
@@ -2488,29 +2510,11 @@ mod gate_job_start_tests {
     use homeboy_core::foreground_wait::{self, ForegroundWaitPolicy, WaitStop};
     use std::sync::{Arc, Mutex};
 
-    /// #20227: gate elapsed starts when the daemon spawns the job; the
-    /// capacity wait in the runner queue before it is not gate time.
     #[test]
-    fn gate_elapsed_excludes_the_capacity_admission_wait() {
-        let start = GateJobStart::new("lab-a");
-        assert_eq!(
-            start.elapsed_through(JobStatus::Queued),
-            std::time::Duration::ZERO
-        );
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        assert_eq!(
-            start.elapsed_through(JobStatus::Queued),
-            std::time::Duration::ZERO,
-            "a queued job has run for no time"
-        );
-        start.elapsed_through(JobStatus::Running);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        let ran = start.elapsed_through(JobStatus::Running);
-        assert!(
-            ran >= std::time::Duration::from_millis(5)
-                && ran < std::time::Duration::from_millis(60),
-            "gate elapsed {ran:?} must exclude the 60ms admission wait"
-        );
+    fn gate_runtime_starts_at_the_command_marker_not_admission_or_materialization() {
+        assert_eq!(gate_run_ms(None, 6_671_000), 0);
+        assert_eq!(gate_run_ms(Some(6_680_000), 6_685_000), 5_000);
+        assert_eq!(gate_run_ms(Some(6_680_000), 6_679_000), 0);
     }
 
     /// A job still queued for runner capacity reports what the client

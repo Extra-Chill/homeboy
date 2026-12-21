@@ -4,6 +4,40 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.561.6] - 2026-12-21
+
+### Changed
+- delete drain intake and state.drain now that upgrades restart and re-adopt
+
+### Fixed
+- reclaim Lab workspaces on the host that materialized them, reporting owner and inodes
+- keep gate logs and continuation workers off reclaimed temp roots
+
+## [0.561.5] - 2026-12-21
+
+### Fixed
+- publish cumulative changes after remediation
+- expire passed runs and their artifacts after seven days
+
+## [0.561.4] - 2026-12-21
+
+### Fixed
+- page Cook list, resolve Cook IDs across placements, always print the ID on --detach
+- typed newer-store error, schema-aware upgrade guard, and runner doctor schema check
+
+## [0.561.3] - 2026-12-21
+
+### Fixed
+- separate Cook gate queue time from command runtime
+- rearm a failed unclaimed continuation whose candidate passed its gates
+- gate pre-existing base test failures as a delta instead of aborting baseline_red
+
+## [0.561.2] - 2026-12-21
+
+### Fixed
+- report live Cook publication as queued or in progress, not unattempted
+- cap local execution and explain admission holds
+
 ## [0.561.1] - 2026-12-21
 
 ### Fixed

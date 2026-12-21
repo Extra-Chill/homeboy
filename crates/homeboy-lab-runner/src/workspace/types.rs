@@ -551,8 +551,31 @@ pub struct RunnerWorkspacePruneEntry {
     /// Unknown if the runner cannot measure inodes within the scan budget.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inodes: Option<u64>,
+    /// Who owns the entry: `run:<id>`, `job:<id>`, `source:<path>`, or
+    /// `unrecorded` when no owner was ever written.
+    pub owner: String,
     pub reason: String,
     pub liveness: RunnerWorkspaceLivenessEvidence,
+}
+
+/// One Lab workspace's owner and whether that owner lets it be reclaimed.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RunnerWorkspaceClassification {
+    pub runner_id: String,
+    pub remote_path: String,
+    /// `run:<id>`, `job:<id>`, `source:<path>`, or `unrecorded`.
+    pub owner: String,
+    /// `reclaimable`, `retained`, or `unknown`.
+    pub state: &'static str,
+    pub reason: String,
+    /// Retention window applied, in hours (the cleanup runner minimum age).
+    pub retention_hours: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inodes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

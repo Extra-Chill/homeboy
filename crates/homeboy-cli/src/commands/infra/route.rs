@@ -2459,6 +2459,12 @@ fn spawn_terminal_cook_worker(
         .arg(&request_json)
         .arg("--outcome")
         .arg(&outcome_path)
+        // The caller's temp root belongs to the caller and is reclaimed when
+        // it ends; the detached worker outlives it and allocates its own
+        // (#20937).
+        .env_remove("TMPDIR")
+        .env_remove("TMP")
+        .env_remove("TEMP")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err));
@@ -2509,6 +2515,15 @@ pub(crate) fn run_terminal_cook_worker(
 ) -> homeboy::core::Result<(serde_json::Value, i32)> {
     use crate::agents::agent_task_service::WorkJobStep;
 
+    // Own the temp root this worker and its children use, pinned to this
+    // process, so no other process's exit can reclaim it mid-pass (#20937).
+    let temp_root = homeboy::core::engine::temp::RuntimeTempOwner::allocate(
+        "terminal-continuation",
+        "terminal-continuation-worker",
+    )?;
+    for (name, value) in temp_root.child_env_vars() {
+        std::env::set_var(name, value);
+    }
     let request = parse_terminal_cook_job(&serde_json::from_str(request).map_err(|error| {
         Error::validation_invalid_argument(
             "terminal_cook_continuation",
@@ -5217,7 +5232,9 @@ fn unscoped_provider_discovery_is_controller_local(cli: &Cli) -> bool {
     )
 }
 
-fn controller_owns_agent_task_lifecycle_command(cli: &Cli) -> homeboy::core::Result<bool> {
+pub(crate) fn controller_owns_agent_task_lifecycle_command(
+    cli: &Cli,
+) -> homeboy::core::Result<bool> {
     use crate::commands::agent_task::AgentTaskCommand;
 
     if let Commands::Runs(args) = &cli.command {
@@ -5246,8 +5263,13 @@ fn controller_owns_agent_task_lifecycle_command(cli: &Cli) -> homeboy::core::Res
         {
             Some(&args.run_id)
         }
+        AgentTaskCommand::List(_) => return Ok(true),
         AgentTaskCommand::Recover(args) => Some(&args.id),
-        AgentTaskCommand::Status(args) if args.batch.is_some() => return Ok(true),
+        AgentTaskCommand::Status(args)
+            if args.batch.is_some() || args.all || !args.more_run_ids.is_empty() =>
+        {
+            return Ok(true)
+        }
         AgentTaskCommand::Status(args)
             if !args.exact
                 && crate::agents::agent_task_service::is_github_pull_request_url(&args.run_id) =>
@@ -5270,6 +5292,13 @@ fn controller_owns_agent_task_lifecycle_command(cli: &Cli) -> homeboy::core::Res
     let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
     let present =
         agent_task_lifecycle::run_record_exists_resolved_in_store(&lifecycle_store, run_id)?;
+    if !present
+        && crate::commands::utils::resource_policy::is_cook_id_route(&cli.command)
+        && (crate::agents::agent_task_service::recipe_exists(run_id)?
+            || crate::agents::agent_task_service::load_recipe_for_attempt(run_id, None)?.is_some())
+    {
+        return Ok(true);
+    }
     // Exact agent-task identity takes precedence over a workflow-shaped ID.
     if present && !matches!(&agent_task.command, AgentTaskCommand::Retry(_)) {
         return Ok(true);

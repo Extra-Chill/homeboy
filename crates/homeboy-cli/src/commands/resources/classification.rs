@@ -6,7 +6,7 @@ pub(super) fn classify_load(
     averages: Option<[f64; 3]>,
     cpu_count: usize,
 ) -> ResourceRecommendation {
-    match homeboy::core::local_dispatch_admission::classify_load_severity(averages, cpu_count) {
+    match homeboy::core::host_load::classify_load_severity(averages, cpu_count) {
         "hot" => ResourceRecommendation::Hot,
         "warm" => ResourceRecommendation::Warm,
         _ => ResourceRecommendation::Ok,

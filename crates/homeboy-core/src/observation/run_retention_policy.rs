@@ -1,45 +1,49 @@
-//! Per-kind age floors for terminal-run retention.
-//!
-//! High-volume internal run kinds (one row per CLI invocation, cleanup pass or
-//! daemon pass) have no value after a couple of days, while user-facing kinds
-//! (reviews, agent tasks, releases, ...) keep the configured window. This is
-//! the single table that says which kinds age out early; nothing else should
-//! name these kinds for retention purposes.
+//! Age floors for terminal-run retention, shared by run and artifact cleanup.
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::RunStatus;
+
 /// Age floor, in days, for the high-volume internal run kinds.
 pub const INTERNAL_RUN_KIND_AGE_DAYS: i64 = 2;
 
-/// Run kinds that age out on their own floor instead of the configured
-/// terminal-run window. A floor never extends retention past the configured
-/// default; it only shortens it.
-pub const TERMINAL_RUN_KIND_AGE_FLOORS: &[(&str, i64)] = &[
-    ("cli-invocation", INTERNAL_RUN_KIND_AGE_DAYS),
-    ("cleanup", INTERNAL_RUN_KIND_AGE_DAYS),
-    ("cleanup.artifacts", INTERNAL_RUN_KIND_AGE_DAYS),
-    ("daemon-pass", INTERNAL_RUN_KIND_AGE_DAYS),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunAgeMatch {
+    Kind(&'static str),
+    Status(RunStatus),
+}
+
+/// Matching floors can only shorten the configured window. When two rules
+/// match, the shorter window wins (e.g. a passed CLI invocation).
+const TERMINAL_RUN_AGE_FLOORS: &[(RunAgeMatch, i64)] = &[
+    (
+        RunAgeMatch::Kind("cli-invocation"),
+        INTERNAL_RUN_KIND_AGE_DAYS,
+    ),
+    (RunAgeMatch::Kind("cleanup"), INTERNAL_RUN_KIND_AGE_DAYS),
+    (
+        RunAgeMatch::Kind("cleanup.artifacts"),
+        INTERNAL_RUN_KIND_AGE_DAYS,
+    ),
+    (RunAgeMatch::Kind("daemon-pass"), INTERNAL_RUN_KIND_AGE_DAYS),
+    (RunAgeMatch::Status(RunStatus::Pass), 7),
 ];
 
-/// The effective age window per run kind for one retention pass.
+/// The effective age policy for one retention pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalRunAgePolicy {
-    /// Window for every kind without its own floor (configured
-    /// `retention.terminal_run_days`, or the operator override).
+    /// Configured `retention.terminal_run_days`, or the operator override.
     pub default_days: i64,
-    /// `true` when an operator passed `--older-than-days`; that one window
-    /// then applies to every kind and the per-kind floors are ignored.
+    /// `true` when an operator passed `--older-than-days`, bypassing all floors.
     pub operator_override: bool,
 }
 
 /// Resolved `finished_at` cutoffs for one retention pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalRunCutoffs {
-    /// Cutoff for every kind not listed in `per_kind`.
-    pub default_before: String,
-    /// Kinds with their own cutoff.
-    pub per_kind: Vec<(String, String)>,
+    default_before: String,
+    floors: Vec<(RunAgeMatch, String)>,
 }
 
 /// Stable keyset position, independent of whether the run still exists.
@@ -50,7 +54,7 @@ pub struct TerminalRunPosition {
 }
 
 impl TerminalRunAgePolicy {
-    /// Policy using the configured window plus the per-kind floors.
+    /// Policy using the configured window plus the floors.
     pub fn configured(default_days: i64) -> Self {
         Self {
             default_days,
@@ -58,8 +62,7 @@ impl TerminalRunAgePolicy {
         }
     }
 
-    /// Policy for a resolved window: an explicit operator `--older-than-days`
-    /// wins for every kind, otherwise the configured window plus floors.
+    /// An explicit operator `--older-than-days` wins for every run.
     pub fn resolve(configured_days: i64, operator_days: Option<i64>) -> Self {
         match operator_days {
             Some(days) => Self {
@@ -70,53 +73,59 @@ impl TerminalRunAgePolicy {
         }
     }
 
-    /// Age window, in days, for one run kind.
-    pub fn days_for_kind(&self, kind: &str) -> i64 {
-        if self.operator_override {
-            return self.default_days;
-        }
-        TERMINAL_RUN_KIND_AGE_FLOORS
-            .iter()
-            .find(|(floor_kind, _)| *floor_kind == kind)
-            .map(|(_, days)| (*days).min(self.default_days))
-            .unwrap_or(self.default_days)
-    }
-
     /// `finished_at` cutoffs relative to `now`.
     pub fn cutoffs(&self, now: DateTime<Utc>) -> TerminalRunCutoffs {
         let before = |days: i64| (now - Duration::days(days)).to_rfc3339();
-        let per_kind = if self.operator_override {
-            Vec::new()
-        } else {
-            TERMINAL_RUN_KIND_AGE_FLOORS
-                .iter()
-                .map(|(kind, _)| (kind.to_string(), before(self.days_for_kind(kind))))
-                .collect()
-        };
+        let floors = TERMINAL_RUN_AGE_FLOORS
+            .iter()
+            .filter(|(_, days)| !self.operator_override && *days < self.default_days)
+            .map(|(matcher, days)| (*matcher, before(*days)))
+            .collect();
         TerminalRunCutoffs {
             default_before: before(self.default_days),
-            per_kind,
+            floors,
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+impl TerminalRunCutoffs {
+    /// Build the run-age predicate once for both cleanup queries. `run` is
+    /// the SQL alias, and `finished_at` is a trusted SQL column/expression.
+    pub(crate) fn sql_predicate<'a>(
+        &'a self,
+        run: &str,
+        finished_at: &str,
+        values: &mut Vec<Option<&'a str>>,
+    ) -> String {
+        // Give SQLite a range on (status, finished_at) before it applies the
+        // floors. Nothing newer than the latest cutoff can be eligible.
+        let latest = self
+            .floors
+            .iter()
+            .map(|(_, before)| before.as_str())
+            .max()
+            .unwrap_or(&self.default_before);
+        values.push(Some(latest));
+        let bound = format!("{finished_at} < ?{}", values.len());
+        if self.floors.is_empty() {
+            return bound;
+        }
 
-    #[test]
-    fn internal_kinds_use_floor_and_override_wins_for_every_kind() {
-        let policy = TerminalRunAgePolicy::configured(30);
-        assert_eq!(policy.days_for_kind("cli-invocation"), 2);
-        assert_eq!(policy.days_for_kind("review"), 30);
-        // A floor never extends retention past the configured window.
-        assert_eq!(
-            TerminalRunAgePolicy::configured(1).days_for_kind("cleanup"),
-            1
-        );
-        let overridden = TerminalRunAgePolicy::resolve(30, Some(7));
-        assert_eq!(overridden.days_for_kind("cli-invocation"), 7);
-        assert_eq!(overridden.days_for_kind("review"), 7);
-        assert!(overridden.cutoffs(Utc::now()).per_kind.is_empty());
+        values.push(Some(&self.default_before));
+        let mut clauses = vec![format!("{finished_at} < ?{}", values.len())];
+        for (matcher, before) in &self.floors {
+            let (column, label) = match matcher {
+                RunAgeMatch::Kind(kind) => ("kind", *kind),
+                RunAgeMatch::Status(status) => ("status", status.as_str()),
+            };
+            values.push(Some(label));
+            values.push(Some(before));
+            clauses.push(format!(
+                "({run}.{column} = ?{} AND {finished_at} < ?{})",
+                values.len() - 1,
+                values.len()
+            ));
+        }
+        format!("{bound} AND ({})", clauses.join(" OR "))
     }
 }

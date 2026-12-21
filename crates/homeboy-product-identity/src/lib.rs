@@ -19,6 +19,12 @@ pub fn build_identity() -> BuildIdentity {
     )
 }
 
+/// Whether this build came from a clean checkout of its exact release tag.
+pub fn is_release_build() -> bool {
+    option_env!("HOMEBOY_PRODUCT_RELEASE_BUILD") == Some("1")
+        && option_env!("HOMEBOY_PRODUCT_GIT_DIRTY") == Some("false")
+}
+
 pub const fn product_version() -> &'static str {
     env!("HOMEBOY_PRODUCT_VERSION")
 }

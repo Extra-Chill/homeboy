@@ -2,11 +2,17 @@
 
 ## Cook gate execution
 
-Cook runs ordinary verification gates on the candidate, not on the pinned base.
-After admission, Cook starts the provider without running ordinary gates. A
-failed candidate gate blocks successful delivery; Cook does not run the same
-gate on the base to decide whether to accept the failure. Declaration and
-toolchain preflight can still reject a gate that cannot be run.
+For directly declared `cargo test`, Vitest, and Jest suite commands, Cook
+measures the pinned base before dispatch when it has a controller checkout.
+It reuses measurements for the same repository, commit, command, and gate
+environment. A partially failing base is comparable only when the report
+names all its failures. A compile or setup failure, missing identities, or an
+all-red suite stops admission as `baseline_red` with the reason.
+
+On the candidate, shared failures are recorded as `pre_existing`. A new
+failure gets one bounded rerun; if it clears, Cook records it as `flaky`.
+Remaining new failures block delivery. Opaque commands, changed-since gates,
+and linked-component gates still require a clean candidate run.
 
 Explicit repro gates are different: `--repro` and `--repro-file` must fail on
 the pinned base and pass on the candidate. A repro that passes on base stops
@@ -14,21 +20,24 @@ Cook before the provider starts.
 
 ## Local host admission
 
-Local gates on one host share an admission queue across every process using
-the same Homeboy data root. `HOMEBOY_LOCAL_GATE_SLOTS` sets a positive slot limit
-(default: half the available CPUs, rounded down, minimum one).
+Local Cook provider attempts and gates (including batch members and recovery
+regates) share one durable admission queue across processes using the same
+Homeboy data root. `HOMEBOY_LOCAL_GATE_SLOTS` sets the positive total slot limit
+(default: one slot per four available CPUs, rounded down, with a minimum of one
+and a maximum of four). Set the same value in all controller processes.
+A Cook releases its provider slot before its gates request their own slots.
 `HOMEBOY_LOCAL_GATE_MAX_LOAD` sets a positive one-minute load threshold (default:
-available CPUs). A gate waits while every slot is held, or while host load is at
-the threshold and another local gate already runs (one gate always progresses).
+available CPUs). Heavy work waits while every slot is held, or while host load
+is at the threshold and another heavy request already holds a slot.
 Each gate also reserves its CPU weight, the same measured, declared, or default
 weight that Lab admission uses (see [Lab capacity](lab-capacity.md#weighted-gate-admission)).
 A gate waits (`cpu_weight`) while the weight of the running gates plus its own
 would exceed the host's CPUs. Light gates (measured weight 1, p90 wall time
-under 60 s) bypass slots, load, and the heavy queue. They are bounded only by
-`HOMEBOY_GATE_LIGHT_SLOTS` (default 2). `agent-task capacity` reports
+under 60 s) bypass load and the heavy queue but still consume global slots.
+`HOMEBOY_GATE_LIGHT_SLOTS` (default 2) also bounds the light lane. `agent-task capacity` reports
 `reserved_cpu_weight`, `light_lane`, and each holder's and waiter's
 `cpu_weight`, `weight_source`, `light`, and current `hold`.
-Hosts without `/proc/loadavg` still enforce slots; capacity reports the missing
+Hosts without load telemetry still enforce slots; capacity reports the missing
 load. Waiters rank like the Lab step queue: `HOMEBOY_LAB_PRIORITY` lane, then the
 least-occupied owner (the `HOMEBOY_WORKFLOW_INSTANCE` when set, else the Cook),
 then arrival, with the `HOMEBOY_LAB_OWNER_MAX_SHARE` cap while another owner
@@ -53,8 +62,10 @@ Homeboy data root.
 `agent-task capacity` reports `local_capacity` without daemon transport: slots,
 holders (Cook, gate index, elapsed), pressure, `lab_charged_holders`, and ranked
 `waiting` entries with `queue_position`, `priority`, `waited_seconds` and
-`eta_seconds`, the fields the Lab step queue publishes. `agent-task status`
-reports `local_admission` for a queued Cook. Private command text is never
+`eta_seconds`. Cook summaries, `status`, and `diagnose` use the same queue
+view to name the binding constraint, holders and their elapsed times, position,
+and the estimate from declared budgets. Estimates assume no higher-ranked work
+arrives; missing or exhausted budgets can prevent an estimate. Private command text is never
 published in these views.
 
 ## Candidate verdict reuse

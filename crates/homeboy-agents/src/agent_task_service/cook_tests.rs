@@ -3857,8 +3857,12 @@ impl AgentTaskExecutorAdapter for LocalDispatchLeaseObservingExecutor {
         context: crate::agent_task_scheduler::AgentTaskExecutionContext,
     ) -> crate::agent_task::AgentTaskOutcome {
         let data_root = homeboy_core::paths::homeboy_data().expect("data root");
-        let holders = homeboy_core::local_dispatch_admission::local_dispatch_holders(&data_root)
-            .expect("read local dispatch holders")
+        let snapshot = homeboy_core::local_gate_admission::Registry::in_data_root(&data_root)
+            .expect("local capacity registry")
+            .snapshot();
+        let holders = snapshot["holders"]
+            .as_array()
+            .unwrap()
             .iter()
             .filter_map(|holder| holder["run_id"].as_str().map(str::to_string))
             .collect();
@@ -3878,7 +3882,7 @@ impl AgentTaskExecutorAdapter for LocalDispatchLeaseObservingExecutor {
 fn queued_retry_acquires_the_local_dispatch_lease_a_fresh_cook_does() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let _load = homeboy_core::test_support::EnvVarGuard::set(
-            homeboy_core::local_dispatch_admission::TEST_LOAD_AVERAGES_ENV,
+            homeboy_core::host_load::TEST_LOAD_AVERAGES_ENV,
             "0,0,0",
         );
         let (_remote, _source, root, destination) = behind_explicit_cwd_destination();
@@ -3901,8 +3905,11 @@ fn queued_retry_acquires_the_local_dispatch_lease_a_fresh_cook_does() {
         };
         let data_root = homeboy_core::paths::homeboy_data().expect("data root");
         let active = || {
-            homeboy_core::local_dispatch_admission::active_local_dispatch_count(&data_root)
-                .expect("active local dispatch count")
+            homeboy_core::local_gate_admission::Registry::in_data_root(&data_root)
+                .expect("local capacity registry")
+                .snapshot()["active_slots"]
+                .as_u64()
+                .unwrap()
         };
 
         let fresh = LocalDispatchLeaseObservingExecutor::default();
@@ -7535,7 +7542,7 @@ fn recover_published_cook_from_feedback(reaped: bool) {
                 root.path(),
             );
         let _load = homeboy_core::test_support::EnvVarGuard::set(
-            homeboy_core::local_dispatch_admission::TEST_LOAD_AVERAGES_ENV,
+            homeboy_core::host_load::TEST_LOAD_AVERAGES_ENV,
             "0,0,0",
         );
         options.provider_transport.attempt_dispatcher = None;
@@ -10856,6 +10863,7 @@ struct CaptureBackend {
     draft: bool,
     title: String,
     committed: bool,
+    commit_message: String,
     pushed: bool,
     pushed_sha: Option<String>,
     created: bool,
@@ -10904,6 +10912,7 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
             return Err(Error::git_command_failed("git commit failed"));
         }
         self.committed = true;
+        self.commit_message = _message.to_string();
         if self.commit_real {
             let sha = RealAgentTaskPrFinalizationBackend
                 .publish_tree(_path, _candidate, _parent, _head, _message, _dates)?;
@@ -15621,6 +15630,8 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
         options.identity.initial_run_id = first_run_id.to_string();
         options.identity.initial_plan.tasks[0].executor.backend = "first-provider".to_string();
         options.identity.initial_plan.tasks[0].executor.model = Some("first-model".to_string());
+        options.finalization.title.clear();
+        options.finalization.commit_message.clear();
         options.gates.verify = vec!["cargo test --locked agent_task_promotion --lib".to_string()];
         let first_plan = options.identity.initial_plan.clone();
         let task_id = first_plan.tasks[0].task_id.clone();
@@ -15660,9 +15671,36 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
             )
             .expect("index attempt");
         }
-        seed_review_form_aggregate(first_run_id, &first_plan);
+        for (run_id, plan, title, summary, change, delivery) in [
+            (
+                first_run_id,
+                &first_plan,
+                "feat(events): separate venue and address",
+                "Split the venue name from its address.",
+                "Add coverage for same-place evidence.",
+                serde_json::json!([
+                    {"item": "Split venue and address", "status": "delivered"},
+                    {"item": "Pass style checks", "status": "not_delivered", "reason": "Pending formatting"}
+                ]),
+            ),
+            (
+                green_run_id,
+                &green_plan,
+                "fix(events): align assignments",
+                "Align assignments for the style check.",
+                "Format the new assignment.",
+                serde_json::json!([{"item": "Pass style checks", "status": "delivered"}]),
+            ),
+        ] {
+            let mut aggregate = review_form_aggregate(plan);
+            let form = &mut aggregate.outcomes[0].outputs["review_form"];
+            form["pr_title"] = serde_json::json!(title);
+            form["summary"] = serde_json::json!(summary);
+            form["what_changed"] = serde_json::json!([change]);
+            form["delivery"] = delivery;
+            agent_task_lifecycle::record_run_aggregate(run_id, plan, &aggregate).unwrap();
+        }
         seed_review_form_aggregate(unchanged_run_id, &unchanged_plan);
-        seed_review_form_aggregate(green_run_id, &green_plan);
 
         let mut first_promotion = promotion(first_run_id);
         first_promotion.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
@@ -15737,7 +15775,15 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
             ),
         )
         .expect("a green candidate after a verified no-change attempt finalizes");
+        assert_eq!(backend.title, "feat(events): separate venue and address");
+        assert_eq!(backend.commit_message, backend.title);
+        assert!(!backend.body.contains("Pending formatting"));
         for expected in [
+            "Split the venue name from its address. Align assignments for the style check.",
+            "Add coverage for same-place evidence.",
+            "Format the new assignment.",
+            "Delivered: Split venue and address",
+            "Delivered: Pass style checks",
             "Implementation 1: first-provider · route first-model",
             "Implementation 2: third-provider · route third-model",
         ] {
@@ -18980,7 +19026,7 @@ fn repro_cook_fixture(
 }
 
 #[test]
-fn cook_dispatches_provider_without_running_ordinary_gates_on_base() {
+fn cook_dispatches_provider_without_running_non_test_gates_on_base() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let (_repository, mut options, dispatches) =
             repro_cook_fixture("cook-no-base-verification", "exit 1");
@@ -18992,6 +19038,141 @@ fn cook_dispatches_provider_without_running_ordinary_gates_on_base() {
 
         assert_eq!(dispatches.load(Ordering::SeqCst), 1, "{report:#?}");
     });
+}
+
+#[test]
+fn cook_test_delta_admits_a_mixed_base_and_only_blocks_new_failures() {
+    struct EditFixture(bool);
+    impl AgentTaskExecutorAdapter for EditFixture {
+        fn execute(
+            &self,
+            request: AgentTaskRequest,
+            context: crate::agent_task_schedule::AgentTaskExecutionContext,
+        ) -> crate::agent_task::AgentTaskOutcome {
+            let root = std::path::Path::new(request.workspace.root.as_deref().unwrap());
+            std::fs::write(
+                root.join("tracked.txt"),
+                if self.0 {
+                    "regression\n"
+                } else {
+                    "candidate\n"
+                },
+            )
+            .unwrap();
+            ImmediateSuccessExecutor.execute(request, context)
+        }
+    }
+    for regression in [false, true] {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let (repository, mut options, _) = repro_cook_fixture("cook-test-delta", "exit 1");
+            let base_runs = repository.path().join("base-runs");
+            let candidate_runs = repository.path().join("candidate-runs");
+            options.gates.repro.clear();
+            options.provider_transport.attempt_dispatcher = None;
+            options.gates.hydrate_dependencies = false;
+            // Replay deterministic libtest output without downloading or building
+            // a second Cargo workspace inside the fixture.
+            options
+                .gates
+                .gate_environment
+                .variables
+                .insert("BASE_RUNS".into(), base_runs.display().to_string());
+            options.gates.gate_environment.variables.insert(
+                "CANDIDATE_RUNS".into(),
+                candidate_runs.display().to_string(),
+            );
+            options.gates.verify = vec![r#"
+cargo() {
+    if grep -q '^base$' tracked.txt; then echo run >> "$BASE_RUNS"; else echo run >> "$CANDIDATE_RUNS"; fi
+    echo 'test fixture::inherited ... FAILED'
+    if grep -q '^regression$' tracked.txt; then
+        echo 'test fixture::regression ... FAILED'
+        echo 'test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'
+    else
+        echo 'test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'
+    fi
+    return 101
+}
+cargo test"#.into()];
+            let report = run_cook(CookContext::new(
+                options.clone(),
+                Arc::new(EditFixture(regression)),
+            ))
+            .unwrap();
+            let promotion = report
+                .value
+                .attempts
+                .last()
+                .and_then(|a| a.promotion.as_ref())
+                .expect("candidate was promoted");
+            let gate = &promotion.deterministic_gates[0];
+            assert_eq!(
+                gate.cook_test_delta.as_ref().unwrap().pre_existing,
+                ["fixture::inherited"]
+            );
+            assert_eq!(
+                std::fs::read_to_string(base_runs).unwrap().lines().count(),
+                1
+            );
+            assert_eq!(
+                std::fs::read_to_string(candidate_runs)
+                    .unwrap()
+                    .lines()
+                    .count(),
+                if regression { 2 } else { 1 }
+            );
+            if regression {
+                assert_ne!(report.exit_code, 0);
+                let failure = gate.failure_evidence.as_ref().unwrap();
+                assert_eq!(
+                    failure
+                        .failed_tests
+                        .iter()
+                        .map(|test| test.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["fixture::regression"]
+                );
+                assert!(!failure.summary.contains("inherited"));
+            } else {
+                assert_eq!(report.exit_code, 0, "{report:#?}");
+                seed_review_form_aggregate(
+                    &options.identity.initial_run_id,
+                    &options.identity.initial_plan,
+                );
+                let body = repro_pr_body(&options, promotion);
+                assert!(
+                    body.contains("`pre_existing`: fixture::inherited"),
+                    "{body}"
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn cook_test_delta_stops_before_dispatch_when_base_is_not_comparable() {
+    for (output, reason) in [
+        (
+            "echo 'error: could not compile fixture' >&2",
+            "no complete parseable test identities",
+        ),
+        (
+            "echo 'FAIL fixture.test.ts > only test'; echo 'Tests 1 failed (1)'",
+            "whole test suite is red",
+        ),
+    ] {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let (_repo, mut options, dispatches) =
+                repro_cook_fixture("cook-test-delta-red", "exit 1");
+            options.gates.repro.clear();
+            options.gates.hydrate_dependencies = false;
+            options.gates.verify = vec![format!("vitest() {{ {output}; return 1; }}\nvitest run")];
+            let report = run_cook(CookContext::new(options, Arc::new(UnusedExecutor))).unwrap();
+            assert_eq!(report.value.status.as_str(), "baseline_red", "{report:#?}");
+            assert!(report.value.stop_reason.unwrap().contains(reason));
+            assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+        });
+    }
 }
 
 /// #17653: a repro that already passes on the base does not reproduce the
@@ -21004,9 +21185,15 @@ fn cook_recovery_repairs_a_legacy_target_move_conflict_on_the_recorded_tip_if_of
 
 #[derive(Clone, Copy)]
 enum TargetMoveFixture {
+    DestinationAdvanced,
     Retained,
     LegacyLive,
     LegacyOffline,
+}
+
+#[test]
+fn recover_pins_a_clean_advanced_destination() {
+    recover_recorded_target_move_conflict(TargetMoveFixture::DestinationAdvanced);
 }
 
 fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
@@ -21015,7 +21202,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
     use crate::agent_task_service::CookRecoveryStep;
 
     const REMAINING: &str = "Six remaining files need migration.";
-    struct RepairExecutor(String, Arc<AtomicUsize>);
+    struct RepairExecutor(String, Arc<AtomicUsize>, bool);
     impl AgentTaskExecutorAdapter for RepairExecutor {
         fn execute(
             &self,
@@ -21027,7 +21214,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
                 homeboy_test_support::git::output(root, &["rev-parse", "HEAD"]),
                 self.0
             );
-            assert!(request.instructions.contains("conflict.txt"));
+            assert!(!self.2 || request.instructions.contains("conflict.txt"));
             assert!(request.instructions.contains(&self.0));
             std::fs::write(
                 std::path::Path::new(root).join("conflict.txt"),
@@ -21140,6 +21327,30 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
                 format!("homeboy agent-task recover {run_id}")
             );
             assert!(!performer.pushed.get());
+        } else if matches!(fixture, TargetMoveFixture::DestinationAdvanced) {
+            let git_destination =
+                |args: &[&str]| homeboy_test_support::git::output(&destination, args);
+            git_destination(&["reset", "--hard", &tip]);
+            let mut error =
+                Error::invalid_argument("promotion.candidate.base_sha", "base mismatch");
+            error.details["expected"] = serde_json::json!(options.workspace.task_base_sha);
+            error.details["actual"] = serde_json::json!(tip);
+            error.details["destination"] = serde_json::json!(destination);
+            std::fs::write(destination.join("dirty.txt"), "keep me").unwrap();
+            super::super::cook_attempt_workspace::record_moved_destination(
+                &store, &options, run_id, &error,
+            )
+            .unwrap();
+            assert!(super::super::cook_recovery::recorded_delivery_blocker(
+                &store.read_record(run_id).unwrap()
+            )
+            .is_none());
+            std::fs::remove_file(destination.join("dirty.txt")).unwrap();
+            super::super::cook_attempt_workspace::record_moved_destination(
+                &store, &options, run_id, &error,
+            )
+            .unwrap();
+            assert_eq!(git_destination(&["rev-parse", "HEAD"]), tip);
         } else {
             let error = TargetMove::Conflict {
                 tip: tip.clone(),
@@ -21173,7 +21384,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
                 run_git(&["remote", "set-url", "origin", "./unreachable-origin"]);
                 tip
             }
-            TargetMoveFixture::Retained => tip,
+            TargetMoveFixture::Retained | TargetMoveFixture::DestinationAdvanced => tip,
         };
         let (report, code) = super::super::recover_cook(
             run_id,
@@ -21188,10 +21399,18 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
             .unwrap();
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].candidate_sha, candidate);
-        assert!(findings[0].text.contains("conflict.txt"));
+        assert!(
+            matches!(fixture, TargetMoveFixture::DestinationAdvanced)
+                || findings[0].text.contains("conflict.txt")
+        );
+        let branch = if matches!(fixture, TargetMoveFixture::DestinationAdvanced) {
+            "cook"
+        } else {
+            "main"
+        };
         assert!(findings[0]
             .text
-            .contains(&format!("Target `main` at {tip}")));
+            .contains(&format!("Target `{branch}` at {tip}")));
 
         let recipe = super::super::load_recipe(cook_id).unwrap();
         let successor = &recipe.attempts[1];
@@ -21205,7 +21424,14 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
             .delivery_repair_base()
             .expect("reserved repair base");
         assert_eq!(pin.sha, tip);
-        assert_eq!(pin.branch, "main");
+        assert_eq!(
+            pin.branch,
+            if matches!(fixture, TargetMoveFixture::DestinationAdvanced) {
+                "cook"
+            } else {
+                "main"
+            }
+        );
         assert_eq!(successor.plan.delivery_repair_base.as_ref(), Some(pin));
         if matches!(fixture, TargetMoveFixture::LegacyOffline) {
             // The successor pin has already been reserved; bring origin back
@@ -21220,7 +21446,11 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
         let executed = Arc::new(AtomicUsize::new(0));
         let exit = execute_reserved_retry_fixture(
             &successor.run_id,
-            Arc::new(RepairExecutor(tip.clone(), Arc::clone(&executed))),
+            Arc::new(RepairExecutor(
+                tip.clone(),
+                Arc::clone(&executed),
+                !matches!(fixture, TargetMoveFixture::DestinationAdvanced),
+            )),
         );
         assert_eq!(
             exit,

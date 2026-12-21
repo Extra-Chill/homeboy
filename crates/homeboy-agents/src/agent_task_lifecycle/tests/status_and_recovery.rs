@@ -596,6 +596,7 @@ fn public_candidate_adoption_gate_progress_is_durable() {
             lab_run_id: None,
             admission_wait: None,
             elapsed_ms: 42,
+            queued_ms: None,
             last_progress_ms_ago: Some(7),
             progress: Some(homeboy_engine_primitives::command::CommandProgress {
                 phase: "tests".to_string(),
@@ -673,6 +674,7 @@ fn private_candidate_adoption_gate_progress_is_redacted_before_persistence() {
             lab_run_id: None,
             admission_wait: None,
             elapsed_ms: 42,
+            queued_ms: None,
             last_progress_ms_ago: Some(7),
             progress: Some(homeboy_engine_primitives::command::CommandProgress {
                 phase: "private-phase-secret".to_string(),
@@ -2422,12 +2424,13 @@ fn durable_aggregate_read_returns_within_the_readonly_sqlite_contention_budget()
         // requested sleeps, which overshoot by a host-dependent amount
         // (macOS timer coalescing), so an absolute bound measured the host. Each
         // contended read-only step waits exactly one budget and then fails,
-        // so the bound holds iff the first contended step — the Cook-alias
-        // lookup in front of the record — reports busy and the read stops
-        // there instead of spending a second budget on the record (#14832).
+        // so the bound holds iff the first contended step — the read-only
+        // open's schema version check, in front of the Cook-alias lookup and
+        // the record — reports busy and the read stops there instead of
+        // spending a second budget on the record (#14832).
         assert_eq!(error.code, ErrorCode::ObservationStoreBusy, "{error:?}");
         assert_eq!(
-            error.details["operation"], "read control-plane resource authority",
+            error.details["operation"], "read observation store schema version",
             "the read must stop at the first contended step: {error:?}"
         );
         assert_eq!(error.details["timeout_ms"], 750);
