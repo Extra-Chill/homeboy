@@ -713,17 +713,16 @@ pub(crate) fn cleanup_persisted(args: RunsArtifactCleanupPersistedArgs) -> CmdRe
     })?;
     let outcome = runs_service::cleanup_persisted_artifacts(PersistedArtifactCleanupOptions {
         apply: args.mutation.is_apply(),
-        older_than_days: policy.terminal_run_days,
+        age_policy: homeboy::core::observation::TerminalRunAgePolicy::resolve(
+            policy.terminal_run_days,
+            args.older_than_days,
+        ),
         run_id: args.run_id,
         kind: args.kind,
         artifact_type: args.artifact_type,
         run_kind: args.run_kind,
         component_id: args.component_id,
         limit: policy.limit,
-        // Never widened by an operator flag: releasing evidence for a run that
-        // is still executing, or whose state cannot be read, is a data-loss
-        // path, not a retention preference.
-        terminal_only: true,
     })?;
 
     Ok((

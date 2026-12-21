@@ -31,15 +31,22 @@ fn upgrade_failure_detail_preserves_stderr_and_structured_stdout() {
 #[test]
 fn candidate_schema_query_admits_live_job_only_for_unchanged_schema() {
     homeboy_core::test_support::with_isolated_home(|home| {
-        let store = homeboy_core::api_jobs::JobStore::open_without_reconciliation(
-            homeboy_core::paths::observation_db().unwrap(),
-        )
-        .unwrap();
+        let path = homeboy_core::paths::observation_db().unwrap();
+        let store = homeboy_core::api_jobs::JobStore::open_without_reconciliation(&path).unwrap();
         let job = store.create("controller.workflow");
         let candidate = home.path().join("candidate");
         let current = homeboy_core::observation::store::CURRENT_SCHEMA_VERSION;
-        // An older release cannot answer the query; its schema is unknown.
-        for schema in [Some(current), Some(current + 1), None] {
+        let recorded = current + 1;
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (?1, 'now')",
+                [recorded],
+            )
+            .unwrap();
+        // The running binary is behind the store. Only the candidate matching
+        // the recorded version can replace it with a live job present.
+        for schema in [Some(recorded), Some(current), None] {
             let script = match schema {
                 Some(schema) => format!(
                     "#!/bin/sh\n[ \"$1\" = --observation-schema-version ] || exit 2\nprintf '{schema}\\n'\n"
@@ -49,8 +56,9 @@ fn candidate_schema_query_admits_live_job_only_for_unchanged_schema() {
             homeboy_test_support::write_executable(&candidate, script, 0o700).unwrap();
             let admission = super::super::super::schema_drain::Admission::new(None)
                 .admit(candidate_schema(&candidate), &mut |_| Ok(()));
-            if schema == Some(current) {
-                admission.expect("live work must not block same-schema replacement");
+            if schema == Some(recorded) {
+                admission
+                    .expect("live work must not block replacement matching the recorded schema");
             } else {
                 let error = admission.unwrap_err();
                 assert_eq!(error.details["kind"], "schema_change");

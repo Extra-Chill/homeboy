@@ -799,14 +799,13 @@ mod tests {
             store.delete_terminal_runs(&[first.id]).unwrap();
             let options = super::super::super::runs_service::PersistedArtifactCleanupOptions {
                 apply: true,
-                older_than_days: 0,
+                age_policy: crate::observation::TerminalRunAgePolicy::configured(0),
                 run_id: None,
                 kind: None,
                 artifact_type: None,
                 run_kind: None,
                 component_id: None,
                 limit: 100,
-                terminal_only: true,
             };
             assert!(root.join("metadata-payloads").join(first_sha).exists());
             let outcome =

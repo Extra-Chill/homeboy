@@ -19,14 +19,14 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 use super::persisted_cleanup::symlink_metadata_if_exists;
 use super::remove_persisted_artifact_bytes;
 use crate::cleanup::path_usage::{measure_path, PathUsageOptions};
-use crate::observation::ObservationStore;
+use crate::observation::{ObservationStore, RunRecord};
 use crate::Result;
 
 pub(super) const RUN_STATE_ROOT: &str = "agent-task-runs";
@@ -38,6 +38,9 @@ pub trait CookRetentionProvider: Send + Sync {
     /// every attempt it declares is gone from the store and nothing live
     /// (an active run, a claimed continuation, a held driver lock) owns it.
     fn cook_settled(&self, data_root: &Path, cook_id: &str) -> Result<bool>;
+
+    /// Whether Cook, recovery or publication still owns a terminal run.
+    fn retains_run(&self, data_root: &Path, run: &RunRecord, deadline: Instant) -> bool;
 }
 
 /// Without the Cook layer nothing can prove a Cook settled, so none is pruned.
@@ -46,6 +49,11 @@ struct NoopCookRetentionProvider;
 impl CookRetentionProvider for NoopCookRetentionProvider {
     fn cook_settled(&self, _data_root: &Path, _cook_id: &str) -> Result<bool> {
         Ok(false)
+    }
+
+    fn retains_run(&self, _data_root: &Path, run: &RunRecord, _deadline: Instant) -> bool {
+        // Without a lifecycle reader, ownership of real agent-task runs is unknown.
+        run.metadata_json.get("agent_task_run").is_some()
     }
 }
 
@@ -56,6 +64,33 @@ homeboy_engine_primitives::provider_registry! {
     /// pruning a Cook directory. Called once at startup by the Cook layer.
     register: pub fn register_cook_retention_provider,
     with: fn with_cook_retention_provider,
+}
+
+/// One network budget per pass, also bounded by the caller's action deadline.
+pub(super) fn ownership_deadline(deadline: Option<SystemTime>) -> Instant {
+    let budget = Duration::from_secs(5);
+    Instant::now()
+        + deadline.map_or(budget, |deadline| {
+            budget.min(
+                deadline
+                    .duration_since(SystemTime::now())
+                    .unwrap_or_default(),
+            )
+        })
+}
+
+pub(super) fn cook_retains_run(
+    store: &ObservationStore,
+    data_root: &Path,
+    run_id: &str,
+    deadline: Instant,
+) -> Result<bool> {
+    let Some(run) = store.get_run(run_id)? else {
+        return Ok(true);
+    };
+    Ok(with_cook_retention_provider(|provider| {
+        provider.retains_run(data_root, &run, deadline)
+    }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

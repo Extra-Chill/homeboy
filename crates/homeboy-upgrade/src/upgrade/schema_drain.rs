@@ -28,9 +28,13 @@ impl Admission {
         schema: Option<i64>,
         phase: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<()> {
-        if schema == Some(homeboy_core::observation::store::CURRENT_SCHEMA_VERSION) {
+        // Compare against the schema the store records, not this binary's:
+        // a controller behind its store must still admit a matching candidate.
+        let store = homeboy_core::observation::store::status()?;
+        if store.exists && store.schema_version > 0 && schema == Some(store.schema_version) {
             return Ok(());
         }
+        let store_path = std::path::PathBuf::from(&store.path);
         let pause = SchemaDrain::begin()?;
         let started = Instant::now();
         if self.timeout.is_some() {
@@ -38,7 +42,7 @@ impl Admission {
         }
         let mut last_report = None;
         loop {
-            let live = live_work(self.timeout.is_some())?;
+            let live = live_work(&store_path, self.timeout.is_some())?;
             if live.is_empty() {
                 pause.verify_resident_support()?;
                 self.pause = Some(pause);
@@ -63,13 +67,13 @@ impl Admission {
     }
 }
 
-fn live_work(draining: bool) -> Result<Vec<SchemaChangeWork>> {
+fn live_work(store_path: &std::path::Path, draining: bool) -> Result<Vec<SchemaChangeWork>> {
     // Read runs first so a finishing run that handed off to a job is still
     // represented by the subsequent job snapshot.
     let mut live =
         with_controller_upgrade_admission(|provider| provider.non_terminal_work(draining))?;
     live.extend(
-        JobStore::upgrade_work_at_path(&homeboy_core::paths::observation_db()?)?
+        JobStore::upgrade_work_at_path(store_path)?
             .into_iter()
             .filter(|work| !draining || work.in_flight)
             .map(|work| SchemaChangeWork {

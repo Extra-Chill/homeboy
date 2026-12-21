@@ -176,6 +176,7 @@ pub enum ErrorCode {
     GitTransientTransport,
 
     ObservationStoreBusy,
+    ObservationStoreNewerSchema,
 
     /// Admission was refused because measured free capacity is below a policy
     /// reserve, while the filesystem can still accept writes.
@@ -283,6 +284,7 @@ impl ErrorCode {
             ErrorCode::GitTransientTransport => "git.transient_transport",
 
             ErrorCode::ObservationStoreBusy => "observation_store.busy",
+            ErrorCode::ObservationStoreNewerSchema => "observation_store.newer_schema",
 
             ErrorCode::ResourceCapacityReserve => "resource.capacity_reserve",
             ErrorCode::RunnerCapacityBusy => "runner.capacity_busy",
@@ -362,6 +364,7 @@ impl ErrorCode {
             "git.command_failed" => Self::GitCommandFailed,
             "git.transient_transport" => Self::GitTransientTransport,
             "observation_store.busy" => Self::ObservationStoreBusy,
+            "observation_store.newer_schema" => Self::ObservationStoreNewerSchema,
             "resource.capacity_reserve" => Self::ResourceCapacityReserve,
             "runner.capacity_busy" => Self::RunnerCapacityBusy,
             "storage.exhausted" => Self::StorageExhausted,

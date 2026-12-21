@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+
+use super::terminal_file_state::{cook_retains_run, ownership_deadline};
 use super::*;
 
 /// Plan (and optionally apply) persisted-artifact cleanup against a freshly
@@ -5,7 +8,6 @@ use super::*;
 pub fn cleanup_persisted_artifacts(
     options: PersistedArtifactCleanupOptions,
 ) -> Result<PersistedArtifactCleanupOutcome> {
-    validate_persisted_cleanup_options(&options)?;
     let artifact_root = crate::artifacts::root()?;
     let store = ObservationStore::open_initialized()?;
     cleanup_persisted_artifacts_with_store(&store, &artifact_root, options)
@@ -18,11 +20,22 @@ pub fn cleanup_persisted_artifacts_with_store(
     artifact_root: &Path,
     options: PersistedArtifactCleanupOptions,
 ) -> Result<PersistedArtifactCleanupOutcome> {
-    validate_persisted_cleanup_options(&options)?;
-
-    let created_before = (Utc::now() - Duration::days(options.older_than_days)).to_rfc3339();
+    let now = Utc::now();
+    let days = options.age_policy.default_days;
+    if days < 0
+        || Duration::try_days(days)
+            .and_then(|age| now.checked_sub_signed(age))
+            .is_none()
+    {
+        return Err(Error::validation_invalid_argument(
+            "older_than_days",
+            "retention age is outside the supported range",
+            Some(days.to_string()),
+            None,
+        ));
+    }
     let candidates = store.list_artifact_cleanup_candidates(ArtifactCleanupFilter {
-        created_before: Some(created_before),
+        run_cutoffs: Some(options.age_policy.cutoffs(now)),
         run_id: options.run_id.clone(),
         kind: options.kind.clone(),
         artifact_type: options.artifact_type.clone(),
@@ -42,8 +55,33 @@ pub fn cleanup_persisted_artifacts_with_store(
     let mut removed_size_bytes = 0;
     let mut skipped_count = 0;
 
-    for candidate in candidates.iter() {
-        let mut row = classify_persisted_artifact(candidate, artifact_root, options.terminal_only)?;
+    let worktree_owners = match store.data_root() {
+        Some(root) => crate::worktree::run_ids_owning_active_worktrees_in_root(root)?,
+        None => Default::default(),
+    };
+    let deadline = ownership_deadline(None);
+    let mut cook_owners = HashMap::new();
+    for candidate in &candidates {
+        let run_id = &candidate.artifact.run_id;
+        let skip_reason = if worktree_owners.contains(run_id) {
+            Some("owning run still owns an active worktree")
+        } else if let Some(root) = store
+            .data_root()
+            .filter(|_| candidate.run_kind == "agent-task")
+        {
+            let retained = match cook_owners.get(run_id) {
+                Some(retained) => *retained,
+                None => {
+                    let retained = cook_retains_run(store, root, run_id, deadline)?;
+                    cook_owners.insert(run_id, retained);
+                    retained
+                }
+            };
+            retained.then_some("owning run is still referenced by Cook, recovery, or publication")
+        } else {
+            None
+        };
+        let mut row = classify_persisted_artifact(candidate, artifact_root, skip_reason)?;
         if row.action == "remove" {
             planned_record_count += 1;
             planned_size_bytes += row.size_bytes;
@@ -85,7 +123,7 @@ pub fn cleanup_persisted_artifacts_with_store(
     Ok(PersistedArtifactCleanupOutcome {
         dry_run: !options.apply,
         artifact_root: artifact_root.to_path_buf(),
-        older_than_days: options.older_than_days,
+        older_than_days: days,
         totals: CleanupSizeTotals {
             inspected_count: candidates.len(),
             planned_size_bytes,
@@ -102,30 +140,18 @@ pub fn cleanup_persisted_artifacts_with_store(
     })
 }
 
-fn validate_persisted_cleanup_options(options: &PersistedArtifactCleanupOptions) -> Result<()> {
-    if options.older_than_days < 0 {
-        return Err(Error::validation_invalid_argument(
-            "older_than_days",
-            "--older-than-days must be zero or greater",
-            Some(options.older_than_days.to_string()),
-            None,
-        ));
-    }
-    Ok(())
-}
-
 pub(super) fn classify_persisted_artifact(
     candidate: &ArtifactCleanupCandidateRecord,
     artifact_root: &Path,
-    terminal_only: bool,
+    skip_reason: Option<&str>,
 ) -> Result<PersistedArtifactCleanupRow> {
     let artifact = &candidate.artifact;
     let path = persisted_artifact_path_from_record(artifact_root, &artifact.path);
     let mut exists = false;
     let mut size_bytes = 0;
-    let (action, reason) = if terminal_only
-        && !RunStatus::from_label(&candidate.run_status).is_some_and(RunStatus::is_terminal)
-    {
+    let (action, reason) = if let Some(reason) = skip_reason {
+        ("skip", reason)
+    } else if !RunStatus::from_label(&candidate.run_status).is_some_and(RunStatus::is_terminal) {
         (
             "skip",
             "owning run is active or has an unknown lifecycle state",
