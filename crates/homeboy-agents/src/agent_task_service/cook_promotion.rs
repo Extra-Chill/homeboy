@@ -1079,7 +1079,18 @@ pub(crate) fn promote_or_load_attempt_in_store(
         options,
         run_id,
     )?;
-    let promotion = promote_attempt_in_store(lifecycle_store, options, run_id)?;
+    let promotion = match promote_attempt_in_store(lifecycle_store, options, run_id) {
+        Ok(promotion) => promotion,
+        Err(error) => {
+            super::cook_attempt_workspace::record_moved_destination(
+                lifecycle_store,
+                options,
+                run_id,
+                &error,
+            )?;
+            return Err(error);
+        }
+    };
     lifecycle_store.record_promotion(
         run_id,
         serde_json::to_value(&promotion).map_err(|error| {
