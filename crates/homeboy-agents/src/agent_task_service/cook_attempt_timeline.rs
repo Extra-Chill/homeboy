@@ -78,7 +78,10 @@ impl CookAttemptTiming {
     }
 
     /// `attempt 2: admission 0.3m · gates 76.0m · materialize 12.0m · setup 0.4m · agent 3.6m · gate 4.8m (slowest: acceptance 3.6m) · finalize 1.1m → passed`
-    pub fn summary_line(&self) -> String {
+    ///
+    /// `None` when the attempt recorded no timing: a line without timing is
+    /// noise in human status and diagnose output.
+    pub fn summary_line(&self) -> Option<String> {
         let mut parts = Vec::new();
         if !self.phase_totals_ms.is_empty() {
             parts.push(format!(
@@ -143,20 +146,17 @@ impl CookAttemptTiming {
                 self.step_summary("finalize")
             ));
         }
-        let mut line = format!("attempt {}:", self.attempt);
         if parts.is_empty() {
-            line.push_str(" no timing recorded");
-        } else {
-            line.push(' ');
-            line.push_str(&parts.join(" · "));
+            return None;
         }
+        let mut line = format!("attempt {}: {}", self.attempt, parts.join(" · "));
         if let Some(outcome) = &self.outcome {
             line.push_str(&format!(" → {outcome}"));
         }
         if let Some(reason) = &self.outcome_reason {
             line.push_str(&format!(" ({reason})"));
         }
-        line
+        Some(line)
     }
 }
 
@@ -721,10 +721,10 @@ mod tests {
                 ]
             );
             assert_eq!(
-                timeline[1].summary_line(),
+                timeline[1].summary_line().unwrap(),
                 "attempt 2: phases: agent 2m0s · candidate gate 1m0s · agent 2.0m (provider.command 2.0m) · gate 1.0m · gate wall 1.0m (gate.test 1.0m) → gate_failed (the gate modified tracked files: dist/a.mjs)"
             );
-            let line = timeline[0].summary_line();
+            let line = timeline[0].summary_line().unwrap();
             assert!(
                 line.contains("gate 4.8m (slowest: acceptance 3.6m)"),
                 "{line}"
@@ -774,7 +774,7 @@ mod tests {
             let timeline = cook_attempt_timeline_in_store(&store, cook, now).expect("timeline");
 
             assert_eq!(timeline[0].agent_ms, Some(25 * 60_000));
-            assert!(timeline[0].summary_line().contains("agent 25.0m"));
+            assert!(timeline[0].summary_line().unwrap().contains("agent 25.0m"));
         });
     }
 
@@ -847,7 +847,7 @@ mod tests {
             assert_eq!(timing.materialize_ms, Some(659_000));
             assert_eq!(timing.setup_ms, Some(8_000));
             assert_eq!(timing.agent_ms, None);
-            let line = timing.summary_line();
+            let line = timing.summary_line().unwrap();
             assert!(!line.contains("queued"), "{line}");
             assert_eq!(timing.phase_totals_ms["admission"], 16_000);
             assert_eq!(timing.phase_totals_ms["base gate"], 2_651_000);
@@ -901,7 +901,7 @@ mod tests {
                     {"id": "terminal.decision", "wall_ms": 30_000}
                 ])
             );
-            let line = timing.summary_line();
+            let line = timing.summary_line().unwrap();
             assert_eq!(timing.gate_ms, Some(100_000));
             assert_eq!(
                 projected["phase_steps"]["gate"],

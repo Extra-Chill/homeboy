@@ -1854,7 +1854,7 @@ fn attempt_timing_lines(payload: &Value) -> impl Iterator<Item = String> + '_ {
         .filter_map(|attempt| {
             let timing: homeboy::agents::agent_task_service::CookAttemptTiming =
                 serde_json::from_value(attempt.clone()).ok()?;
-            Some(timing.summary_line())
+            timing.summary_line()
         })
 }
 
