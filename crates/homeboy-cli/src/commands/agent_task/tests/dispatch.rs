@@ -3063,6 +3063,81 @@ fn derived_destination_skips_a_stale_leftover_branch_but_explicit_head_is_author
     });
 }
 
+#[test]
+fn fresh_cook_rederives_after_pre_artifact_interruption_in_registered_checkout() {
+    with_isolated_home(|home| {
+        let primary = home.path().join("primary");
+        let origin = home.path().join("origin.git");
+        let other = home.path().join("other");
+        std::fs::create_dir(&primary).unwrap();
+        std::fs::create_dir(&origin).unwrap();
+        init_runtime_component_checkout(&primary);
+        use homeboy_test_support::git::output as git;
+        git(&origin, &["init", "--bare", "-b", "main"]);
+        git(
+            &primary,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&primary, &["push", "origin", "main"]);
+        git(
+            home.path(),
+            &["clone", origin.to_str().unwrap(), other.to_str().unwrap()],
+        );
+        register_component(
+            "fixture",
+            &primary,
+            "https://github.com/example/fixture.git",
+        );
+
+        let issue = "https://github.com/example/fixture/issues/2495";
+        let branch = "fix/issue-2495-fixture";
+        let prior = "cook-pre-artifact-interruption";
+        let mut plan = test_plan();
+        plan.tasks[0].workspace.task_url = Some(issue.into());
+        plan.tasks[0].workspace.branch = Some(branch.into());
+        agent_task_lifecycle::submit_plan(&plan, Some(prior)).unwrap();
+        agent_task_lifecycle::rewrite_record_for_test(prior, |record| {
+            record.set_state_for_test(RunExecutionState::Failed);
+            record.lifecycle.execution.state = RunExecutionState::Failed.into();
+            record.metadata["terminal_failure_classification"] = json!("pre_artifact_interruption");
+        })
+        .unwrap();
+        // The worktree is gone, but creation would still adopt its local ref.
+        git(&primary, &["switch", "-c", branch]);
+        git(
+            &primary,
+            &["commit", "--allow-empty", "-m", "interrupted Cook state"],
+        );
+        let stranded = git(&primary, &["rev-parse", "HEAD"]);
+        git(&primary, &["switch", "main"]);
+        assert!(git(&primary, &["ls-remote", "--heads", "origin", branch]).is_empty());
+
+        let mut args = cook_args_from_cli(
+            [
+                "homeboy",
+                "agent-task",
+                "cook",
+                "--repo",
+                "fixture",
+                "--task-url",
+                issue,
+                "--no-finalize",
+            ]
+            .map(str::to_string)
+            .to_vec(),
+        );
+        let mut repository = super::super::run::resolve_cook_repository(&mut args)
+            .unwrap()
+            .expect("registered repository");
+        // Simulate invoking Cook from a same-remote clone with no local Cook refs.
+        repository.source_checkout = other;
+        let fresh = super::super::run::resolve_cook_destination(args, Some(&repository))
+            .expect("admit a fresh Cook without a PR URL or a hand-picked head");
+        assert_eq!(fresh.head.as_deref(), Some("fix/issue-2495-fixture-2"));
+        assert_eq!(git(&primary, &["rev-parse", branch]), stranded);
+    });
+}
+
 /// Regression for #15408: once an issue's derived destination is removed, a
 /// follow-up cook on the same issue derives the next generation instead of
 /// failing on the retired record. An explicitly named retired handle still
