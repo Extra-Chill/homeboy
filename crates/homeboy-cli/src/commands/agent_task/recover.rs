@@ -937,7 +937,10 @@ mod tests {
                 .is_none());
 
             // The live driver's gate job sits queued on the saturated Lab.
-            write_live_gate(serde_json::json!({ "waiting_for": "queued_for_runner_capacity" }));
+            write_live_gate(serde_json::json!({
+                "waiting_for": "queued_for_runner_capacity",
+                "next_check_at": chrono::Utc::now().to_rfc3339(),
+            }));
             let queued = Arc::new(AtomicBool::new(false));
             let withdrawn = Arc::new(AtomicBool::new(false));
             placement::register_lab_gate_transport(Arc::new(SaturatedLab {
