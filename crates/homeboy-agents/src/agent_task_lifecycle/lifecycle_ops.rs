@@ -5115,43 +5115,10 @@ fn reconcile_resolved_run_state_in_store(
     if project_persisted_terminal_runner_events_in_store(lifecycle_store, &mut record)? {
         record = lifecycle_store.read_record(resolved_run_id)?;
     }
-    if super::cancellation::reconcile_controller_job_cancellation_in_store(
+    super::cancellation::reconcile_controller_job_cancellation_in_store(
         lifecycle_store,
         &mut record,
-    )? {
-        if record.state().is_terminal() {
-            record = match lifecycle_store.commit_terminal_record(&record)? {
-                super::terminal_transition::TerminalRecordCommit::Committed(committed)
-                | super::terminal_transition::TerminalRecordCommit::Superseded(committed) => {
-                    committed
-                }
-            };
-        } else {
-            record = match lifecycle_store.mutate_record(resolved_run_id, |stored| {
-                if stored.revision != record.revision {
-                    return RecordMutation::Skip;
-                }
-                let metadata = stored.ensure_metadata_object();
-                for key in [
-                    "controller_job_cancellation",
-                    "controller_job_cancellation_status_error",
-                ] {
-                    match record.metadata.get(key) {
-                        Some(value) => {
-                            metadata.insert(key.into(), value.clone());
-                        }
-                        None => {
-                            metadata.remove(key);
-                        }
-                    }
-                }
-                RecordMutation::RenewWorkspace
-            })? {
-                Some(committed) => committed,
-                None => lifecycle_store.read_record(resolved_run_id)?,
-            };
-        }
-    }
+    )?;
     if !record.state().is_terminal() {
         let controller_plan = lifecycle_store.read_controller_plan(&record.run_id)?;
         if let Ok(aggregate) = lifecycle_store.read_aggregate(&record.run_id) {

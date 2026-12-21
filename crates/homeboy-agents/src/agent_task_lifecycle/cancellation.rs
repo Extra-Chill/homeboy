@@ -87,7 +87,7 @@ fn retained_cancellation_receipt(
 /// the single lifecycle write path, so no commit kind can bypass it.
 pub(crate) fn validate_cancellation_invariant(record: &AgentTaskRunRecord) -> Result<()> {
     if record.state() == RunExecutionState::Cancelled
-        || record.metadata.get("cancellation_provenance").is_none()
+        || record.cancellation().is_none_or(|c| c.provenance.is_none())
     {
         return Ok(());
     }
@@ -255,12 +255,15 @@ pub(crate) fn stop_cook_processes_in_store(
                         pid,
                         homeboy_core::process::PROCESS_TREE_SIGTERM_GRACE,
                     )?;
-                    annotate_stored_record(store, &run_id, |stored| {
-                        stored.ensure_metadata_object().insert(
-                            "live_cancellation".to_string(),
-                            termination_evidence(&termination),
-                        );
-                    })?;
+                    store.advance_when(
+                        &run_id,
+                        AgentTaskAdvance::RequestCancellation,
+                        |stored, write| {
+                            stored.cancellation_mut(write).live =
+                                Some(termination_evidence(&termination));
+                            true
+                        },
+                    )?;
                 }
                 // Replay the terminal projection to release the workspace lease.
                 store.project_terminal_record_after_unlock(&run_id)?;
@@ -424,12 +427,14 @@ pub fn cook_cancellation_fence(
 /// the candidate's own attempt retires it; a mission cancel never does.
 fn retire_candidate_in_store(store: &AgentTaskLifecycleStore, run_id: &str) -> Result<bool> {
     Ok(store
-        .mutate_record(run_id, |record| {
-            if record.state() != RunExecutionState::CandidateRecoverable {
-                return false;
+        .transition_when(run_id, |current, _| {
+            if current.state() != RunExecutionState::CandidateRecoverable {
+                return None;
             }
-            set_run_state(record, RunExecutionState::Cancelled);
-            true
+            Some(AgentTaskTransition::Terminate {
+                outcome: RunExecutionState::Cancelled,
+                metadata: Default::default(),
+            })
         })?
         .is_some())
 }
@@ -687,18 +692,12 @@ pub(super) fn ensure_rooted_exact_cancellation_supported(
     Ok(())
 }
 
-fn defer_cancellation_for_terminal_provider(
-    record: &mut AgentTaskRunRecord,
-    reason: Option<&str>,
-) -> bool {
-    record.ensure_metadata_object().insert(
-        "cancellation_deferred_for_terminal_provider".to_string(),
-        json!({
-            "requested_at": now_timestamp(),
-            "reason": reason.unwrap_or("cancel requested"),
-        }),
-    );
-    true
+fn deferred_cancellation(reason: Option<&str>) -> CancellationRequest {
+    CancellationRequest {
+        requested_at: now_timestamp(),
+        reason: reason.unwrap_or("cancel requested").to_string(),
+        recovery_action: None,
+    }
 }
 
 fn successful_provider_execution_is_pending_import(record: &AgentTaskRunRecord) -> bool {
@@ -767,23 +766,21 @@ fn cancel_resolved_run_in_store(
         .map(str::to_string);
     let submission_handoff_open = submission_state.as_deref() == Some("preparing");
     if submission_handoff_open && !record.state().is_terminal() {
-        let requested_at = now_timestamp();
-        let record_run_id = record.run_id.clone();
-        lifecycle_store.mutate_record(&record_run_id, |record| {
-            if record.state().is_terminal() {
-                return false;
-            }
-            record.ensure_metadata_object().insert(
-                "runner_submission_cancellation".to_string(),
-                json!({
-                    "state": "requested",
-                    "requested_at": requested_at,
-                    "reason": reason.unwrap_or("cancel requested"),
-                    "recovery_action": format!("homeboy agent-task cancel {record_run_id}"),
-                }),
-            );
-            true
-        })?;
+        lifecycle_store.advance_when(
+            &record.run_id,
+            AgentTaskAdvance::RequestCancellation,
+            |record, write| {
+                if record.state().is_terminal() {
+                    return false;
+                }
+                let recovery_action = format!("homeboy agent-task cancel {}", record.run_id);
+                record.cancellation_mut(write).runner_submission = Some(CancellationRequest {
+                    recovery_action: Some(recovery_action),
+                    ..deferred_cancellation(reason)
+                });
+                true
+            },
+        )?;
         record = lifecycle_store.read_record(&record.run_id)?;
     }
     let detached_child = record
@@ -921,9 +918,8 @@ fn cancel_resolved_run_in_store(
     }
     if record.state() == RunExecutionState::Cancelled {
         let cancelled_at = record
-            .metadata
-            .get("cancelled_at")
-            .and_then(serde_json::Value::as_str)
+            .cancellation()
+            .and_then(|c| c.cancelled_at.as_deref())
             .unwrap_or_else(|| record.updated_at.as_deref().unwrap_or("unknown"))
             .to_string();
         record = annotate_stored_record(lifecycle_store, &record.run_id, |stored| {
@@ -946,10 +942,27 @@ fn cancel_resolved_run_in_store(
     // now would overwrite completed work; leave the run joinable so the late
     // aggregate import is authoritative.
     if successful_provider_execution_is_pending_import(&record) {
-        record = annotate_stored_record(lifecycle_store, &record.run_id, |stored| {
-            defer_cancellation_for_terminal_provider(stored, reason);
-        })?;
-        return Ok(CancelResolvedOutcome::Cancelled(record));
+        if let Some(deferred) = lifecycle_store.advance_when(
+            &record.run_id,
+            AgentTaskAdvance::RequestCancellation,
+            |stored, write| {
+                if !successful_provider_execution_is_pending_import(stored) {
+                    return false;
+                }
+                stored
+                    .cancellation_mut(write)
+                    .deferred_for_terminal_provider = Some(deferred_cancellation(reason));
+                true
+            },
+        )? {
+            return Ok(CancelResolvedOutcome::Cancelled(deferred));
+        }
+        return settled_during_cancellation(
+            lifecycle_store,
+            &record.run_id,
+            reason,
+            provenance.as_ref(),
+        );
     }
 
     // Staging is controller-local work, not a runner child. Persist the request
@@ -967,22 +980,24 @@ fn cancel_resolved_run_in_store(
         // cancel/reconcile the same run.
         drop(pending_handoff_lock.take());
         let cancellation_reason = reason.unwrap_or("agent-task cancellation requested");
-        let requested_at = now_timestamp();
-        let marked = lifecycle_store.mutate_record(&record.run_id, |record| {
-            if record.state().is_terminal() {
-                return false;
-            }
-            record.ensure_metadata_object().insert(
-                "controller_job_cancellation".to_string(),
-                json!({
-                    "controller_job_id": controller_job_id,
-                    "phase": "requesting",
-                    "reason": cancellation_reason,
-                    "requested_at": requested_at,
-                }),
-            );
-            true
-        })?;
+        let request = deferred_cancellation(Some(cancellation_reason));
+        let marked = lifecycle_store.advance_when(
+            &record.run_id,
+            AgentTaskAdvance::RequestCancellation,
+            |record, write| {
+                if record.state().is_terminal() {
+                    return false;
+                }
+                record.cancellation_mut(write).controller_job = Some(ControllerJobCancellation {
+                    controller_job_id: controller_job_id.clone(),
+                    phase: ControllerCancellationPhase::Requesting,
+                    status: None,
+                    request: request.clone(),
+                    last_checked_at: None,
+                });
+                true
+            },
+        )?;
         let Some(marked) = marked else {
             return settled_during_cancellation(
                 lifecycle_store,
@@ -1002,26 +1017,37 @@ fn cancel_resolved_run_in_store(
             )?
             .cancel(&controller_job_id, cancellation_reason)?;
         let recovery_action = format!("homeboy agent-task cancel {}", record.run_id);
-        let controller_job_id = controller_job.id;
+        let controller_job_id = controller_job.id.to_string();
         let controller_job_status = controller_job.status;
-        let requested_at = now_timestamp();
-        let updated = lifecycle_store.mutate_record(&record.run_id, |record| {
-            if record.state().is_terminal() {
-                return false;
-            }
-            record.ensure_metadata_object().insert(
-                "controller_job_cancellation".to_string(),
-                json!({
-                    "controller_job_id": controller_job_id,
-                    "status": controller_job_status,
-                    "phase": if controller_job_status == homeboy_core::api_jobs::JobStatus::Cancelled { "cancelled" } else if controller_job_status.is_terminal() { "settled" } else { "requested" },
-                    "reason": cancellation_reason,
-                    "recovery_action": recovery_action,
-                    "requested_at": requested_at,
-                }),
-            );
-            true
-        })?;
+        let updated = lifecycle_store.advance_when(
+            &record.run_id,
+            AgentTaskAdvance::RequestCancellation,
+            |record, write| {
+                if record.state().is_terminal() {
+                    return false;
+                }
+                let state = record.cancellation_mut(write);
+                state.controller_status_error = None;
+                state.controller_job = Some(ControllerJobCancellation {
+                    controller_job_id: controller_job_id.clone(),
+                    phase: if controller_job_status == homeboy_core::api_jobs::JobStatus::Cancelled
+                    {
+                        ControllerCancellationPhase::Cancelled
+                    } else if controller_job_status.is_terminal() {
+                        ControllerCancellationPhase::Settled
+                    } else {
+                        ControllerCancellationPhase::Requested
+                    },
+                    status: Some(controller_job_status),
+                    request: CancellationRequest {
+                        recovery_action: Some(recovery_action.clone()),
+                        ..request.clone()
+                    },
+                    last_checked_at: None,
+                });
+                true
+            },
+        )?;
         let Some(updated) = updated else {
             return settled_during_cancellation(
                 lifecycle_store,
@@ -1081,10 +1107,25 @@ fn cancel_resolved_run_in_store(
             );
         }
         if !job.status.is_terminal() {
-            record = annotate_stored_record(lifecycle_store, &record.run_id, |stored| {
-                retain_pending_runner_cancellation(stored, job, events, reason);
-            })?;
-            return Ok(CancelResolvedOutcome::Cancelled(record));
+            if let Some(pending) = lifecycle_store.advance_when(
+                &record.run_id,
+                AgentTaskAdvance::RequestCancellation,
+                |stored, write| {
+                    if stored.state().is_terminal() {
+                        return false;
+                    }
+                    retain_pending_runner_cancellation(stored, write, job, events, reason);
+                    true
+                },
+            )? {
+                return Ok(CancelResolvedOutcome::Cancelled(pending));
+            }
+            return settled_during_cancellation(
+                lifecycle_store,
+                &record.run_id,
+                reason,
+                provenance.as_ref(),
+            );
         }
     }
     let runner_id = record.runner_id().map(str::to_string);
@@ -1097,14 +1138,17 @@ fn cancel_resolved_run_in_store(
     let canonical_provenance =
         canonical_cancellation_provenance_in_store(lifecycle_store, &record.run_id)?;
     let record = lifecycle_store
-        .mutate_record(&record.run_id, |record| {
+        .transition_when(&record.run_id, |current, write| {
             // An aggregate or runner projection may have finished after the live
             // cancellation transport returned. Its terminal state is authoritative.
-            if record.state().is_terminal() {
-                return false;
+            if current.state().is_terminal() {
+                return None;
             }
+            let mut prepared = Box::new(current.clone());
+            let record = &mut *prepared;
             if successful_provider_execution_is_pending_import(record) {
-                return defer_cancellation_for_terminal_provider(record, reason);
+                record.cancellation_mut(write).deferred_for_terminal_provider = Some(deferred_cancellation(reason));
+                return Some(AgentTaskTransition::Advance { kind: AgentTaskAdvance::RequestCancellation, prepared });
             }
 
             // Only settlement (never a request-only response) can classify a
@@ -1135,74 +1179,53 @@ fn cancel_resolved_run_in_store(
 
             let metadata = record.ensure_metadata_object();
             terminalize_running_provider_executions(metadata, &cancelled_at);
-            metadata.insert("cancelled_at".to_string(), json!(cancelled_at));
             if provider_launch_lost {
                 metadata.insert("retryable".to_string(), json!(true));
                 metadata
                     .entry("reconciliation".to_string())
                     .or_insert_with(|| json!({}))["reason"] = json!("provider_launch_lost");
             }
-            metadata.insert(
-                "cancel_reason".to_string(),
-                json!(reason.unwrap_or("cancel requested")),
-            );
-            // Keep the first provenance payload bound to the canonical event key;
-            // cancel_reason records this request independently. A non-operator
-            // caller (the reconciler) names itself instead of the operator default.
-            if let Some(provenance) = canonical_provenance.clone() {
-                metadata.insert("cancellation_provenance".to_string(), provenance);
-            } else if let Some(mut provenance) = provenance.clone() {
+            let mut settled = current.cancellation().cloned().unwrap_or_default();
+            settled.cancelled_at = Some(cancelled_at.clone());
+            settled.reason = Some(reason.unwrap_or("cancel requested").to_string());
+            settled.provenance = canonical_provenance.clone().or_else(|| provenance.clone().map(|mut provenance| {
                 if let Some(object) = provenance.as_object_mut() {
-                    object
-                        .entry("timestamp".to_string())
-                        .or_insert_with(|| json!(cancelled_at));
+                    object.entry("timestamp".to_string()).or_insert_with(|| json!(cancelled_at));
                 }
-                metadata.insert("cancellation_provenance".to_string(), provenance);
-            } else {
-                metadata.entry("cancellation_provenance".to_string()).or_insert_with(|| json!({
+                provenance
+            })).or_else(|| Some(json!({
                 "actor": "controller",
                 "cause": "operator_requested",
                 "reason": reason.unwrap_or("cancel requested"),
                 "timestamp": cancelled_at,
                 "recovery_action": "inspect retained diagnostics with: homeboy runs logs <run-id>",
-            }));
-            }
-            metadata.remove("live_cancellation");
-            metadata.remove("live_cancellation_unsupported");
-            metadata.remove("runner_cancellation_pending");
+            })));
+            settled.live = None;
+            settled.live_unsupported = None;
             match &cancellation {
                 LiveCancellationOutcome::Terminated(termination) => {
-                    metadata.insert(
-                        "live_cancellation".to_string(),
-                        termination_evidence(termination),
-                    );
+                    settled.live = Some(termination_evidence(termination));
                 }
                 LiveCancellationOutcome::RunnerJobCancelled { job, events } => {
-                    metadata.insert(
-                        "live_cancellation".to_string(),
-                        json!({
+                    settled.live = Some(json!({
                             "runner_id": runner_id,
                             "runner_job_id": runner_job_id,
                             "runner_job_status": job.status,
                             (super::runner_job_terminal::RUNNER_JOB_TERMINAL_KEY): RunnerJobTerminal::compact_from_events(events),
                             "cancellation": "runner_job_cancel",
-                        }),
-                    );
+                        }));
                 }
                 LiveCancellationOutcome::Unsupported(unsupported) => {
-                    metadata.insert(
-                        "live_cancellation_unsupported".to_string(),
-                        json!({
+                    settled.live_unsupported = Some(json!({
                             "reason": unsupported.reason,
                             (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): unsupported.owner_pid,
                             "runner_id": unsupported.runner_id,
                             "runner_job_id": unsupported.runner_job_id,
                             "recovery_commands": unsupported.recovery_commands,
-                        }),
-                    );
+                        }));
                 }
                 LiveCancellationOutcome::RunnerJobNotRunning { evidence } => {
-                    metadata.insert("live_cancellation".to_string(), evidence.clone());
+                    settled.live = Some(evidence.clone());
                 }
                 LiveCancellationOutcome::NotRunning => {}
             }
@@ -1212,7 +1235,12 @@ fn cancel_resolved_run_in_store(
                     json!(true),
                 );
             }
-            true
+            Some(AgentTaskTransition::SettleCancellation {
+                prepared,
+                cancellation: Box::new(settled),
+                aggregate: None,
+                record_transition: false,
+            })
         })?
         .unwrap_or(lifecycle_store.read_record(&record.run_id)?);
     if record.state() == RunExecutionState::Cancelled {
@@ -1252,22 +1280,32 @@ fn settled_during_cancellation(
     if !record.state().is_terminal() || record.state() == RunExecutionState::Cancelled {
         return Ok(CancelResolvedOutcome::Cancelled(record));
     }
-    let evidence = json!({
-        "requested_at": now_timestamp(),
-        "reason": reason.unwrap_or("cancel requested"),
-        "provenance": provenance,
-        "outcome": "superseded_by_terminal_result",
-    });
-    let record = annotate_stored_record(lifecycle_store, run_id, |stored| {
-        stored
-            .ensure_metadata_object()
-            .insert("cancellation_request".to_string(), evidence);
-    })?;
+    let updated = lifecycle_store.advance_when(
+        run_id,
+        AgentTaskAdvance::RequestCancellation,
+        |stored, write| {
+            if !stored.state().is_terminal() || stored.state() == RunExecutionState::Cancelled {
+                return false;
+            }
+            stored.cancellation_mut(write).request = Some(SupersededCancellation {
+                requested_at: now_timestamp(),
+                reason: reason.unwrap_or("cancel requested").to_string(),
+                provenance: provenance.cloned(),
+            });
+            true
+        },
+    )?;
+    let Some(record) = updated else {
+        return Ok(CancelResolvedOutcome::Cancelled(
+            lifecycle_store.read_record(run_id)?,
+        ));
+    };
     Ok(CancelResolvedOutcome::RaceWonByTerminalRunnerResult(record))
 }
 
 fn retain_pending_runner_cancellation(
     record: &mut AgentTaskRunRecord,
+    write: &SealedWrite,
     job: &homeboy_core::api_jobs::Job,
     events: &[homeboy_core::api_jobs::JobEvent],
     reason: Option<&str>,
@@ -1276,30 +1314,23 @@ fn retain_pending_runner_cancellation(
     let runner_job_id = record.runner_job_id().unwrap_or_default().to_string();
     let recovery_action = format!("homeboy runner job cancel {runner_id} {runner_job_id}");
     let now = now_timestamp();
-    let metadata = record.ensure_metadata_object();
-    metadata.insert(
-        "runner_cancellation_pending".to_string(),
-        json!({
-            "state": "requested",
-            "runner_id": runner_id,
-            "runner_job_id": runner_job_id,
-            "runner_job_status": job.status,
-            "requested_at": now,
-            "reason": reason.unwrap_or("cancel requested"),
-            "recovery_action": recovery_action,
-        }),
-    );
-    metadata.insert(
-        "live_cancellation".to_string(),
-        json!({
-            "runner_id": runner_id,
-            "runner_job_id": runner_job_id,
-            "runner_job_status": job.status,
-            (super::runner_job_terminal::RUNNER_JOB_TERMINAL_KEY): RunnerJobTerminal::compact_from_events(events),
-            "cancellation": "runner_job_cancel",
-            "recovery_commands": [recovery_action],
-        }),
-    );
+    let state = record.cancellation_mut(write);
+    state.runner_pending = Some(RunnerCancellationPending {
+        runner_id: runner_id.clone(),
+        runner_job_id: runner_job_id.clone(),
+        runner_job_status: job.status,
+        requested_at: now.clone(),
+        reason: reason.unwrap_or("cancel requested").to_string(),
+        recovery_action: recovery_action.clone(),
+    });
+    state.live = Some(json!({
+        "runner_id": runner_id,
+        "runner_job_id": runner_job_id,
+        "runner_job_status": job.status,
+        (super::runner_job_terminal::RUNNER_JOB_TERMINAL_KEY): RunnerJobTerminal::compact_from_events(events),
+        "cancellation": "runner_job_cancel",
+        "recovery_commands": [recovery_action],
+    }));
     record.updated_at = Some(now);
 }
 
@@ -1318,104 +1349,97 @@ fn retain_pending_runner_cancellation(
 /// admission (#7505). This mirrors the cancellation pipeline
 /// (`cancel_resolved_run_in_store`), which uses exactly these rooted forms.
 ///
-/// The caller mutates `record` in place and persists it itself (through the
-/// compare-and-swap terminal commit when this cancels), so no record write
-/// happens here. There is no ambient wrapper: `reconcile_status_in_store` is the
-/// only caller, and the store it hands down is the one its own caller
-/// injected.
 pub(super) fn reconcile_controller_job_cancellation_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     record: &mut AgentTaskRunRecord,
-) -> Result<bool> {
-    let Some(cancellation) = record
-        .metadata
-        .get("controller_job_cancellation")
-        .and_then(serde_json::Value::as_object)
-    else {
-        return Ok(false);
-    };
-    if cancellation
-        .get("phase")
-        .and_then(serde_json::Value::as_str)
-        != Some("requested")
-    {
-        return Ok(false);
-    }
-    let Some(job_id) = cancellation
-        .get("controller_job_id")
-        .and_then(serde_json::Value::as_str)
-        .filter(|id| !id.trim().is_empty())
-    else {
-        return Ok(false);
-    };
+) -> Result<()> {
+    use homeboy_core::api_jobs::JobStatus;
 
-    let job = match homeboy_core::daemon::LocalControllerJobClient::connect_existing_job_in_root(
+    let Some(request) = record
+        .cancellation()
+        .and_then(|c| c.controller_job.as_ref())
+    else {
+        return Ok(());
+    };
+    if record.state().is_terminal() || request.phase != ControllerCancellationPhase::Requested {
+        return Ok(());
+    }
+    let job_id = &request.controller_job_id;
+    let observed = homeboy_core::daemon::LocalControllerJobClient::connect_existing_job_in_root(
         job_id,
         lifecycle_store.roots().config(),
     )
-    .and_then(|client| client.status(job_id))
-    {
-        Ok(job) => job,
-        Err(error) => {
-            record.ensure_metadata_object().insert(
-                "controller_job_cancellation_status_error".to_string(),
-                json!({ "checked_at": now_timestamp(), "error": error.message }),
-            );
-            return Ok(true);
+    .and_then(|client| client.status(job_id));
+    let revision = record.revision;
+    let committed = lifecycle_store.transition_when(&record.run_id, |stored, write| {
+        if stored.revision != revision {
+            return None;
         }
-    };
-    let recovery_action = format!("homeboy agent-task cancel {}", record.run_id);
-    let metadata = record.ensure_metadata_object();
-    metadata.remove("controller_job_cancellation_status_error");
-    if job.status != homeboy_core::api_jobs::JobStatus::Cancelled {
-        metadata.insert(
-            "controller_job_cancellation".to_string(),
-            json!({
-                "controller_job_id": job.id,
-                "status": job.status,
-                "phase": "requested",
-                "last_checked_at": now_timestamp(),
-                "recovery_action": recovery_action,
-            }),
-        );
-        return Ok(true);
+        let mut prepared = Box::new(stored.clone());
+        match &observed {
+            Ok(job) if job.status == JobStatus::Cancelled => {
+                let now = now_timestamp();
+                settle_run(&mut prepared, RunExecutionState::Cancelled, ControlPlaneState::Cancelled);
+                terminalize_running_provider_executions(prepared.ensure_metadata_object(), &now);
+                prepared.updated_at = Some(now.clone());
+                let mut cancellation = stored.cancellation().cloned().unwrap_or_default();
+                cancellation.cancelled_at = Some(now.clone());
+                cancellation.provenance = Some(json!({
+                    "actor": "controller",
+                    "cause": "controller_job_cancelled",
+                    "reason": "controller-owned staging job was cancelled",
+                    "timestamp": now,
+                    "recovery_action": "inspect retained diagnostics with: homeboy runs logs <run-id>",
+                }));
+                cancellation.controller_status_error = None;
+                cancellation.controller_job = Some(ControllerJobCancellation {
+                    phase: ControllerCancellationPhase::Cancelled,
+                    status: Some(job.status),
+                    last_checked_at: Some(now),
+                    ..request.clone()
+                });
+                Some(AgentTaskTransition::SettleCancellation {
+                    prepared,
+                    cancellation: Box::new(cancellation),
+                    aggregate: None,
+                    record_transition: true,
+                })
+            }
+            observed => {
+                let cancellation = prepared.cancellation_mut(write);
+                match observed {
+                    Ok(job) => {
+                        cancellation.controller_status_error = None;
+                        cancellation.controller_job = Some(ControllerJobCancellation {
+                            status: Some(job.status),
+                            last_checked_at: Some(now_timestamp()),
+                            ..request.clone()
+                        });
+                    }
+                    Err(error) => {
+                        cancellation.controller_status_error = Some(ControllerCancellationStatusError {
+                            checked_at: now_timestamp(),
+                            error: error.message.clone(),
+                        });
+                    }
+                }
+                Some(AgentTaskTransition::Advance { kind: AgentTaskAdvance::RequestCancellation, prepared })
+            }
+        }
+    })?;
+    if let Some(committed) = committed {
+        *record = committed;
+        if record.state() == RunExecutionState::Cancelled {
+            crate::controller_scratch::finalize_run_at_explicit_roots(
+                &lifecycle_store.data_root(),
+                &lifecycle_store.artifact_root(),
+                &record.run_id,
+            )?;
+        }
+    } else {
+        *record = lifecycle_store.read_record(&record.run_id)?;
     }
-
-    let cancelled_at = now_timestamp();
-    settle_run(
-        record,
-        RunExecutionState::Cancelled,
-        ControlPlaneState::Cancelled,
-    );
-    let metadata = record.ensure_metadata_object();
-    terminalize_running_provider_executions(metadata, &cancelled_at);
-    metadata.insert("cancelled_at".to_string(), json!(cancelled_at));
-    metadata.insert(
-        "cancellation_provenance".to_string(),
-        json!({
-            "actor": "controller",
-            "cause": "controller_job_cancelled",
-            "reason": "controller-owned staging job was cancelled",
-            "timestamp": cancelled_at,
-            "recovery_action": "inspect retained diagnostics with: homeboy runs logs <run-id>",
-        }),
-    );
-    metadata.insert(
-        "controller_job_cancellation".to_string(),
-        json!({
-            "controller_job_id": job.id,
-            "status": job.status,
-            "phase": "cancelled",
-            "confirmed_at": now_timestamp(),
-        }),
-    );
-    record.updated_at = Some(now_timestamp());
-    crate::controller_scratch::finalize_run_at_explicit_roots(
-        &lifecycle_store.data_root(),
-        &lifecycle_store.artifact_root(),
-        &record.run_id,
-    )?;
-    Ok(true)
+    Ok(())
 }
 
 /// Outcome of attempting live cancellation of a running run's provider process
@@ -1656,9 +1680,12 @@ pub fn cancel(run_id: &str) -> Result<AgentTaskRunRecord> {
             return None;
         }
         let mut record = current.clone();
-        cancel_record_with_opaque_provider_handles(&mut record);
-        Some(AgentTaskTransition::CommitRecord {
+        let cancellation = cancel_record_with_opaque_provider_handles(&mut record);
+        Some(AgentTaskTransition::SettleCancellation {
             prepared: Box::new(record),
+            cancellation: Box::new(cancellation),
+            aggregate: None,
+            record_transition: true,
         })
     })?;
     let Some(record) = committed else {
@@ -1668,7 +1695,7 @@ pub fn cancel(run_id: &str) -> Result<AgentTaskRunRecord> {
     Ok(record)
 }
 
-fn cancel_record_with_opaque_provider_handles(record: &mut AgentTaskRunRecord) {
+fn cancel_record_with_opaque_provider_handles(record: &mut AgentTaskRunRecord) -> RunCancellation {
     let cancelled_at = now_timestamp();
     record.updated_at = Some(cancelled_at.clone());
     settle_run(
@@ -1690,21 +1717,20 @@ fn cancel_record_with_opaque_provider_handles(record: &mut AgentTaskRunRecord) {
     }
     let metadata = record.ensure_metadata_object();
     terminalize_running_provider_executions(metadata, &cancelled_at);
-    metadata.insert("cancel_requested_at".to_string(), json!(cancelled_at));
-    metadata.insert(
-        "cancellation_provenance".to_string(),
-        json!({
+    RunCancellation {
+        requested_at: Some(cancelled_at.clone()),
+        provenance: Some(json!({
             "actor": "controller",
             "cause": "opaque_provider_cancellation",
             "reason": "provider cancellation requested before provider execution completed",
             "timestamp": cancelled_at,
             "recovery_action": "inspect retained diagnostics with: homeboy runs logs <run-id>",
-        }),
-    );
-    metadata.insert(
-        "cancel_note".to_string(),
-        json!("provider-specific cancellation is delegated through opaque provider handles"),
-    );
+        })),
+        note: Some(
+            "provider-specific cancellation is delegated through opaque provider handles".into(),
+        ),
+        ..record.cancellation().cloned().unwrap_or_default()
+    }
 }
 
 fn terminalize_running_provider_executions(
@@ -2378,7 +2404,13 @@ mod tests {
 
         assert_eq!(record.state(), RunExecutionState::Running);
         assert_eq!(
-            record.metadata["cancellation_deferred_for_terminal_provider"]["reason"],
+            record
+                .cancellation()
+                .unwrap()
+                .deferred_for_terminal_provider
+                .as_ref()
+                .unwrap()
+                .reason,
             "parent cancelled"
         );
     }

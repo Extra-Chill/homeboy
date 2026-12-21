@@ -309,12 +309,6 @@ fn record_interrupted_local_owner_locked(
             "candidate_status": if harvested { "harvested" } else { "unavailable" },
         }),
     );
-    if run_cancelled {
-        metadata.insert(
-            "cancel_reason".to_string(),
-            json!("local provider owner process is not running"),
-        );
-    }
     metadata.insert(
         "cook_progress".to_string(),
         json!({
@@ -335,14 +329,24 @@ fn record_interrupted_local_owner_locked(
     // Decided under the lifecycle lock from the record read at `record.revision`;
     // the compare-and-swap refuses it if a writer outside the lock moved the
     // run since (#15718).
-    let record = lifecycle_store.transition(
-        &record.run_id,
-        record.revision,
+    let prepared = Box::new(record.clone());
+    let transition = if run_cancelled {
+        AgentTaskTransition::SettleCancellation {
+            prepared,
+            cancellation: Box::new(RunCancellation {
+                reason: Some("local provider owner process is not running".into()),
+                ..record.cancellation().cloned().unwrap_or_default()
+            }),
+            aggregate: Some(Box::new(aggregate.clone())),
+            record_transition: true,
+        }
+    } else {
         AgentTaskTransition::ProjectAggregate {
-            prepared: Box::new(record.clone()),
+            prepared,
             aggregate: Box::new(aggregate.clone()),
-        },
-    )?;
+        }
+    };
+    let record = lifecycle_store.transition(&record.run_id, record.revision, transition)?;
     Ok((record, Some(aggregate)))
 }
 

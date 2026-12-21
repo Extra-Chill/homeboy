@@ -127,15 +127,13 @@ impl ObservationStore {
             metadata,
             !has_aggregate && (pending || recoverable_disconnect),
         )?;
-        for key in ["retry_origin", "live_cancellation"] {
-            if let Some(evidence) = metadata.get_mut(key) {
-                inline_reference(self, evidence)?;
-                if let Some(projection) = take_terminal(self, evidence, false)? {
-                    if evidence[TERMINAL].is_null() {
-                        evidence[TERMINAL] = projection;
-                    }
-                    changed = true;
+        if let Some(evidence) = metadata.get_mut("retry_origin") {
+            inline_reference(self, evidence)?;
+            if let Some(projection) = take_terminal(self, evidence, false)? {
+                if evidence[TERMINAL].is_null() {
+                    evidence[TERMINAL] = projection;
                 }
+                changed = true;
             }
         }
         changed |= self.rewrite_finalization_receipt(metadata)?;
