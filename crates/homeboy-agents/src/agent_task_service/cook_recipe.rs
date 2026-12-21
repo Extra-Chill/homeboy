@@ -812,6 +812,47 @@ impl CookRecipeStore {
         Ok(())
     }
 
+    /// Rearm a terminally failed continuation whose attempt already holds a
+    /// verified, unpublished candidate (#20960).
+    ///
+    /// The candidate's gates passed and their verdict is recorded, so the
+    /// owed work is publication: the next pass loads that recorded promotion
+    /// instead of re-running gates. One automatic rearm per attempt, with a
+    /// fresh retry budget; a second failure stops for the operator. Returns
+    /// whether the continuation is pending again.
+    pub fn rearm_verified_terminal_continuation(
+        &self,
+        cook_id: &str,
+        run_id: &str,
+    ) -> Result<bool> {
+        if self.superseding_attempt(cook_id, run_id).is_some() {
+            return Ok(false);
+        }
+        let mut rearmed = false;
+        self.lifecycle_store()
+            .advance_cook_continuation(run_id, |record, continuation, _| {
+                rearmed = record.state().is_terminal()
+                    && super::cook_promotion::verified_unpublished_candidate(record)
+                    && update_continuation_work(continuation, |work| {
+                        if work.cook_id != cook_id
+                            || !matches!(work.stage, CookContinuationStage::Failed { .. })
+                            || work.verified_rearms >= MAX_VERIFIED_CONTINUATION_REARMS
+                        {
+                            return false;
+                        }
+                        work.stage = CookContinuationStage::Pending {
+                            next_attempt_at: None,
+                            diagnostic: None,
+                        };
+                        work.retries = 0;
+                        work.verified_rearms += 1;
+                        true
+                    });
+                rearmed
+            })?;
+        Ok(rearmed)
+    }
+
     /// Settle the continuations a terminal Cook pass made redundant.
     ///
     /// A pass that reached its terminal phase ran the remaining phases of
@@ -2285,6 +2326,9 @@ pub fn enqueue_terminal_continuation(cook_id: &str, run_id: &str) -> Result<bool
 }
 
 pub(crate) const MAX_CONTINUATION_RETRIES: u32 = 3;
+/// Automatic rearms of a failed continuation whose candidate already passed
+/// its gates (#20960).
+const MAX_VERIFIED_CONTINUATION_REARMS: u32 = 1;
 const CONTINUATION_RETRY_BACKOFF_BASE_SECS: i64 = 60;
 const CONTINUATION_RETRY_BACKOFF_MAX_SECS: i64 = 600;
 
@@ -2541,6 +2585,7 @@ fn enqueue_lifecycle_continuation(
             },
             retries: previous.map_or(0, |work| work.retries),
             generation: previous.map_or(0, |work| work.generation),
+            verified_rearms: previous.map_or(0, |work| work.verified_rearms),
         };
         if stranded {
             apply_continuation_decision(&mut work, ContinuationDecision::Retry);
@@ -3072,6 +3117,7 @@ pub fn claim_continuation_for_recovery_and_clear_failure_in_store(
                 cancel_requested: false,
             };
             work.retries = 0;
+            work.verified_rearms = 0;
             true
         });
         if rearmed {
@@ -4316,6 +4362,7 @@ mod tests {
                                     },
                                     retries: 0,
                                     generation: 0,
+                                    verified_rearms: 0,
                                 });
                             });
                             true
@@ -5723,6 +5770,120 @@ mod tests {
         );
     }
 
+    /// #20960: a continuation recorded `Failed` without a claim after its
+    /// candidate's gates passed is rearmed by the terminal continuation job,
+    /// whose next pass publishes from the recorded verification. A second
+    /// failure, or a candidate without passing gates, stops with a typed
+    /// recoverable failure naming the `recover` command.
+    #[test]
+    fn failed_unclaimed_continuation_after_green_gates_publishes_without_regate() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            use crate::agent_task_service::WorkJobStep;
+
+            let context = homeboy_core::test_support::HermeticTestContext::new();
+            let store = CookRecipeStore::new(context.path_roots());
+            store.persist_recipe(&recipe()).unwrap();
+            store.enqueue_terminal_continuation("cook", "run").unwrap();
+            let lifecycle = store.lifecycle_store();
+            let fail = || {
+                lifecycle
+                    .mutate_record("run", |record| {
+                        edit_continuation(record, |c| {
+                            let work = c.work.as_mut().unwrap();
+                            work.retries = MAX_CONTINUATION_RETRIES + 1;
+                            work.stage = CookContinuationStage::Failed {
+                                diagnostic: "cook continuation retry budget exhausted".into(),
+                            };
+                        });
+                        true
+                    })
+                    .unwrap();
+            };
+            let run = |passes: &AtomicUsize| {
+                crate::agent_task_service::run_terminal_cook_continuation(
+                    &store,
+                    "cook",
+                    "run",
+                    &|_| Ok(None),
+                    |_, run_id| {
+                        passes.fetch_add(1, Ordering::SeqCst);
+                        // The pass replays the recorded passing promotion; no
+                        // gate is re-run for it.
+                        let record = lifecycle.read_record(run_id)?;
+                        let promotion =
+                            super::super::cook_promotion::persisted_promotion_from_record(
+                                run_id, &record,
+                            )?
+                            .expect("recorded promotion");
+                        assert!(promotion.applied_with_passing_verdict());
+                        Ok((0, CookDisposition::Terminal, None))
+                    },
+                    Value::Null,
+                    Value::Null,
+                )
+            };
+            let passes = AtomicUsize::new(0);
+
+            // Without passing gates there is nothing to publish: a typed stop.
+            fail();
+            let Err(error) = run(&passes) else {
+                panic!("an unverified candidate is not rearmed");
+            };
+            assert_eq!(error.code.as_str(), "validation.invalid_argument");
+            assert_eq!(error.details["class"], "agent_task.unclaimed_continuation");
+            assert!(error.details["repair_command"]
+                .as_str()
+                .unwrap()
+                .ends_with("agent-task recover cook"));
+            assert_eq!(passes.load(Ordering::SeqCst), 0);
+
+            lifecycle
+                .record_promotion(
+                    "run",
+                    serde_json::json!({
+                        "schema": "homeboy/agent-task-promotion-report/v1",
+                        "status": "applied",
+                        "source": {"kind": "aggregate", "task_id": "task", "run_id": "run"},
+                        "to_worktree": "fixture@verified",
+                        "target": {"worktree": "fixture@verified", "path": "/tmp"},
+                        "candidate": {"base_sha": "a", "candidate_sha": "b", "tree_sha": "c"},
+                        "deterministic_gates": [{
+                            "id": "gate", "command": ["cargo", "test"],
+                            "status": "succeeded", "exit_code": 0,
+                        }],
+                        "operator_notification": {"status": "completed", "message": "complete"},
+                    }),
+                )
+                .unwrap();
+            assert!(
+                super::super::cook_promotion::verified_unpublished_candidate(
+                    &lifecycle.read_record("run").unwrap()
+                )
+            );
+            fail();
+            assert!(matches!(run(&passes), Ok(WorkJobStep::Continue { .. })));
+            assert_eq!(
+                continuation_state_in_store(&store, "cook", "run").unwrap(),
+                CookContinuationState::Pending,
+                "the failed continuation is rearmed"
+            );
+            assert!(matches!(run(&passes), Ok(WorkJobStep::Complete(_))));
+            assert_eq!(passes.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                continuation_state_in_store(&store, "cook", "run").unwrap(),
+                CookContinuationState::Completed
+            );
+
+            // One automatic rearm: a repeat failure is left to the operator.
+            fail();
+            let Err(error) = run(&passes) else {
+                panic!("a second failure is not rearmed");
+            };
+            assert_eq!(error.details["class"], "agent_task.unclaimed_continuation");
+            assert_eq!(passes.load(Ordering::SeqCst), 1);
+        });
+    }
+
     /// #20153: at most one live terminal continuation worker per Cook. A
     /// worker started for another attempt while the first worker's pass runs
     /// exits at once, claiming nothing and running no pass.
@@ -6149,6 +6310,7 @@ mod tests {
                 },
                 retries,
                 generation: 0,
+                verified_rearms: 0,
             }))
             .expect("future deadline")
         };
