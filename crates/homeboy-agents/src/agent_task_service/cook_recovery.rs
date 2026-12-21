@@ -2191,6 +2191,30 @@ fn plan_cook_recovery_for_cook(
         .to_string();
     let pending_feedback = crate::agent_task_feedback::has_pending(store, &recipe.cook_id);
     let publication = published_pull_request(&record);
+    let workspace_check =
+        agent_task_lifecycle::reject_retired_run_workspace_evidence(&record.metadata, &run_id)
+            .and_then(|()| {
+                for attempt in &recipe.attempts {
+                    agent_task_lifecycle::reject_retired_plan_workspace_evidence(
+                        &attempt.plan.metadata,
+                        &attempt.run_id,
+                    )?;
+                }
+                Ok(())
+            });
+    if let Err(error) = workspace_check {
+        return Ok(CookRecoveryPlan {
+            cook_id: recipe.cook_id,
+            run_id,
+            status,
+            step: CookRecoveryStep::NotRecoverable {
+                reason: error.message,
+                operator_step:
+                    "Preserve the existing checkout and start a fresh Cook with the current binary."
+                        .into(),
+            },
+        });
+    }
     let step = if publication.is_some() && pending_feedback {
         let admission = published_feedback_decision(store, &recipe, live_probes).and_then(|_| {
             if live_probes {
@@ -3262,9 +3286,15 @@ fn plan_recovery_step(
     if !preflight {
         if let Ok(run_id) = super::resolve_cook_continuation_run_id(id) {
             if let Ok(record) = agent_task_lifecycle::exact_record(&run_id) {
-                if agent_task_lifecycle::recorded_store_contention(&record)
-                    || (record.state() == homeboy_lifecycle_contract::RunExecutionState::Running
-                        && !removed_runner_attempt(&record))
+                if agent_task_lifecycle::reject_retired_run_workspace_evidence(
+                    &record.metadata,
+                    &run_id,
+                )
+                .is_ok()
+                    && (agent_task_lifecycle::recorded_store_contention(&record)
+                        || (record.state()
+                            == homeboy_lifecycle_contract::RunExecutionState::Running
+                            && !removed_runner_attempt(&record)))
                 {
                     agent_task_lifecycle::reconcile_status(&run_id)?;
                 }

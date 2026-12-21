@@ -1,6 +1,7 @@
 //! Cook request preparation, admission, and execution transitions.
 
 use super::run::*;
+use homeboy::agents::agent_task::WorkspaceEvidence;
 
 pub(crate) fn record_cook_provision(plan: &mut AgentTaskPlan, provision: Value) {
     plan.metadata["cook_provision"] = provision.clone();
@@ -1260,7 +1261,10 @@ pub(crate) fn compile_cook_plan(
                 None,
             )
         })?;
-        task.metadata["cook_workspace_identity"] = workspace_identity_attestation(Path::new(root))?;
+        WorkspaceEvidence::Identity.set(
+            &mut task.metadata,
+            workspace_identity_attestation(Path::new(root))?,
+        );
     }
     // Part of the durable plan, so retries and continuations keep the same
     // attempt-workspace dependency policy as the promotion gates.

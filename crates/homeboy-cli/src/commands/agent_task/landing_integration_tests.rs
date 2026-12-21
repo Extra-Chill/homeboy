@@ -351,7 +351,9 @@ esac
             lifecycle::submit_plan(&plan, Some(run)).unwrap();
             lifecycle::record_cook_attempt_in_store(&store, "cook", attempt, run).unwrap();
             lifecycle::rewrite_record_for_test(previous, |record| {
-                record.metadata["superseded_by_run_id"] = json!(run);
+                record
+                    .cook_workspace_binding_for_test()
+                    .superseded_by_run_id = Some(run.into());
             })
             .unwrap();
             lifecycle::rewrite_record_for_test(run, |record| {

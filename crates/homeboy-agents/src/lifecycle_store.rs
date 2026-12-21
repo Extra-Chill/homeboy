@@ -1300,6 +1300,49 @@ impl AgentTaskLifecycleStore {
         })
     }
 
+    /// Bind workspace facts through a revision-fenced lifecycle advance.
+    pub(crate) fn advance_cook_workspace(
+        &self,
+        run_id: &str,
+        mut update: impl FnMut(&mut super::CookWorkspaceBinding),
+    ) -> Result<Option<AgentTaskRunRecord>> {
+        self.advance_when(run_id, AgentTaskAdvance::CookWorkspace, |record, write| {
+            update(record.cook_workspace_binding_mut(write));
+            true
+        })
+    }
+
+    /// Set the original caller checkout on a live admission, never replacing it.
+    pub fn bind_caller_workspace(
+        &self,
+        run_id: &str,
+        workspace: &super::CallerWorkspace,
+    ) -> Result<AgentTaskRunRecord> {
+        let updated =
+            self.advance_when(run_id, AgentTaskAdvance::CookWorkspace, |record, write| {
+                if record.state().is_terminal() || record.caller_workspace().is_some() {
+                    return false;
+                }
+                let binding = record.cook_workspace_binding_mut(write);
+                binding.caller_workspace = Some(workspace.clone());
+                binding.caller_checkout_pending = false;
+                true
+            })?;
+        let record = match updated {
+            Some(record) => record,
+            None => self.read_record_bounded(run_id)?,
+        };
+        if !record.state().is_terminal() && record.caller_workspace() != Some(workspace) {
+            return Err(Error::validation_invalid_argument(
+                "caller_workspace",
+                "Cook admission checkout differs from its original caller ownership",
+                Some(run_id.to_owned()),
+                None,
+            ));
+        }
+        Ok(record)
+    }
+
     /// Persist the Cook's Lab preacceptance receipt for one attempt.
     pub(crate) fn record_lab_preacceptance(
         &self,
@@ -1688,6 +1731,7 @@ impl AgentTaskLifecycleStore {
         let record = self.with_store_lock(|| {
             let mut record = self.read_record(run_id)?;
             let guard = RecordWriteGuard::annotation(&record);
+            let workspace = record.cook_workspace_binding().cloned();
             let cancellation = record.cancellation().cloned();
             let mutation = mutate(&mut record).into();
             if !matches!(mutation, RecordMutation::Skip)
@@ -1713,6 +1757,7 @@ impl AgentTaskLifecycleStore {
                     )?;
                 }
             }
+            record.set_cook_workspace_binding(&SealedWrite(()), workspace);
             write_record_fenced(
                 self,
                 &record,
@@ -2432,13 +2477,6 @@ fn prepare_record_write(
             record.metadata["client_context"] = json!({});
         }
         record.metadata["client_context"]["caller_context"] = owner.clone();
-        if record.metadata["caller_workspace"].is_null() {
-            if let Some(workspace) =
-                existing_metadata.pointer("/agent_task_run/metadata/caller_workspace")
-            {
-                record.metadata["caller_workspace"] = workspace.clone();
-            }
-        }
     }
     if let Some(requester) =
         existing_metadata.pointer("/agent_task_run/metadata/client_context/requester")

@@ -106,6 +106,8 @@ pub enum AgentTaskAdvance {
     ExpireLabHandoff,
     /// Change the Cook continuation without changing run state.
     CookContinuation,
+    /// Bind workspace evidence without changing execution state or custody.
+    CookWorkspace,
     /// Adopt a placement decision or record its Lab preacceptance receipt
     /// without changing run state.
     ExecutionPlacement,
@@ -142,6 +144,7 @@ impl AgentTaskAdvance {
             Self::ReleaseLabHandoff => "release_lab_handoff",
             Self::ExpireLabHandoff => "expire_lab_handoff",
             Self::CookContinuation => "cook_continuation",
+            Self::CookWorkspace => "cook_workspace",
             Self::ExecutionPlacement => "execution_placement",
             Self::PromotionProgress => "promotion_progress",
             Self::ProviderExecution => "provider_execution",
@@ -201,6 +204,14 @@ impl AgentTaskAdvance {
             && self != Self::CookContinuation
         {
             return Some("this transition cannot change the Cook continuation");
+        }
+        if prepared.cook_workspace_binding() != stored.cook_workspace_binding()
+            && !matches!(
+                self,
+                Self::CookWorkspace | Self::Submit | Self::DetachedHandoff
+            )
+        {
+            return Some("this transition cannot change the Cook workspace binding");
         }
         if prepared.delivery_repair_base() != stored.delivery_repair_base() {
             return Some("the delivery repair base is fixed at submission");
@@ -269,6 +280,7 @@ impl AgentTaskAdvance {
                 || handoff_state(prepared) != Some(AgentTaskLabHandoffState::Expired))
             .then_some("only a cancelled run's Lab handoff can expire"),
             Self::CookContinuation
+            | Self::CookWorkspace
             | Self::ExecutionPlacement
             | Self::PromotionProgress
             | Self::ProviderExecution

@@ -578,7 +578,9 @@ esac
 
             attempt(&store, 2, "run-2");
             lifecycle::rewrite_record_for_test("run-1", |record| {
-                record.metadata["superseded_by_run_id"] = json!("run-2");
+                record
+                    .cook_workspace_binding_for_test()
+                    .superseded_by_run_id = Some("run-2".into());
             })
             .unwrap();
             lifecycle::rewrite_record_for_test("run-2", |record| {

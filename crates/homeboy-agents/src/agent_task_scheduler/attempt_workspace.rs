@@ -1,3 +1,4 @@
+use crate::agent_task::WorkspaceEvidence;
 use homeboy_core::git::run_git_trimmed;
 use homeboy_core::git::run_git_trimmed_with_env;
 use std::path::{Path, PathBuf};
@@ -429,8 +430,10 @@ pub(super) fn prepare_committed_harvest(
         });
     }
     let status = git_status_ignoring_snapshot_excludes(root, context.snapshot_sync_excludes())?;
-    let delivery_repair =
-        request.metadata["cook_workspace_base_snapshot"]["delivery_repair"] == true;
+    let delivery_repair = WorkspaceEvidence::BaseSnapshot
+        .get(&request.metadata)
+        .unwrap_or(&serde_json::Value::Null)["delivery_repair"]
+        == true;
     let candidate_baseline = if derived_cook_baseline.is_some() || delivery_repair {
         // Derived checkouts already sit at the validated candidate. A delivery
         // repair instead starts clean on its pin and receives the candidate as evidence.
@@ -479,7 +482,7 @@ fn pinned_cook_workspace_base_snapshot(
     source_head: &str,
     status: &str,
 ) -> Result<Option<String>, HarvestError> {
-    let Some(snapshot) = request.metadata.get("cook_workspace_base_snapshot") else {
+    let Some(snapshot) = WorkspaceEvidence::BaseSnapshot.get(&request.metadata) else {
         return Ok(None);
     };
     let base = snapshot
@@ -863,8 +866,10 @@ pub(super) fn prepare_attempt_workspace_in_root(
     };
     // Existing PRs are remote work, not unpublished work on a durable local
     // branch. Fetch the PR ref even when that branch already exists locally.
-    let delivery_repair =
-        request.metadata["cook_workspace_base_snapshot"]["delivery_repair"] == true;
+    let delivery_repair = WorkspaceEvidence::BaseSnapshot
+        .get(&request.metadata)
+        .unwrap_or(&serde_json::Value::Null)["delivery_repair"]
+        == true;
     let remote_base = if let Some(number) = request
         .workspace
         .task_url
@@ -903,8 +908,10 @@ pub(super) fn prepare_attempt_workspace_in_root(
     // former bounds harvest; the latter is the work the provider must inspect.
     // Starting at the publication base would silently discard existing commits
     // when the provider correctly has nothing left to edit.
-    let destination_head =
-        request.metadata["cook_workspace_base_snapshot"]["destination_head"].as_str();
+    let destination_head = WorkspaceEvidence::BaseSnapshot
+        .get(&request.metadata)
+        .unwrap_or(&serde_json::Value::Null)["destination_head"]
+        .as_str();
     let destination_head = match destination_head {
         Some(head) if run_git_trimmed(&root, &["merge-base", base, head])? == base => Some(head),
         // A behind destination still starts at the pinned publication base.
@@ -920,7 +927,7 @@ pub(super) fn prepare_attempt_workspace_in_root(
     // scratch lease, never an untracked system-temporary worktree.
     let attempt_root = scratch_root.join("workspace");
     let attempt_root_string = attempt_root.display().to_string();
-    if let Some(attestation) = request.metadata.get("cook_workspace_identity") {
+    if let Some(attestation) = WorkspaceEvidence::Identity.get(&request.metadata) {
         if !crate::agent_task_workspace_identity::workspace_matches_attestation(&root, attestation)
         {
             return Err(HarvestError::Git {
@@ -989,14 +996,16 @@ pub(super) fn prepare_attempt_workspace_in_root(
     let base_fingerprint = fingerprint(attempt_base.as_bytes());
     remap_workspace_config(&mut request.executor.config, &root, &attempt_root);
     request.workspace.root = Some(attempt_root.display().to_string());
-    request.metadata["cook_attempt_workspace_identity"] =
+    WorkspaceEvidence::AttemptIdentity.set(
+        &mut request.metadata,
         crate::agent_task_workspace_identity::attest_workspace(&attempt_root).map_err(|error| {
             HarvestError::Git {
                 command: "attest Cook attempt workspace".to_string(),
                 cwd: attempt_root.clone(),
                 message: error.message,
             }
-        })?;
+        })?,
+    );
     request.workspace.attempt = Some(crate::agent_task::AgentTaskAttemptWorkspace {
         identity,
         base_ref: attempt_base,
