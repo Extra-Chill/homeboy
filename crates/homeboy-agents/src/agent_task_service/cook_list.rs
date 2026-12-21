@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
+use homeboy_core::observation::RunCursor;
 use homeboy_core::{EntityRows, Result};
 use serde::Serialize;
 
@@ -28,12 +29,16 @@ pub struct CookListOptions {
     pub repo: Option<String>,
     pub task_url: Option<String>,
     pub limit: Option<usize>,
+    pub after: Option<RunCursor>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CookList {
     pub schema: &'static str,
     pub count: usize,
+    /// Resume the physical run window, even when no Cook matched its filters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<RunCursor>,
     /// One row per Cook, under `data.entities` (#14876).
     #[serde(flatten)]
     pub cooks: EntityRows<CookListRow>,
@@ -78,17 +83,17 @@ pub struct CookListRow {
 /// Matching Cooks, newest first.
 pub fn list_cooks(options: CookListOptions) -> Result<CookList> {
     let store = AgentTaskLifecycleStore::from_environment()?;
-    let (records, _) = if options.active {
-        store.read_active_records()?
-    } else {
-        store.read_all_records_with_health()?
-    };
-    Ok(fold_cooks(
-        records,
-        &options,
-        Utc::now(),
-        &SupervisorJobs::read(),
-    ))
+    let limit = options.limit.unwrap_or(50).clamp(1, 100);
+    let (records, _, _, next_cursor) =
+        store.read_filtered_record_keyset_page(options.after.clone(), limit, options.active)?;
+    let records = records
+        .into_iter()
+        .map(|entry| entry.record)
+        .filter(|record| !options.active || !record.state().is_terminal())
+        .collect();
+    let mut page = fold_cooks(records, &options, Utc::now(), &SupervisorJobs::read());
+    page.next_cursor = next_cursor;
+    Ok(page)
 }
 
 fn fold_cooks(
@@ -120,12 +125,10 @@ fn fold_cooks(
             .cmp(&a.submitted_at)
             .then_with(|| a.cook_id.cmp(&b.cook_id))
     });
-    if let Some(limit) = options.limit {
-        cooks.truncate(limit);
-    }
     CookList {
         schema: COOK_LIST_SCHEMA,
         count: cooks.len(),
+        next_cursor: None,
         cooks: EntityRows::new(cooks),
     }
 }

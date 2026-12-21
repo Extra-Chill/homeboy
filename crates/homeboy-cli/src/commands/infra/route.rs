@@ -89,6 +89,17 @@ pub(crate) fn emit_cli_cook_receipt(cook_id: &str) -> homeboy::core::Result<()> 
     local_detach::emit_cook_receipt(cook_id, None)
 }
 
+pub(crate) fn emit_detached_existing_cook(
+    report: &serde_json::Value,
+    output_file: Option<&str>,
+) -> homeboy::core::Result<()> {
+    let id = report["cook_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| Error::internal_unexpected("existing Cook has no durable Cook ID"))?;
+    local_detach::emit_cook_receipt(id, output_file)
+}
+
 pub(crate) fn new_cook_id() -> String {
     format!("agent-task-{}", uuid::Uuid::new_v4())
 }
@@ -1128,6 +1139,10 @@ fn admit_unmaterialized_cook(
             CookAdmissionKeyClaim::InFlight(report) => {
                 let report = serde_json::to_value(report)
                     .map_err(|error| Error::internal_json(error.to_string(), None))?;
+                if cook.detach {
+                    emit_detached_existing_cook(&report, output_file)?;
+                    return Ok(0);
+                }
                 return Ok(super::output_runtime::emit_existing_cook(
                     report,
                     output_file,
@@ -1274,6 +1289,11 @@ fn report_unmaterialized_cook_admission(
 ) -> homeboy::core::Result<i32> {
     let cook_id = &record.run_id;
     let blocker = homeboy::agents::agent_task_service::ensure_scheduling_daemon();
+    if matches!(&cli.command, Commands::AgentTask(args) if matches!(&args.command, crate::commands::agent_task::AgentTaskCommand::Cook(cook) if cook.detach))
+    {
+        local_detach::emit_cook_receipt(cook_id, output_file)?;
+        return Ok(0);
+    }
     if !cli.detach_after_handoff() && blocker.is_none() {
         let (output, exit_code) =
             crate::commands::agent_task::status::wait_for_terminal_status(cook_id)?;
@@ -5243,7 +5263,9 @@ fn unscoped_provider_discovery_is_controller_local(cli: &Cli) -> bool {
     )
 }
 
-fn controller_owns_agent_task_lifecycle_command(cli: &Cli) -> homeboy::core::Result<bool> {
+pub(crate) fn controller_owns_agent_task_lifecycle_command(
+    cli: &Cli,
+) -> homeboy::core::Result<bool> {
     use crate::commands::agent_task::AgentTaskCommand;
 
     if let Commands::Runs(args) = &cli.command {
@@ -5272,8 +5294,13 @@ fn controller_owns_agent_task_lifecycle_command(cli: &Cli) -> homeboy::core::Res
         {
             Some(&args.run_id)
         }
+        AgentTaskCommand::List(_) => return Ok(true),
         AgentTaskCommand::Recover(args) => Some(&args.id),
-        AgentTaskCommand::Status(args) if args.batch.is_some() => return Ok(true),
+        AgentTaskCommand::Status(args)
+            if args.batch.is_some() || args.all || !args.more_run_ids.is_empty() =>
+        {
+            return Ok(true)
+        }
         AgentTaskCommand::Status(args)
             if !args.exact
                 && crate::agents::agent_task_service::is_github_pull_request_url(&args.run_id) =>
@@ -5296,6 +5323,13 @@ fn controller_owns_agent_task_lifecycle_command(cli: &Cli) -> homeboy::core::Res
     let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
     let present =
         agent_task_lifecycle::run_record_exists_resolved_in_store(&lifecycle_store, run_id)?;
+    if !present
+        && crate::commands::utils::resource_policy::is_cook_id_route(&cli.command)
+        && (crate::agents::agent_task_service::recipe_exists(run_id)?
+            || crate::agents::agent_task_service::load_recipe_for_attempt(run_id, None)?.is_some())
+    {
+        return Ok(true);
+    }
     // Exact agent-task identity takes precedence over a workflow-shaped ID.
     if present && !matches!(&agent_task.command, AgentTaskCommand::Retry(_)) {
         return Ok(true);
