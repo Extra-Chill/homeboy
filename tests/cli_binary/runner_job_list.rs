@@ -234,8 +234,11 @@ fn serve_runner_inventory() -> RunnerInventoryServer {
                         })
                         .to_string()
                     } else {
-                        assert!(request.starts_with("GET /runner/describe "), "{request}");
-                        json!({"success":true,"data":{"body":runner_observation()}}).to_string()
+                        if request.starts_with("GET /runner/describe ") {
+                            json!({"success":true,"data":{"body":runner_observation()}}).to_string()
+                        } else {
+                            "{}".to_string()
+                        }
                     };
                     write!(
                         stream,
@@ -315,6 +318,45 @@ fn runner_job(job_id: &str, status: &str, command: &str) -> Value {
         "claimed_at_ms": 1,
         "durable_run_id": format!("run-{job_id}")
     })
+}
+
+pub(super) fn with_skewed_runner(context: &HermeticTestContext, test: impl FnOnce(&str, &str)) {
+    let endpoint = serve_runner_inventory();
+    let pid = std::process::id();
+    write_runner_state(
+        context,
+        &endpoint.url,
+        endpoint.port,
+        pid,
+        homeboy_core::process::process_start_identity(pid)
+            .unwrap()
+            .unwrap(),
+    );
+    let write = |path: std::path::PathBuf, value: Value| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, value.to_string()).unwrap();
+    };
+    std::fs::remove_file(context.runner_dir().join(format!("{RUNNER_ID}.json"))).unwrap();
+    write(
+        context
+            .config_dir()
+            .join(format!("servers/{RUNNER_ID}.json")),
+        json!({
+            "host":"fixture.invalid", "user":"fixture", "runner": {
+                "workspace_root": "/fixture", "homeboy_path":"/fixture/homeboy",
+                "require_exact_homeboy_version":true
+            }
+        }),
+    );
+    let path = context
+        .config_dir()
+        .join(format!("runner-sessions/{RUNNER_ID}/{CONTROLLER_ID}.json"));
+    let mut session: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    session["server_id"] = json!(RUNNER_ID);
+    session["homeboy_version"] = json!("999.0.0");
+    session["homeboy_build_identity"] = json!("homeboy 999.0.0+abcdef0");
+    write(path, session);
+    test(RUNNER_ID, CONTROLLER_ID);
 }
 
 fn write_runner_state(

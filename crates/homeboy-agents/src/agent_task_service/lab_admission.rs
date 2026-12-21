@@ -114,7 +114,12 @@ fn binding_admission_gate(reason: &str, wait: &Value, context: &Value) -> (Strin
                 None => ("runner_capacity no free admission slot".into(), false),
             }
         }
-        other => (other.to_string(), false),
+        other => (
+            homeboy_core::substrate_wait::controller_behind_wait(other)
+                .unwrap_or(other)
+                .to_string(),
+            false,
+        ),
     }
 }
 
@@ -312,6 +317,24 @@ fn holders_summary(holders: &Value) -> Option<String> {
         })
         .collect::<Vec<_>>();
     (!groups.is_empty()).then(|| groups.join(", "))
+}
+
+/// Prefer the actual step wait over the readiness recorded at submission.
+pub fn cook_controller_behind_wait<'a>(
+    record: &'a agent_task_lifecycle::AgentTaskRunRecord,
+    step_wait: &'a Value,
+) -> Option<&'a str> {
+    if record.state().is_terminal() {
+        return None;
+    }
+    step_wait["reason"]
+        .as_str()
+        .or_else(|| {
+            record
+                .unmaterialized_admission()
+                .map(|admission| admission.reason.as_str())
+        })
+        .and_then(homeboy_core::substrate_wait::controller_behind_wait)
 }
 
 /// Admission evidence shared by detached submission and status. Missing
