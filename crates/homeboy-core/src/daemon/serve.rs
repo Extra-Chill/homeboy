@@ -224,13 +224,21 @@ where
     if shutdown_set() && !lifetime::state_dir_removed(Path::new(&state.state_path)) {
         record_requested_stop(&state, &scope, &self_stop_guards)?;
     }
-    if replacing && service_manager.is_none() && replacement_is_waited_for(&job_store)? {
+    let binary_replaced = self_stop_guards
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .is_some_and(|stop| stop.reason == lifetime::SelfStopReason::ReplacedBinary);
+    if service_manager.is_none()
+        && ((binary_replaced && !job_store.active_job_ids().is_empty())
+            || ((replacing || binary_replaced) && replacement_is_waited_for(&job_store)?))
+    {
         // Release custody before launching ensure-running; it must not observe
         // this daemon's owner lock or listening socket as a competing serve.
         drop(listener);
         drop(self_stop_guards);
         drop(owner_lock);
-        lifetime::handoff_pending_admissions(replacing, service_manager, true, launch_replacement)?;
+        launch_replacement()?;
     }
     serve_result.map(|()| state)
 }
@@ -302,9 +310,8 @@ fn recover_at_startup(job_store: &JobStore, lease_id: &str) -> Result<()> {
     // Expire only reservations that never recorded a child identity.
     job_store.reconcile_expired_local_child_reservations()?;
     job_store.reconcile_expired_admissions()?;
-    recover_dead_generations(job_store, lease_id)?;
-    reconcile_pending_workspace_owner_releases();
-    reconcile_terminal_workspace_owner_leases(job_store);
+    job_store.adopt_scopeless_controller_jobs()?;
+    job_store.reconcile_controller_completions()?;
     if let Some(stopped_lease) = read_termination_evidence()
         .ok()
         .flatten()
@@ -313,7 +320,9 @@ fn recover_at_startup(job_store: &JobStore, lease_id: &str) -> Result<()> {
     {
         let _ = job_store.rearm_recovery_after_requested_stop(&stopped_lease);
     }
-    job_store.adopt_scopeless_controller_jobs()?;
+    recover_dead_generations(job_store, lease_id)?;
+    reconcile_pending_workspace_owner_releases();
+    reconcile_terminal_workspace_owner_leases(job_store);
     recover_controller_jobs(job_store);
     // Built-in cadences (`homeboy.retention`) are registered unless the
     // operator opted out; a failure here must not keep the daemon down.

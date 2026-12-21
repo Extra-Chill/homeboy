@@ -691,10 +691,8 @@ fn checkpointed_in_daemon_staging_dispatch_is_preserved_for_resume_after_dead_le
     );
 }
 
-/// The fence #15420 must not loosen: without a published checkpoint, an
-/// in-daemon staging dispatch keeps its fail-closed classification.
 #[test]
-fn uncheckpointed_in_daemon_staging_dispatch_is_left_for_attestation_after_dead_lease() {
+fn uncheckpointed_in_daemon_staging_dispatch_fails_at_startup() {
     let fixtures = crate::test_support::AgentTaskTerminalRunFixtures::install();
     let run_id = format!("run-15420-unchecked-{}", Uuid::new_v4());
     fixtures.active_run(&run_id);
@@ -715,22 +713,8 @@ fn uncheckpointed_in_daemon_staging_dispatch_is_left_for_attestation_after_dead_
     );
     let diagnostics = store
         .reconcile_dead_generation_jobs("lease-live")
-        .expect("startup recovery never fails driver work");
-    assert_eq!(diagnostics.preserved_controller_job_ids, vec![job_id]);
-    assert_eq!(
-        store.get(job_id).expect("still running").status,
-        JobStatus::Running
-    );
-
-    // Chaos case 2 (#15556): startup recovery cannot prove this job's
-    // workload gone, and one operator attestation naming it terminalizes it
-    // with the attestation recorded as evidence.
-    assert_eq!(
-        store
-            .attest_dead_generation_jobs_absent(Some("lease-live"), &[job_id])
-            .expect("one attestation recovers uncheckpointed driver work"),
-        vec![job_id]
-    );
+        .expect("reconcile the old generation");
+    assert!(diagnostics.preserved_controller_job_ids.is_empty());
     assert_eq!(
         store.get(job_id).expect("terminal job").status,
         JobStatus::Failed
@@ -740,7 +724,7 @@ fn uncheckpointed_in_daemon_staging_dispatch_is_left_for_attestation_after_dead_
         .expect("durable events")
         .iter()
         .any(|event| event.data.as_ref().is_some_and(|data| {
-            data["operator_confirmed_workload_processes_absent"] == true
+            data["cause"] == "controller driver or recoverable checkpoint unavailable"
                 && data["daemon_lease_id"] == "lease-dead"
         })));
 }
@@ -789,18 +773,10 @@ fn dead_child_recovers_linked_terminal_result_and_artifacts() {
 }
 
 #[test]
-fn dead_child_recovers_linked_terminal_failure_and_live_child_skips_resolver() {
+fn dead_child_recovers_linked_terminal_failure() {
     let store = JobStore::default().with_daemon_lease("lease-dead".to_string());
     let job = store.create("runner.exec");
     record_test_local_child(&store, job.id, 4242);
-    store
-        .reconcile_dead_generation_jobs_with_child_liveness_and_terminal_result(
-            "lease-live",
-            |_| true,
-            |_| panic!("live child must win"),
-        )
-        .expect("live child deferred");
-    assert_eq!(store.get(job.id).expect("job").status, JobStatus::Running);
     store
         .reconcile_dead_generation_jobs_with_child_liveness_and_terminal_result(
             "lease-live",

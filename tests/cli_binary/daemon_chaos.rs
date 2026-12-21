@@ -7,9 +7,9 @@
 //! | # | Incident | Where it is covered |
 //! |---|----------|---------------------|
 //! | 1 | SIGKILL mid checkpointed in-daemon job resumes (#15420) | in-process: `checkpointed_in_daemon_staging_dispatch_is_preserved_for_resume_after_dead_lease` |
-//! | 2 | SIGKILL mid uncheckpointed job, one attestation terminalizes (#15556, #17429) | in-process: `uncheckpointed_in_daemon_staging_dispatch_is_left_for_attestation_after_dead_lease` and `startup_recovery_leaves_a_pidless_job_untouched_and_reports_it` (startup leaves it, then `daemon recover --attest-absent <job-id>`) |
+//! | 2 | SIGKILL mid uncheckpointed job records a startup failure | in-process: `uncheckpointed_in_daemon_staging_dispatch_fails_at_startup` |
 //! | 3 | Binary replaced under an idle daemon converges (#15403) | `replaced_binary_under_an_idle_daemon_converges` |
-//! | 4 | Binary replaced under a busy daemon waits for work | in-process: `daemon::lifetime` tests (`a_replaced_binary_stops_an_idle_daemon_early_but_waits_for_work`) |
+//! | 4 | Binary replaced under a busy daemon re-adopts its Cook | `binary_replacement_readopts_in_flight_workflow_cook` |
 //! | 5 | Foreground `daemon serve`: SIGTERM and stop-by-lease (#15436) | `daemon_serve_lifecycle.rs` |
 //! | 6 | Accepted stop with a helper mid-pass exits in bound (#15443) | in-process: `helper_drain_tests` |
 //! | 7 | Restart in place over a dead admission owner (#15456) | `restart_in_place_takes_admission_from_a_dead_generation` |
@@ -302,14 +302,14 @@ fn replaced_binary_under_an_idle_daemon_converges() {
     std::fs::copy(homeboy_bin(), &staged).expect("stage replacement");
     std::fs::rename(&staged, &installed).expect("replace binary");
 
-    // Idle replaced daemons stop after a short settle window (30s).
-    let deadline = Instant::now() + Duration::from_secs(90);
+    // The lifetime monitor notices the swap without waiting for idle.
+    let deadline = Instant::now() + Duration::from_secs(15);
     while pid_alive(old_pid) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(500));
     }
     assert!(
         !pid_alive(old_pid),
-        "daemon kept serving a replaced binary for 90s"
+        "daemon kept serving a replaced binary for 15s"
     );
 
     // The next command gets a daemon on the installed binary.
@@ -707,12 +707,18 @@ fn stop_and_restart_in_place_resumes_in_flight_work_every_time() {
 #[cfg(unix)]
 #[test]
 fn stop_and_restart_in_place_readopts_in_flight_workflow_cook() {
-    workflow_cook_restart_case(0);
-    workflow_cook_restart_case(2);
+    workflow_cook_restart_case(0, false);
+    workflow_cook_restart_case(2, false);
 }
 
 #[cfg(unix)]
-fn workflow_cook_restart_case(restarts: usize) {
+#[test]
+fn binary_replacement_readopts_in_flight_workflow_cook() {
+    workflow_cook_restart_case(1, true);
+}
+
+#[cfg(unix)]
+fn workflow_cook_restart_case(restarts: usize, swap_binary: bool) {
     use homeboy::agents::agent_task_lifecycle::{AgentTaskLifecycleStore, RunOwnerRole};
     use homeboy_core::test_support::{HermeticTestContext, TestBinary};
     use serde_json::{json, Value};
@@ -732,8 +738,26 @@ fn workflow_cook_restart_case(restarts: usize) {
     let listener = std::os::unix::net::UnixListener::bind(&gate).unwrap();
     listener.set_nonblocking(true).unwrap();
     let ledger = context.root().join("provider-executions");
+    let fixture = context.binary_path(TestBinary::HomeboyFixture);
+    let installed = context.root().join("homeboy");
+    if swap_binary {
+        std::fs::copy(&fixture, &installed).unwrap();
+    }
     let command = || {
-        let mut cmd = context.command(TestBinary::HomeboyFixture);
+        let fixture_command = context.command(TestBinary::HomeboyFixture);
+        let mut cmd = if swap_binary {
+            let mut cmd = Command::new(&installed);
+            for (key, value) in fixture_command.get_envs() {
+                if let Some(value) = value {
+                    cmd.env(key, value);
+                } else {
+                    cmd.env_remove(key);
+                }
+            }
+            cmd
+        } else {
+            fixture_command
+        };
         cmd.env("HOMEBOY_FIXTURE_PROVIDER_RELEASE_SOCKET", &gate)
             .env("HOMEBOY_FIXTURE_PROVIDER_EXECUTIONS_FILE", &ledger)
             .env("HOMEBOY_FIXTURE_PROVIDER_EXITED_PROCESS", "1");
@@ -828,8 +852,22 @@ fn workflow_cook_restart_case(restarts: usize) {
         "provider subprocess must have exited: {owner:?}"
     );
     for _ in 0..restarts {
-        run(&["daemon", "stop"]);
-        run(&["daemon", "ensure-running"]);
+        if swap_binary {
+            let old_pid = daemon_pid(&run(&["daemon", "status"])["data"]);
+            let staged = context.root().join("homeboy.new");
+            std::fs::copy(&fixture, &staged).unwrap();
+            let swapped_at = Instant::now();
+            std::fs::rename(staged, &installed).unwrap();
+            let successor = run(&["daemon", "ensure-running"]);
+            assert_ne!(
+                successor["data"]["pid"].as_i64().expect("successor PID"),
+                old_pid
+            );
+            assert!(swapped_at.elapsed() < Duration::from_secs(20));
+        } else {
+            run(&["daemon", "stop"]);
+            run(&["daemon", "ensure-running"]);
+        }
         // Public lifecycle reconciliation must preserve the surviving Cook
         // worker even though its provider subprocess has already exited.
         homeboy::agents::agent_task_lifecycle::reconcile_status_in_store(
