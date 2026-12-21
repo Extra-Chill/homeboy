@@ -33,6 +33,7 @@ use super::cook_recipe::CookRecipeStore;
 use crate::agent_task_lifecycle::run_owner::OwnerLiveness;
 use crate::agent_task_lifecycle::{
     sanitize_run_id, AgentTaskLifecycleStore, CookRunPhase, CookRunStatus, ProcessOwner,
+    TaskCookSlice,
 };
 use homeboy_core::cook_status::CookStatus;
 use homeboy_core::observation::ObservationStore;
@@ -63,21 +64,9 @@ pub(super) struct TaskCookReservation {
     pub launcher: Option<ProcessOwner>,
 }
 
-/// The slice of an early detached handoff, before its recipe exists.
-#[derive(Serialize, Deserialize)]
-pub(crate) struct TaskCookSlice {
-    pub task_url: String,
-    pub head: Option<String>,
-    pub prompt_ref: Option<String>,
-    pub base: Option<String>,
-    pub gate_refs: Vec<String>,
-}
-
 pub(super) fn gate_ref(gate: &str) -> String {
     homeboy_engine_primitives::content_hash::sha256_hex(gate.as_bytes())
 }
-
-pub(crate) const TASK_COOK_SLICE: &str = "task_cook_slice";
 
 impl TaskCookReservation {
     pub fn launching_status(&self) -> Value {

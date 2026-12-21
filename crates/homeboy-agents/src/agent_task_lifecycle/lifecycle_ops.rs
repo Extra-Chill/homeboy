@@ -188,22 +188,19 @@ pub fn record_detached_cook_handoff_parent_in_store(
 
     let mut plan = AgentTaskPlan::new(format!("detached-cook-handoff-{cook_id}"), Vec::new());
     plan.metadata["caller_workspace"] = Value::Null;
-    use crate::agent_task_service::task_cook_reservation::{handoff_task_slice, TASK_COOK_SLICE};
-    let submission_metadata = handoff_task_slice(lifecycle_store, &cook_id)?
-        .map(|slice| {
-            serde_json::to_value(slice)
-                .map(|value| [(TASK_COOK_SLICE.to_string(), value)].into_iter().collect())
-        })
-        .transpose()
-        .map_err(|error| Error::internal_json(error.to_string(), None))?;
     let mut handoff = DetachedHandoff::new(DetachedAdmission::PreSupervisor);
+    handoff.task_slice = crate::agent_task_service::task_cook_reservation::handoff_task_slice(
+        lifecycle_store,
+        &cook_id,
+    )?
+    .map(Box::new);
     record_launcher_custody(&mut handoff);
     let record = submit_plan_with_runtime_admission_in_store_optional::<fn(&str) -> Result<Value>>(
         lifecycle_store,
         &plan,
         Some(&cook_id),
         None,
-        submission_metadata,
+        None,
         None,
         None,
         None,

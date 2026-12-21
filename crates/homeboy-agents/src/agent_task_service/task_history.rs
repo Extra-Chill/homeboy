@@ -8,7 +8,7 @@ use super::{
     FILTERED_DISCOVERY_PHYSICAL_LIMIT, MAX_AGENT_TASK_DISCOVERY_PAGE_LIMIT,
 };
 use crate::agent_task_lifecycle::{
-    AgentTaskLifecycleStore, AgentTaskRunRecord, CookTerminalOutcome,
+    AgentTaskLifecycleStore, AgentTaskRunRecord, CookTerminalOutcome, TaskCookSlice,
 };
 use crate::agent_task_service::{CookDelivery, CookRecipeStore};
 use homeboy_core::observation::RunCursor;
@@ -524,14 +524,8 @@ struct SliceIdentity {
     gates: Option<Vec<String>>,
 }
 
-fn handoff_slice(record: &AgentTaskRunRecord) -> Option<task_cook_reservation::TaskCookSlice> {
-    serde_json::from_value(
-        record
-            .metadata
-            .get(task_cook_reservation::TASK_COOK_SLICE)?
-            .clone(),
-    )
-    .ok()
+fn handoff_slice(record: &AgentTaskRunRecord) -> Option<TaskCookSlice> {
+    record.detached_handoff()?.task_slice.as_deref().cloned()
 }
 
 fn slice_identity(
