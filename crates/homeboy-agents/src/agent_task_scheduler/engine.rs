@@ -221,7 +221,12 @@ impl AgentTaskScheduler {
         }
         #[cfg(test)]
         let store = match self.run_id.as_ref() {
-            Some(_) => crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
+            Some(_) => {
+                let store =
+                    crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+                homeboy_core::paths::assert_isolated_test_data_root(store.roots().data());
+                store
+            }
             None => crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_data_root(
                 tempfile::Builder::new()
                     .prefix("homeboy-scheduler-test-")

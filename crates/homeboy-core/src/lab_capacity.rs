@@ -125,16 +125,44 @@ pub fn lab_disk_is_critical(available: u64, total: u64) -> bool {
         || (total > 0 && available as f64 / (total as f64) < MIN_LAB_FREE_RATIO)
 }
 
+/// Leave room for a batch of materializations, not just the next `mkdir`.
+/// Filesystems that do not report inode capacity do not block admission.
+pub fn lab_inodes_are_critical(available: Option<u64>, total: Option<u64>, reserve: u64) -> bool {
+    available.is_some_and(|free| {
+        free == 0 || free < reserve || total.is_some_and(|total| free.saturating_mul(20) < total)
+    })
+}
+
+#[test]
+fn lab_inode_pressure_defers_even_with_abundant_bytes() {
+    assert!(!lab_disk_is_critical(300 << 30, 3 << 40));
+    assert!(lab_inodes_are_critical(
+        Some(10_000_000),
+        Some(244_000_000),
+        100_000
+    ));
+    assert!(!lab_inodes_are_critical(
+        Some(30_000_000),
+        Some(244_000_000),
+        100_000
+    ));
+    assert!(lab_inodes_are_critical(Some(99_999), None, 100_000));
+    assert!(lab_inodes_are_critical(Some(0), None, 0));
+    assert!(!lab_inodes_are_critical(None, None, 100_000));
+}
+
 pub(crate) fn gate_disk_pressure(workspace: Option<&std::path::Path>) -> Option<&'static str> {
     use crate::engine::{invocation::invocation_runtime_root, temp::runtime_tmp_root};
     let roots = [
         workspace.map(std::path::Path::to_path_buf),
+        workspace.map(|root| root.join(".homeboy-tmp")),
         invocation_runtime_root().ok(),
         runtime_tmp_root().ok(),
         Some(std::env::temp_dir()),
         #[cfg(unix)]
         Some(std::path::PathBuf::from("/tmp")),
     ];
+    let reserve = crate::capacity::CapacityReserve::configured().inodes;
     roots
         .into_iter()
         .flatten()
@@ -147,7 +175,7 @@ pub(crate) fn gate_disk_pressure(workspace: Option<&std::path::Path>) -> Option<
                         "Lab gate storage",
                         "capacity unavailable",
                     );
-                    disk.available_inodes == Some(0)
+                    lab_inodes_are_critical(disk.available_inodes, disk.total_inodes, reserve)
                         || disk.available_bytes.is_some_and(|available| {
                             lab_disk_is_critical(available, disk.total_bytes.unwrap_or(0))
                         })
