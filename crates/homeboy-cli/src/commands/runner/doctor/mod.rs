@@ -457,7 +457,8 @@ fn compact_lab_capacity(value: &serde_json::Value) -> serde_json::Value {
     })
 }
 
-/// Pressure without root paths or record provenance, which `--full` keeps.
+/// Pressure without detailed inode accounting, root paths, or record
+/// provenance. Those stay in `--full` so roots do not crowd out checks.
 fn compact_pressure(
     pressure: &homeboy::core::runner_inventory::PressureReport,
 ) -> serde_json::Value {
@@ -465,7 +466,6 @@ fn compact_pressure(
         "schema": pressure.schema,
         "disk": pressure.disk.as_ref().map(|disk| serde_json::json!({
             "used_bytes": disk.used_bytes, "free_bytes": disk.free_bytes,
-            "used_inodes": disk.used_inodes, "free_inodes": disk.free_inodes,
         })),
         "memory": pressure.memory,
         "load_per_cpu": pressure.load.as_ref().map(|load| load.load_per_cpu),
@@ -473,7 +473,6 @@ fn compact_pressure(
             "name": truncate_chars(&root.name, COMPACT_TEXT_LIMIT, "..."),
             "bytes": root.bytes,
             "entries": root.entries,
-            "inodes": root.inodes,
             "measurement": root.measurement,
         })).collect::<Vec<_>>(),
         "deadline_ms": pressure.deadline_ms,
