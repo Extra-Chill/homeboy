@@ -4,6 +4,15 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.560.5] - 2026-12-21
+
+### Changed
+- promotion progress and replacement-gate fences as typed fields
+
+### Fixed
+- upgrade restarts and re-adopts work instead of draining until idle
+- explain controller-behind admission waits
+
 ## [0.560.4] - 2026-12-21
 
 ### Fixed
