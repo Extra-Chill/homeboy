@@ -389,8 +389,8 @@ pub(crate) struct ControllerJobState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) parent_job_id: Option<Uuid>,
     /// Why this admitted job waits in `pending_resource_admission` instead of
-    /// starting (`daemon_draining`). A draining lease never starts it; the
-    /// replacement daemon's startup admission clears it and starts the job.
+    /// starting (a held `reservation:<id>`). The daemon's admission pass
+    /// starts the job once the hold is released.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pending_admission_reason: Option<String>,
 }

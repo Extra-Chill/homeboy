@@ -142,7 +142,7 @@ impl AdmissionVerdict {
         match reason.split(':').next().unwrap_or(reason) {
             "capacity" | "capacity_reached" | "capacity_unknown" => Some("capacity"),
             "pressure" => Some("pressure"),
-            "lease" | "daemon_draining" | "reservation" => Some("lease"),
+            "lease" | "reservation" => Some("lease"),
             "not_connected" => Some("runner_connect"),
             _ => None,
         }

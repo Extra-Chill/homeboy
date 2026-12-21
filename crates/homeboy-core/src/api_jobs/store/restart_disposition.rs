@@ -32,22 +32,25 @@ pub(super) struct RestartDisposition {
     pub(super) child_adoption: Option<(u32, ProcessStartIdentity)>,
     ownership: JobExecutionLiveness,
     queued: bool,
-    queued_for_replacement: bool,
+    /// A queued direct runner exec startup replays from its durable request.
+    direct_readmission: bool,
     remote_claim: Option<Option<u64>>,
     recorded_result: Option<(JobStatus, i64)>,
 }
 
 impl RestartDisposition {
-    /// The handoff evidence reported to refresh and drain. A pending reason alone
-    /// is not enough: startup needs a controller admission or a replayable
-    /// exec request, and neither may have already started or been claimed.
+    /// The handoff evidence reported to status and refresh. A pending reason
+    /// alone is not enough to re-admit: startup needs a controller admission
+    /// or a replayable exec request, and neither may have already started or
+    /// been claimed.
     pub(super) fn replacement_handoff(&self) -> Option<DaemonActiveJobRecoveryDisposition> {
         use DaemonActiveJobRecoveryDisposition as Evidence;
-        if self.queued_for_replacement {
-            Some(Evidence::QueuedForReplacement)
-        } else if self.child_adoption.is_some() {
+        if self.child_adoption.is_some() {
             Some(Evidence::ChildAdoption)
-        } else if self.controller_resume.is_some() {
+        } else if self.controller_pending_admission
+            || self.direct_readmission
+            || self.controller_resume.is_some()
+        {
             Some(Evidence::DriverRecovery)
         } else {
             None
@@ -241,10 +244,9 @@ impl JobStore {
             child_adoption,
             ownership,
             queued,
-            queued_for_replacement: controller_pending_admission
-                || (stored.pending_admission_reason.is_some()
-                    && super::super::remote_runner::unreserved_direct_execution_runner_id(stored)
-                        .is_some()),
+            direct_readmission: stored.pending_admission_reason.is_some()
+                && super::super::remote_runner::unreserved_direct_execution_runner_id(stored)
+                    .is_some(),
             remote_claim: stored
                 .remote_runner
                 .as_ref()

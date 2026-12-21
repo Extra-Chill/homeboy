@@ -25,7 +25,6 @@ use super::{DaemonRepairStep, DaemonStaleReasonCode, DaemonStatus};
 use crate::error::{ActionSafety, ExecutableAction};
 
 /// Stop the daemon recorded in the local state file.
-pub const DRAIN_THEN_REPLACE: &str = "drain_then_replace";
 pub const DAEMON_STOP: &str = "daemon_stop";
 /// Replace or reuse the daemon that owns the local store. Starting a daemon
 /// runs its startup recovery of every dead generation in its scope.
@@ -215,48 +214,6 @@ pub fn plan_recovery(status: &DaemonStatus) -> DaemonRecoveryPlan {
     plan
 }
 
-/// Opt-in draining leaves the default recovery planner unchanged.
-/// Retained for explicit recovery of an incompatible Lab contract while jobs
-/// are protected; compatible build drift never enters this path.
-pub fn plan_recovery_with_drain(status: &DaemonStatus, drain: bool) -> DaemonRecoveryPlan {
-    let freshness = &status.freshness;
-    if drain
-        && status.running
-        && status.reachable
-        && freshness.active_jobs > 0
-        && matches!(
-            freshness.stale_reason_code,
-            Some(DaemonStaleReasonCode::LabContractVersionMismatch)
-        )
-    {
-        return DaemonRecoveryPlan {
-            steps: vec![DaemonRepairStep::executable(
-                DRAIN_THEN_REPLACE,
-                drain_action(),
-            )],
-            reason: format!(
-                "drain {} protected job(s), then replace the stale daemon",
-                freshness.active_jobs
-            ),
-            required_confirmations: Vec::new(),
-            executable: true,
-            lifecycle: Plan::Transition {
-                step: Step::Repair {
-                    lease_id: freshness.lease_id.clone(),
-                    codes: vec![DRAIN_THEN_REPLACE.to_string()],
-                },
-            },
-        };
-    }
-    plan_recovery(status)
-}
-
-fn drain_action() -> ExecutableAction {
-    let mut action = recover();
-    action.args.push("--drain".to_string());
-    action
-}
-
 /// Dead-generation jobs startup recovery left untouched: no recorded child
 /// identity proves their workload gone.
 fn needs_attestation(status: &DaemonStatus) -> Vec<Uuid> {
@@ -336,22 +293,6 @@ fn plan_recovery_steps(status: &DaemonStatus) -> DaemonRecoveryPlan {
                 reason,
             },
         );
-    }
-
-    // A drain waits on the protected jobs it still holds; name each one, and
-    // the blocker with its recovery command, instead of a bare wait (#17707).
-    if status.running && status.draining() {
-        let holders = super::lifecycle_plan::drain_holders(status, crate::api_jobs::timestamp_ms());
-        let reason = if holders.is_empty() {
-            "daemon draining: no protected jobs remain; the replacement admits queued work on startup".to_string()
-        } else {
-            format!(
-                "daemon draining: {} protected job(s) hold the drain: {}",
-                holders.len(),
-                super::lifecycle_plan::describe_drain_holders(&holders)
-            )
-        };
-        return DaemonRecoveryPlan::diagnose(reason, |reason| Plan::Draining { reason, holders });
     }
 
     let attestation = needs_attestation(status);
@@ -608,30 +549,6 @@ mod tests {
             Default::default(),
         ));
         assert_eq!(legacy.lifecycle, Plan::Converged);
-    }
-
-    #[test]
-    fn contract_incompatibility_drains_only_when_explicitly_requested() {
-        let incompatible = status(
-            Some(DaemonStaleReasonCode::LabContractVersionMismatch),
-            Vec::new(),
-            2,
-        );
-        assert!(!incompatible.draining());
-        assert!(!plan_recovery(&incompatible)
-            .steps
-            .iter()
-            .any(|step| step.code == DRAIN_THEN_REPLACE));
-        assert!(plan_recovery_with_drain(&incompatible, true)
-            .steps
-            .iter()
-            .any(|step| step.code == DRAIN_THEN_REPLACE));
-        let compatible = status(None, Vec::new(), 2);
-        assert!(compatible.admits_work());
-        assert!(!plan_recovery_with_drain(&compatible, true)
-            .steps
-            .iter()
-            .any(|step| step.code == DRAIN_THEN_REPLACE));
     }
 
     /// The live reproduction this fix was written against: a reachable daemon

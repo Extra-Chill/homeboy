@@ -43,9 +43,6 @@ enum DaemonCommand {
         /// Print the resolved plan without running it. This is the default.
         #[arg(long)]
         dry_run: bool,
-        /// Stop new admissions and replace when protected jobs finish (applies unless --dry-run).
-        #[arg(long, conflicts_with = "attest_absent")]
-        drain: bool,
         /// Run the resolved plan.
         #[arg(long, conflicts_with_all = ["dry_run", "attest_absent"])]
         yes: bool,
@@ -343,17 +340,12 @@ pub fn run(args: DaemonArgs) -> CmdResult<DaemonOutput> {
             0,
         )),
         DaemonCommand::Recover {
-            dry_run,
-            yes,
-            addr,
-            drain,
-            ..
-        } => recover_with_drain(
+            dry_run, yes, addr, ..
+        } => recover(
             // Dry run is the default: an unasked-for recovery is a mutation of
             // the daemon that owns the caller's durable jobs.
-            (!yes && !drain) || dry_run,
+            !yes || dry_run,
             &addr,
-            drain,
         ),
         DaemonCommand::Serve {
             addr,
@@ -813,21 +805,11 @@ fn status_projection_bytes(projection: &Value) -> usize {
 /// the typed step code, never on the rendered command string (#11105). There is
 /// one planner, so the reported lifecycle verdict is the same decision the
 /// executor follows.
-fn recover_with_drain(dry_run: bool, addr: &str, drain: bool) -> CmdResult<DaemonOutput> {
+fn recover(dry_run: bool, addr: &str) -> CmdResult<DaemonOutput> {
     let status = daemon::read_status()?;
-    recover_direct_with_drain(status, dry_run, addr, drain)
-}
-
-fn recover_direct_with_drain(
-    status: DaemonStatus,
-    dry_run: bool,
-    addr: &str,
-    drain: bool,
-) -> CmdResult<DaemonOutput> {
     let planned_status = status.clone();
-    recover_from_status_with_drain(
+    recover_from_status(
         status,
-        drain,
         dry_run,
         |plan, lease_id, job_ids| {
             let current = daemon::read_status()?;
@@ -876,7 +858,6 @@ fn stale_recovery_plan_error() -> Error {
 
 /// Resolve a recovery from one authoritative status report, execute it when
 /// requested, and prove the daemon is fresh before reporting success.
-#[cfg(test)]
 fn recover_from_status<Execute, ReadPostcondition>(
     status: DaemonStatus,
     dry_run: bool,
@@ -891,27 +872,9 @@ where
     ) -> homeboy::core::Result<Vec<String>>,
     ReadPostcondition: FnOnce() -> homeboy::core::Result<DaemonStatus>,
 {
-    recover_from_status_with_drain(status, false, dry_run, execute, read_postcondition)
-}
-
-fn recover_from_status_with_drain<Execute, ReadPostcondition>(
-    status: DaemonStatus,
-    drain: bool,
-    dry_run: bool,
-    execute: Execute,
-    read_postcondition: ReadPostcondition,
-) -> CmdResult<DaemonOutput>
-where
-    Execute: FnOnce(
-        &daemon::recovery_actions::DaemonRecoveryPlan,
-        &Option<String>,
-        &[Uuid],
-    ) -> homeboy::core::Result<Vec<String>>,
-    ReadPostcondition: FnOnce() -> homeboy::core::Result<DaemonStatus>,
-{
     use daemon::recovery_actions as actions;
 
-    let plan = actions::plan_recovery_with_drain(&status, drain);
+    let plan = actions::plan_recovery(&status);
     let lease_id = status.freshness.lease_id.clone();
     let job_ids: Vec<Uuid> = status
         .active_job_recovery_evidence
@@ -1002,21 +965,8 @@ where
     output.lease_id = postcondition.freshness.lease_id;
     output.store_path = postcondition.state_path;
     output.active_jobs = postcondition.freshness.active_jobs;
-    output.next_command = if output
-        .applied_steps
-        .iter()
-        .any(|step| step == daemon::recovery_actions::DRAIN_THEN_REPLACE)
-    {
-        "homeboy daemon ensure-running".to_string()
-    } else {
-        "homeboy daemon status".to_string()
-    };
-    if !fresh
-        && !output
-            .applied_steps
-            .iter()
-            .any(|step| step == daemon::recovery_actions::DRAIN_THEN_REPLACE)
-    {
+    output.next_command = "homeboy daemon status".to_string();
+    if !fresh {
         output.blocked_on = Some(format!(
             "recovery executed but the authoritative status remains stale{}",
             postcondition
@@ -1046,7 +996,6 @@ fn execute_recovery_plan(
             restart_service_managed: &mut |lease_id| {
                 daemon::restart_service_managed(lease_id, DaemonStatus::admits_work).map(|_| ())
             },
-            drain_then_replace: &mut |lease_id| daemon::drain_then_replace(lease_id).map(|_| ()),
             ensure_running: &mut || daemon::ensure_running(addr).map(|_| ()),
         },
     )
@@ -1057,7 +1006,6 @@ type RecoveryOperation<'a, Arg> = &'a mut dyn FnMut(Arg) -> homeboy::core::Resul
 struct RecoveryOperations<'a> {
     stop: RecoveryOperation<'a, &'a str>,
     restart_service_managed: RecoveryOperation<'a, &'a str>,
-    drain_then_replace: RecoveryOperation<'a, &'a str>,
     ensure_running: &'a mut dyn FnMut() -> homeboy::core::Result<()>,
 }
 
@@ -1097,12 +1045,6 @@ fn execute_recovery_plan_with<'a>(
                     )
                 })?;
                 (operations.stop)(lease_id)?;
-            }
-            code if code == actions::DRAIN_THEN_REPLACE => {
-                (operations.drain_then_replace)(
-                    lease_id
-                        .ok_or_else(|| Error::internal_unexpected("drain requires a lease id"))?,
-                )?;
             }
             code if code == actions::DAEMON_ENSURE_RUNNING => {
                 (operations.ensure_running)()?;
@@ -1772,7 +1714,6 @@ mod tests {
                     calls.borrow_mut().push(format!("restart {lease}"));
                     Ok(())
                 },
-                drain_then_replace: &mut |_| panic!("no drain was planned"),
                 ensure_running: &mut || panic!("ensure-running would spawn beside the manager"),
             },
         )
@@ -1794,7 +1735,6 @@ mod tests {
                     Ok(())
                 },
                 restart_service_managed: &mut |_| panic!("an unmanaged daemon has no manager"),
-                drain_then_replace: &mut |_| panic!("no drain was planned"),
                 ensure_running: &mut || {
                     calls.borrow_mut().push("ensure".to_string());
                     Ok(())
