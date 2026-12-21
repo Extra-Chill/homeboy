@@ -4,6 +4,15 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.561.6] - 2026-12-21
+
+### Changed
+- delete drain intake and state.drain now that upgrades restart and re-adopt
+
+### Fixed
+- reclaim Lab workspaces on the host that materialized them, reporting owner and inodes
+- keep gate logs and continuation workers off reclaimed temp roots
+
 ## [0.561.5] - 2026-12-21
 
 ### Fixed
