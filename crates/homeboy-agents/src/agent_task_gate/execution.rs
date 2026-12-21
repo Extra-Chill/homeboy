@@ -295,45 +295,7 @@ pub(super) fn run_gate_argv_with_supervision(
             .or(scope.as_deref())
             .is_some_and(|supervision| (supervision.is_cancelled)())
     };
-    let explained_by_base = |report: &AgentTaskGateReport| {
-        // The declared plan is attached to the report after this returns;
-        // the recorded-base lookup keys on it.
-        let mut report = report.clone();
-        if report.invocation.is_none() {
-            report.invocation = declared_plan
-                .map(|plan| AgentTaskGateInvocation::DeclaredTest { plan: plan.clone() });
-        }
-        failure_explained_by_recorded_base(&report)
-    };
-    regate_after_supervision_stop(run, cancelled, explained_by_base)
-}
-
-/// Answers whether a recorded base observation already explains a failed
-/// candidate gate. Installed by the caller that knows the verified base.
-pub(crate) type RecordedBaseFailure = Box<dyn Fn(&AgentTaskGateReport) -> bool>;
-
-thread_local! {
-    static RECORDED_BASE_FAILURE: std::cell::RefCell<Option<std::rc::Rc<RecordedBaseFailure>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Run `operation` with candidate gate failures checked against recorded base
-/// observations. A failure the base already explains is not re-run (#19672):
-/// the re-run cannot change its verdict, and the base comparison that follows
-/// accepts it from the same record.
-pub(crate) fn with_recorded_base_failure<T>(
-    explains: RecordedBaseFailure,
-    operation: impl FnOnce() -> T,
-) -> T {
-    struct Restore(Option<std::rc::Rc<RecordedBaseFailure>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            RECORDED_BASE_FAILURE.with(|slot| slot.replace(self.0.take()));
-        }
-    }
-    let _restore =
-        Restore(RECORDED_BASE_FAILURE.with(|slot| slot.replace(Some(std::rc::Rc::new(explains)))));
-    operation()
+    regate_after_supervision_stop(run, cancelled)
 }
 
 thread_local! {
@@ -359,11 +321,6 @@ fn caller_regates_unavailable() -> bool {
     CALLER_REGATES_UNAVAILABLE.with(std::cell::Cell::get)
 }
 
-fn failure_explained_by_recorded_base(report: &AgentTaskGateReport) -> bool {
-    let explains = RECORDED_BASE_FAILURE.with(|slot| slot.borrow().clone());
-    explains.is_some_and(|explains| explains(report))
-}
-
 /// Run a gate, re-gating a supervision stop or environment failure once and
 /// re-running a candidate failure once.
 ///
@@ -380,7 +337,6 @@ fn failure_explained_by_recorded_base(report: &AgentTaskGateReport) -> bool {
 fn regate_after_supervision_stop(
     run: impl Fn() -> Result<AgentTaskGateReport>,
     cancelled: impl Fn() -> bool,
-    explained_by_base: impl Fn(&AgentTaskGateReport) -> bool,
 ) -> Result<AgentTaskGateReport> {
     let mut report = run()?;
     let mut supervision_regate = None;
@@ -397,7 +353,7 @@ fn regate_after_supervision_stop(
         return Ok(report);
     }
     report.supervision_regate = supervision_regate;
-    if !report.reruns_on_failure() || explained_by_base(&report) {
+    if !report.reruns_on_failure() {
         return Ok(report);
     }
     // A command that ran and failed is re-run once in the same workspace: a
@@ -1320,46 +1276,6 @@ pub(crate) fn run_gate_command_with_timeout(
             command: command.to_string(),
             shell: LegacyGateShell::NonInteractive,
         });
-        report
-    })
-}
-
-pub(crate) fn run_declared_test_with_timeout(
-    cwd: &Path,
-    index: usize,
-    plan: &homeboy_engine_primitives::test_execution::TestExecutionPlan,
-    visibility: AgentTaskGateVisibility,
-    reveal_policy: AgentTaskGateRevealPolicy,
-    runtime_tmpdir: &Path,
-    gate_environment: &AgentTaskGateEnvironmentPolicy,
-    package_artifacts: &[AgentTaskGatePackageArtifactRequirement],
-) -> Result<AgentTaskGateReport> {
-    let argv = plan
-        .declared_command()
-        .map_err(|message| Error::invalid_argument("test_execution_plan", message))?
-        .to_vec();
-    let label = homeboy_engine_primitives::shell::quote_args(&argv);
-    run_gate_argv(
-        cwd,
-        index,
-        argv,
-        &label,
-        visibility,
-        reveal_policy,
-        GateExecution {
-            runtime_tmpdir: Some(runtime_tmpdir),
-            timeout: Some(plan.suite_timeout()),
-            supervision: None,
-            baseline_timeout_diagnostic: true,
-            cpus: None,
-            queued: Duration::ZERO,
-        },
-        gate_environment,
-        package_artifacts,
-        Some(plan),
-    )
-    .map(|mut report| {
-        report.invocation = Some(AgentTaskGateInvocation::DeclaredTest { plan: plan.clone() });
         report
     })
 }

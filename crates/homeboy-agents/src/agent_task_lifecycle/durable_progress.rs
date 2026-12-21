@@ -222,8 +222,6 @@ pub struct PromotionGatePosition {
     pub ordinal: Option<usize>,
     /// Number of declared gates in the round.
     pub total: usize,
-    /// The process replays a failed gate on the immutable base.
-    pub base_replay: bool,
 }
 
 pub fn record_promotion_progress_in_store(
@@ -485,7 +483,7 @@ pub(crate) fn record_promotion_gate_heartbeat_in_store(
 }
 
 /// Record a gate process start with its position in the round, so status
-/// can say `gate 2/3 npm test, base replay` while the gate runs (#19676).
+/// can say `gate 2/3 npm test` while the gate runs (#19676).
 pub fn record_promotion_gate_start_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
@@ -545,7 +543,6 @@ fn write_promotion_progress_in_store(
                     Some(position) => json!({
                         "ordinal": position.ordinal,
                         "total": position.total,
-                        "base_replay": position.base_replay,
                     }),
                     None => continued
                         .filter(|progress| progress["gate"].as_str() == gate.as_deref())
@@ -728,7 +725,7 @@ fn observe_gate_runner_job(
         carried.is_some_and(|job| job["rerun"] == true) || (carried.is_some() && gate_started);
     // A known Lab submission is the logical execution. Following its
     // successor is neither a new execution nor a restart. Distinct Lab
-    // submissions (another gate, base replay or retry) never share this key.
+    // submissions (another gate or retry) never share this key.
     let restarted = match (old_job, runner_job_id) {
         (_, _) if gate[2].is_string() => None,
         (Some(old), Some(new)) if old != new => {

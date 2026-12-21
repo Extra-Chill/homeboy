@@ -337,9 +337,7 @@ fn drive_feedback(
             let regate =
                 matches!(
                     plan.step,
-                    CookRecoveryStep::Regate
-                        | CookRecoveryStep::BaselineRed { .. }
-                        | CookRecoveryStep::Repair
+                    CookRecoveryStep::Regate | CookRecoveryStep::Repair
                 ) || super::cook_promotion::applied_candidate_awaits_verification(&plan.run_id);
             if regate {
                 let report = execute_recovery(

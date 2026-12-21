@@ -3408,12 +3408,7 @@ fn review_execution_states(
     // applying a new patch: its recorded gates are the gate truth.
     let verified_in_place =
         promotion == Some(AgentTaskPromotionStatus::VerifiedNoChanges) && !gates.is_empty();
-    let gate_state = if gates
-        .iter()
-        .any(|gate| gate.state == AgentTaskGateStatus::AcceptedInheritedFailure)
-    {
-        "accepted_inherited_failure"
-    } else if !target_applied && !verified_in_place {
+    let gate_state = if !target_applied && !verified_in_place {
         "not_run"
     } else {
         match promotion {
@@ -4593,7 +4588,7 @@ fn project_summary_fields(
     resource.blocker = if resource.state == ControlPlaneState::Succeeded && step_wait.is_none() {
         None
     } else {
-        baseline_stop_blocker(record).or_else(|| blocker(record, delivery.as_ref(), step_wait))
+        blocker(record, delivery.as_ref(), step_wait)
     };
     resource.owner = Some(owner(record));
     resource.runtime = runtime(record);
@@ -4601,10 +4596,7 @@ fn project_summary_fields(
     resource.provider_route_notes =
         crate::agent_task_route_notes::provider_route_notes(record, plan);
     resource.heartbeat_at = heartbeat_at(record);
-    resource.progress = live_promotion_progress(record, Utc::now()).or_else(|| {
-        crate::agent_task_lifecycle::cook_base_gate(record)
-            .map(|base_gate| redacted_bounded(&base_gate.summary(Utc::now()), MESSAGE_BOUND))
-    });
+    resource.progress = live_promotion_progress(record, Utc::now());
     resource.created_at = record.submitted_at.clone();
     resource.updated_at = record.updated_at.clone();
     resource.liveness = live_provider_liveness(record, plan, Utc::now());
@@ -4617,13 +4609,6 @@ fn project_summary_fields(
     }
     resource.candidate = candidate(record, delivery.as_ref());
     resource.gates = gates(record, delivery.as_ref());
-    resource.inherited_failures = delivery.as_ref().map_or(0, |delivery| {
-        delivery
-            .gates
-            .iter()
-            .filter(|gate| gate.state == AgentTaskGateStatus::AcceptedInheritedFailure)
-            .count()
-    });
     resource.publication = delivery.as_ref().and_then(publication);
     if resource.state != ControlPlaneState::Succeeded {
         if let Some(failure) =
@@ -4870,10 +4855,6 @@ fn projected_cook_recovery(
         crate::agent_task_service::CookRecoveryStep::FeedbackHandoff { command } => {
             (None, command.clone())
         }
-        crate::agent_task_service::CookRecoveryStep::BaselineRed { .. } => (
-            None,
-            crate::agent_task_service::baseline_red_regate_command(&plan.cook_id),
-        ),
         step @ (crate::agent_task_service::CookRecoveryStep::Repair
         | crate::agent_task_service::CookRecoveryStep::Regate
         | crate::agent_task_service::CookRecoveryStep::RepairTarget
@@ -5106,18 +5087,6 @@ pub(crate) fn run_state(record: &AgentTaskRunRecord) -> ControlPlaneState {
     if record.metadata.get("cook_id").is_some() {
         use crate::agent_task_lifecycle::{CookRunPhase, CookRunState};
         return match CookRunState::of(record).phase {
-            CookRunPhase::Queued
-                if crate::agent_task_lifecycle::cook_base_gate(record).is_some_and(|gate| {
-                    matches!(
-                        gate.state.as_str(),
-                        "preparing" | "running" | "reused" | "admitting"
-                    )
-                }) && !homeboy_core::pending_admission::PendingAdmission::is_pending(
-                    &record.metadata["execution_scheduling"]["admission_wait"],
-                ) =>
-            {
-                ControlPlaneState::Running
-            }
             CookRunPhase::Queued => ControlPlaneState::Queued,
             CookRunPhase::Running | CookRunPhase::Continuing => ControlPlaneState::Running,
             CookRunPhase::CandidateRecoverable => ControlPlaneState::CandidateRecoverable,
@@ -5321,11 +5290,6 @@ pub(crate) fn phase(record: &AgentTaskRunRecord) -> Option<String> {
         )
     {
         return Some(ADMISSION_PHASE.to_string());
-    }
-    // Pre-agent base gates run under the Cook's step owner but are not its
-    // promotion gates (#20225).
-    if crate::agent_task_lifecycle::cook_base_gate(record).is_some() {
-        return Some(crate::agent_task_lifecycle::BASE_GATES_PHASE.to_string());
     }
     if record.has_live_execution_step_owner() {
         if record.state() == RunExecutionState::Queued {
@@ -5553,20 +5517,7 @@ fn blocker(
     // The current delivery blocker outranks controller failure history, as
     // it does in `diagnose`.
     if let Some(blocker) = delivery.and_then(|delivery| delivery.blocker.as_ref()) {
-        let mut projected = delivery_blocker(blocker);
-        // A base-red candidate's way forward names the Cook (#20291).
-        if blocker.code == crate::agent_task_service::CookDeliveryBlockerCode::GateBaselineRed {
-            let cook_id = record
-                .metadata
-                .get("cook_id")
-                .and_then(Value::as_str)
-                .unwrap_or(&record.run_id);
-            projected.reason = Some(redacted_bounded(
-                &crate::agent_task_service::baseline_red_next_steps(cook_id),
-                MESSAGE_BOUND,
-            ));
-        }
-        return Some(projected);
+        return Some(delivery_blocker(blocker));
     }
     // Retain the original failure message even when agent evidence disproves
     // a legacy pre-execution classification.
@@ -5662,52 +5613,6 @@ fn superseded_blocker(successor: &str) -> ControlPlaneBlocker {
         daemon: None,
         output: None,
     }
-}
-
-pub const BASELINE_STOP_CODE: &str = "outcome.baseline_gate_admission";
-
-// Admission evidence is distinct from a retained candidate's baseline-red
-// promotion, whose replacement-gate recovery path is still available.
-pub(crate) fn baseline_stop_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {
-    use crate::agent_task_service::CookOutcome;
-    use homeboy_core::cook_status::CookStatus;
-    let outcome = CookOutcome::from_run_metadata(&record.metadata)?;
-    if !record.state().is_terminal() || outcome.status != Some(CookStatus::BaselineRed) {
-        return None;
-    }
-    let gate = record.metadata["cook_gate_baseline"]
-        .as_array()?
-        .iter()
-        .find(|gate| crate::agent_task_service::red_base_prerequisite(gate))?;
-    let gate_id = gate["gate"].as_str().unwrap_or("gate");
-    let base_sha = gate["base_sha"].as_str().unwrap_or("unknown");
-    let when = if record.provider_executions_consumed() == 0 {
-        "before dispatch"
-    } else {
-        "before another dispatch"
-    };
-    let output = gate["facts"]["output_tail"].as_str().and_then(|tail| {
-        let plain = crate::agent_task_review_dossier::plain_text(tail);
-        plain
-            .lines()
-            .map(str::trim)
-            .rfind(|line| !line.is_empty())
-            .map(|line| redacted_bounded(line, MESSAGE_BOUND))
-    });
-    Some(ControlPlaneBlocker {
-        code: Some(BASELINE_STOP_CODE.into()),
-        message: format!("stopped {when}: {gate_id} is red on base {base_sha} (baseline_red)"),
-        reason: Some("Fix the gate on base, or explicitly declare an acceptance gate with --verify-require-pass (or --repro when it must fail on base).".into()),
-        details: Some(serde_json::json!({
-            "gate": gate_id,
-            "base_sha": base_sha,
-            "log_artifact": gate["log_artifact_ref"],
-        })),
-        output,
-        state: None,
-        retry: None,
-        daemon: None,
-    })
 }
 
 fn cook_outcome_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {
@@ -11063,44 +10968,6 @@ mod tests {
         let running = project_record(&record, None, None).expect("project running step");
         assert_eq!(running.phase.as_deref(), Some("promotion_gates"));
         assert!(running.blocker.is_none(), "{:?}", running.blocker);
-    }
-
-    #[test]
-    fn queued_base_gate_run_projects_base_gates_phase_with_its_run_id() {
-        let mut record = record(AGENT_TASK_RUN);
-        record
-            .metadata
-            .as_object_mut()
-            .unwrap()
-            .remove("cook_controller_failure");
-        crate::agent_task_lifecycle::record_execution_step_fixture(&mut record, "cook");
-        record.set_state_for_test(RunExecutionState::Running);
-        assert!(record.has_live_execution_step_owner());
-        let started = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
-        record.metadata["cook_progress"] = json!({
-            "phase": "baseline_gate_admission",
-            "phase_started_at": started,
-            "activity_observed_at": chrono::Utc::now().to_rfc3339(),
-            "activity": {"baseline_gate_admission": {
-                "scope": "gate", "state": "queued", "gate_index": 1, "gate_count": 2,
-                "command": "cargo test --workspace", "runner_id": "homeboy-lab",
-                "lab_run_id": "lab-gate-5670b5b2", "runner_job_id": "job-7",
-                "waiting_for": "gate_load",
-            }},
-        });
-
-        let projected = project_record(&record, None, None).expect("project base gating");
-        let live = crate::agent_task_lifecycle::cook_live_phase(&record).expect("live phase");
-
-        assert_eq!(projected.phase.as_deref(), Some("base_gates"));
-        assert_eq!(live.phase, "base_gates");
-        let line = projected.progress.expect("base gate progress line");
-        assert!(
-            line.starts_with("base_gates: baseline gate 1/2 `cargo test --workspace` on homeboy-lab, Lab run lab-gate-5670b5b2 queued (gate_load)"),
-            "{line}"
-        );
-        assert_eq!(live.summary, line);
-        assert_eq!(live.runner_job_id.as_deref(), Some("job-7"));
     }
 
     #[test]

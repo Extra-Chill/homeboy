@@ -639,7 +639,7 @@ impl UnsettledSuccess {
 /// The gate verdicts that count as passing evidence for a candidate.
 fn gate_passed(state: crate::agent_task_gate::AgentTaskGateStatus) -> bool {
     use crate::agent_task_gate::AgentTaskGateStatus as G;
-    matches!(state, G::Succeeded | G::AcceptedInheritedFailure)
+    state == G::Succeeded
 }
 
 /// The candidate carries gate evidence: at least one recorded gate, and every

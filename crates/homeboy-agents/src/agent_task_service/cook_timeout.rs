@@ -27,9 +27,7 @@ pub(super) fn continuation_deadline_seconds(
     gates.include_repro_in_candidate_gates();
     let test_plan_runs = usize::from(gates.test_execution_plan.is_some());
     let candidate_runs = gates.verify.len() + gates.private_verify.len() + test_plan_runs;
-    let base_runs = super::cook_baseline::base_admission_commands(&gates).count()
-        + test_plan_runs
-        + gates.repro.len();
+    let base_runs = gates.repro.len();
     let gate_runs = (candidate_runs + base_runs) as u64;
     if provider_ms.is_none() && gate_runs == 0 {
         return DEFAULT_COOK_CONTINUATION_DEADLINE_SECONDS;

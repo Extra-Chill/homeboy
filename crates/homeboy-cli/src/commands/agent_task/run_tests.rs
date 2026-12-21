@@ -500,7 +500,6 @@ fn controller_lint_gate_records_provenance_and_dedupes() {
             component_lint_gate("data-machine", ".", &[], "main"),
             "homeboy-injected",
             None,
-            false,
         );
     }
     assert_eq!(
