@@ -48,6 +48,15 @@ pub struct CookContinuationWork {
     /// work intent.
     #[serde(default)]
     pub generation: u64,
+    /// Automatic rearms of failed work whose candidate already passed its
+    /// gates (#20960). Bounded so a deterministic publication failure stops
+    /// for the operator instead of looping.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub verified_rearms: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// Where the owed work stands.
@@ -159,6 +168,7 @@ impl CookContinuation {
                 },
                 retries: 0,
                 generation: 0,
+                verified_rearms: 0,
             }),
             scheduler: None,
         }
@@ -181,6 +191,7 @@ mod tests {
             stage,
             retries: 1,
             generation: 2,
+            verified_rearms: 0,
         };
         let cases: Vec<(&str, CookContinuation, serde_json::Value)> = vec![
             (
