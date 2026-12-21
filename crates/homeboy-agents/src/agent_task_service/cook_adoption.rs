@@ -1523,11 +1523,15 @@ mod reuse_tests {
             .expect("submit");
         lifecycle_store
             .mutate_record(run_id, |record| {
-                record.metadata["execution_scheduling"] = json!({"current_intent_id": "regate-1"});
-                record.metadata["recovery_step_terminal"] = json!({
-                    "intent_id": "regate-1", "exit_code": 1,
-                    "error": {"message": "Invalid argument 'gate.candidate': controller candidate changed during Lab gate execution"},
-                });
+                record.set_current_execution_intent_for_test("regate-1");
+                record.execution_step_for_test().recovery_terminal =
+                    Some(agent_task_lifecycle::RecoveryStepTerminal {
+                        intent_id: "regate-1".into(),
+                        job_id: "regate-job".into(),
+                        exit_code: Some(1),
+                        outcome: homeboy_core::daemon::step_job::StepTerminalOutcome::Exited,
+                        error: Some(json!({"message": "Invalid argument 'gate.candidate': controller candidate changed during Lab gate execution"})),
+                    });
                 record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::job(
                     agent_task_lifecycle::RunOwnerRole::RecoveryStep,
                     agent_task_lifecycle::DaemonJobOwner {

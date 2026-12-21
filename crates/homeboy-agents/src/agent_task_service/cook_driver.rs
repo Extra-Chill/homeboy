@@ -499,11 +499,12 @@ pub(super) fn run_cook_with_runtime(
     // Polling drivers can observe the wait but cannot bypass the outbox's
     // deadline. The exact execution step claims the run before replaying it.
     if let Ok(record) = lifecycle_store.read_record(&options.identity.initial_run_id) {
-        let scheduling = &record.metadata["execution_scheduling"];
         if record.state() == homeboy_lifecycle_contract::RunExecutionState::Queued
-            && scheduling["runtime_deferred"] == true
-            && scheduling["transport_attempts"].is_u64()
-            && scheduling["current_intent_id"].is_string()
+            && record.execution_scheduling().is_some_and(|scheduling| {
+                scheduling.runtime_deferred
+                    && scheduling.transport_attempts.is_some()
+                    && scheduling.current_intent_id.is_some()
+            })
         {
             return Ok(super::cook_pre_execution::queued_for_transport_retry(
                 CookStores {
@@ -697,7 +698,11 @@ pub(crate) fn settle_undriven_cook(
         crate::agent_task_notify::terminal_attempt_report(cook_id, &record.run_id, status);
     report.stop_reason = record.metadata["pre_execution_failure"]["message"]
         .as_str()
-        .or_else(|| record.metadata["execution_step_failure"]["message"].as_str())
+        .or_else(|| {
+            record
+                .execution_step_failure()
+                .and_then(|failure| failure["message"].as_str())
+        })
         .or_else(|| record.metadata["cook_controller_failure"]["message"].as_str())
         .or_else(|| {
             record

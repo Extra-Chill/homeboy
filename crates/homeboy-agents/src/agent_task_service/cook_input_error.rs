@@ -182,7 +182,8 @@ pub(crate) fn recorded_cook_input_error(record: &AgentTaskRunRecord) -> Option<C
 /// failure and its execution-step (admission) failure.
 fn recorded_errors(record: &AgentTaskRunRecord) -> impl Iterator<Item = (&str, &Value)> {
     let pre_execution = &record.metadata["pre_execution_failure"];
-    let step = &record.metadata["execution_step_failure"];
+    static NO_FAILURE: Value = Value::Null;
+    let step = record.execution_step_failure().unwrap_or(&NO_FAILURE);
     let step_diagnostic = &step["diagnostic"];
     [
         (&pre_execution["error_code"], &pre_execution["details"]),

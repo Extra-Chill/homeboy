@@ -2369,7 +2369,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
                                     &parameters.placement,
                                     &request.actor,
                                 )?;
-                        let reconciliation = updated.metadata["execution_scheduling"].clone();
+                        let reconciliation = scheduling_reconciliation(&updated);
                         let current = self.lookup.store.read_record(&resolved)?;
                         Ok((updated, current, reconciliation))
                     })();
@@ -2432,8 +2432,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
                                         // A live retry with an execution fence
                                         // is scheduled by the local daemon.
                                         if !retry.record.state().is_terminal()
-                                            && retry.record.metadata["execution_scheduling"]
-                                                .is_object()
+                                            && retry.record.execution_scheduling().is_some()
                                         {
                                             with_scheduling_blocker(data)
                                         } else {
@@ -2681,7 +2680,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
                     let rearmed = crate::agent_task_lifecycle::rearm_unmaterialized_cook_admission(
                         requested_id.as_str(),
                     )?;
-                    let reconciliation = rearmed.metadata["execution_scheduling"].clone();
+                    let reconciliation = scheduling_reconciliation(&rearmed);
                     let current = self.lookup.store.read_record(&resolved)?;
                     Ok((current, reconciliation))
                 })();
@@ -5297,9 +5296,11 @@ pub(crate) fn phase(record: &AgentTaskRunRecord) -> Option<String> {
     // A queued execution step, or one parked in `pending_resource_admission`,
     // is waiting on admission, not running gates (#18638).
     if !record.state().is_terminal()
-        && homeboy_core::pending_admission::PendingAdmission::is_pending(
-            &record.metadata["execution_scheduling"]["admission_wait"],
-        )
+        && record.execution_scheduling().is_some_and(|scheduling| {
+            homeboy_core::pending_admission::PendingAdmission::is_pending(
+                scheduling.admission_wait(),
+            )
+        })
     {
         return Some(ADMISSION_PHASE.to_string());
     }
@@ -5469,7 +5470,7 @@ fn blocker(
         });
     }
     if record.state().is_terminal() {
-        if let Some(failure) = record.metadata.get("execution_step_failure") {
+        if let Some(failure) = record.execution_step_failure() {
             if let Some(message) = failure["message"].as_str() {
                 return Some(ControlPlaneBlocker {
                     details: failure["diagnostic"]
@@ -5862,13 +5863,10 @@ fn unmaterialized_admission_blocker(
         .filter(|reason| !reason.trim().is_empty())
         .map(|reason| redacted_bounded(reason, MESSAGE_BOUND))
         .unwrap_or_else(|| redacted_bounded(state, MESSAGE_BOUND));
-    let attempts = record.metadata["execution_scheduling"]["recovery_failures"]
-        .as_u64()
-        .unwrap_or_default();
+    let scheduling = record.execution_scheduling();
+    let attempts = scheduling.map_or(0, |scheduling| scheduling.recovery_failures);
     let max_attempts = 20;
-    let next_attempt_at = record.metadata["execution_scheduling"]["next_attempt_at"]
-        .as_str()
-        .map(str::to_string);
+    let next_attempt_at = scheduling.and_then(|scheduling| scheduling.next_attempt_at.clone());
     let disposition = if attempts >= max_attempts {
         ControlPlaneAdmissionRetryDisposition::Exhausted
     } else {
@@ -5898,6 +5896,11 @@ fn unmaterialized_admission_blocker(
 
 /// Actions that queue daemon-scheduled work start the local controller daemon
 /// (#17506) and carry its blocker only when it cannot be started (#16181).
+/// The scheduling fence an admission reconciliation leaves on the run.
+fn scheduling_reconciliation(record: &crate::agent_task_lifecycle::AgentTaskRunRecord) -> Value {
+    serde_json::to_value(record.execution_scheduling()).unwrap_or(Value::Null)
+}
+
 fn with_scheduling_blocker(mut data: Value) -> Value {
     if let Some(blocker) = crate::agent_task_service::ensure_scheduling_daemon() {
         data["blocker"] = blocker;
@@ -10902,12 +10905,14 @@ mod tests {
             "Lab admission predicate controller_version != job_command_binary_version failed token=secret-value",
             json!({}),
         );
-        record.metadata["execution_scheduling"] = json!({
-            "epoch": 1,
-            "current_intent_id": "step",
-            "recovery_failures": 3,
-            "next_attempt_at": "2099-01-01T00:00:00Z",
-        });
+        record.execution_step_for_test().scheduling =
+            Some(crate::agent_task_lifecycle::ExecutionScheduling {
+                epoch: 1,
+                current_intent_id: Some("step".into()),
+                recovery_failures: 3,
+                next_attempt_at: Some("2099-01-01T00:00:00Z".into()),
+                ..Default::default()
+            });
 
         let resource = project_record(&record, None, None).expect("project admission");
         let blocker = resource.blocker.expect("admission blocker");
@@ -10986,8 +10991,13 @@ mod tests {
             "bounded Lab admission retry budget exhausted",
             json!({}),
         );
-        record.metadata["execution_scheduling"] =
-            json!({"epoch": 1, "current_intent_id": "step", "recovery_failures": 20});
+        record.execution_step_for_test().scheduling =
+            Some(crate::agent_task_lifecycle::ExecutionScheduling {
+                epoch: 1,
+                current_intent_id: Some("step".into()),
+                recovery_failures: 20,
+                ..Default::default()
+            });
 
         let resource = project_record(&record, None, None).expect("project exhausted admission");
         let blocker = resource.blocker.expect("admission blocker");
@@ -11300,9 +11310,15 @@ mod tests {
         let mut parked = record(AGENT_TASK_RUN);
         parked.set_state_for_test(RunExecutionState::Running);
         crate::agent_task_lifecycle::record_execution_step_fixture(&mut parked, "cook");
-        parked.metadata["execution_scheduling"]["admission_wait"] =
+        parked
+            .execution_step_for_test()
+            .scheduling
+            .as_mut()
+            .expect("fixture scheduling")
+            .admission_wait = Some(
             homeboy_core::pending_admission::PendingAdmission::held(Some("pressure"))
-                .record(json!({}));
+                .record(json!({})),
+        );
         let resource = project_record(&parked, None, None).expect("project parked step");
         assert_ne!(resource.state, ControlPlaneState::Succeeded);
         assert_eq!(resource.phase.as_deref(), Some("admission"));

@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 /// Single live-step reader for status, diagnosis, Cook blockers and resume.
 pub fn execution_step_wait(record: &agent_task_lifecycle::AgentTaskRunRecord) -> Option<Value> {
-    let key = record.metadata["execution_scheduling"]["current_intent_id"].as_str()?;
+    let key = record.current_execution_intent_id()?;
     let store = daemon_job_store()?;
     // A step queued in daemon admission is the current blocker, including a
     // recovery step whose source attempt is terminal (#20178).
@@ -382,7 +382,9 @@ pub fn cook_admission_wait(record: &agent_task_lifecycle::AgentTaskRunRecord) ->
         "queue_position": position,
         "queue_scope": "controller admissions for the same runner and reason",
         "retry_note": "waiting for runner eligibility; no fixed retry time unless next_attempt_at is recorded",
-        "next_attempt_at": record.metadata["execution_scheduling"]["next_attempt_at"].as_str(),
+        "next_attempt_at": record
+            .execution_scheduling()
+            .and_then(|scheduling| scheduling.next_attempt_at.as_deref()),
         "pressure": context["pressure"],
         "pressure_thresholds": context["pressure_thresholds"],
         "pressure_holders": project_pressure_holders(&context["pressure_holders"], local_run_exists),
