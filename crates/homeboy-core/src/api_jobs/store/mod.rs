@@ -47,6 +47,8 @@ mod readiness_lane;
 mod readiness_lane_tests;
 mod reconciliation;
 mod restart_disposition;
+#[cfg(test)]
+mod retention_io_tests;
 
 pub(crate) use restart_disposition::ControllerRestart;
 pub(super) mod terminal_delivery;
@@ -788,13 +790,8 @@ impl JobStore {
         Ok(())
     }
 
-    /// Load only the terminal rows a retention pass can change: non-workflow
-    /// jobs past the collection window, and workflow instances past their
-    /// retention without an expiry marker. Every other terminal row is still
-    /// within the window, so compaction would skip it anyway. It is measured
-    /// in SQL and stays unloaded, which keeps a pass proportional to what it
-    /// removes rather than to the whole history held under the store lock
-    /// (#18597).
+    /// Load only terminal rows a retention pass can change. The remaining
+    /// ordinary terminal history is represented by the ledger's totals.
     pub(super) fn load_history_for_compaction(&self, inner: &mut JobStoreInner) -> Result<()> {
         let Some(persistence) = &self.persistence else {
             return Ok(());
@@ -811,34 +808,33 @@ impl JobStore {
         let Some(connection) = connection_guard.as_ref() else {
             return Ok(());
         };
-        let mut unloaded = (0, 0);
-        for row in sql_store::terminal_history_rows(connection, &persistence.path)? {
-            if inner.jobs.contains_key(&row.job_id) {
-                continue;
-            }
-            let changeable = if row.workflow {
-                !row.expired && row.finished_at_ms <= workflow_deadline
-            } else {
-                row.finished_at_ms <= collection_deadline
-            };
-            if !changeable {
-                if !row.workflow {
-                    unloaded.0 += 1;
-                    unloaded.1 += row.bytes;
-                }
-                continue;
-            }
+        let mut unloaded = sql_store::terminal_totals(connection, &persistence.path)?;
+        for (job_id, bytes) in sql_store::collectible_history(
+            connection,
+            &persistence.path,
+            collection_deadline,
+            workflow_deadline,
+        )? {
             let Some(mut stored) =
-                sql_store::read_job_readonly(connection, &persistence.path, row.job_id, true)?
+                sql_store::read_job_readonly(connection, &persistence.path, job_id, true)?
             else {
                 continue;
             };
+            if let Some(bytes) = bytes {
+                unloaded = unloaded
+                    .0
+                    .checked_sub(1)
+                    .zip(unloaded.1.checked_sub(bytes))
+                    .ok_or_else(|| {
+                        Error::internal_unexpected("inconsistent daemon terminal totals")
+                    })?;
+            }
             persistence
                 .synced
                 .lock()
                 .expect("store sync mutex poisoned")
                 .include_job(&mut stored)?;
-            inner.jobs.insert(row.job_id, stored);
+            inner.jobs.entry(job_id).or_insert(stored);
         }
         inner.unloaded_terminal_history = unloaded;
         Ok(())
@@ -5412,12 +5408,7 @@ mod local_child_tests {
             )
             .expect("record mismatched identity");
 
-        {
-            let inner = store.inner.lock().unwrap();
-            assert!(!store
-                .restart_disposition(&inner.jobs[&job.id])
-                .continues_after_restart());
-        }
+        assert!(!store.active_runner_jobs()[0].re_adoptable);
         assert!(store.adopt_runner_exec_job(job.id).is_err());
         store
             .reconcile_dead_generation_jobs("successor-lease")

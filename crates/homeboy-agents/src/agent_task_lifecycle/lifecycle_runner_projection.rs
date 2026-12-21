@@ -342,23 +342,13 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
         return Ok(());
     }
     if verified_pre_provider_cancellation(&reconciled, snapshot) {
-        let now = now_timestamp();
-        reconciled.ensure_metadata_object().insert(
-            "cancellation_provenance".to_string(),
-            json!({
-                "actor": "runner",
-                "cause": "pre_provider_cancellation",
-                "reason": "runner job was cancelled before provider execution",
-                "timestamp": now,
-                "recovery_action": "rearm the exact queued run after confirming the cancellation cause",
-            }),
-        );
         project_terminal_runner_job_snapshot(&mut reconciled, snapshot);
+        let cancellation = runner_cancellation(&reconciled, true);
         // `reconciled` is the caller's snapshot. Commit it only at the revision
         // it was read at: a terminal outcome another writer committed since
         // (an aggregate projection, a controller failure) wins, and the caller
         // adopts it instead of overwriting it with this cancellation (#15718).
-        *record = match lifecycle_store.commit_terminal_record(&reconciled)? {
+        *record = match lifecycle_store.commit_cancelled_record(&reconciled, cancellation)? {
             TerminalRecordCommit::Committed(committed) => committed,
             TerminalRecordCommit::Superseded(stored) => stored,
         };
@@ -577,10 +567,12 @@ pub fn project_terminal_runner_result_in_store(
     project_terminal_runner_job_snapshot(&mut record, snapshot);
     // The terminal check above read `record` before the bind and validation;
     // a writer that terminalized the run since keeps its outcome (#15718).
-    Ok(matches!(
-        lifecycle_store.commit_terminal_record(&record)?,
-        TerminalRecordCommit::Committed(_)
-    ))
+    let commit = if record.state() == RunExecutionState::Cancelled {
+        lifecycle_store.commit_cancelled_record(&record, runner_cancellation(&record, false))?
+    } else {
+        lifecycle_store.commit_terminal_record(&record)?
+    };
+    Ok(matches!(commit, TerminalRecordCommit::Committed(_)))
 }
 
 pub(crate) const DAEMON_RUNNER_RESULT_REPLAY: &str = "daemon_runner_result_replay";
@@ -829,19 +821,6 @@ fn project_terminal_runner_job_snapshot(
             ),
         );
     }
-    if snapshot.job.status == homeboy_core::api_jobs::JobStatus::Cancelled {
-        metadata
-            .entry("cancellation_provenance".to_string())
-            .or_insert_with(|| {
-                json!({
-                    "actor": "runner",
-                    "cause": "runner_job_cancelled",
-                    "reason": "runner job was cancelled",
-                    "timestamp": now_timestamp(),
-                    "recovery_action": "inspect retained runner cancellation evidence",
-                })
-            });
-    }
     // The terminal phase and provider state are `record.state()`; drop the
     // in-flight values rather than restating it.
     metadata.remove("phase");
@@ -863,6 +842,33 @@ fn project_terminal_runner_job_snapshot(
         METADATA_KEY_RETRYABLE.to_string(),
         json!(run_state != RunExecutionState::Succeeded),
     );
+}
+
+fn runner_cancellation(record: &AgentTaskRunRecord, pre_provider: bool) -> RunCancellation {
+    let (cause, reason, recovery_action) = if pre_provider {
+        (
+            "pre_provider_cancellation",
+            "runner job was cancelled before provider execution",
+            "rearm the exact queued run after confirming the cancellation cause",
+        )
+    } else {
+        (
+            "runner_job_cancelled",
+            "runner job was cancelled",
+            "inspect retained runner cancellation evidence",
+        )
+    };
+    RunCancellation {
+        cancelled_at: record.updated_at.clone(),
+        provenance: Some(json!({
+            "actor": "runner",
+            "cause": cause,
+            "reason": reason,
+            "timestamp": record.updated_at,
+            "recovery_action": recovery_action,
+        })),
+        ..record.cancellation().cloned().unwrap_or_default()
+    }
 }
 
 /// Extracts the richer inner agent-task aggregate when the terminal daemon

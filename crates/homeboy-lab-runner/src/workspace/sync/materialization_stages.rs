@@ -8,12 +8,16 @@ const LEGACY_STAGE_IDLE: &str = "legacy_materialization_stage_idle";
 pub(super) fn setup_command(root: &str) -> String {
     let scratch = posix_quote_arg(&format!("{}/.homeboy-tmp", root.trim_end_matches('/')));
     format!(
-        "scratch={scratch}; mkdir -p \"$scratch\"; [ ! -L \"$scratch\" ]; \
-         if command -v flock >/dev/null 2>&1; then \
-             stage=$(mktemp -d \"$scratch/.materialization.owned.XXXXXXXX\"); \
-             exec 9<\"$stage\"; flock -x 9; [ \"$stage\" -ef /dev/fd/9 ]; \
-         else stage=$(mktemp -d \"$scratch/.materialization.XXXXXXXX\"); fi; \
-         printf 'attempt=%s\\npid=%s\\n' \"${{stage##*.}}\" \"$$\" > \"$stage/.owner\""
+        "scratch={scratch}; report_capacity() {{ \
+             p=\"$scratch\"; while [ ! -e \"$p\" ] && [ \"$p\" != / ] && [ \"$p\" != . ]; do p=$(dirname \"$p\"); done; \
+             LC_ALL=C df -Pk \"$p\" 2>/dev/null | awk 'NR==2 {{print \"homeboy capacity bytes_kib=\" $4}}' >&2; \
+             LC_ALL=C df -Pi \"$p\" 2>/dev/null | awk 'NR==1 {{inode_only=($2==\"Inodes\")}} NR==2 && inode_only && $2+0>0 {{print \"homeboy capacity inodes=\" $4}}' >&2; \
+         }}; \
+         LC_ALL=C mkdir -p \"$scratch\" || {{ report_capacity; exit 1; }}; [ ! -L \"$scratch\" ]; \
+         owned=; if command -v flock >/dev/null 2>&1; then owned=.owned; fi; \
+         stage=$(LC_ALL=C mktemp -d \"$scratch/.materialization$owned.XXXXXXXX\") || {{ stage=''; report_capacity; exit 1; }}; \
+         if [ -n \"$owned\" ]; then exec 9<\"$stage\"; flock -x 9; [ \"$stage\" -ef /dev/fd/9 ]; fi; \
+         printf 'attempt=%s\\npid=%s\\n' \"${{stage##*.}}\" \"$$\" > \"$stage/.owner\" || {{ report_capacity; exit 1; }}"
     )
 }
 
@@ -110,6 +114,7 @@ pub(super) fn scan(
             snapshot_identity: None,
             age_seconds: age.parse().unwrap_or(0),
             bytes: blocks.parse::<u64>().unwrap_or(0).saturating_mul(1024),
+            inodes: None,
             reason: reason.into(),
             liveness: liveness("inactive", vec![reason.into()]),
         };

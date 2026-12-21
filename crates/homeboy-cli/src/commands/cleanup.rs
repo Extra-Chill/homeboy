@@ -3029,12 +3029,8 @@ fn run_cleanup_category(
                             apply,
                             limit: policy.scan_limit(),
                             full: args.full,
-                            // Thread the operator's explicit `--older-than-days` override
-                            // into the retention eligibility decision so released, clean,
-                            // terminal scratch can converge under disk pressure. When the
-                            // operator does not pass the flag (`None`), preserve the default
-                            // per-resource retention window (P7D) rather than substituting
-                            // the configured terminal-run default used by other categories.
+                            // Only an explicit override replaces the scratch-specific
+                            // age policy. It does not change recovery artifact retention.
                             retention_override_seconds: args
                                 .older_than_days
                                 .map(|days| days.saturating_mul(86_400)),

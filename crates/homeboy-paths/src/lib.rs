@@ -433,6 +433,19 @@ pub fn hermetic_runtime_root() -> Option<PathBuf> {
     HERMETIC_RUNTIME_ROOTS.with(|roots| roots.borrow().last().cloned())
 }
 
+/// Test ratchet for code paths that deliberately resolve an ambient store.
+#[doc(hidden)]
+pub fn assert_isolated_test_data_root(data: &Path) {
+    let home = home_root_override()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert!(
+        home.as_ref().is_some_and(|home| data.starts_with(home)),
+        "test resolved a non-isolated Homeboy data root: {}; use HomeGuard or inject a store",
+        data.display()
+    );
+}
+
 fn explicit_home_injected() -> bool {
     home_root_override()
         .lock()

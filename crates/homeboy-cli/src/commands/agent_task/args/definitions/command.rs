@@ -193,7 +193,7 @@ pub enum AgentTaskCommand {
     Diagnose(DiagnoseArgs),
     /// Terminal stop: mark a queued or stale-running run cancelled; nothing resumes it.
     ///
-    /// The durable run metadata retains cancellation_actor (PID and redacted argv).
+    /// The durable run retains cancellation.actor (PID and redacted argv).
     Cancel(CancelArgs),
     /// Change an unexecuted queued Cook's placement after explicit confirmation.
     PlacementUpdate(PlacementUpdateArgs),

@@ -37,7 +37,11 @@ separately. `admission_summary.pressure.top_consumers` includes the sample
 window and a `partial` flag for scans limited by permissions or scan budget.
 The daemon samples about every two seconds while tracking runner jobs and
 about every ten seconds otherwise. These are recent storage I/O deltas, not
-lifetime totals; short-lived or unreadable processes may not appear.
+lifetime totals; short-lived or unreadable processes may not appear. The
+reporting daemon's row excludes I/O from children it has reaped. Linux tools
+that use `/proc/<pid>/io`, such as `pidstat -d`, can attribute a job's writes
+to its parent daemon in a burst when the job exits. Use per-job cgroup counters
+when available to attribute those writes to the workload.
 
 `agent-task status --human` shows readings and limits as percentages or load
 per CPU and identifies readings over their limits when waiting on pressure.
@@ -371,11 +375,14 @@ daemon, and configured binary. An intentional rollback requires
 Unreleased builds reach Lab only through `runner dev-sync`; a source-built
 controller does not converge Lab to its commit.
 
-Refresh always restarts the active daemon in place on the promoted binary.
-Running jobs are re-adopted by the successor on the same state directory;
-refresh never waits for idle or stages selection behind active jobs. A failed
-restart is reported as a typed failure, not deferred. `reconnect_required` is
-always false; success requires the readiness postcondition. `runner status`
+Refresh restarts a connected daemon in place on the promoted binary when its
+active work can be handed off. The successor resumes recoverable running jobs
+and re-admits unstarted jobs held for admission when it has a durable request.
+If any job cannot be handed off, refresh leaves the daemon and selection
+unchanged and reports `restart_deferred` in the default output and human
+summary. A failed restart is reported separately as a typed failure.
+`reconnect_required` is always false; success requires the readiness
+postcondition. `runner status`
 also reports controller, configured executable, active daemon version,
 build identity, drift signals, and refresh commands under
 `selected_lab_runner.runner_homeboy`.

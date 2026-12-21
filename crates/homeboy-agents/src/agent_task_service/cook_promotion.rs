@@ -1573,9 +1573,6 @@ fn validate_replacement_proof_finalization_eligibility(
                     crate::agent_task_gate::AgentTaskGateStatus::Succeeded => {
                         evidence.exit_code == 0
                     }
-                    crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure => {
-                        evidence.exit_code == gate.exit_code
-                    }
                     _ => false,
                 }
         }) {
@@ -1605,7 +1602,6 @@ fn validate_replacement_proof_finalization_eligibility(
         .copied()
         .filter(|gate| match gate.status {
             crate::agent_task_gate::AgentTaskGateStatus::Succeeded => gate.exit_code == 0,
-            crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure => true,
             _ => false,
         })
         .collect::<Vec<_>>();
@@ -1769,8 +1765,6 @@ fn regate_candidate_gates_owned(
                 .map(str::to_owned);
         }
     }
-    let gate_timeout = gates.gate_timeout();
-    let component_id = gates.gate_environment.component_id().map(str::to_owned);
     let original = persisted_promotion_for_attempt(run_id)?.ok_or_else(|| {
         Error::validation_invalid_argument(
             "cook_delivery.artifacts.promotion",
@@ -1890,7 +1884,6 @@ fn regate_candidate_gates_owned(
     // scope: they reach the gate runner without explicit supervision and rely
     // on the active scope for the declared budgets on a Lab runner (#15856).
     let supervision = gates.foreground_supervision();
-    let declared_gates = gates.clone();
     let job_submission: std::rc::Rc<dyn Fn(&str, &str, &Value) -> Result<()>> = {
         let lifecycle_store = lifecycle_store.clone();
         let run_id = run_id.to_string();
@@ -1970,18 +1963,7 @@ fn regate_candidate_gates_owned(
             },
         );
         gate_job_adoptions = adoptions;
-        let mut replacement = resumed?;
-        super::cook_baseline::compare_gate_failures_to_verified_base(
-            &observation_store,
-            &mut replacement,
-            &declared_gates,
-            &target_path,
-            &verified_base.sha,
-            gate_timeout,
-            component_id.as_deref(),
-            |_, _| Ok(()),
-        )?;
-        Ok(replacement)
+        resumed
     });
     record_replacement_gate_job_adoptions(lifecycle_store, run_id, &gate_job_adoptions)?;
     if let Some(stop) = foreground_gate_stop() {
@@ -2022,10 +2004,8 @@ fn regate_candidate_gates_owned(
             .iter()
             .filter(|gate| {
                 // Exit 0 alone is not proof: unexecuted gates also carry it.
-                (gate.status == crate::agent_task_gate::AgentTaskGateStatus::Succeeded
-                    && gate.exit_code == 0)
-                    || gate.status
-                        == crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure
+                gate.status == crate::agent_task_gate::AgentTaskGateStatus::Succeeded
+                    && gate.exit_code == 0
             })
             .map(
                 |gate| crate::agent_task_promotion::AgentTaskPromotionCommandReport {
@@ -2897,15 +2877,6 @@ fn cook_finalization_options_with_receipt(
         .iter()
         .map(|verified| verified.command.clone())
         .collect();
-    let inherited_gates = promotion
-        .deterministic_gates
-        .iter()
-        .filter(|gate| {
-            gate.status == crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure
-        })
-        .map(|gate| format!("{}: baseline-red (`{}`)", gate.id, gate.command.join(" ")))
-        .collect::<Vec<_>>();
-    let inherited_failure_count = inherited_gates.len();
     let attempt_summary = if promotion.status
         == crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
     {
@@ -2913,16 +2884,10 @@ fn cook_finalization_options_with_receipt(
             "{} deterministic cook gate attempt(s) completed; verification failed",
             promotion.deterministic_gates.len()
         )
-    } else if inherited_failure_count == 0 {
+    } else {
         format!(
             "{} deterministic cook gate attempt(s) completed green",
             promotion.deterministic_gates.len()
-        )
-    } else {
-        format!(
-            "{} deterministic cook gate attempt(s) completed; {inherited_failure_count} inherited baseline-red failure(s) were reproduced on the immutable base and accepted: {}",
-            promotion.deterministic_gates.len(),
-            inherited_gates.join("; ")
         )
     };
     // A shared repository can register more than one component against the
@@ -4341,9 +4306,6 @@ fn cook_review_dossier_with_stores_and_review_form(
                 }
             })
             .collect(),
-        inherited_failures: crate::agent_task_review_dossier::inherited_failures_from_promotion(
-            verification_promotion,
-        ),
         self_review: recorded_self_review(lifecycle_store, successful_run_id, promotion),
         changed_public_contracts: Vec::new(),
         public_contract_evidence: None,
@@ -5565,16 +5527,6 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 GateVerdict::GateFailed,
             ))
     });
-    let baseline_red_refusal = delivery
-        .as_ref()
-        .filter(|delivery| {
-            delivery.blocker_code() == Some(super::CookDeliveryBlockerCode::GateBaselineRed)
-        })
-        .and_then(|_| promotion.clone())
-        .and_then(|promotion| serde_json::from_value(promotion).ok())
-        .map(|report: AgentTaskPromotionReport| {
-            super::cook_recovery::baseline_red_refusal(cook_id, &report)
-        });
     let cook_status = CookStatus::from_status(status).or_else(|| {
         record.as_ref().and_then(|record| {
             agent_task_lifecycle::CookRunState::of(record)
@@ -5722,19 +5674,6 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 .unwrap_or("promotion_rejected")
                 .to_string(),
             Some(diagnostic.clone()),
-        )
-    } else if let Some(refusal) = baseline_red_refusal {
-        // Re-running gates that fail on base cannot verify the candidate;
-        // name that instead of a generic gate failure (#20291).
-        (
-            "deterministic_gate".to_string(),
-            super::CookDeliveryBlockerCode::GateBaselineRed
-                .as_str()
-                .to_string(),
-            Some(json!({
-                "class": "agent_task.gate_baseline_red",
-                "message": refusal,
-            })),
         )
     } else if promotion_gate_failed
         || cook_status.is_some_and(|status| status.is_gate_failure())
@@ -6193,8 +6132,8 @@ mod gate_failure_diagnostic_tests {
 fn cancelled_without_operator_request(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
     record.state() == homeboy_lifecycle_contract::RunExecutionState::Cancelled
         && record
-            .metadata
-            .pointer("/cancellation_provenance/cause")
+            .cancellation()
+            .and_then(|c| c.provenance.as_ref()?.get("cause"))
             .and_then(Value::as_str)
             .is_some_and(|cause| cause != "operator_requested")
 }
@@ -6518,7 +6457,6 @@ struct DeliveredCandidateFacts {
     candidate_code_gate_failure: bool,
     /// Why every gate blocking the applied candidate also fails on the
     /// immutable base, when it does (#20291).
-    baseline_red: Option<String>,
     /// An applied immutable candidate can be checked out even when regate
     /// refuses because the destination no longer matches the checkpoint.
     failed_candidate_checkout: bool,
@@ -6610,17 +6548,16 @@ fn delivered_candidate_facts(
     // candidate is re-gated first, and the review-form path stays open (#17802).
     use crate::agent_task_gate::{AgentTaskGateFailureClassification, AgentTaskGateStatus};
     let regate_ready = applied_gate_failure
-        && (super::promotion_blocked_only_by_known_flakes(&promotion)
-            || promotion.finalization_blocking_gates().all(|gate| {
-                matches!(
-                    gate.status,
-                    AgentTaskGateStatus::Deferred
-                        | AgentTaskGateStatus::Unavailable
-                        | AgentTaskGateStatus::Skipped
-                ) || gate.failure_evidence.as_ref().is_some_and(|evidence| {
-                    evidence.classification == AgentTaskGateFailureClassification::Environment
-                })
-            }));
+        && promotion.finalization_blocking_gates().all(|gate| {
+            matches!(
+                gate.status,
+                AgentTaskGateStatus::Deferred
+                    | AgentTaskGateStatus::Unavailable
+                    | AgentTaskGateStatus::Skipped
+            ) || gate.failure_evidence.as_ref().is_some_and(|evidence| {
+                evidence.classification == AgentTaskGateFailureClassification::Environment
+            })
+        });
     DeliveredCandidateFacts {
         applied_gate_failure,
         regate_ready,
@@ -6631,8 +6568,6 @@ fn delivered_candidate_facts(
                 .next()
                 .is_some(),
         failed_candidate_checkout: applied_gate_failure && promotion.candidate.is_some(),
-        baseline_red: (applied_gate_failure && promotion.blocked_only_by_baseline_red())
-            .then(|| super::cook_recovery::baseline_red_cause(&promotion)),
         verified_unpublished,
     }
 }
@@ -6831,7 +6766,6 @@ fn cook_recovery_actions_with_prefix(
             applied_gate_failure: delivered_candidate.applied_gate_failure,
             regate_ready: delivered_candidate.regate_ready,
             candidate_code_gate_failure: delivered_candidate.candidate_code_gate_failure,
-            baseline_red: delivered_candidate.baseline_red.as_deref(),
             delivery_blocker: delivery_blocker.as_ref(),
             verified_unpublished: delivered_candidate.verified_unpublished,
             post_agent_failure,

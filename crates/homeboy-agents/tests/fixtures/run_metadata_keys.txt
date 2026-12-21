@@ -15,10 +15,6 @@ annotation agent_task_run
 annotation artifact_provenance
 annotation bash_ms_by_command_class
 annotation branch
-annotation cancel_note
-annotation cancellation_actor
-annotation cancellation_provenance
-annotation cancelled_at
 annotation candidate_harvest_root
 annotation candidate_harvest_shape
 annotation candidate_rebased_head_sha
@@ -30,7 +26,6 @@ annotation client_context
 annotation control_plane_failure
 annotation control_plane_references
 annotation controller_artifact_materialization
-annotation controller_job_cancellation_status_error
 annotation controller_provider_evidence
 annotation controller_runtime
 annotation controller_scratch
@@ -59,7 +54,6 @@ annotation environment_setup_failure
 annotation evidence_source
 annotation execution_step_failure
 annotation execution_step_resume_probe
-annotation failure_origin
 annotation failure_progression
 annotation finalization_error
 annotation invalid_event_lines
@@ -120,12 +114,7 @@ decisional agent_task_terminal_state
 decisional artifact
 decisional artifact_projection
 decisional attempt_dispatch
-decisional baseline_red
 decisional caller_workspace
-decisional cancel_reason
-decisional cancel_requested_at
-decisional cancellation_deferred_for_terminal_provider
-decisional cancellation_request
 decisional cancelled_stale_running
 decisional candidate
 decisional candidate_adoption
@@ -143,7 +132,6 @@ decisional control_plane
 decisional control_plane_submission
 decisional controller_admission
 decisional controller_identity
-decisional controller_job_cancellation
 decisional cook_admission_key
 decisional cook_attempt
 decisional cook_attempt_workspace_identity
@@ -151,7 +139,6 @@ decisional cook_continuation_admission
 decisional cook_continuation_workspace
 decisional cook_delivery
 decisional cook_dispatch_acceptance_receipts
-decisional cook_gate_baseline
 decisional cook_id
 decisional cook_index
 decisional cook_initial_candidate_baseline
@@ -208,8 +195,6 @@ decisional lab_admission_wait
 decisional lab_pre_execution_circuit
 decisional lab_priority
 decisional lifecycle_store_owner
-decisional live_cancellation
-decisional live_cancellation_unsupported
 decisional local_command
 decisional local_provider_ownership
 decisional logical_workspace_branch
@@ -275,7 +260,6 @@ decisional retryable
 decisional route
 decisional run_id
 decisional runner_availability
-decisional runner_cancellation_pending
 decisional runner_exec_artifact_declarations
 decisional runner_exec_declaration_promotions
 decisional runner_exec_directory_promotions
@@ -291,7 +275,6 @@ decisional runner_liveness
 decisional runner_queue
 decisional runner_result_synchronization
 decisional runner_started_at
-decisional runner_submission_cancellation
 decisional runner_submission_intent
 decisional runner_terminal_projection
 decisional source_checkout

@@ -1700,9 +1700,7 @@ pub(super) fn rebuild_terminal_step(report: &mut AgentTaskGateReport) {
         report.id.clone(),
         "agent_task.gate",
         match report.status {
-            AgentTaskGateStatus::Succeeded | AgentTaskGateStatus::AcceptedInheritedFailure => {
-                PlanStepStatus::Success
-            }
+            AgentTaskGateStatus::Succeeded => PlanStepStatus::Success,
             AgentTaskGateStatus::Failed => PlanStepStatus::Failed,
             AgentTaskGateStatus::Skipped
             | AgentTaskGateStatus::Deferred
@@ -2017,6 +2015,13 @@ fn carry_setup_download_caches(
     setup: &[AgentTaskGateSetupEvidence],
 ) {
     for (name, directory) in setup.iter().flat_map(|outcome| &outcome.download_cache) {
+        // This npm mapping refers to hydration's private HOME envelope. Let
+        // the gate build its own envelope around the same download store.
+        if name.eq_ignore_ascii_case("npm_config_cache")
+            && directory == super::environment_setup::PRIVATE_NPM_CACHE
+        {
+            continue;
+        }
         if !gate_declares(environment, name) {
             environment
                 .variables
@@ -2084,6 +2089,7 @@ fn execute_with_context_and_resources(
             "Lab gate requires the selected authenticated runner owner",
         ));
     }
+    let writes_before = telemetry::write_bytes();
     // `cwd` is the materialized repository root: the candidate is verified
     // there, and the gate runs from the candidate's subpath inside it.
     request.verify_materialized_candidate(cwd)?;
@@ -2199,9 +2205,20 @@ fn execute_with_context_and_resources(
         Vec::new()
     } else {
         emit_lab_gate_phase("gate.lab.materialize.dependency_hydration");
-        match materialize_timing.time("gate.lab.materialize.dependency_hydration", || {
-            hydrate_lab_gate_workspace(cwd, &environment, setup_limit, &request)
-        }) {
+        let phase = materialize_timing.start("gate.lab.materialize.dependency_hydration");
+        let writes_before = telemetry::write_bytes();
+        let setup = hydrate_lab_gate_workspace(cwd, &environment, setup_limit, &request);
+        let mut phase = match telemetry::writes_since(writes_before) {
+            Some(bytes) => phase.with_attribute("proc_write_bytes", bytes),
+            None => phase,
+        };
+        phase.complete(setup.as_ref().map_or(true, |outcomes| {
+            outcomes.iter().any(|outcome| {
+                outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed
+            })
+        }));
+        drop(phase);
+        match setup {
             Ok(setup) => setup,
             Err(error) => {
                 run_dir.finish(false);
@@ -2255,7 +2272,6 @@ fn execute_with_context_and_resources(
         })
     } else {
         let started = Instant::now();
-        let writes_before = telemetry::write_bytes();
         run_gate_argv_local(
             cwd,
             request.index,
@@ -2281,9 +2297,7 @@ fn execute_with_context_and_resources(
                 .as_ref()
                 .is_some_and(|verdict| verdict.reused)
             {
-                report.environment.write_bytes = telemetry::write_bytes()
-                    .zip(writes_before)
-                    .map(|(after, before)| after.saturating_sub(before));
+                report.environment.write_bytes = telemetry::writes_since(writes_before);
             }
             budget.name_limit(&mut report, started.elapsed(), setup_elapsed);
             report
@@ -2464,13 +2478,16 @@ fn hydrate_lab_gate_workspace(
         ..Default::default()
     };
     let workspace = "lab_gate_workspace";
+    let hydration_commands =
+        super::gate_secret_env::changed_component_hydration_commands(cwd, &request.argv)
+            .unwrap_or_else(|| request.argv.join(" "));
     let setup = hydrate_gate_dependencies(
         cwd,
         environment.hydrate_dependencies,
         workspace,
         &policy,
         environment,
-        &[request.argv.join(" ")],
+        &[hydration_commands],
     )
     .map(|mut outcomes| {
         use homeboy_core::deps::{DependencyHydrationStatus, DependencyHydrationTermination};
@@ -4342,11 +4359,11 @@ mod tests {
             let download_cache = homeboy_core::deps::dependency_download_cache_root()
                 .unwrap()
                 .join("fixture");
-            let run_gate = || {
+            let run_gate = |lockfile: &str| {
                 let temp = tempfile::tempdir().unwrap();
                 repository(temp.path());
                 fs::write(temp.path().join("project.json"), "{}").unwrap();
-                fs::write(temp.path().join("fixture.lock"), "lock-v1").unwrap();
+                fs::write(temp.path().join("fixture.lock"), lockfile).unwrap();
                 fs::write(temp.path().join(".gitignore"), "/deps/\n").unwrap();
                 homeboy_test_support::git::run(temp.path(), &["add", "."]);
                 homeboy_test_support::git::run(temp.path(), &["commit", "-qm", "lockfile"]);
@@ -4360,18 +4377,18 @@ mod tests {
                     "sh".to_string(),
                     "-c".to_string(),
                     format!(
-                        "test -f deps/marker && test \"$FIXTURE_DOWNLOAD_CACHE\" = '{}'",
+                        "test \"$(cat deps/marker)\" = installed && test \"$FIXTURE_DOWNLOAD_CACHE\" = '{}' && printf gate-local > deps/marker",
                         download_cache.display()
                     ),
                 ];
                 execute_with_context(request, temp.path(), &lab_context()).unwrap()
             };
 
-            for expected_cache in [
-                homeboy_core::deps::HydrationCacheStatus::Miss,
-                homeboy_core::deps::HydrationCacheStatus::Hit,
-            ] {
-                let receipt = run_gate();
+            use homeboy_core::deps::HydrationCacheStatus::{Hit, Miss};
+            for (lockfile, expected_cache) in
+                [("lock-v1", Miss), ("lock-v1", Hit), ("lock-v2", Miss)]
+            {
+                let receipt = run_gate(lockfile);
                 assert_eq!(receipt.setup.len(), 1, "{:?}", receipt.setup);
                 assert_eq!(receipt.setup[0].output_cache, Some(expected_cache));
                 assert_eq!(

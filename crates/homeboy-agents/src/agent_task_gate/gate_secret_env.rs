@@ -334,52 +334,94 @@ fn tokenize(script: &str) -> Vec<Token> {
     tokens
 }
 
-/// Recognize explicit and older unmarked differential review gates. A compound
-/// shell program might do other work, so only accept a single invocation.
-pub(super) fn is_cook_base_diff_review(program: &str, base_sha: Option<&str>) -> bool {
-    let tokens = tokenize(program.trim());
-    let Some(words) = tokens
-        .iter()
-        .map(|token| match token {
-            Token::Word(word) => Some(word.as_str()),
-            Token::Op(_) => None,
-        })
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    let assignments = words
-        .iter()
-        .take_while(|word| {
-            word.split_once('=').is_some_and(|(name, _)| {
-                !name.is_empty()
-                    && !name.starts_with(|c: char| c.is_ascii_digit())
-                    && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-            })
-        })
-        .count();
-    let [executable, args @ ..] = &words[assignments..] else {
-        return false;
-    };
-    if program_name(executable) != "homeboy" || program.contains(['<', '>', '$', '`']) {
-        return false;
+/// Project the commands that need eager hydration from Cook's generated
+/// changed-component loop. Only review lint/test can hydrate themselves if a
+/// previous branch changes their scope after this probe. Fall back to the
+/// original program for arbitrary branches (e.g. component-owned defaults).
+pub(super) fn changed_component_hydration_commands(cwd: &Path, argv: &[String]) -> Option<String> {
+    use Token::{Op, Word};
+    let tokens = tokenize(shell_script(argv)?);
+    let mut remaining = tokens.strip_prefix(&[Op("(")])?.strip_suffix(&[Op(")")])?;
+    let mut commands = Vec::new();
+    let failure_guard =
+        tokenize("then :; else changed=$?; if [ \"$changed\" -gt 1 ]; then exit \"$changed\"; fi;");
+    let branch_end = tokenize("|| exit $?; fi");
+    while !remaining.is_empty() {
+        let [Word(if_word), Word(git), diff_args @ ..] = remaining else {
+            return None;
+        };
+        let diff_args = diff_args
+            .strip_prefix(&[Word("--no-optional-locks".into())])
+            .unwrap_or(diff_args);
+        let [Word(diff), Word(quiet), Word(no_renames), Word(base), Word(separator), Word(pathspec), Op(";"), rest @ ..] =
+            diff_args
+        else {
+            return None;
+        };
+        if [if_word, git, diff, quiet, no_renames, separator].map(String::as_str)
+            != ["if", "git", "diff", "--quiet", "--no-renames", "--"]
+            || !matches!(base.len(), 40 | 64)
+            || !base.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let path = pathspec.strip_prefix(":(literal)")?;
+        if path.is_empty()
+            || !Path::new(path)
+                .components()
+                .all(|part| matches!(part, PathPart::Normal(_) | PathPart::CurDir))
+        {
+            return None;
+        }
+        let branch = rest.strip_prefix(failure_guard.as_slice())?;
+        let end = branch
+            .windows(branch_end.len())
+            .position(|tokens| tokens == branch_end)?;
+        let body = &branch[..end];
+        let review = matches!(body,
+            [Word(command), Word(placement), Word(local), Word(review), Word(check), args @ ..]
+            if command == "homeboy" && placement == "--placement" && local == "local"
+                && review == "review" && matches!(check.as_str(), "lint" | "test")
+                && args.iter().all(|token| matches!(token, Word(_))))
+            || matches!(body,
+            [Word(assignment), Word(command), Word(placement), Word(local), Word(review), Word(check), args @ ..]
+            if assignment.strip_prefix("HOMEBOY_LINT_BASE=") == Some(base.as_str())
+                && command == "homeboy" && placement == "--placement" && local == "local"
+                && review == "review" && check == "lint"
+                && args.iter().all(|token| matches!(token, Word(_))));
+        let scoped_review = review && body.windows(2).any(|pair| {
+            matches!(pair, [Word(flag), Word(value)] if flag == "--path" && value == path)
+        });
+        if !scoped_review {
+            return None;
+        }
+        if !homeboy_core::git::run_git_output(
+            cwd,
+            &[
+                "--no-optional-locks",
+                "diff",
+                "--quiet",
+                "--no-renames",
+                base,
+                "--",
+                pathspec,
+            ],
+            "scope Cook gate dependency hydration",
+        )
+        .is_ok_and(|output| output.status.success())
+        {
+            commands.push(path);
+            commands.extend(body.iter().filter_map(|token| match token {
+                Word(word) => Some(word.as_str()),
+                Op(_) => None,
+            }));
+        }
+        remaining = &branch[end + branch_end.len()..];
+        if !remaining.is_empty() {
+            remaining = remaining.strip_prefix(&[Op(";")])?;
+        }
     }
-    let args = match args {
-        ["--placement", _, rest @ ..] => rest,
-        _ => args,
-    };
-    let ["review", "lint" | "test", args @ ..] = args else {
-        return false;
-    };
-    let is_base = |value: &str| {
-        value == super::lint_scope::COOK_BASE_SHA_PLACEHOLDER || base_sha == Some(value)
-    };
-    let args = args.split(|word| *word == "--").next().unwrap_or_default();
-    args.windows(2)
-        .any(|pair| pair[0] == "--changed-since" && is_base(pair[1]))
-        || args
-            .iter()
-            .any(|arg| arg.strip_prefix("--changed-since=").is_some_and(is_base))
+    Some(commands.join(" "))
 }
 
 fn scan_script(cwd: &Path, script: &str, visit: &mut dyn FnMut(&Path, &[String])) {

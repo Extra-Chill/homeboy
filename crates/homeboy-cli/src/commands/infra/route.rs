@@ -1502,7 +1502,7 @@ fn stage_cook_admission_inputs(
             }
             if matches!(
                 flag,
-                "--prompt" | "--verify" | "--verify-require-pass" | "--private-verify" | "--repro"
+                "--prompt" | "--verify" | "--private-verify" | "--repro"
             ) {
                 let (replacement_flag, reference) =
                     snapshot_admission_input(&root, flag, value, input_refs.len(), stdin_prompt)?;
@@ -1548,7 +1548,7 @@ fn stage_cook_admission_inputs(
         }
         if matches!(
             arg.as_str(),
-            "--prompt" | "--verify" | "--verify-require-pass" | "--private-verify" | "--repro"
+            "--prompt" | "--verify" | "--private-verify" | "--repro"
         ) {
             let value = require_admission_value(normalized_args, index, arg)?;
             let (replacement_flag, reference) =
@@ -1735,7 +1735,6 @@ fn admission_file_reference_flag(flag: &str) -> bool {
         "--provider-config"
             | "--client-context"
             | "--verify-file"
-            | "--verify-require-pass-file"
             | "--private-verify-file"
             | "--repro-file"
     )
@@ -1834,11 +1833,6 @@ fn snapshot_admission_input(
             },
         ),
         "--verify" => ("--verify-file", "verify", value.to_string()),
-        "--verify-require-pass" => (
-            "--verify-require-pass-file",
-            "verify-require-pass",
-            value.to_string(),
-        ),
         "--private-verify" => ("--private-verify-file", "private-verify", value.to_string()),
         "--repro" => ("--repro-file", "repro", value.to_string()),
         _ => unreachable!("snapshot input flag is closed"),

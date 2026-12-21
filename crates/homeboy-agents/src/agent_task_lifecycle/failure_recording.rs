@@ -309,12 +309,6 @@ fn record_interrupted_local_owner_locked(
             "candidate_status": if harvested { "harvested" } else { "unavailable" },
         }),
     );
-    if run_cancelled {
-        metadata.insert(
-            "cancel_reason".to_string(),
-            json!("local provider owner process is not running"),
-        );
-    }
     metadata.insert(
         "cook_progress".to_string(),
         json!({
@@ -335,14 +329,24 @@ fn record_interrupted_local_owner_locked(
     // Decided under the lifecycle lock from the record read at `record.revision`;
     // the compare-and-swap refuses it if a writer outside the lock moved the
     // run since (#15718).
-    let record = lifecycle_store.transition(
-        &record.run_id,
-        record.revision,
+    let prepared = Box::new(record.clone());
+    let transition = if run_cancelled {
+        AgentTaskTransition::SettleCancellation {
+            prepared,
+            cancellation: Box::new(RunCancellation {
+                reason: Some("local provider owner process is not running".into()),
+                ..record.cancellation().cloned().unwrap_or_default()
+            }),
+            aggregate: Some(Box::new(aggregate.clone())),
+            record_transition: true,
+        }
+    } else {
         AgentTaskTransition::ProjectAggregate {
-            prepared: Box::new(record.clone()),
+            prepared,
             aggregate: Box::new(aggregate.clone()),
-        },
-    )?;
+        }
+    };
+    let record = lifecycle_store.transition(&record.run_id, record.revision, transition)?;
     Ok((record, Some(aggregate)))
 }
 
@@ -2003,13 +2007,7 @@ fn project_terminal_artifacts_in_store(
                 }
                 validate_artifact_runner_binding(artifact, runner_id)?;
                 if let Some(path) = finalized_path {
-                    let mut controller_hash =
-                        homeboy_engine_primitives::content_hash::Sha256::default();
-                    sha2::Digest::update(&mut controller_hash, b"controller");
-                    sha2::Digest::update(&mut controller_hash, [0]);
-                    sha2::Digest::update(&mut controller_hash, artifact_id.as_bytes());
-                    let controller_artifact_id =
-                        format!("agent-task-{:x}", controller_hash.finalize());
+                    let controller_artifact_id = controller_projection_artifact_id(&artifact_id);
                     let mut metadata = metadata;
                     metadata["agent_task"]["projection"] = json!("controller_finalized");
                     store.record_verified_artifact_with_id(
@@ -2073,13 +2071,8 @@ fn project_terminal_artifacts_in_store(
                                     None,
                                 ));
                             }
-                            let mut controller_hash =
-                                homeboy_engine_primitives::content_hash::Sha256::default();
-                            sha2::Digest::update(&mut controller_hash, b"controller");
-                            sha2::Digest::update(&mut controller_hash, [0]);
-                            sha2::Digest::update(&mut controller_hash, artifact_id.as_bytes());
                             let controller_artifact_id =
-                                format!("agent-task-{:x}", controller_hash.finalize());
+                                controller_projection_artifact_id(&artifact_id);
                             let mut controller_metadata = metadata.clone();
                             controller_metadata["agent_task"]["projection"] =
                                 json!("runner_mirrored");
@@ -2388,7 +2381,8 @@ pub fn canonical_runner_artifact_ref(
         )
 }
 
-fn controller_projection_artifact_id(artifact_id: &str) -> String {
+/// Stable controller copy of a lifecycle artifact, distinct from its runner ref.
+pub fn controller_projection_artifact_id(artifact_id: &str) -> String {
     let mut controller_hash = homeboy_engine_primitives::content_hash::Sha256::default();
     sha2::Digest::update(&mut controller_hash, b"controller");
     sha2::Digest::update(&mut controller_hash, [0]);

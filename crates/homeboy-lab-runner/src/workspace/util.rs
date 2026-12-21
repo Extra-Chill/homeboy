@@ -460,7 +460,7 @@ fn classify_transport_failure(
 
 const COMMAND_FAILURE_OUTPUT_LIMIT: usize = 4 * 1024;
 
-fn bounded_command_output(output: &[u8]) -> String {
+pub(super) fn bounded_command_output(output: &[u8]) -> String {
     if output.len() <= COMMAND_FAILURE_OUTPUT_LIMIT {
         return String::from_utf8_lossy(output).trim().to_string();
     }

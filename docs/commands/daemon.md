@@ -284,6 +284,13 @@ terminal result can be recovered. The job store has bounded per-job event
 retention and is not a long-term audit archive. Persist important evidence
 through Homeboy observations/artifacts.
 
+Ordinary terminal results are protected from automatic eviction for 24 hours
+so callers can collect them. The retention targets (1,000 jobs and 1 MiB of
+payloads) rise to fit that protected history when necessary. Maintenance evicts
+older results first, leaving at least one ordinary terminal result. Workflow
+instances follow their separate retention policy. Eviction preserves replay
+tombstones so a retry cannot start the same accepted submission again.
+
 ### Built-in Endpoints
 
 - `GET /health` — daemon health and Homeboy version

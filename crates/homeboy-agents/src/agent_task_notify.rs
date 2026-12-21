@@ -542,26 +542,16 @@ pub(crate) fn terminal_payload(
             .as_deref()
             .filter(|reason| reason.contains("modified tracked files ("));
         let status = report.status;
-        let baseline_red = status == homeboy_core::cook_status::CookStatus::BaselineRed;
-        let gate_detail = if baseline_red || status.is_gate_failure() {
-            metadata
-                .baseline_failure
-                .as_ref()
-                .filter(|_| baseline_red)
-                .map(|gate| {
-                    (
-                        crate::agent_task_service::baseline_failure_name(gate),
-                        crate::agent_task_service::baseline_failure_error(gate),
-                    )
-                })
-                .or_else(|| {
-                    let failure = gate_failure.as_ref()?;
-                    let name = failure["failing_statement"]
-                        .as_str()
-                        .or(failure["gate"].as_str())?;
-                    let error = failure["first_error_line"].as_str().map(str::to_owned);
-                    Some((name, error))
-                })
+        let gate_detail = if status.is_gate_failure() {
+            gate_failure.as_ref().and_then(|failure| {
+                let name = failure["failing_statement"]
+                    .as_str()
+                    .or(failure["gate"].as_str())?;
+                Some((
+                    name,
+                    failure["first_error_line"].as_str().map(str::to_owned),
+                ))
+            })
         } else {
             None
         };
@@ -599,21 +589,6 @@ pub(crate) fn terminal_payload(
             None
         }
     });
-    let inherited_failures = reverified_gates.map_or_else(
-        || report.inherited_failure_count(),
-        |gates| {
-            gates
-                .iter()
-                .filter(|gate| gate["status"] == "accepted_inherited_failure")
-                .count()
-        },
-    );
-    if inherited_failures > 0 {
-        payload = payload.with_fact(
-            "Inherited failures",
-            format!("{inherited_failures} red gate(s) accepted from baseline; not passing"),
-        );
-    }
     // A primary route skipped before dispatch is an operator-visible condition,
     // not just an event-log line (#15881): one bounded line per skipped route.
     for note in &report.provider_route_notes {

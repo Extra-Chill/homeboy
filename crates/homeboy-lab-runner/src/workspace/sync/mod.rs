@@ -1454,6 +1454,7 @@ fn prune_workspaces_for_runner(
     let mut candidate_entries = Vec::new();
     let mut total_candidate_count = 0;
     let mut total_candidate_bytes = 0;
+    let mut total_candidate_inodes = 0;
     let mut scanned_workspace_count = 0;
     let mut scan_complete = true;
     let receipt_path = if options.converge {
@@ -1602,6 +1603,11 @@ fn prune_workspaces_for_runner(
                 .iter()
                 .chain(&scan.stage_candidates)
                 .map(|entry| entry.bytes)
+                .sum();
+            total_candidate_inodes = candidates
+                .iter()
+                .chain(&scan.stage_candidates)
+                .filter_map(|entry| entry.inodes)
                 .sum();
         }
         if candidates.is_empty() && stage_candidate_count == 0 {
@@ -1787,6 +1793,7 @@ fn prune_workspaces_for_runner(
         options.min_age_hours
     );
     let total_removed_bytes = removed.iter().map(|entry| entry.bytes).sum();
+    let total_removed_inodes = removed.iter().filter_map(|entry| entry.inodes).sum();
     let runner_id = runner.id.clone();
     let workspace_root = workspace_root.to_string();
     let terminal_reason = if scan_complete {
@@ -1880,6 +1887,8 @@ fn prune_workspaces_for_runner(
             total_candidate_count,
             total_candidate_bytes,
             total_removed_bytes,
+            total_candidate_inodes,
+            total_removed_inodes,
             remaining_candidate_count,
             remaining_candidate_bytes,
             has_more,
@@ -2011,11 +2020,26 @@ fn prune_candidates_for_runner(
         .then_some(after.as_deref())
         .flatten()
         .map(encode_prune_cursor);
+    let inode_pressure = !scan.candidates.is_empty()
+        && runner_workspace_disk_probe(runner, &workspace_root.to_string_lossy())
+            .ok()
+            .flatten()
+            .is_some_and(|probe| {
+                homeboy_core::lab_capacity::lab_inodes_are_critical(
+                    probe.available_inodes,
+                    probe.total_inodes,
+                    homeboy_core::capacity::CapacityReserve::configured().inodes,
+                )
+            });
     scan.candidates.sort_by(|a, b| {
-        b.bytes
-            .cmp(&a.bytes)
-            .then_with(|| b.age_seconds.cmp(&a.age_seconds))
-            .then_with(|| a.remote_path.cmp(&b.remote_path))
+        (if inode_pressure {
+            b.inodes.cmp(&a.inodes)
+        } else {
+            std::cmp::Ordering::Equal
+        })
+        .then_with(|| b.bytes.cmp(&a.bytes))
+        .then_with(|| b.age_seconds.cmp(&a.age_seconds))
+        .then_with(|| a.remote_path.cmp(&b.remote_path))
     });
     Ok(scan)
 }
@@ -2654,6 +2678,8 @@ mod metadata_write_tests {
 struct RunnerWorkspaceDiskProbe {
     available_bytes: u64,
     total_bytes: u64,
+    available_inodes: Option<u64>,
+    total_inodes: Option<u64>,
 }
 
 /// Bytes and inodes a snapshot needs on the runner destination: the assembled
@@ -2712,7 +2738,11 @@ fn local_snapshot_filesystem_probe(
     let available_bytes =
         u64::try_from(u128::from(stat.f_bavail).saturating_mul(u128::from(stat.f_frsize.max(1))))
             .unwrap_or(u64::MAX);
-    let available_inodes = stat.f_favail as u64;
+    let available_inodes = if stat.f_files > 0 {
+        stat.f_favail as u64
+    } else {
+        u64::MAX
+    };
     Ok(SnapshotFilesystemProbe {
         identity: format!("local:{:?}", stat.f_fsid),
         path: probe_path.display().to_string(),
@@ -2933,11 +2963,12 @@ pub(crate) fn require_runner_workspace_disk_headroom(
     Err(Error::validation_invalid_argument(
         "workspace_root",
         format!(
-            "runner staging filesystem at `{}/.homeboy-tmp` for `{}` is critically low on free space: {} available of {} total; refusing to sync another Lab workspace",
+            "runner staging filesystem at `{}/.homeboy-tmp` for `{}` is critically low on free space: {} available of {} total, {} free inodes; refusing to sync another Lab workspace",
             workspace_root.trim_end_matches('/'),
             runner.id,
             human_bytes(probe.available_bytes),
-            human_bytes(probe.total_bytes)
+            human_bytes(probe.total_bytes),
+            probe.available_inodes.map_or_else(|| "unknown".into(), |count| count.to_string()),
         ),
         Some(workspace_root.to_string()),
         Some(vec![
@@ -2956,6 +2987,11 @@ pub(crate) fn require_runner_workspace_disk_headroom(
 
 fn runner_workspace_disk_is_critical(probe: RunnerWorkspaceDiskProbe) -> bool {
     homeboy_core::lab_capacity::lab_disk_is_critical(probe.available_bytes, probe.total_bytes)
+        || homeboy_core::lab_capacity::lab_inodes_are_critical(
+            probe.available_inodes,
+            probe.total_inodes,
+            homeboy_core::capacity::CapacityReserve::configured().inodes,
+        )
 }
 
 fn runner_workspace_disk_probe(
@@ -2984,6 +3020,8 @@ fn local_runner_workspace_disk_probe(path: &Path) -> Option<RunnerWorkspaceDiskP
         available_bytes: u64::try_from(u128::from(stat.f_bavail).saturating_mul(block_size))
             .ok()?,
         total_bytes: u64::try_from(u128::from(stat.f_blocks).saturating_mul(block_size)).ok()?,
+        available_inodes: (stat.f_files > 0).then_some(stat.f_favail as u64),
+        total_inodes: (stat.f_files > 0).then_some(stat.f_files as u64),
     })
 }
 
@@ -3009,7 +3047,7 @@ fn ssh_runner_workspace_disk_probe(
     let (_server, mut client) = ssh_client_for_runner(runner)?;
     client.env.extend(runner.env.clone());
     let command = format!(
-        "p={path}; while [ ! -e \"$p\" ] && [ \"$p\" != / ]; do p=$(dirname \"$p\"); done; df -Pk \"$p\" 2>/dev/null | awk 'NR==2 {{print $2 \" \" $4}}'",
+        "p={path}; while [ ! -e \"$p\" ] && [ \"$p\" != / ]; do p=$(dirname \"$p\"); done; df -Pk \"$p\" 2>/dev/null | awk 'NR==2 {{print $2 \" \" $4}}'; LC_ALL=C df -Pi \"$p\" 2>/dev/null | awk 'NR==1 {{inode_only=($2==\"Inodes\")}} NR==2 && inode_only {{print $2 \" \" $4}}'",
         path = posix_quote_arg(workspace_root),
     );
     let output = client.execute_with_timeout(&command, WORKSPACE_PRUNE_TIMEOUT);
@@ -3025,9 +3063,16 @@ fn ssh_runner_workspace_disk_probe(
         Some(value) => value,
         None => return Ok(None),
     };
+    let total_inodes = parts
+        .next()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|total| *total > 0);
+    let available_inodes = total_inodes.and_then(|_| parts.next()?.parse().ok());
     Ok(Some(RunnerWorkspaceDiskProbe {
         available_bytes: available_kb.saturating_mul(1024),
         total_bytes: total_kb.saturating_mul(1024),
+        total_inodes,
+        available_inodes,
     }))
 }
 
@@ -3801,6 +3846,7 @@ fn classify_prune_scan_row(runner: &super::super::Runner, row: PruneScanRow) -> 
             snapshot_identity: None,
             age_seconds,
             bytes: 0,
+            inodes: None,
             reason,
             liveness: liveness("unknown", Vec::new()),
         }
@@ -3905,8 +3951,9 @@ fn settle_planned_entries(
         metadata,
     } in planned
     {
-        let size = sizes.get(&entry.remote_path).copied();
+        let (size, inodes) = sizes.get(&entry.remote_path).copied().unwrap_or_default();
         entry.bytes = size.unwrap_or(0);
+        entry.inodes = inodes;
         let path = Path::new(&entry.remote_path);
         entry.liveness = match metadata.as_ref() {
             Some(metadata) => {
@@ -4027,10 +4074,8 @@ pub(crate) fn prune_scan_command(
     )
 }
 
-/// Measure planned entries, one bounded `du` per entry.
-///
-/// Prints `<kilobytes>\t<path>` per entry; the size is empty when `du` failed
-/// or exceeded its watchdog, so one huge tree cannot stall the page.
+/// Measure planned entries with bounded `du` calls. Each value is empty if
+/// unsupported or timed out, so one huge tree cannot stall the page.
 pub(crate) fn prune_size_command(paths: &[&str]) -> String {
     let paths = paths
         .iter()
@@ -4040,9 +4085,9 @@ pub(crate) fn prune_size_command(paths: &[&str]) -> String {
     format!(
         concat!(
             "for dir in {paths}; do ",
-            "blocks=; size_file=$(mktemp \"${{TMPDIR:-/tmp}}/homeboy-prune.XXXXXX\") || size_file=; ",
-            "if [ -n \"$size_file\" ]; then du -sk \"$dir\" > \"$size_file\" 2>/dev/null & measure_pid=$!; {{ sleep {size_timeout}; kill \"$measure_pid\" 2>/dev/null; }} & measure_watchdog=$!; wait \"$measure_pid\"; measure_status=$?; kill \"$measure_watchdog\" 2>/dev/null; wait \"$measure_watchdog\" 2>/dev/null; [ \"$measure_status\" -eq 0 ] && blocks=$(cat \"$size_file\"); rm -f \"$size_file\"; fi; ",
-            "blocks=${{blocks%%[!0-9]*}}; printf \"%s\\t%s\\n\" \"$blocks\" \"$dir\"; ",
+            "measure() {{ size_file=$(mktemp \"${{TMPDIR:-/tmp}}/homeboy-prune.XXXXXX\") || return; ",
+            "du \"$@\" \"$dir\" > \"$size_file\" 2>/dev/null & measure_pid=$!; {{ sleep {size_timeout}; kill \"$measure_pid\"; }} >/dev/null 2>&1 & measure_watchdog=$!; wait \"$measure_pid\"; measure_status=$?; kill \"$measure_watchdog\" 2>/dev/null; wait \"$measure_watchdog\" 2>/dev/null; if [ \"$measure_status\" -eq 0 ]; then value=$(cat \"$size_file\"); printf '%s' \"${{value%%[!0-9]*}}\"; fi; rm -f \"$size_file\"; }}; ",
+            "blocks=$(measure -sk); inodes=; if [ -n \"$blocks\" ]; then inodes=$(measure -s --inodes); fi; printf \"%s\\t%s\\t%s\\n\" \"$blocks\" \"$inodes\" \"$dir\"; ",
             "done"
         ),
         paths = paths,
@@ -4050,15 +4095,20 @@ pub(crate) fn prune_size_command(paths: &[&str]) -> String {
     )
 }
 
-fn parse_prune_sizes(stdout: &str) -> std::collections::HashMap<String, u64> {
+fn parse_prune_sizes(
+    stdout: &str,
+) -> std::collections::HashMap<String, (Option<u64>, Option<u64>)> {
     stdout
         .lines()
         .filter_map(|line| {
-            let (blocks, path) = line.split_once('\t')?;
-            Some((
-                path.to_string(),
-                blocks.parse::<u64>().ok()?.saturating_mul(1024),
-            ))
+            let mut fields = line.splitn(3, '\t');
+            let bytes = fields
+                .next()?
+                .parse::<u64>()
+                .ok()
+                .map(|blocks| blocks.saturating_mul(1024));
+            let inodes = fields.next()?.parse().ok();
+            Some((fields.next()?.to_owned(), (bytes, inodes)))
         })
         .collect()
 }
@@ -4756,6 +4806,8 @@ mod tests {
                 runner_workspace_disk_is_critical(RunnerWorkspaceDiskProbe {
                     available_bytes,
                     total_bytes: 500 * GIB,
+                    available_inodes: None,
+                    total_inodes: None,
                 }),
                 critical,
                 "{available_bytes} bytes free"

@@ -38,7 +38,6 @@ pub(crate) mod artifact_materialization;
 mod cancellation;
 mod control_plane_identities;
 mod conversion;
-mod cook_base_gate;
 mod cook_baselines;
 mod cook_continuation;
 mod cook_delivery_writer;
@@ -66,6 +65,7 @@ mod logs_projection;
 mod private_attachment;
 mod record_rebase;
 mod records;
+mod run_cancellation;
 pub(crate) mod run_owner;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod run_processes;
@@ -93,7 +93,6 @@ pub use control_plane_identities::{
     canonical_fanout_mission, canonical_mission, split_transport_retry_suffix,
     CanonicalControlPlaneIdentities,
 };
-pub use cook_base_gate::*;
 pub use cook_continuation::*;
 pub use cook_effects::*;
 pub use cook_liveness::*;
@@ -135,6 +134,7 @@ pub use lifecycle_transport_proxy::*;
 pub use logs_projection::*;
 pub use private_attachment::*;
 pub use records::*;
+pub use run_cancellation::*;
 pub use run_owner::{DaemonJobOwner, ProcessOwner, RunOwnerRole, StoredRunOwner};
 #[cfg(any(test, feature = "test-support"))]
 pub use runner_continuation::{

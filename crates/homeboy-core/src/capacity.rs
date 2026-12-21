@@ -621,6 +621,33 @@ pub fn preflight_capacity(
     preflight_from_budget(budget, subject, reserve)
 }
 
+/// Diagnose an observed ENOSPC without confusing an unavailable probe with zero.
+pub fn storage_exhaustion_at(
+    path: &Path,
+    available_bytes: Option<u64>,
+    available_inodes: Option<u64>,
+    cause: impl Into<String>,
+) -> Error {
+    let dimension = match (available_bytes == Some(0), available_inodes == Some(0)) {
+        (true, true) => "bytes and inodes exhausted",
+        (true, false) => "bytes exhausted",
+        (false, true) => "inodes exhausted",
+        (false, false) => "exhausted dimension unknown",
+    };
+    let mut error = Error::storage_exhausted_detailed(StorageExhaustedDetails {
+        error: cause.into(),
+        path: Some(path.display().to_string()),
+        available_bytes,
+        available_inodes,
+        ..Default::default()
+    });
+    error.message = format!(
+        "Filesystem capacity exhausted at {}: {dimension}",
+        path.display()
+    );
+    error
+}
+
 /// The decision, separated from the probe so every branch is reachable in a
 /// test without staging a full filesystem.
 fn preflight_from_budget(

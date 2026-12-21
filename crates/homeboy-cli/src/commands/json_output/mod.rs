@@ -650,6 +650,7 @@ fn bounded_refresh_projection(payload: &Value, exit_code: i32, output_file: Opti
             "exit_code": phase.get("exit_code").and_then(Value::as_i64),
         })).collect::<Vec<_>>()).unwrap_or_default(),
         "path_binaries": refresh_path_binaries_summary(payload.get("path_binaries")),
+        "restart_deferred": payload.get("restart_deferred").and_then(Value::as_str).map(bounded_refresh_text),
         "failure": refresh_failure_summary(payload.get("failure")),
         "artifacts": artifacts,
         "full_command": "homeboy runner refresh-homeboy <runner> --full",
@@ -722,6 +723,7 @@ fn bounded_refresh_envelope(projection: Value, exit_code: i32) -> Value {
         "schema": "homeboy/runner-refresh-homeboy-bounded-output/v1",
         "command": "runner.refresh_homeboy",
         "exit_code": exit_code,
+        "restart_deferred": projection.get("restart_deferred"),
         "full_command": "homeboy runner refresh-homeboy <runner> --full",
     });
     debug_assert!(refresh_envelope_bytes(&fallback, exit_code)
@@ -844,10 +846,9 @@ fn agent_task_command_run(
     let summary_stdout = stdout_result.as_ref().ok().and_then(|payload| {
         let kind = summary_kind?;
         // Diagnose's compact report is a stdout presentation, not a change
-        // to the piped JSON summary. Keep the existing baseline display.
+        // to the piped JSON summary.
         if kind == super::agent_task_summary::AgentTaskSummaryKind::Diagnose
             && !super::utils::response::human_output()
-            && !payload["baseline_stop_remedy"].is_string()
         {
             return None;
         }
@@ -1251,6 +1252,35 @@ mod tests {
                     .contains("immutable Homeboy slot provenance mismatch"),
                 "{value}"
             );
+        }
+    }
+
+    #[test]
+    fn refresh_homeboy_deferral_reaches_bounded_output_and_human_summary() {
+        let reason = "1 active job(s) would not be re-adopted by a restarted daemon: cook-owner";
+        for artifacts in [
+            serde_json::json!({}),
+            serde_json::json!({"log": "x".repeat(512 * 1024)}),
+        ] {
+            let payload = serde_json::json!({
+                "command": "runner.refresh_homeboy",
+                "runner_id": "lab",
+                "restart_deferred": reason,
+                "phase_summary": [{"name": "daemon_restart_deferred", "status": "failed", "exit_code": 1}],
+                "artifacts": artifacts,
+            });
+            let response =
+                crate::commands::utils::response::cli_response_for_json_result_for_command(
+                    &Ok(bounded_refresh_projection(&payload, 1, None)),
+                    1,
+                    "runner",
+                    None,
+                );
+            assert!(response.summary_text().unwrap().contains(reason));
+            let value = serde_json::to_value(response).unwrap();
+            assert_eq!(value["success"], false);
+            assert_eq!(value["data"]["restart_deferred"], reason);
+            assert_eq!(value["diagnostics"]["message"], reason);
         }
     }
 

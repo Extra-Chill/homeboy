@@ -42,8 +42,6 @@ mod plan {
         pub services: Vec<AgentTaskManagedService>,
         pub options: AgentTaskScheduleOptions,
         pub metadata: Value,
-        /// Opt in to landing a Cook after successful publication.
-        pub cook_ship: bool,
         pub delivery_repair_base: Option<DeliveryRepairBase>,
         pub workspace_identity: Option<WorkspaceIdentity>,
         pub workspace_lifecycle_revision: u64,
@@ -64,7 +62,6 @@ mod plan {
                 services: Vec::new(),
                 options: AgentTaskScheduleOptions::default(),
                 metadata: Value::Null,
-                cook_ship: false,
                 delivery_repair_base: None,
                 workspace_identity: None,
                 workspace_lifecycle_revision: 0,
@@ -153,7 +150,6 @@ mod plan {
                 services,
                 options,
                 metadata,
-                cook_ship: value_as(&homeboy_plan.inputs, "cook_ship").unwrap_or_default(),
                 delivery_repair_base: None,
                 workspace_identity: None,
                 workspace_lifecycle_revision: 0,
@@ -206,10 +202,6 @@ mod plan {
             if !self.metadata.is_null() {
                 plan.inputs
                     .insert("metadata".to_string(), self.metadata.clone());
-            }
-            if self.cook_ship {
-                plan.inputs
-                    .insert("cook_ship".to_string(), Value::Bool(true));
             }
             if !self.component_contracts.is_empty() {
                 plan.inputs.insert(
@@ -332,8 +324,6 @@ mod plan {
         options: AgentTaskScheduleOptions,
         #[serde(default, skip_serializing_if = "Value::is_null")]
         metadata: Value,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        cook_ship: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivery_repair_base: Option<DeliveryRepairBase>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -366,7 +356,6 @@ mod plan {
                 services: self.services,
                 options: self.options,
                 metadata: self.metadata,
-                cook_ship: self.cook_ship,
                 delivery_repair_base: self.delivery_repair_base,
                 workspace_identity: self.workspace_identity,
                 workspace_lifecycle_revision: self.workspace_lifecycle_revision,
@@ -391,7 +380,6 @@ mod plan {
                 services: plan.services.clone(),
                 options: plan.options.clone(),
                 metadata: plan.metadata.clone(),
-                cook_ship: plan.cook_ship,
                 delivery_repair_base: plan.delivery_repair_base.clone(),
                 workspace_identity: plan.workspace_identity.clone(),
                 workspace_lifecycle_revision: plan.workspace_lifecycle_revision,
@@ -853,6 +841,24 @@ pub use plan::*;
 #[cfg(test)]
 mod managed_service_plan_tests {
     use super::*;
+
+    #[test]
+    fn ship_opt_in_survives_plan_normalization_and_persistence() {
+        let mut plan = AgentTaskPlan::new("cook", Vec::new());
+        let default_json = serde_json::to_value(&plan).unwrap();
+        assert!(default_json["options"].get("ship").is_none());
+        assert!(
+            !serde_json::from_value::<AgentTaskPlan>(default_json)
+                .unwrap()
+                .options
+                .ship
+        );
+
+        plan.options.ship = true;
+        let stored = serde_json::to_value(plan.canonicalize()).unwrap();
+        let restored: AgentTaskPlan = serde_json::from_value(stored).unwrap();
+        assert!(restored.options.ship);
+    }
 
     #[test]
     fn task_only_plans_stay_byte_compatible_and_services_round_trip_with_postprocess() {

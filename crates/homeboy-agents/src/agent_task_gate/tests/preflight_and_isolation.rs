@@ -835,6 +835,58 @@ fn isolated_gate_download_cache_uses_injected_data_root() {
     assert!(!selected.values.contains_key(cache_env));
 }
 
+#[cfg(unix)]
+#[test]
+fn isolated_gate_npm_cache_shares_only_downloads() {
+    let _home = homeboy_core::test_support::HomeGuard::new();
+    let policy = AgentTaskGateEnvironmentPolicy::default();
+    let first = selected_gate_environment(&policy, None).expect("first gate environment");
+    let second = selected_gate_environment(&policy, None).expect("second gate environment");
+    let cache_setting = "npm_config_cache";
+    assert_eq!(first.values[cache_setting], second.values[cache_setting]);
+    let first_home = Path::new(&first.values["HOME"]);
+    let second_home = Path::new(&second.values["HOME"]);
+    assert_ne!(first_home, second_home);
+    let resolved = |home: &Path| home.join(".npm/_cacache").canonicalize().unwrap();
+    let store = homeboy_core::engine::temp::runtime_tmp_root()
+        .unwrap()
+        .join("cache-gate-npm");
+    assert_eq!(resolved(first_home), store.canonicalize().unwrap());
+    assert_eq!(resolved(first_home), resolved(second_home));
+    for (selected, home) in [(&first, first_home), (&second, second_home)] {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf '%s\\n' \"$HOME\" \"$npm_config_cache\""]);
+        selected.apply(&mut command);
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{}\n~/.npm\n", home.display())
+        );
+    }
+    fs::create_dir(first_home.join(".npm/_npx")).unwrap();
+    assert!(!second_home.join(".npm/_npx").exists());
+
+    let cleanup = || {
+        homeboy_core::engine::temp::cleanup_runtime_tmp(true, 0, Some("cache-gate-npm"), 10)
+            .expect("runtime-temp cleanup")
+    };
+    assert_eq!(cleanup().removed_count, 0, "live gates protect the cache");
+    drop(first);
+    assert_eq!(
+        cleanup().removed_count,
+        0,
+        "the second gate still holds a lease"
+    );
+    drop(second);
+    assert_eq!(
+        cleanup().removed_count,
+        1,
+        "retention can reclaim the idle cache"
+    );
+    assert!(!store.exists());
+}
+
 #[test]
 fn dependency_setup_environment_matches_the_gate_command_environment() {
     let runtime_tmpdir = tempfile::tempdir().expect("runtime tmpdir");

@@ -56,7 +56,7 @@ use crate::agent_task_gate::AgentTaskGateStatus;
 use crate::agent_task_lifecycle::{
     canonical_control_plane_identities, cook_cancellation_fence,
     lifecycle_action_eligibility_fenced, now_timestamp, AgentTaskLifecycleStore,
-    AgentTaskRunRecord, CanonicalControlPlaneIdentities,
+    AgentTaskRunRecord, CanonicalControlPlaneIdentities, ControllerCancellationPhase,
 };
 use crate::agent_task_promotion::AgentTaskPromotionStatus;
 use crate::agent_task_schedule::AgentTaskPlan;
@@ -2652,9 +2652,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
         Ok(if let Some(admission) = record.unmaterialized_admission() {
             if record.state().is_terminal() {
                 let terminal_error = record
-                    .metadata
-                    .get("cancel_reason")
-                    .and_then(serde_json::Value::as_str)
+                    .cancellation_reason()
                     .or_else(|| {
                         record
                             .detached_handoff()
@@ -3410,12 +3408,7 @@ fn review_execution_states(
     // applying a new patch: its recorded gates are the gate truth.
     let verified_in_place =
         promotion == Some(AgentTaskPromotionStatus::VerifiedNoChanges) && !gates.is_empty();
-    let gate_state = if gates
-        .iter()
-        .any(|gate| gate.state == AgentTaskGateStatus::AcceptedInheritedFailure)
-    {
-        "accepted_inherited_failure"
-    } else if !target_applied && !verified_in_place {
+    let gate_state = if !target_applied && !verified_in_place {
         "not_run"
     } else {
         match promotion {
@@ -3778,8 +3771,8 @@ impl OrchestrationService<LifecycleStoreLookup> {
                     observed = status.record;
                     if observed.state().is_terminal()
                         || observed
-                            .metadata
-                            .get("cancellation_deferred_for_terminal_provider")
+                            .cancellation()
+                            .and_then(|c| c.deferred_for_terminal_provider.as_ref())
                             .is_some()
                     {
                         return (
@@ -3889,8 +3882,9 @@ impl CancellationAttempt {
                         .map(|(pid, _)| pid)
                         .collect::<Vec<_>>();
                 if let Some(survivors) = record
-                    .metadata
-                    .pointer("/live_cancellation/surviving_pids")
+                    .cancellation()
+                    .and_then(|c| c.live.as_ref())
+                    .and_then(|live| live.get("surviving_pids"))
                     .and_then(Value::as_array)
                 {
                     pids.extend(
@@ -3945,8 +3939,8 @@ fn cancel_result_for_record(
     } else if record.state().is_terminal() {
         ControlPlaneCancelDisposition::TerminalWithoutCancellation
     } else if record
-        .metadata
-        .get("cancellation_deferred_for_terminal_provider")
+        .cancellation()
+        .and_then(|c| c.deferred_for_terminal_provider.as_ref())
         .is_some()
     {
         ControlPlaneCancelDisposition::DeferredForTerminalProvider
@@ -3957,39 +3951,26 @@ fn cancel_result_for_record(
         observation_error
     } else {
         observation_error.or_else(|| {
-            let (blocker, recovery_action) = if record
-                .metadata
-                .pointer("/controller_job_cancellation/phase")
-                .and_then(Value::as_str)
-                == Some("requested")
-            {
+            let cancellation = record.cancellation();
+            let controller = cancellation
+                .and_then(|c| c.controller_job.as_ref())
+                .filter(|job| job.phase == ControllerCancellationPhase::Requested);
+            let runner = cancellation.and_then(|c| c.runner_pending.as_ref());
+            let (blocker, recovery_action) = if let Some(job) = controller {
                 (
-                    record
-                        .metadata
-                        .pointer("/controller_job_cancellation/controller_job_id")
-                        .and_then(Value::as_str)
-                        .map(|id| format!("controller staging job {id} is still cancelling")),
-                    record
-                        .metadata
-                        .pointer("/controller_job_cancellation/recovery_action")
-                        .and_then(Value::as_str),
+                    Some(format!(
+                        "controller staging job {} is still cancelling",
+                        job.controller_job_id
+                    )),
+                    job.request.recovery_action.as_deref(),
                 )
-            } else if record
-                .metadata
-                .pointer("/runner_cancellation_pending/state")
-                .and_then(Value::as_str)
-                == Some("requested")
-            {
+            } else if let Some(job) = runner {
                 (
-                    record
-                        .metadata
-                        .pointer("/runner_cancellation_pending/runner_job_id")
-                        .and_then(Value::as_str)
-                        .map(|id| format!("runner job {id} is still cancelling")),
-                    record
-                        .metadata
-                        .pointer("/runner_cancellation_pending/recovery_action")
-                        .and_then(Value::as_str),
+                    Some(format!(
+                        "runner job {} is still cancelling",
+                        job.runner_job_id
+                    )),
+                    Some(job.recovery_action.as_str()),
                 )
             } else if record
                 .metadata
@@ -3999,13 +3980,12 @@ fn cancel_result_for_record(
                 (
                     Some("runner submission acceptance could not be resolved".to_string()),
                     record
-                        .metadata
-                        .pointer("/runner_submission_cancellation/recovery_action")
-                        .and_then(Value::as_str),
+                        .cancellation()
+                        .and_then(|c| c.runner_submission.as_ref()?.recovery_action.as_deref()),
                 )
             } else if record
-                .metadata
-                .get("cancellation_deferred_for_terminal_provider")
+                .cancellation()
+                .and_then(|c| c.deferred_for_terminal_provider.as_ref())
                 .is_some()
             {
                 (
@@ -4608,7 +4588,7 @@ fn project_summary_fields(
     resource.blocker = if resource.state == ControlPlaneState::Succeeded && step_wait.is_none() {
         None
     } else {
-        baseline_stop_blocker(record).or_else(|| blocker(record, delivery.as_ref(), step_wait))
+        blocker(record, delivery.as_ref(), step_wait)
     };
     resource.owner = Some(owner(record));
     resource.runtime = runtime(record);
@@ -4616,10 +4596,7 @@ fn project_summary_fields(
     resource.provider_route_notes =
         crate::agent_task_route_notes::provider_route_notes(record, plan);
     resource.heartbeat_at = heartbeat_at(record);
-    resource.progress = live_promotion_progress(record, Utc::now()).or_else(|| {
-        crate::agent_task_lifecycle::cook_base_gate(record)
-            .map(|base_gate| redacted_bounded(&base_gate.summary(Utc::now()), MESSAGE_BOUND))
-    });
+    resource.progress = live_promotion_progress(record, Utc::now());
     resource.created_at = record.submitted_at.clone();
     resource.updated_at = record.updated_at.clone();
     resource.liveness = live_provider_liveness(record, plan, Utc::now());
@@ -4632,13 +4609,6 @@ fn project_summary_fields(
     }
     resource.candidate = candidate(record, delivery.as_ref());
     resource.gates = gates(record, delivery.as_ref());
-    resource.inherited_failures = delivery.as_ref().map_or(0, |delivery| {
-        delivery
-            .gates
-            .iter()
-            .filter(|gate| gate.state == AgentTaskGateStatus::AcceptedInheritedFailure)
-            .count()
-    });
     resource.publication = delivery.as_ref().and_then(publication);
     if resource.state != ControlPlaneState::Succeeded {
         if let Some(failure) =
@@ -4885,10 +4855,6 @@ fn projected_cook_recovery(
         crate::agent_task_service::CookRecoveryStep::FeedbackHandoff { command } => {
             (None, command.clone())
         }
-        crate::agent_task_service::CookRecoveryStep::BaselineRed { .. } => (
-            None,
-            crate::agent_task_service::baseline_red_regate_command(&plan.cook_id),
-        ),
         step @ (crate::agent_task_service::CookRecoveryStep::Repair
         | crate::agent_task_service::CookRecoveryStep::Regate
         | crate::agent_task_service::CookRecoveryStep::RepairTarget
@@ -5121,18 +5087,6 @@ pub(crate) fn run_state(record: &AgentTaskRunRecord) -> ControlPlaneState {
     if record.metadata.get("cook_id").is_some() {
         use crate::agent_task_lifecycle::{CookRunPhase, CookRunState};
         return match CookRunState::of(record).phase {
-            CookRunPhase::Queued
-                if crate::agent_task_lifecycle::cook_base_gate(record).is_some_and(|gate| {
-                    matches!(
-                        gate.state.as_str(),
-                        "preparing" | "running" | "reused" | "admitting"
-                    )
-                }) && !homeboy_core::pending_admission::PendingAdmission::is_pending(
-                    &record.metadata["execution_scheduling"]["admission_wait"],
-                ) =>
-            {
-                ControlPlaneState::Running
-            }
             CookRunPhase::Queued => ControlPlaneState::Queued,
             CookRunPhase::Running | CookRunPhase::Continuing => ControlPlaneState::Running,
             CookRunPhase::CandidateRecoverable => ControlPlaneState::CandidateRecoverable,
@@ -5336,11 +5290,6 @@ pub(crate) fn phase(record: &AgentTaskRunRecord) -> Option<String> {
         )
     {
         return Some(ADMISSION_PHASE.to_string());
-    }
-    // Pre-agent base gates run under the Cook's step owner but are not its
-    // promotion gates (#20225).
-    if crate::agent_task_lifecycle::cook_base_gate(record).is_some() {
-        return Some(crate::agent_task_lifecycle::BASE_GATES_PHASE.to_string());
     }
     if record.has_live_execution_step_owner() {
         if record.state() == RunExecutionState::Queued {
@@ -5568,20 +5517,7 @@ fn blocker(
     // The current delivery blocker outranks controller failure history, as
     // it does in `diagnose`.
     if let Some(blocker) = delivery.and_then(|delivery| delivery.blocker.as_ref()) {
-        let mut projected = delivery_blocker(blocker);
-        // A base-red candidate's way forward names the Cook (#20291).
-        if blocker.code == crate::agent_task_service::CookDeliveryBlockerCode::GateBaselineRed {
-            let cook_id = record
-                .metadata
-                .get("cook_id")
-                .and_then(Value::as_str)
-                .unwrap_or(&record.run_id);
-            projected.reason = Some(redacted_bounded(
-                &crate::agent_task_service::baseline_red_next_steps(cook_id),
-                MESSAGE_BOUND,
-            ));
-        }
-        return Some(projected);
+        return Some(delivery_blocker(blocker));
     }
     // Retain the original failure message even when agent evidence disproves
     // a legacy pre-execution classification.
@@ -5679,52 +5615,6 @@ fn superseded_blocker(successor: &str) -> ControlPlaneBlocker {
     }
 }
 
-pub const BASELINE_STOP_CODE: &str = "outcome.baseline_gate_admission";
-
-// Admission evidence is distinct from a retained candidate's baseline-red
-// promotion, whose replacement-gate recovery path is still available.
-pub(crate) fn baseline_stop_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {
-    use crate::agent_task_service::CookOutcome;
-    use homeboy_core::cook_status::CookStatus;
-    let outcome = CookOutcome::from_run_metadata(&record.metadata)?;
-    if !record.state().is_terminal() || outcome.status != Some(CookStatus::BaselineRed) {
-        return None;
-    }
-    let gate = record.metadata["cook_gate_baseline"]
-        .as_array()?
-        .iter()
-        .find(|gate| crate::agent_task_service::red_base_prerequisite(gate))?;
-    let gate_id = gate["gate"].as_str().unwrap_or("gate");
-    let base_sha = gate["base_sha"].as_str().unwrap_or("unknown");
-    let when = if record.provider_executions_consumed() == 0 {
-        "before dispatch"
-    } else {
-        "before another dispatch"
-    };
-    let output = gate["facts"]["output_tail"].as_str().and_then(|tail| {
-        let plain = crate::agent_task_review_dossier::plain_text(tail);
-        plain
-            .lines()
-            .map(str::trim)
-            .rfind(|line| !line.is_empty())
-            .map(|line| redacted_bounded(line, MESSAGE_BOUND))
-    });
-    Some(ControlPlaneBlocker {
-        code: Some(BASELINE_STOP_CODE.into()),
-        message: format!("stopped {when}: {gate_id} is red on base {base_sha} (baseline_red)"),
-        reason: Some("Fix the gate on base, or explicitly declare an acceptance gate with --verify-require-pass (or --repro when it must fail on base).".into()),
-        details: Some(serde_json::json!({
-            "gate": gate_id,
-            "base_sha": base_sha,
-            "log_artifact": gate["log_artifact_ref"],
-        })),
-        output,
-        state: None,
-        retry: None,
-        daemon: None,
-    })
-}
-
 fn cook_outcome_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {
     let outcome = crate::agent_task_service::CookOutcome::from_run_metadata(&record.metadata)?;
     let status = outcome.status.filter(|status| !status.is_in_flight())?;
@@ -5761,7 +5651,7 @@ fn recorded_terminal_cause_blocker(record: &AgentTaskRunRecord) -> Option<Contro
         RunExecutionState::Failed | RunExecutionState::PartialFailure => {
             runner_job_failure_blocker(record)
         }
-        RunExecutionState::Cancelled => cancellation_blocker(&record.metadata),
+        RunExecutionState::Cancelled => cancellation_blocker(record),
         _ => None,
     }
 }
@@ -5836,18 +5726,19 @@ pub(crate) fn runner_job_failure_blocker(
 }
 
 /// Who cancelled the run and why, including the Cook that superseded it.
-fn cancellation_blocker(metadata: &Value) -> Option<ControlPlaneBlocker> {
-    let provenance = &metadata["cancellation_provenance"];
+fn cancellation_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {
+    let cancellation = record.cancellation()?;
+    let provenance = cancellation.provenance.as_ref().unwrap_or(&Value::Null);
     let reason = provenance["reason"]
         .as_str()
-        .or_else(|| metadata["cancel_reason"].as_str())
+        .or(cancellation.reason.as_deref())
         .map(str::trim)
         .filter(|reason| !reason.is_empty())?;
     let mut message = match provenance["actor"].as_str() {
         Some(actor) => format!("cancelled by {actor}: {}", reason.replace('_', " ")),
         None => format!("cancelled: {}", reason.replace('_', " ")),
     };
-    let superseded = &metadata["superseded_by_active_cook"];
+    let superseded = &record.metadata["superseded_by_active_cook"];
     if let Some(cook_id) = superseded["cook_id"].as_str() {
         message.push_str(&format!(" (active Cook `{cook_id}`"));
         if let Some(worktree) = superseded["worktree"].as_str() {
@@ -8316,12 +8207,17 @@ mod tests {
     fn cancelled_run_projects_its_cancellation_provenance() {
         let mut snapshot =
             bare_terminal_snapshot("superseded-attempt", RunExecutionState::Cancelled);
-        snapshot.record.metadata["cancel_reason"] = json!("superseded_by_active_cook");
-        snapshot.record.metadata["cancellation_provenance"] = json!({
-            "actor": "controller",
-            "cause": "operator_requested",
-            "reason": "superseded_by_active_cook",
-        });
+        snapshot
+            .record
+            .set_cancellation_for_test(crate::agent_task_lifecycle::RunCancellation {
+                reason: Some("superseded_by_active_cook".into()),
+                provenance: Some(json!({
+                    "actor": "controller",
+                    "cause": "operator_requested",
+                    "reason": "superseded_by_active_cook",
+                })),
+                ..Default::default()
+            });
         snapshot.record.metadata["superseded_by_active_cook"] = json!({
             "cook_id": "cook-2",
             "worktree": "repo@branch",
@@ -11072,44 +10968,6 @@ mod tests {
         let running = project_record(&record, None, None).expect("project running step");
         assert_eq!(running.phase.as_deref(), Some("promotion_gates"));
         assert!(running.blocker.is_none(), "{:?}", running.blocker);
-    }
-
-    #[test]
-    fn queued_base_gate_run_projects_base_gates_phase_with_its_run_id() {
-        let mut record = record(AGENT_TASK_RUN);
-        record
-            .metadata
-            .as_object_mut()
-            .unwrap()
-            .remove("cook_controller_failure");
-        crate::agent_task_lifecycle::record_execution_step_fixture(&mut record, "cook");
-        record.set_state_for_test(RunExecutionState::Running);
-        assert!(record.has_live_execution_step_owner());
-        let started = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
-        record.metadata["cook_progress"] = json!({
-            "phase": "baseline_gate_admission",
-            "phase_started_at": started,
-            "activity_observed_at": chrono::Utc::now().to_rfc3339(),
-            "activity": {"baseline_gate_admission": {
-                "scope": "gate", "state": "queued", "gate_index": 1, "gate_count": 2,
-                "command": "cargo test --workspace", "runner_id": "homeboy-lab",
-                "lab_run_id": "lab-gate-5670b5b2", "runner_job_id": "job-7",
-                "waiting_for": "gate_load",
-            }},
-        });
-
-        let projected = project_record(&record, None, None).expect("project base gating");
-        let live = crate::agent_task_lifecycle::cook_live_phase(&record).expect("live phase");
-
-        assert_eq!(projected.phase.as_deref(), Some("base_gates"));
-        assert_eq!(live.phase, "base_gates");
-        let line = projected.progress.expect("base gate progress line");
-        assert!(
-            line.starts_with("base_gates: baseline gate 1/2 `cargo test --workspace` on homeboy-lab, Lab run lab-gate-5670b5b2 queued (gate_load)"),
-            "{line}"
-        );
-        assert_eq!(live.summary, line);
-        assert_eq!(live.runner_job_id.as_deref(), Some("job-7"));
     }
 
     #[test]

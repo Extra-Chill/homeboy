@@ -97,10 +97,8 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     let waiting_line = admission_wait
         .as_ref()
         .and_then(crate::commands::agent_task_summary::admission_wait_line);
-    // A Cook on its pre-agent base gates is waiting on them, not failed.
     if cook_state.phase == agent_task_lifecycle::CookRunPhase::Continuing
         || cook_state.live_gate.is_some()
-        || agent_task_lifecycle::cook_base_gate(&record).is_some()
     {
         let (mut value, code) = diagnose_live_cook(&record)?;
         value["cook_feedback"] = feedback;
@@ -179,20 +177,6 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     let gate_failure = recorded_gate_failure(&record);
     nested_reasons.extend(gate_failure.as_ref().map(gate_failure_diagnostic));
     let mut ranked_reasons = ranked_diagnostics(nested_reasons);
-    // An accepted inherited failure is why the gate is red. It names the gate
-    // and its output, so it leads the generic gate-rejection blocker it
-    // explains rather than leaving no root cause (#19838).
-    if let Some(inherited) = gate_failure
-        .is_none()
-        .then(|| inherited_gate_failure_diagnostic(&record))
-        .flatten()
-    {
-        let index = ranked_reasons
-            .iter()
-            .position(|reason| reason.class == "agent_task.promotion_gate_failed")
-            .unwrap_or(ranked_reasons.len());
-        ranked_reasons.insert(index, inherited);
-    }
     // A `succeeded` execution whose declared gates never ran (or whose
     // requested publication never happened) is not a Cook success; that gap
     // is the root cause (#20062).
@@ -305,7 +289,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     // must report the state every other surface reports.
     // That projection plans the Cook's recovery; the recovery attachment
     // below reuses its plan (#20473).
-    let (verdict, projected_recovery_plan, placement, baseline_stop) =
+    let (verdict, projected_recovery_plan, placement) =
         match homeboy::agents::orchestration::run_exact_with_recovery_plan_from_current_environment(
             run_id,
         ) {
@@ -313,12 +297,8 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
                 Some(crate::commands::cook_verdict::cook_verdict(&run)),
                 plan,
                 run.placement,
-                run.blocker
-                    .as_ref()
-                    .and_then(|blocker| blocker.code.as_deref())
-                    == Some(crate::commands::cook_verdict::BASELINE_STOP_CODE),
             ),
-            Err(_) => (None, None, None, false),
+            Err(_) => (None, None, None),
         };
     let record_state = serde_json::to_value(record.state()).unwrap_or(Value::Null);
     let state = verdict
@@ -333,7 +313,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     // reported". A Cook stopped short of publication without a recorded
     // failure is explained by its verdict, not reported as "no root cause".
     let verdict_reason = verdict.as_ref().and_then(|verdict| verdict.reason.clone());
-    let primary_diagnostic = (!baseline_stop).then(|| ranked_reasons.first()).flatten();
+    let primary_diagnostic = ranked_reasons.first();
     let (diagnosis_outcome, summary) = match (primary_diagnostic, verdict_reason) {
         // An `internal.unexpected` root cause is a classification diagnose
         // could not make; report it as such rather than as identified (#19593).
@@ -438,16 +418,9 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         }
     }
     let replay_record = record.clone();
-    let retry_probe = if baseline_stop {
-        Some(RetryReplayAction::unavailable(
-            json!({ "runner_id": record.runner_id() }),
-            "the base gate is red",
-        ))
-    } else {
-        bounded_diagnostic_probe(DIAGNOSTIC_PROBE_TIMEOUT, move || {
-            retry_replay_action(&replay_record)
-        })
-    };
+    let retry_probe = bounded_diagnostic_probe(DIAGNOSTIC_PROBE_TIMEOUT, move || {
+        retry_replay_action(&replay_record)
+    });
     let replay_probe_timed_out = retry_probe.is_none();
     let mut retry = retry_probe.unwrap_or_else(|| {
         RetryReplayAction::unavailable(
@@ -562,7 +535,6 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         value["terminal_outcome"] = json!(outcome);
     }
     attach_gate_cleanup_warnings(&mut value, &record);
-    attach_base_gate_evidence(&mut value, &record);
     attach_dependency_hydration_steps(&mut value, &record);
     super::super::candidate_location::attach_candidate_location(&mut value, &record);
     let mut gate_phases = Vec::new();
@@ -622,12 +594,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         .flatten();
     let recovery_prefix = agent_task_service::cook_recovery_command_prefix_for_record(&record);
     attach_failed_gates(&mut value, &record, gate_failure.as_ref());
-    if baseline_stop {
-        value["next_commands"] = json!([]);
-        value["baseline_stop_remedy"] = value["cook_verdict"]["next_action"].clone();
-        value["next_action"] = json!({"description": value["baseline_stop_remedy"]});
-        value["next_action_basis"] = json!(DIAGNOSE_ACTION_BASIS_DIAGNOSIS);
-    } else if let Some(failure) = gate_failure {
+    if let Some(failure) = gate_failure {
         project_gate_failure(&mut value, Some(failure));
         summarize_failed_gates(&mut value, &record);
         if let Some(plan) = recovery_plan {
@@ -783,7 +750,6 @@ fn diagnose_live_cook(record: &AgentTaskRunRecord) -> CmdResult<Value> {
         "next_commands": commands,
     });
     attach_live_cook_observation(&mut value, record);
-    attach_base_gate_evidence(&mut value, record);
     attach_lab_admission_wait(&mut value, record, None);
     super::super::candidate_location::attach_candidate_location(&mut value, record);
     super::super::cook_summary::attach(
@@ -1035,7 +1001,6 @@ pub(in crate::commands::agent_task) fn attach_recorded_gate_and_hydration_eviden
     value: &mut Value,
     record: &AgentTaskRunRecord,
 ) {
-    attach_base_gate_evidence(value, record);
     let failures = recorded_gate_failure_summaries(record);
     if !failures.is_empty() {
         value["gate_failures"] = json!(failures);
@@ -1047,29 +1012,6 @@ pub(in crate::commands::agent_task) fn attach_recorded_gate_and_hydration_eviden
 }
 
 /// List admission verdicts without duplicating gate output or log evidence.
-fn attach_base_gate_evidence(value: &mut Value, record: &AgentTaskRunRecord) {
-    let Some(gates) = record.metadata["cook_gate_baseline"].as_array() else {
-        return;
-    };
-    value["base_gates"] = json!(gates
-        .iter()
-        .map(|gate| {
-            let mut entry = json!({
-                "gate": gate["gate"],
-                "label": gate["label"].as_str().or_else(|| gate["command"].as_str()),
-                "status": gate["status"],
-            });
-            if let Some(reason) = gate.get("reason") {
-                entry["reason"] = reason.clone();
-            }
-            entry
-        })
-        .collect::<Vec<_>>());
-}
-
-/// A Cook stopped by its dependency install names the failing package, its
-/// error, the install output tail, and where the full log is, under the
-/// summary line its blocker already gives.
 fn summarize_pre_execution_dependency_setup(value: &mut Value, record: &AgentTaskRunRecord) {
     let Some(setup) = super::dependency_failure::project_pre_execution(record) else {
         return;
@@ -1193,15 +1135,6 @@ fn attach_dependency_hydration_steps(value: &mut Value, record: &AgentTaskRunRec
     if !steps.is_empty() {
         value["dependency_hydration_steps"] = homeboy::core::redaction::redact_json(&json!(steps));
     }
-}
-
-fn inherited_gate_failure_diagnostic(record: &AgentTaskRunRecord) -> Option<CollectedDiagnostic> {
-    let failure = recorded_gate_failure_summaries(record)
-        .into_iter()
-        .find(|failure| failure["reason"] == "accepted_inherited_failure")?;
-    let mut diagnostic = gate_failure_diagnostic(&failure);
-    diagnostic.message = format!("gate {}: {}", diagnostic.task_id, diagnostic.message);
-    Some(diagnostic)
 }
 
 fn recorded_gate_failure_summaries(record: &AgentTaskRunRecord) -> Vec<Value> {

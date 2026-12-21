@@ -100,18 +100,15 @@ pub(crate) fn run_repro_on_base(
     let results = crate::agent_task_promotion::with_gate_supervision(
         gates.declared_supervision(),
         || {
-            super::cook_baseline::with_detached_base_checkout(
-                &repository_root,
-                base_sha,
-                |base_workspace| {
-                    super::cook_baseline::hydrate_base_gate_workspace(
-                        base_workspace,
-                        &environment,
-                        component_id.as_deref(),
-                        &bound_repro,
-                        gates.gate_timeout(),
-                    )?;
-                    gates
+            with_detached_base_checkout(&repository_root, base_sha, |base_workspace| {
+                hydrate_repro_workspace(
+                    base_workspace,
+                    &environment,
+                    component_id.as_deref(),
+                    &bound_repro,
+                    gates.gate_timeout(),
+                )?;
+                gates
                         .repro
                         .iter()
                         .zip(&bound_repro)
@@ -140,8 +137,7 @@ pub(crate) fn run_repro_on_base(
                             repro_base_result(declared_command, gate?)
                         })
                         .collect::<Result<Vec<_>>>()
-                },
-            )
+            })
         },
     )?;
     Ok(CookReproBaseEvidence {
@@ -275,6 +271,131 @@ pub(crate) fn candidate_repro_verdict(
     } else {
         AgentTaskReviewRepro::FailedOnCandidate
     }
+}
+
+/// Hydrate the base copy of a gate workspace exactly as candidate gate setup
+/// does: the checkout root plus every descendant root a gate names, such as
+/// `cd php-transformer && composer test` (#16109), under the gates' own
+/// environment. A failed install cannot establish a repro.
+fn hydrate_repro_workspace(
+    workspace: &std::path::Path,
+    environment: &crate::agent_task_gate::AgentTaskGateEnvironmentPolicy,
+    component_id: Option<&str>,
+    gate_commands: &[String],
+    timeout: std::time::Duration,
+) -> Result<()> {
+    // Lab execution hydrates on the runner before running the command. Its
+    // recorded extension/data input paths need not exist on this controller.
+    if environment.lab_runner.is_some() {
+        return Ok(());
+    }
+    let hydration = crate::agent_task_gate::GateHydrationEnvironment::prepare(environment)?;
+    let policy = homeboy_core::deps::DependencyHydrationPolicy {
+        timeout,
+        environment: hydration.environment(),
+        ..Default::default()
+    };
+    let mut environment = environment.clone();
+    environment.admitted_component_id = component_id.map(str::to_owned);
+    let setup = crate::agent_task_gate::hydrate_gate_dependencies(
+        workspace,
+        environment.hydrate_dependencies,
+        "repro_base_workspace",
+        &policy,
+        &environment,
+        gate_commands,
+    );
+    let failed = setup.as_ref().ok().and_then(|setup| {
+        setup
+            .iter()
+            .find(|outcome| outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed)
+            .cloned()
+    });
+    hydration.finish(setup.is_ok() && failed.is_none());
+    setup?;
+    match failed {
+        Some(failed) => Err(Error::internal_io(
+            format!(
+                "provider {} on package root {} ({}): {}",
+                failed.provider_id,
+                failed.package_root,
+                failed.reason,
+                failed.stderr.trim()
+            ),
+            Some("hydrate Cook repro base dependencies".to_string()),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Materialize the immutable `base_sha` as a detached checkout next to the
+/// repository and run `run` in the detached repository root. `run`
+/// hydrates the dependencies its gates need ([`hydrate_repro_workspace`]).
+/// The checkout is removed before this returns.
+fn with_detached_base_checkout<T>(
+    repository_root: &std::path::Path,
+    base_sha: &str,
+    run: impl FnOnce(&std::path::Path) -> Result<T>,
+) -> Result<T> {
+    let repository_root = repository_root.canonicalize().map_err(|error| {
+        Error::internal_io(
+            error.to_string(),
+            Some("canonicalize Cook gate repository root".to_string()),
+        )
+    })?;
+    // A repro base is a full checkout plus hydrated dependencies. It
+    // belongs on the artifact volume beside the candidate baseline, not in the
+    // process temp dir, which is often a small tmpfs (#11128, #17737).
+    // Under test isolation the ambient artifact root is off limits; use the
+    // isolation's runtime root, as engine temp does.
+    let baseline_parent = match homeboy_core::paths::hermetic_runtime_root() {
+        Some(root) => root,
+        None => homeboy_core::artifacts::root()?,
+    }
+    .join("cook-baseline");
+    std::fs::create_dir_all(&baseline_parent).map_err(|error| {
+        Error::internal_io(
+            error.to_string(),
+            Some("create Cook repro base directory".to_string()),
+        )
+    })?;
+    let baseline_root = tempfile::Builder::new()
+        .prefix("gate-repro-")
+        .tempdir_in(&baseline_parent)
+        .map_err(|error| {
+            Error::internal_io(
+                error.to_string(),
+                Some("create Cook repro base".to_string()),
+            )
+        })?;
+    let baseline_path = baseline_root.path().join("base");
+    let output = homeboy_core::git::run_git_output(
+        &repository_root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            &&baseline_path.to_string_lossy(),
+            base_sha,
+        ],
+        "manage Cook baseline worktree",
+    )
+    .map_err(|error| {
+        Error::internal_io(
+            error.to_string(),
+            Some("materialize Cook repro base".to_string()),
+        )
+    })?;
+    if !output.status.success() {
+        return Err(Error::internal_io(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            Some("materialize immutable Cook repro base".to_string()),
+        ));
+    }
+    let _lease = homeboy_core::worktree::cook_baselines::hold_cook_baseline(&baseline_path)?;
+    let result = run(&baseline_path);
+    homeboy_core::worktree::remove_linked_checkout(&repository_root, &baseline_path, true, None)?;
+    result
 }
 
 #[cfg(test)]

@@ -899,6 +899,13 @@ fn failure_diagnostics_for_data(
     if let Some(failure) = declared_failure(data) {
         return Some(declared_failure_diagnostics(exit_code, failure, "/failure"));
     }
+    if let Some(failure) = refresh_restart_deferred_failure(data) {
+        return Some(declared_failure_diagnostics(
+            exit_code,
+            failure,
+            "/restart_deferred",
+        ));
+    }
     if let Some(failure) = bounded_refresh_typed_error(data) {
         return Some(declared_failure_diagnostics(exit_code, failure, "/error"));
     }
@@ -1670,6 +1677,18 @@ fn control_plane_action_failure(data: &Value) -> Option<DeclaredFailure> {
     );
     object.insert("message".to_string(), Value::String(message.to_string()));
     declared_failure_object(&object)
+}
+
+/// Both refresh projections report a deferred restart as a reason, not a build failure.
+fn refresh_restart_deferred_failure(data: &Value) -> Option<DeclaredFailure> {
+    if data.get("command").and_then(Value::as_str) != Some("runner.refresh_homeboy") {
+        return None;
+    }
+    let reason = data.get("restart_deferred")?.as_str()?;
+    declared_failure_object(&Map::from_iter([
+        ("code".to_string(), Value::from("runner.restart_deferred")),
+        ("message".to_string(), Value::from(reason)),
+    ]))
 }
 
 /// The bounded refresh projection keeps a typed command error under `error`.

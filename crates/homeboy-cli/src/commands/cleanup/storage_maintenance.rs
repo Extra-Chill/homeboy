@@ -143,6 +143,13 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> homeboy::core::Result<Vec<S
     for (index, category) in DAEMON_MAINTENANCE_CATEGORIES.into_iter().enumerate() {
         let name = cleanup_category_metadata(category).category;
         let remote = category == CleanupCategoryArg::RemoteLabWorkspaces;
+        // Scratch checkpoints into its own index under the deletion lock.
+        // Use the same cursor as the hourly workflow and manual apply, rather
+        // than letting a daemon-local cursor replay or skip part of that walk.
+        let scratch = category == CleanupCategoryArg::ControllerScratch;
+        if scratch {
+            cursors.remove(name);
+        }
         let args = CleanupArgs {
             apply: true,
             include: vec![category],
@@ -156,6 +163,8 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> homeboy::core::Result<Vec<S
                 retention.as_ref().map(|pass| {
                     serde_json::to_string(pass.remote_workspace_cursors()).expect("cursor map")
                 })
+            } else if scratch {
+                None
             } else {
                 cursors.get(name).cloned()
             },
@@ -191,7 +200,9 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> homeboy::core::Result<Vec<S
                 save_remote_workspace_cursors(pass, rows);
             }
         } else if let Some(row) = rows.iter().find(|row| {
-            row.failure.is_none() && row.outcome != super::CLEANUP_PHASE_OUTCOME_DEFERRED
+            !scratch
+                && row.failure.is_none()
+                && row.outcome != super::CLEANUP_PHASE_OUTCOME_DEFERRED
         }) {
             // A completed walk clears the cursor so the next pass starts over;
             // a failed or deferred category keeps the position it had.
@@ -255,7 +266,7 @@ mod tests {
                 .start_run(homeboy::core::observation::NewRunRecordBuilder::new("test").build())
                 .unwrap();
 
-            // controller-scratch: a released lease whose owner exited, and one
+            // controller-scratch: an aged released lease whose owner exited, and one
             // still held by a running attempt.
             let released = homeboy::agents::controller_scratch::allocate_attempt_at(
                 &homeboy::core::paths::homeboy_data().unwrap(),
@@ -266,7 +277,7 @@ mod tests {
             )
             .unwrap();
             std::fs::write(released.path.join("output"), "done").unwrap();
-            homeboy::agents::controller_scratch::release_attempt_by_exited_owner_for_test(
+            homeboy::agents::controller_scratch::release_aged_attempt_by_exited_owner_for_test(
                 &released,
             )
             .unwrap();

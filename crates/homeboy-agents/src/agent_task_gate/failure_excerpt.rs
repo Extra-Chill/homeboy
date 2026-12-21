@@ -30,7 +30,7 @@ pub fn gate_failure_excerpt(report: &AgentTaskGateReport) -> Option<String> {
 pub fn gate_failure_excerpt_from_value(gate: &Value) -> Option<String> {
     let status = str_at(gate, "/status").or_else(|| str_at(gate, "/state"))?;
     let unavailable = matches!(status, "unavailable" | "deferred");
-    if !unavailable && !matches!(status, "failed" | "failure" | "accepted_inherited_failure") {
+    if !unavailable && !matches!(status, "failed" | "failure") {
         return None;
     }
     let private = str_at(gate, "/visibility") == Some("private");
