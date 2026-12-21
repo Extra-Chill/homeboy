@@ -94,8 +94,8 @@ pub enum AgentTaskAdvance {
     Start,
     /// Return a live run to the queue before provider work begins.
     Requeue,
-    /// Register a Cook attempt, inheriting its parent's supervisor reference.
-    InheritExecutionSupervisor,
+    /// Register a Cook attempt with its recipe declaration and optional inherited supervisor.
+    RegisterCookAttempt,
     /// Publish or refresh the controller's pending Lab handoff.
     PendLabHandoff,
     /// Bind the runner daemon's accepted job, moving the run to `Running`.
@@ -136,7 +136,7 @@ impl AgentTaskAdvance {
             Self::DetachedHandoff => "detached_handoff",
             Self::Start => "start",
             Self::Requeue => "requeue",
-            Self::InheritExecutionSupervisor => "inherit_execution_supervisor",
+            Self::RegisterCookAttempt => "register_cook_attempt",
             Self::PendLabHandoff => "pend_lab_handoff",
             Self::BindLabHandoff => "bind_lab_handoff",
             Self::ReleaseLabHandoff => "release_lab_handoff",
@@ -167,9 +167,14 @@ impl AgentTaskAdvance {
             return Some("this transition cannot change the execution-step process");
         }
         if stored.execution_supervisor() != prepared.execution_supervisor()
-            && !matches!(self, Self::Submit | Self::InheritExecutionSupervisor)
+            && !matches!(self, Self::Submit | Self::RegisterCookAttempt)
         {
             return Some("this transition cannot change the execution supervisor");
+        }
+        if prepared.cook_declaration() != stored.cook_declaration()
+            && self != Self::RegisterCookAttempt
+        {
+            return Some("this transition cannot change the Cook declaration");
         }
         // A requeue returns an unmaterialized admission to the daemon queue,
         // so it may move that admission's sub-state and nothing else.
@@ -226,15 +231,11 @@ impl AgentTaskAdvance {
             Self::Requeue => (stored.state().is_terminal()
                 || prepared.state() != RunExecutionState::Queued)
                 .then_some("requeue must return a live run to the queue"),
-            Self::InheritExecutionSupervisor => (prepared.state() != stored.state()
-                || stored.execution_supervisor().is_some()
-                || !matches!(
-                    prepared.execution_supervisor(),
-                    Some(ExecutionSupervisor::Inherited { .. })
-                ))
-            .then_some(
-                "an inherited supervisor can only fill an empty binding without changing run state",
-            ),
+            Self::RegisterCookAttempt => (prepared.state() != stored.state()
+                || (prepared.execution_supervisor() != stored.execution_supervisor()
+                    && (stored.execution_supervisor().is_some()
+                        || !matches!(prepared.execution_supervisor(), Some(ExecutionSupervisor::Inherited { .. })))))
+            .then_some("Cook registration must preserve run state and may only fill an empty supervisor binding"),
             Self::PendLabHandoff => (stored.state().is_terminal()
                 || prepared.state() != stored.state()
                 || accepted(stored).is_some()

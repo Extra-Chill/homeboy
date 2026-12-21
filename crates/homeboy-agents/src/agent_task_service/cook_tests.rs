@@ -7078,7 +7078,11 @@ fn operator_timeout_override_appends_a_budget_bounded_recipe_attempt() {
             vec![crate::agent_task::AgentTaskFailureClassification::Provider];
         options.identity.initial_plan.options.execution_budget =
             crate::agent_task_scheduler::AgentTaskExecutionBudget::new(2, 1, 0);
-        options.identity.initial_plan.tasks[0].limits.timeout_ms = Some(50);
+        let limits = &mut options.identity.initial_plan.tasks[0].limits;
+        limits.timeout_ms = Some(50);
+        // Model a provider without a progress extension. Whether its timeout
+        // or scheduler cancellation wins, both now report the same limit.
+        limits.max_timeout_ms = Some(50);
         super::super::persist_initial_recipe(&options).expect("persist Cook recipe");
         super::super::materialize_initial_cook_attempt(&options)
             .expect("materialize first attempt");

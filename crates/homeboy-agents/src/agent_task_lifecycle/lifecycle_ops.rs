@@ -2519,7 +2519,6 @@ where
                 record.metadata[key] = value.clone();
             }
         }
-        record.set_cook_declaration(existing.cook_declaration());
         if !replaces_control_plane_submission {
             if let Some(value) = existing.metadata.get("control_plane_submission") {
                 record.metadata["control_plane_submission"] = value.clone();
@@ -6690,13 +6689,6 @@ pub(crate) fn record_cook_attempt_locked_in_store(
     let declaration =
         crate::agent_task_service::cook_declaration_in_store(lifecycle_store, &cook_id)
             .or_else(|| record.cook_declaration());
-    let annotate = |record: &mut AgentTaskRunRecord| {
-        let metadata = record.ensure_metadata_object();
-        metadata.insert("cook_id".to_string(), json!(&cook_id));
-        metadata.insert("cook_attempt".to_string(), json!(attempt));
-        record.set_cook_declaration(declaration);
-        true
-    };
     let inherited_job = if record.execution_supervisor().is_none() {
         lifecycle_store
             .read_record(&cook_id)
@@ -6705,20 +6697,21 @@ pub(crate) fn record_cook_attempt_locked_in_store(
     } else {
         None
     };
-    if let Some(job_id) = inherited_job {
-        annotate(&mut record);
-        lifecycle_store.advance_record(
-            &mut record,
-            AgentTaskAdvance::InheritExecutionSupervisor,
-            |record, write| {
+    lifecycle_store.advance_record(
+        &mut record,
+        AgentTaskAdvance::RegisterCookAttempt,
+        |record, write| {
+            let metadata = record.ensure_metadata_object();
+            metadata.insert("cook_id".to_string(), json!(&cook_id));
+            metadata.insert("cook_attempt".to_string(), json!(attempt));
+            record.set_cook_declaration(write, declaration);
+            if let Some(job_id) = inherited_job {
                 record.execution_custody_mut(write).supervisor =
                     Some(ExecutionSupervisor::Inherited { job_id });
-                Ok(())
-            },
-        )?;
-    } else {
-        lifecycle_store.mutate_record(&run_id, annotate)?;
-    }
+            }
+            Ok(())
+        },
+    )?;
     // Completion can precede Cook registration during handoff recovery. Re-read
     // its persisted aggregate after the Cook identity is durable, then commit the
     // attempt and substantive pointer in the same index write.

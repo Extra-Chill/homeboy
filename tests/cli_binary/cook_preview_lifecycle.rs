@@ -1094,11 +1094,13 @@ pub(super) fn initialize_git_repository(path: &std::path::Path) {
 #[cfg(unix)]
 #[test]
 fn cook_ship_rearms_after_feedback() {
-    use homeboy::core::test_support::{HermeticTestContext, TestBinary};
+    use homeboy::core::test_support::{HermeticDaemonGuard, HermeticTestContext, TestBinary};
     use serde_json::json;
     use std::time::{Duration, Instant};
 
     let context = HermeticTestContext::new();
+    let _daemon = HermeticDaemonGuard::new(&context, TestBinary::HomeboyFixture);
+    let delivery_gate = context.root().join("ship-delivery");
     let source = context.root().join("ship-source");
     initialize_git_repository(&source);
     let origin = context.home().join("origin.git");
@@ -1170,6 +1172,7 @@ esac
         command
             .current_dir(&worktree)
             .env("PATH", &path)
+            .env("HOMEBOY_TEST_WORK_INTENT_DELIVERY_GATE", &delivery_gate)
             .args(["--placement", "local"]);
         command
     };
@@ -1224,8 +1227,14 @@ esac
         String::from_utf8_lossy(&cooked.stdout),
         String::from_utf8_lossy(&cooked.stderr)
     );
+    // Let the publishing Cook release ownership before the landing worker's
+    // first poll. Otherwise it can see a live owner and park for a full CI
+    // polling interval even though publication has already committed.
+    let published = run(&["agent-task", "status", "ship-fixture"]);
+    std::fs::write(delivery_gate.with_extension("release"), "").unwrap();
+    assert_eq!(published["ship"]["state"], "queued", "{published}");
     let wait_for_ship = |previous: Option<&Value>| {
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let status = run(&["agent-task", "status", "ship-fixture"]);
             let ship = &status["ship"];
@@ -1254,7 +1263,6 @@ esac
     ]);
     assert_eq!(feedback["state"], "queued", "{feedback}");
     wait_for_ship(Some(&initial));
-    let _ = command().args(["daemon", "stop"]).output();
 }
 
 fn replay_has_flag(argv: &[Value], flag: &str) -> bool {

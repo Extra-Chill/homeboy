@@ -3205,6 +3205,18 @@ pub fn resolve_cook_continuation_in_store(
     cook_or_attempt_id: &str,
     read: &[&agent_task_lifecycle::AgentTaskRunRecord],
 ) -> Result<CookContinuationSubject> {
+    // Registration publishes the recipe entry before advancing the index.
+    // Read the index first so feedback admitted between these reads cannot
+    // pair a newer index with an older recipe that lacks its attempt.
+    let indexed_run_id =
+        if agent_task_lifecycle::cook_index_exists_in_store(lifecycle_store, cook_or_attempt_id)? {
+            Some(
+                agent_task_lifecycle::cook_index_in_store(lifecycle_store, cook_or_attempt_id)?
+                    .latest_run_id,
+            )
+        } else {
+            None
+        };
     let recipe = match store.load_recipe(cook_or_attempt_id) {
         // A Cook ID can also be its original attempt's run ID. In that case the
         // Cook alias remains authoritative and must select the current candidate.
@@ -3220,18 +3232,14 @@ pub fn resolve_cook_continuation_in_store(
             });
         }
     };
-    let run_id =
-        if agent_task_lifecycle::cook_index_exists_in_store(lifecycle_store, &recipe.cook_id)? {
-            agent_task_lifecycle::cook_index_in_store(lifecycle_store, &recipe.cook_id)?
-                .latest_run_id
-        } else {
-            recipe
-                .attempts
-                .last()
-                .expect("validated recipe has an attempt")
-                .run_id
-                .clone()
-        };
+    let run_id = indexed_run_id.unwrap_or_else(|| {
+        recipe
+            .attempts
+            .last()
+            .expect("validated recipe has an attempt")
+            .run_id
+            .clone()
+    });
     if !recipe
         .attempts
         .iter()

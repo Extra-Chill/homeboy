@@ -576,6 +576,7 @@ pub struct ControllerScratchCleanupOutput {
     pub applied_count: usize,
     pub skipped_count: usize,
     /// Byte totals exclude resources whose size was unavailable within budget.
+    /// Sum of known candidate sizes from this invocation's bounded inventory.
     pub estimated_bytes: u64,
     pub unknown_candidate_size_count: usize,
     pub unknown_reclaimed_size_count: usize,
@@ -590,6 +591,8 @@ pub struct ControllerScratchCleanupOutput {
     /// (`estimated_bytes - default_policy_eligible_bytes`). Zero when no
     /// override is active.
     pub override_unlocked_bytes: u64,
+    /// Sum of known sizes for entries actually removed in this invocation.
+    /// This uses the apply pass's measurements or cached sizes, not a prior preview.
     pub reclaimed_bytes: u64,
     /// Workspaces reclaimed only after durable candidate preservation.
     pub preserved_workspace_bytes: u64,
@@ -5333,6 +5336,7 @@ mod tests {
         );
         assert!(preview.candidate_detail.truncated);
         assert_eq!(preview.uninspected_resource_count, 0);
+        let bytes_per_scratch = fs::metadata(root.path().join("scratch-0")).unwrap().len() + 1;
 
         let applied = cleanup_at(
             data_root.path(),
@@ -5346,7 +5350,17 @@ mod tests {
         );
         assert_eq!(applied.candidate_count, total);
         assert_eq!(applied.applied_count, total);
-        assert_eq!(applied.reclaimed_bytes, preview.estimated_bytes);
+        // Preview and apply have independent sizing budgets. Each accounts
+        // for the rows it could measure, not every eligible or removed row.
+        assert_eq!(preview.reclaimed_bytes, 0);
+        assert_eq!(
+            preview.estimated_bytes,
+            bytes_per_scratch * (total - preview.unknown_candidate_size_count) as u64
+        );
+        assert_eq!(
+            applied.reclaimed_bytes,
+            bytes_per_scratch * (total - applied.unknown_reclaimed_size_count) as u64
+        );
         assert_eq!(applied.candidate_detail.total_items, total);
         assert_eq!(applied.candidates.len(), OutputBudget::COLLECTION.max_items);
         assert!(!root.path().join("scratch-0").exists());

@@ -344,10 +344,24 @@ fn sealed_attempt_fields_survive_later_annotations() {
         Placement::Local,
     );
     type Change<'a> = Box<dyn Fn(&mut AgentTaskRunRecord, &SealedWrite) + 'a>;
-    let cases: [(_, _, Change<'_>); 5] = [
+    let cases: [(_, _, Change<'_>); 6] = [
+        (
+            "cook_declaration",
+            RegisterCookAttempt,
+            Box::new(|record, write| {
+                record.set_cook_declaration(
+                    write,
+                    Some(crate::agent_task_lifecycle::CookDeclaration {
+                        gates: 1,
+                        publication_requested: true,
+                        ship: true,
+                    }),
+                );
+            }),
+        ),
         (
             "execution_custody",
-            InheritExecutionSupervisor,
+            RegisterCookAttempt,
             Box::new(|record, write| {
                 record.execution_custody_mut(write).supervisor =
                     Some(ExecutionSupervisor::Inherited {

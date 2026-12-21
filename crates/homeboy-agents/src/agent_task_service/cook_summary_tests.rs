@@ -311,11 +311,11 @@ fn summary_carries_the_cooks_terminal_notification_outcome() {
 /// `record` registered with a Cook that declared one gate and requested
 /// publication.
 fn declaring(mut record: AgentTaskRunRecord) -> AgentTaskRunRecord {
-    record.set_cook_declaration(Some(crate::agent_task_lifecycle::CookDeclaration {
+    record.set_cook_declaration_for_test(crate::agent_task_lifecycle::CookDeclaration {
         gates: 1,
         publication_requested: true,
         ship: false,
-    }));
+    });
     record
 }
 

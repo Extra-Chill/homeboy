@@ -2807,7 +2807,7 @@ where
 /// grace window, reloading the endpoint when the session reconnects. The
 /// read is retried from the same inputs, so a caller resuming from a cursor
 /// (#13881 step 1) never loses or duplicates what it already observed.
-fn daemon_read_resilient_with_endpoint_reload<T, Read, Reload>(
+pub(super) fn daemon_read_resilient_with_endpoint_reload<T, Read, Reload>(
     local_url: &str,
     mut read: Read,
     job_id: &str,

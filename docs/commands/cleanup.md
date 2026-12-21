@@ -104,9 +104,13 @@ still revalidates ownership, running processes, Git state, and retention at the
 destructive boundary. Per-resource probes remain subject to the category's
 existing process-group deadline.
 
-Sizing is best-effort, not a deletion guard. A candidate that cannot be measured
-within budget reports `size_bytes: null`. Byte totals exclude unknown sizes;
-cleanup reports `unknown_candidate_size_count` and `unknown_reclaimed_size_count`.
+Sizing is best-effort, not a deletion guard. `estimated_bytes` sums the known
+sizes of eligible candidates in the current inventory; `reclaimed_bytes` sums
+known sizes only for entries actually removed by this apply. Preview and apply
+have independent sizing budgets, so the totals need not match even when the
+same entries are selected. A candidate that cannot be measured within budget
+reports `size_bytes: null`. Byte totals exclude unknown sizes; cleanup reports
+`unknown_candidate_size_count` and `unknown_reclaimed_size_count`.
 `retained-storage` likewise marks totals incomplete and reports
 `controller_scratch_unknown_size_count` when scratch byte estimates are missing.
 

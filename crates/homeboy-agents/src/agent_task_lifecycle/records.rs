@@ -1231,8 +1231,17 @@ impl AgentTaskRunRecord {
             .unwrap_or(super::DEFAULT_COOK_CONTINUATION_DEADLINE_SECONDS)
     }
 
-    pub(crate) fn set_cook_declaration(&mut self, declaration: Option<CookDeclaration>) {
+    pub(crate) fn set_cook_declaration(
+        &mut self,
+        _: &SealedWrite,
+        declaration: Option<CookDeclaration>,
+    ) {
         self.cook_declaration = declaration;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cook_declaration_for_test(&mut self, declaration: CookDeclaration) {
+        self.cook_declaration = Some(declaration);
     }
 
     pub fn cook_continuation(&self) -> Option<&CookContinuation> {
@@ -1413,6 +1422,7 @@ impl AgentTaskRunRecord {
         self.execution_custody = stored.and_then(|stored| stored.execution_custody.clone());
         self.detached_handoff = stored.and_then(|stored| stored.detached_handoff.clone());
         self.cook_continuation = stored.and_then(|stored| stored.cook_continuation.clone());
+        self.cook_declaration = stored.and_then(|stored| stored.cook_declaration);
         self.delivery_repair_base = stored.and_then(|stored| stored.delivery_repair_base.clone());
         self.cancellation = stored.and_then(|stored| stored.cancellation.clone());
     }
@@ -1436,6 +1446,7 @@ impl AgentTaskRunRecord {
             self.lab_preacceptance = existing.lab_preacceptance.clone();
         }
         self.execution_placement_decision = existing.execution_placement_decision.clone();
+        self.cook_declaration = existing.cook_declaration;
         self.delivery_repair_base = existing.delivery_repair_base.clone();
         self.cancellation = existing.cancellation.clone();
         if keep_lab_handoff {

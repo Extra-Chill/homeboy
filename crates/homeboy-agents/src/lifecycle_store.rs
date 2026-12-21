@@ -1455,7 +1455,7 @@ impl AgentTaskLifecycleStore {
         if !nested
             || !matches!(
                 kind,
-                AgentTaskAdvance::Start | AgentTaskAdvance::InheritExecutionSupervisor
+                AgentTaskAdvance::Start | AgentTaskAdvance::RegisterCookAttempt
             )
         {
             super::workspace_claims::renew_record_workspace_owner_in_store(

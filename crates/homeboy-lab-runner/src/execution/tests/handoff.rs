@@ -2281,18 +2281,26 @@ fn daemon_polling_keeps_its_grace_window_when_a_reattach_cannot_reach_the_daemon
 
 #[test]
 fn daemon_polling_keeps_its_grace_window_when_a_reattach_waits_out_a_contended_runner_state_lock() {
-    let stale_endpoint = closed_endpoint();
     let job = running_job();
-    let job_id = job.id.to_string();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("refreshed listener");
-    let refreshed_endpoint = format!("http://{}", listener.local_addr().expect("address"));
-    let server = serve_one_job_poll(listener, job.clone());
-    let client = Client::builder().no_proxy().build().expect("client");
-    let reloads = std::sync::atomic::AtomicUsize::new(0);
-
-    let (fetched, endpoint) =
-        fetch_daemon_job_resilient_with_endpoint_reload(&client, &stale_endpoint, &job_id, || {
-            if reloads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+    let reloads = std::cell::Cell::new(0);
+    let (fetched, endpoint) = super::super::daemon::daemon_read_resilient_with_endpoint_reload(
+        "stale",
+        |endpoint| match endpoint {
+            "stale" => Err(crate::daemon_http_get::daemon_transport_error(
+                crate::daemon_http_get::DaemonHttpErrorKind::Connect,
+                "/jobs",
+                None,
+                "test poll",
+                "stale endpoint",
+            )),
+            "refreshed" => Ok(job.clone()),
+            _ => panic!("unexpected endpoint: {endpoint}"),
+        },
+        &job.id.to_string(),
+        "polling",
+        || {
+            reloads.set(reloads.get() + 1);
+            if reloads.get() == 1 {
                 // Concurrent Cooks hold the runner state lock; the reattach
                 // times out waiting for it (retryable).
                 let mut error = Error::internal_io(
@@ -2303,40 +2311,66 @@ fn daemon_polling_keeps_its_grace_window_when_a_reattach_waits_out_a_contended_r
                 error.retryable = Some(true);
                 return Err(error);
             }
-            Ok(Some(refreshed_endpoint.clone()))
-        })
-        .expect("a contended controller lock must not end the poll grace window");
+            assert_eq!(reloads.get(), 2);
+            Ok(Some("refreshed".to_string()))
+        },
+    )
+    .expect("a contended controller lock must not end the poll grace window");
 
     assert_eq!(fetched.id, job.id);
-    assert_eq!(endpoint, refreshed_endpoint);
-    assert_eq!(reloads.load(std::sync::atomic::Ordering::SeqCst), 2);
-    server.join().expect("server");
+    assert_eq!(endpoint, "refreshed");
+    assert_eq!(reloads.get(), 2);
 }
 
 #[test]
 fn daemon_polling_retries_a_request_the_daemon_dropped_without_responding() {
-    // A pooled connection the daemon closes mid-request fails `send()` with no
-    // response. That is a lost transport, not an authoritative answer, so the
-    // poll retries it inside its grace window instead of ending the Cook.
+    // Read the complete request before closing without a response. Keep the
+    // same listener for the next poll and verify that Homeboy requests reload.
+    use std::io::{BufRead, BufReader};
+
     let job = running_job();
     let job_id = job.id.to_string();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
     let endpoint = format!("http://{}", listener.local_addr().expect("address"));
+    let expected = format!("GET /jobs/{job_id} HTTP/1.1\r\n");
     let server = std::thread::spawn(move || {
-        let (mut dropped, _) = listener.accept().expect("dropped request");
-        let mut request = [0; 4096];
-        let _ = std::io::Read::read(&mut dropped, &mut request).expect("read request");
-        drop(dropped);
+        let (dropped, _) = listener.accept().expect("dropped request");
+        dropped
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = BufReader::new(dropped);
+        let mut line = String::new();
+        request.read_line(&mut line).expect("read request line");
+        assert_eq!(line, expected);
+        loop {
+            line.clear();
+            assert!(request.read_line(&mut line).expect("read header") > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        drop(request);
         serve_one_job_poll(listener, job)
             .join()
             .expect("served poll");
     });
-    let client = Client::builder().no_proxy().build().expect("client");
-
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("client");
+    let reloaded = std::cell::Cell::new(false);
     let (fetched, _) =
-        fetch_daemon_job_resilient_with_endpoint_reload(&client, &endpoint, &job_id, || Ok(None))
-            .expect("a dropped request must not end the poll grace window");
+        fetch_daemon_job_resilient_with_endpoint_reload(&client, &endpoint, &job_id, || {
+            assert!(
+                !reloaded.replace(true),
+                "only the dropped request should fail"
+            );
+            Ok(None)
+        })
+        .expect("a dropped request must not end the poll grace window");
 
+    assert!(reloaded.get());
     assert_eq!(fetched.id.to_string(), job_id);
     server.join().expect("server");
 }

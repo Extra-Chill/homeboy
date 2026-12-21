@@ -1434,10 +1434,28 @@ mod tests {
             "pid": 7331,
         })
         .to_string();
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("read _")
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("start tunnel child");
+        let mut child_stdin = child.stdin.take().unwrap();
+        let pid = child.id();
+        let identity = super::super::capture_tunnel_process_start_identity(Some(pid))
+            .expect("capture child identity")
+            .expect("child identity");
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("initial health request");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
             let mut request = [0; 1024];
-            let _ = stream.read(&mut request).expect("read request");
+            assert!(stream.read(&mut request).expect("read request") > 0);
+            // The tunnel lived long enough to carry the initial health request,
+            // but no longer owns the transport when the ready response arrives.
+            child_stdin.write_all(b"\n").expect("release tunnel child");
+            assert!(child.wait().expect("reap tunnel child").success());
             stream
                 .write_all(
                     format!(
@@ -1448,15 +1466,6 @@ mod tests {
                 )
                 .expect("health response");
         });
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg("sleep 0.05")
-            .spawn()
-            .expect("start tunnel child");
-        let pid = child.id();
-        let identity = super::super::capture_tunnel_process_start_identity(Some(pid))
-            .expect("capture child identity")
-            .expect("child identity");
         let daemon = RemoteDaemon {
             address: address.to_string(),
             pid: Some(7331),
@@ -1467,7 +1476,6 @@ mod tests {
             adopted_replaced_lease: None,
         };
 
-        let started = std::time::Instant::now();
         let result = probe_daemon_health_until_durable(
             &format!("http://{address}"),
             &daemon,
@@ -1477,16 +1485,15 @@ mod tests {
         let Err(failure) = result else {
             panic!("exited tunnel must fail the durability window");
         };
-        assert!(
-            matches!(failure, DaemonHealthProbeFailure::TunnelExited { .. }),
-            "{failure:?}"
-        );
         assert_eq!(failure_stage(&failure), "tunnel_durability");
+        let DaemonHealthProbeFailure::TunnelExited { attempts, .. } = failure else {
+            panic!("{failure:?}");
+        };
+        assert_eq!(attempts.len(), 1);
         assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "an exited tunnel must fail within the bounded durability window"
+            attempts[0].starts_with("durability observation 0:"),
+            "{attempts:?}"
         );
-        assert!(child.wait().expect("reap tunnel child").success());
         server.join().expect("server");
     }
 
