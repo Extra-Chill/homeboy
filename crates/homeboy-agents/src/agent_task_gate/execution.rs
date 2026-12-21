@@ -317,6 +317,21 @@ pub(crate) fn with_caller_regating_unavailable<T>(operation: impl FnOnce() -> T)
     operation()
 }
 
+thread_local! {
+    static SUPPRESS_FAILURE_RERUN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn without_failure_rerun<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SUPPRESS_FAILURE_RERUN.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(SUPPRESS_FAILURE_RERUN.with(|flag| flag.replace(true)));
+    run()
+}
+
 fn caller_regates_unavailable() -> bool {
     CALLER_REGATES_UNAVAILABLE.with(std::cell::Cell::get)
 }
@@ -353,7 +368,10 @@ fn regate_after_supervision_stop(
         return Ok(report);
     }
     report.supervision_regate = supervision_regate;
-    if !report.reruns_on_failure() {
+    if SUPPRESS_FAILURE_RERUN.with(std::cell::Cell::get)
+        || !report.reruns_on_failure()
+        || cancelled()
+    {
         return Ok(report);
     }
     // A command that ran and failed is re-run once in the same workspace: a

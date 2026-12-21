@@ -18980,7 +18980,7 @@ fn repro_cook_fixture(
 }
 
 #[test]
-fn cook_dispatches_provider_without_running_ordinary_gates_on_base() {
+fn cook_dispatches_provider_without_running_non_test_gates_on_base() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let (_repository, mut options, dispatches) =
             repro_cook_fixture("cook-no-base-verification", "exit 1");
@@ -18992,6 +18992,141 @@ fn cook_dispatches_provider_without_running_ordinary_gates_on_base() {
 
         assert_eq!(dispatches.load(Ordering::SeqCst), 1, "{report:#?}");
     });
+}
+
+#[test]
+fn cook_test_delta_admits_a_mixed_base_and_only_blocks_new_failures() {
+    struct EditFixture(bool);
+    impl AgentTaskExecutorAdapter for EditFixture {
+        fn execute(
+            &self,
+            request: AgentTaskRequest,
+            context: crate::agent_task_schedule::AgentTaskExecutionContext,
+        ) -> crate::agent_task::AgentTaskOutcome {
+            let root = std::path::Path::new(request.workspace.root.as_deref().unwrap());
+            std::fs::write(
+                root.join("tracked.txt"),
+                if self.0 {
+                    "regression\n"
+                } else {
+                    "candidate\n"
+                },
+            )
+            .unwrap();
+            ImmediateSuccessExecutor.execute(request, context)
+        }
+    }
+    for regression in [false, true] {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let (repository, mut options, _) = repro_cook_fixture("cook-test-delta", "exit 1");
+            let base_runs = repository.path().join("base-runs");
+            let candidate_runs = repository.path().join("candidate-runs");
+            options.gates.repro.clear();
+            options.provider_transport.attempt_dispatcher = None;
+            options.gates.hydrate_dependencies = false;
+            // Replay deterministic libtest output without downloading or building
+            // a second Cargo workspace inside the fixture.
+            options
+                .gates
+                .gate_environment
+                .variables
+                .insert("BASE_RUNS".into(), base_runs.display().to_string());
+            options.gates.gate_environment.variables.insert(
+                "CANDIDATE_RUNS".into(),
+                candidate_runs.display().to_string(),
+            );
+            options.gates.verify = vec![r#"
+cargo() {
+    if grep -q '^base$' tracked.txt; then echo run >> "$BASE_RUNS"; else echo run >> "$CANDIDATE_RUNS"; fi
+    echo 'test fixture::inherited ... FAILED'
+    if grep -q '^regression$' tracked.txt; then
+        echo 'test fixture::regression ... FAILED'
+        echo 'test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'
+    else
+        echo 'test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'
+    fi
+    return 101
+}
+cargo test"#.into()];
+            let report = run_cook(CookContext::new(
+                options.clone(),
+                Arc::new(EditFixture(regression)),
+            ))
+            .unwrap();
+            let promotion = report
+                .value
+                .attempts
+                .last()
+                .and_then(|a| a.promotion.as_ref())
+                .expect("candidate was promoted");
+            let gate = &promotion.deterministic_gates[0];
+            assert_eq!(
+                gate.cook_test_delta.as_ref().unwrap().pre_existing,
+                ["fixture::inherited"]
+            );
+            assert_eq!(
+                std::fs::read_to_string(base_runs).unwrap().lines().count(),
+                1
+            );
+            assert_eq!(
+                std::fs::read_to_string(candidate_runs)
+                    .unwrap()
+                    .lines()
+                    .count(),
+                if regression { 2 } else { 1 }
+            );
+            if regression {
+                assert_ne!(report.exit_code, 0);
+                let failure = gate.failure_evidence.as_ref().unwrap();
+                assert_eq!(
+                    failure
+                        .failed_tests
+                        .iter()
+                        .map(|test| test.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["fixture::regression"]
+                );
+                assert!(!failure.summary.contains("inherited"));
+            } else {
+                assert_eq!(report.exit_code, 0, "{report:#?}");
+                seed_review_form_aggregate(
+                    &options.identity.initial_run_id,
+                    &options.identity.initial_plan,
+                );
+                let body = repro_pr_body(&options, promotion);
+                assert!(
+                    body.contains("`pre_existing`: fixture::inherited"),
+                    "{body}"
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn cook_test_delta_stops_before_dispatch_when_base_is_not_comparable() {
+    for (output, reason) in [
+        (
+            "echo 'error: could not compile fixture' >&2",
+            "no complete parseable test identities",
+        ),
+        (
+            "echo 'FAIL fixture.test.ts > only test'; echo 'Tests 1 failed (1)'",
+            "whole test suite is red",
+        ),
+    ] {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let (_repo, mut options, dispatches) =
+                repro_cook_fixture("cook-test-delta-red", "exit 1");
+            options.gates.repro.clear();
+            options.gates.hydrate_dependencies = false;
+            options.gates.verify = vec![format!("vitest() {{ {output}; return 1; }}\nvitest run")];
+            let report = run_cook(CookContext::new(options, Arc::new(UnusedExecutor))).unwrap();
+            assert_eq!(report.value.status.as_str(), "baseline_red", "{report:#?}");
+            assert!(report.value.stop_reason.unwrap().contains(reason));
+            assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+        });
+    }
 }
 
 /// #17653: a repro that already passes on the base does not reproduce the

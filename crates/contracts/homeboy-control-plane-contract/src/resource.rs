@@ -906,6 +906,7 @@ impl From<&homeboy_lifecycle_contract::CookStatus> for ControlPlaneState {
             | PolicyFailure
             | GateDeclarationInvalid
             | ReproPassesOnBase
+            | BaselineRed
             | SelectionRequired
             | Validated => Self::PartialFailure,
             Gate(GateVerdict::GateFailed | GateVerdict::NoChangesGateFailed)

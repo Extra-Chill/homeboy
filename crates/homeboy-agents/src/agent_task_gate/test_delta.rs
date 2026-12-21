@@ -1,0 +1,333 @@
+//! Identity-level comparison for ordinary Cook test commands. Counts validate
+//! completeness; they are never used as a substitute for test identities.
+
+use super::{
+    AgentTaskGateFailedTest, AgentTaskGateReport, AgentTaskGateStatus, AgentTaskGateTermination,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TestRunner {
+    Cargo,
+    Vitest,
+    Jest,
+}
+
+impl TestRunner {
+    pub(crate) fn for_command(command: &str) -> Option<Self> {
+        // Recognize direct suite invocations, including a setup prefix. Do not
+        // replay opaque scripts or changed-since gates against an empty diff.
+        if command.contains(super::lint_scope::COOK_BASE_SHA_PLACEHOLDER)
+            || command.contains("--changed-since")
+        {
+            return None;
+        }
+        let last = command
+            .split([';', '\n', '&'])
+            .filter(|s| !s.trim().is_empty())
+            .next_back()?;
+        if last.contains('|') {
+            return None;
+        }
+        let mut words = last.split_whitespace().peekable();
+        while words
+            .peek()
+            .is_some_and(|word| word.contains('=') || matches!(*word, "npx" | "exec" | "env"))
+        {
+            words.next();
+        }
+        match words.next()? {
+            "cargo" => {
+                words.next_if(|word| word.starts_with('+'));
+                (words.next() == Some("test")).then_some(Self::Cargo)
+            }
+            "vitest" => Some(Self::Vitest),
+            "jest" => Some(Self::Jest),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn failures(
+        self,
+        report: &AgentTaskGateReport,
+    ) -> Result<TestFailures, &'static str> {
+        if report.termination != AgentTaskGateTermination::Completed || report.signal.is_some() {
+            return Err("test execution did not finish");
+        }
+        if report.environment_unavailable() || report.workspace_mutation.is_some() {
+            return Err("gate setup or workspace verification failed");
+        }
+        let succeeded = report.status == AgentTaskGateStatus::Succeeded && report.exit_code == 0;
+        if !succeeded && report.status != AgentTaskGateStatus::Failed {
+            return Err("test gate did not execute");
+        }
+        if report.capture.stdout.truncated || report.capture.stderr.truncated {
+            return Err("test output was truncated; failure identities may be incomplete");
+        }
+        let mut failures = TestFailures::default();
+        // Vitest and Jest report to stderr in some modes. Preserve ordering
+        // within each stream (in particular, Jest's suite headers).
+        for stream in [&report.stdout, &report.stderr] {
+            let stream = ANSI.replace_all(stream, "");
+            self.parse_stream(&stream, &mut failures);
+        }
+        if succeeded && failures.failed == 0 && !failures.incomplete && failures.passed > 0 {
+            return Ok(failures);
+        }
+        if succeeded
+            || failures.incomplete
+            || failures.ids.is_empty()
+            || failures.ids.len() as u64 != failures.failed
+        {
+            return Err("compile/setup failure or no complete parseable test identities");
+        }
+        Ok(failures)
+    }
+
+    fn parse_stream(self, stream: &str, failures: &mut TestFailures) {
+        let mut suite = None;
+        for line in stream.lines().map(str::trim) {
+            match self {
+                Self::Cargo => {
+                    // `Running …` and the harness output can be on different
+                    // streams. A duplicate identity is rejected by the count
+                    // check rather than matched across ambiguous binaries.
+                    if let Some(id) = line
+                        .strip_prefix("test ")
+                        .and_then(|s| s.strip_suffix(" ... FAILED"))
+                    {
+                        failures.ids.insert(id.to_owned());
+                    }
+                    if line.starts_with("error:") && !line.starts_with("error: test failed") {
+                        failures.incomplete = true;
+                    }
+                    if let Some(summary) = super::failure_evidence::cargo_test_summary(line) {
+                        failures.passed += summary.passed;
+                        failures.failed += summary.failed;
+                    }
+                }
+                Self::Vitest | Self::Jest => {
+                    if let Some(summary) = line
+                        .strip_prefix("Tests:")
+                        .or_else(|| line.strip_prefix("Tests "))
+                    {
+                        for capture in JS_COUNT.captures_iter(summary) {
+                            let count = capture[1].parse::<u64>().unwrap_or_default();
+                            match &capture[2] {
+                                "passed" => failures.passed += count,
+                                "failed" => failures.failed += count,
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(header) = line.strip_prefix("FAIL ") {
+                        suite = Some(JEST_DURATION.replace(header.trim(), ""));
+                        if matches!(self, Self::Vitest) {
+                            if header.contains(" > ") {
+                                failures.ids.insert(header.trim().to_owned());
+                            } else {
+                                failures.incomplete = true;
+                            }
+                        }
+                    }
+                    if matches!(self, Self::Vitest) && line.contains("Unhandled Errors") {
+                        failures.incomplete = true;
+                    }
+                    if matches!(self, Self::Jest) {
+                        if let (Some(file), Some(id)) = (suite.as_deref(), line.strip_prefix('●'))
+                        {
+                            let id = id.trim();
+                            if !id.is_empty() && id != "Test suite failed to run" {
+                                failures.ids.insert(format!("{file} > {id}"));
+                            } else {
+                                failures.incomplete = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static ANSI: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap());
+static JEST_DURATION: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r" \(\d+(?:\.\d+)? s\)$").unwrap());
+static JS_COUNT: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(\d+) (passed|failed)\b").unwrap());
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct TestFailures {
+    pub(crate) ids: BTreeSet<String>,
+    pub(crate) passed: u64,
+    failed: u64,
+    #[serde(skip)]
+    incomplete: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CookTestDelta {
+    pub base_sha: String,
+    pub runner_exit_code: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_existing: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flaky: Vec<String>,
+}
+
+pub(crate) fn compare(
+    base_sha: &str,
+    base: &TestFailures,
+    runner: TestRunner,
+    run: impl Fn() -> homeboy_core::Result<AgentTaskGateReport>,
+    cancelled: impl Fn() -> bool,
+) -> homeboy_core::Result<AgentTaskGateReport> {
+    let run = || super::execution::without_failure_rerun(&run);
+    let mut report = run()?;
+    let Ok(first) = runner.failures(&report) else {
+        return Ok(report);
+    };
+    let new = first
+        .ids
+        .difference(&base.ids)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let mut flaky = Vec::new();
+    let mut final_failures = first;
+    let mut regressions = new.clone();
+    if !new.is_empty() && !cancelled() {
+        let rerun = super::verdict::without_reuse(run)?;
+        match runner.failures(&rerun) {
+            Ok(confirmed) if confirmed.passed > 0 || !confirmed.ids.is_empty() => {
+                // A different new failure on the retry is still blocking.
+                flaky = new
+                    .difference(&confirmed.ids)
+                    .map(|id| homeboy_core::redaction::redact_string(id))
+                    .collect();
+                regressions = confirmed.ids.difference(&base.ids).cloned().collect();
+                final_failures = confirmed;
+                report = rerun;
+            }
+            Err(_) if rerun.status != AgentTaskGateStatus::Succeeded => return Ok(rerun),
+            // A retry that reported no comparable tests cannot clear a failure.
+            _ => {}
+        }
+    }
+    let pre_existing = final_failures
+        .ids
+        .intersection(&base.ids)
+        .map(|id| homeboy_core::redaction::redact_string(id))
+        .collect::<Vec<_>>();
+    if !pre_existing.is_empty() || !flaky.is_empty() || !regressions.is_empty() {
+        report.cook_test_delta = Some(CookTestDelta {
+            base_sha: base_sha.to_owned(),
+            runner_exit_code: report.exit_code,
+            pre_existing,
+            flaky,
+        });
+    }
+    if regressions.is_empty() {
+        if report.cook_test_delta.is_some() {
+            report.status = AgentTaskGateStatus::Succeeded;
+            report.exit_code = 0;
+            report.failure_evidence = None;
+            report.failing_statement = None;
+        }
+    } else {
+        report.failing_statement = None;
+        let evidence = report.failure_evidence.get_or_insert_with(|| {
+            super::failure_evidence::gate_failure_evidence(
+                &report.command.join(" "),
+                report.exit_code,
+                "",
+                "",
+                None,
+            )
+        });
+        evidence.failed_tests = regressions
+            .into_iter()
+            .map(|id| AgentTaskGateFailedTest {
+                id: homeboy_core::redaction::redact_string(&id),
+                file: String::new(),
+                message: String::new(),
+                output: String::new(),
+            })
+            .collect();
+        evidence.summary = format!(
+            "Newly failing tests:\n{}",
+            super::failure_evidence::failed_tests_feedback(&evidence.failed_tests)
+        );
+        evidence.agent_feedback = evidence.summary.clone();
+        evidence.stdout_tail.clear();
+        evidence.stderr_tail.clear();
+    }
+    super::placement::rebuild_terminal_step(&mut report);
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn report(exit: i32, stderr: &str) -> AgentTaskGateReport {
+        AgentTaskGateReport::new(
+            "gate-1",
+            vec![],
+            exit,
+            "",
+            stderr,
+            None,
+            super::super::AgentTaskGateVisibility::Visible,
+            super::super::AgentTaskGateRevealPolicy::FullEvidence,
+            Default::default(),
+        )
+    }
+
+    #[test]
+    fn jest_qualifies_names_and_rejects_mixed_setup_failures() {
+        let text = "FAIL a.test.js (6.234 s)\n  ● nested › same name\nFAIL b.test.js\n  ● nested › same name\nTests: 2 failed, 1 passed, 3 total";
+        let result = TestRunner::Jest.failures(&report(1, text)).unwrap();
+        assert_eq!(
+            result.ids.into_iter().collect::<Vec<_>>(),
+            [
+                "a.test.js > nested › same name",
+                "b.test.js > nested › same name"
+            ]
+        );
+        assert!(TestRunner::Jest
+            .failures(&report(
+                1,
+                &format!("{text}\nFAIL c.test.js\n  ● Test suite failed to run")
+            ))
+            .is_err());
+    }
+
+    #[test]
+    fn vitest_new_failure_clears_on_one_comparable_retry() {
+        let base = TestRunner::Vitest
+            .failures(&report(
+                1,
+                "FAIL a.test.ts > inherited\nTests 1 failed | 2 passed (3)",
+            ))
+            .unwrap();
+        let calls = Cell::new(0);
+        let result = compare("base", &base, TestRunner::Vitest, || {
+            let text = if calls.get() == 0 {
+                "\x1b[31mFAIL\x1b[0m a.test.ts > inherited\nFAIL b.test.ts > transient\nTests 2 failed | 1 passed (3)"
+            } else {
+                "FAIL a.test.ts > inherited\nTests 1 failed | 2 passed (3)"
+            };
+            calls.set(calls.get() + 1);
+            Ok(report(1, text))
+        }, || false).unwrap();
+        assert_eq!(calls.get(), 2);
+        assert_eq!(result.status, AgentTaskGateStatus::Succeeded);
+        let delta = result.cook_test_delta.unwrap();
+        assert_eq!(delta.pre_existing, ["a.test.ts > inherited"]);
+        assert_eq!(delta.flaky, ["b.test.ts > transient"]);
+    }
+}

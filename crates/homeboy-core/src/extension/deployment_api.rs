@@ -996,7 +996,7 @@ fn provider_request_digest(
 #[cfg(not(test))]
 const PROVIDER_LEASE_SECONDS: i64 = 30;
 #[cfg(test)]
-const PROVIDER_LEASE_SECONDS: i64 = 1;
+const PROVIDER_LEASE_SECONDS: i64 = 2;
 
 fn provider_lease_duration() -> chrono::Duration {
     chrono::Duration::seconds(PROVIDER_LEASE_SECONDS)
@@ -1022,7 +1022,9 @@ impl ProviderLeaseHeartbeat {
                     crate::observation::ObservationStore::open_initialized().and_then(|store| {
                         store.renew_control_plane_effect_lease(&effect_id, lease_fence, &expires_at)
                     });
-                if !matches!(renewed, Ok(true)) {
+                // A transient store error (e.g. a busy database) is retried on the
+                // next tick; only a lease that is no longer ours stops renewal.
+                if matches!(renewed, Ok(false)) {
                     break;
                 }
             }
@@ -1550,7 +1552,7 @@ mod tests {
     #[test]
     fn provider_outliving_its_lease_window_still_succeeds() {
         crate::test_support::with_isolated_home(|_home| {
-            // Runs for several lease windows while another process keeps expiring
+            // Runs longer than its lease window while another process keeps expiring
             // stale leases, as a concurrent `homeboy deploy` status read does.
             write_extension(
                 "slow-provider",

@@ -43,9 +43,11 @@ Preview never stages a Lab checkout or hydrates dependencies.
 because it has no qualifying gate, `data.resolved.gates.missing_gate_warning`
 explains what to add before running it for real.
 
-Preview does not execute verification gates. A live Cook runs ordinary gates
-only on the candidate. An explicit repro must fail on the pinned base before
-Cook starts the provider, then pass on the candidate.
+Preview does not execute verification gates. A live Cook compares supported
+[test gates](../agent-task-gate-verdicts.md#cook-gate-execution) against the
+pinned base and runs other ordinary gates only on the candidate. An explicit
+repro must fail on the pinned base before Cook starts the provider, then pass
+on the candidate.
 
 ### Issue and repository resolution
 

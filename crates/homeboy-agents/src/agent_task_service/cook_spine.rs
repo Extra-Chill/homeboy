@@ -895,6 +895,50 @@ fn admit_cook_spine(
             )));
         }
     }
+    use super::cook_test_baseline as test_base;
+    if !verification_pending_continuation
+        && recipe.attempts.len() == 1
+        && test_base::has_gates(&options.gates)
+        && cook_attempt_needs_execution_with_store(
+            lifecycle_store,
+            &options.identity.initial_run_id,
+        )
+        && !cook_has_provider_execution_in_store(lifecycle_store, &options.identity.cook_id)?
+    {
+        let admission = run_cook_startup_phase(
+            lifecycle_store,
+            durable_observer,
+            &options.identity.cook_id,
+            &options.identity.initial_run_id,
+            test_base::PHASE,
+            || test_base::admit(&lifecycle_store.open_observation_initialized()?, &options),
+        );
+        if let Err(error) = admission {
+            let baseline_red = error.details["classification"] == test_base::BASELINE_RED;
+            let error = with_pre_execution_phase(error, test_base::PHASE);
+            record_pre_execution_failure(
+                lifecycle_store,
+                &options.identity.initial_plan,
+                &options.identity.initial_run_id,
+                &error,
+                test_base::PHASE,
+            )?;
+            let mut report = pre_execution_failure_report(
+                stores,
+                options.identity.cook_id.clone(),
+                Vec::new(),
+                pre_execution_failure_details(None, &error),
+                error,
+                Some(&options.identity.initial_run_id),
+            );
+            if baseline_red {
+                report.value.status = CookStatus::BaselineRed;
+                report.value.terminal_failure_classification =
+                    Some(test_base::BASELINE_RED.to_string());
+            }
+            return Ok(ControlFlow::Break(report));
+        }
+    }
     // A repro must fail on the pinned base before any provider work starts;
     // one that passes there does not reproduce the issue (#17653).
     if !options.gates.repro.is_empty()
