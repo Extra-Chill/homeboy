@@ -10,7 +10,7 @@ In aggregate cleanup, `--limit N` lowers the shared JSON detail budget to at mos
 
 ## `homeboy cleanup compact-store`
 
-On legacy observation stores, space freed by data repairs stays on SQLite's
+Space freed by observation-store upgrades and retention stays on SQLite's
 freelist until reclaimed. Stop the Homeboy daemon and pause other Homeboy
 processes that use the same store, then run:
 
@@ -19,13 +19,13 @@ homeboy --placement local cleanup compact-store
 ```
 
 This is explicit, synchronous maintenance, not part of store open or any
-automatic sweep. It enables incremental auto-vacuum. A legacy store without
-an auto-vacuum page map needs one full SQLite `VACUUM`, which can take time,
-block other writers, and require up to twice the database size in additional
-free disk space. On a successful conversion the command reports
-`auto_vacuum: "incremental"` and `converted: true`; on an already-incremental
-store (including new stores), it reports `converted: false` and does not
-rewrite the file. Restart the daemon afterward. Subsequent terminal retention
+automatic sweep. It enables incremental auto-vacuum and runs a full SQLite
+`VACUUM` if the store has free pages or needs an auto-vacuum page map. That
+rewrite can take time, block other writers, and require up to twice the
+database size in additional free disk space. The command reports
+`auto_vacuum: "incremental"`; `converted` reports whether the auto-vacuum
+mode changed, not whether the file was rewritten. Restart the daemon afterward.
+Subsequent terminal retention
 passes reclaim at most 32 pages each, even when no runs expire in that pass.
 
 ## `homeboy cleanup artifacts`
@@ -372,7 +372,7 @@ A specialist survives only when it accepts a *narrowing* argument the aggregate
 cannot express, or when it is the operator escape hatch for a policy the
 aggregate deliberately never applies:
 
-- `cleanup compact-store` — explicitly convert legacy observation stores while offline.
+- `cleanup compact-store` — explicitly reclaim free pages and enable incremental vacuum while offline.
 - `cleanup artifacts` — `--path`, `--all-worktrees`, `--self`, `--temp-root`, `--sort`,
   `--merged-only`, `--min-age-days`, `--include-active-worktrees`.
 - `runs artifact cleanup-persisted` — `--run-id`, `--kind`, `--type`,

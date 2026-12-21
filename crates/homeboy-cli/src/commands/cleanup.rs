@@ -256,7 +256,7 @@ pub fn run(args: CleanupArgs, placement: homeboy::cli_surface::Placement) -> Cmd
         Some(CleanupCommand::CompactStore) => {
             let store =
                 homeboy::core::observation::ObservationStore::open_initialized_for_lifecycle()?;
-            let converted = store.enable_incremental_vacuum()?;
+            let converted = store.compact_store()?;
             Ok((
                 serde_json::json!({"auto_vacuum": "incremental", "converted": converted}),
                 0,

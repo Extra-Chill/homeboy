@@ -11,10 +11,8 @@ pub const CONTROL_PLANE_EVENT_RETENTION_LIMIT: i64 = 100;
 /// Canonical event kinds whose payload outlives the bounded progress window.
 ///
 /// `run.cancelled` is an authority, not telemetry: it is a run's immutable
-/// first cancellation cause, which a later cancellation reuses (#15718). Its payload is copied into the
-/// `durable_event_json` column at insert, which the per-run pruning never
-/// touches. The bounded stream (`event_json`) and its retention cursor are
-/// unchanged, so pagination never sees a gap.
+/// first cancellation cause, which a later cancellation reuses (#15718).
+/// The durable flag keeps its single payload after it leaves the rolling window.
 ///
 /// `run.transitioned` is the audit record a compare-and-swap terminal
 /// transition appends in its commit (#15718). A run has a handful at most, so
@@ -117,18 +115,18 @@ impl ObservationStore {
         &self,
         run: &RunId,
     ) -> Result<Option<Vec<ControlPlaneEvent>>> {
-        self.read_control_plane_event_stream(run, "event_json")
+        self.read_control_plane_event_stream(run, "in_window = 1")
     }
 
     /// Logs can also page through preserved history outside the rolling API window.
     pub fn control_plane_log_stream(&self, run: &RunId) -> Result<Option<Vec<ControlPlaneEvent>>> {
-        self.read_control_plane_event_stream(run, "COALESCE(event_json, durable_event_json)")
+        self.read_control_plane_event_stream(run, "event_json IS NOT NULL")
     }
 
     fn read_control_plane_event_stream(
         &self,
         run: &RunId,
-        payload: &str,
+        visibility: &str,
     ) -> Result<Option<Vec<ControlPlaneEvent>>> {
         if self.get_run(run.as_str())?.is_none() {
             return Ok(None);
@@ -137,7 +135,7 @@ impl ObservationStore {
         if !has_ledger {
             return Ok(Some(Vec::new()));
         }
-        let mut statement = self.connection.prepare(&format!("SELECT event_id, sequence, {payload} FROM control_plane_event_appends WHERE run_id = ?1 AND {payload} IS NOT NULL ORDER BY sequence")).map_err(|error| self.read_error("list control-plane events", error))?;
+        let mut statement = self.connection.prepare(&format!("SELECT event_id, sequence, event_json FROM control_plane_event_appends WHERE run_id = ?1 AND {visibility} ORDER BY sequence")).map_err(|error| self.read_error("list control-plane events", error))?;
         let rows = statement
             .query_map([run.as_str()], |row| {
                 Ok((
@@ -163,9 +161,8 @@ impl ObservationStore {
 
     /// The first event of `kind` for this run whose payload is still durable.
     ///
-    /// Durable kinds are read from `durable_event_json`, which survives payload
-    /// pruning; other kinds are found only while their bounded `event_json`
-    /// payload is retained.
+    /// Durable payloads survive window pruning; unarchived payloads are
+    /// found only while still in the rolling window.
     pub fn durable_control_plane_event(
         &self,
         run: &RunId,
@@ -175,11 +172,10 @@ impl ObservationStore {
         if !has_ledger {
             return Ok(None);
         }
-        let payload = "COALESCE(durable_event_json, event_json)";
         let found: Option<(String, u64, String)> = self
             .connection
             .query_row(
-                &format!("SELECT event_id, sequence, {payload} FROM control_plane_event_appends WHERE run_id = ?1 AND {payload} IS NOT NULL AND json_extract({payload}, '$.kind') = ?2 ORDER BY sequence LIMIT 1"),
+                "SELECT event_id, sequence, event_json FROM control_plane_event_appends WHERE run_id = ?1 AND json_extract(event_json, '$.kind') = ?2 ORDER BY sequence LIMIT 1",
                 params![run.as_str(), kind],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
@@ -205,8 +201,7 @@ impl ObservationStore {
         if !has_ledger {
             return Ok(Vec::new());
         }
-        let payload = "COALESCE(durable_event_json, event_json)";
-        let mut statement = self.connection.prepare(&format!("SELECT event_id, sequence, {payload} FROM control_plane_event_appends WHERE run_id = ?1 AND {payload} IS NOT NULL AND json_extract({payload}, '$.kind') = ?2 ORDER BY sequence LIMIT ?3")).map_err(sqlite_error("read durable events"))?;
+        let mut statement = self.connection.prepare("SELECT event_id, sequence, event_json FROM control_plane_event_appends WHERE run_id = ?1 AND json_extract(event_json, '$.kind') = ?2 ORDER BY sequence LIMIT ?3").map_err(sqlite_error("read durable events"))?;
         let rows = statement
             .query_map(
                 params![run.as_str(), kind, PHASE_REPORT_RETENTION_LIMIT],
@@ -245,7 +240,7 @@ impl ObservationStore {
                 latest_sequence: None,
             }));
         }
-        let (earliest_sequence, latest_sequence) = self.connection.query_row("SELECT MIN(sequence), MAX(sequence) FROM control_plane_event_appends WHERE run_id = ?1 AND event_json IS NOT NULL", [run.as_str()], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|error| self.read_error("read control-plane event retention", error))?;
+        let (earliest_sequence, latest_sequence) = self.connection.query_row("SELECT MIN(sequence), MAX(sequence) FROM control_plane_event_appends WHERE run_id = ?1 AND in_window = 1", [run.as_str()], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|error| self.read_error("read control-plane event retention", error))?;
         Ok(Some(ControlPlaneEventRetention {
             schema: CONTROL_PLANE_EVENT_RETENTION_SCHEMA.to_string(),
             run: run.clone(),
@@ -277,7 +272,7 @@ pub(crate) fn append_control_plane_event_on(
             None,
         ));
     }
-    let existing: Option<(String, String, u64, Option<String>)> = connection.query_row("SELECT request_digest, event_id, sequence, COALESCE(event_json, durable_event_json) FROM control_plane_event_appends WHERE run_id = ?1 AND idempotency_digest = ?2", params![run.as_str(), idempotency_digest], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).optional().map_err(sqlite_error("read control-plane event receipt"))?;
+    let existing: Option<(String, String, u64, Option<String>)> = connection.query_row("SELECT request_digest, event_id, sequence, event_json FROM control_plane_event_appends WHERE run_id = ?1 AND idempotency_digest = ?2", params![run.as_str(), idempotency_digest], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).optional().map_err(sqlite_error("read control-plane event receipt"))?;
     if let Some((stored_digest, event_id, sequence, event_json)) = existing {
         if stored_digest != request_digest {
             return Err(Error::validation_invalid_argument(
@@ -340,7 +335,7 @@ pub(crate) fn append_control_plane_event_on(
     // Limit timing evidence atomically with the append. Replays were handled
     // above, so they neither consume this budget nor duplicate samples.
     if event.kind == "run.phase_spans" {
-        let count: u64 = connection.query_row("SELECT COUNT(*) FROM control_plane_event_appends WHERE run_id = ?1 AND json_extract(durable_event_json, '$.kind') = 'run.phase_spans'", [run.as_str()], |row| row.get(0)).map_err(sqlite_error("count phase reports"))?;
+        let count: u64 = connection.query_row("SELECT COUNT(*) FROM control_plane_event_appends WHERE run_id = ?1 AND durable = 1 AND json_extract(event_json, '$.kind') = 'run.phase_spans'", [run.as_str()], |row| row.get(0)).map_err(sqlite_error("count phase reports"))?;
         if count >= PHASE_REPORT_RETENTION_LIMIT {
             return Err(Error::validation_invalid_argument(
                 "phase_spans",
@@ -353,7 +348,7 @@ pub(crate) fn append_control_plane_event_on(
     // Preserve early semantic controller events (including staging failures),
     // not periodic heartbeats or raw output. Bound the archive independently
     // of the rolling API window and of durable authority/timing events.
-    let durable_json = (is_durable_control_plane_event_kind(&event.kind)
+    let durable = is_durable_control_plane_event_kind(&event.kind)
         || (sequence <= CONTROLLER_LOG_HISTORY_LIMIT
             && request.actor == "controller"
             && !matches!(event.kind.as_str(), "runner.stdout" | "runner.stderr")
@@ -361,10 +356,9 @@ pub(crate) fn append_control_plane_event_on(
                 .data
                 .pointer("/transport/metadata/provider_activity")
                 .is_none()
-            && !is_log_heartbeat(&event.kind, &event.data)))
-    .then_some(json.as_str());
-    connection.execute("INSERT INTO control_plane_event_appends(run_id, idempotency_digest, request_digest, event_id, sequence, event_json, durable_event_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![run.as_str(), idempotency_digest, request_digest, event.event.as_str(), sequence, json, durable_json, chrono::Utc::now().to_rfc3339()]).map_err(sqlite_error("persist control-plane event"))?;
-    connection.execute("UPDATE control_plane_event_appends SET event_json = NULL WHERE run_id = ?1 AND event_json IS NOT NULL AND sequence <= (SELECT MAX(sequence) - ?2 FROM control_plane_event_appends WHERE run_id = ?1)", params![run.as_str(), CONTROL_PLANE_EVENT_RETENTION_LIMIT]).map_err(sqlite_error("prune control-plane event payloads"))?;
+            && !is_log_heartbeat(&event.kind, &event.data));
+    connection.execute("INSERT INTO control_plane_event_appends(run_id, idempotency_digest, request_digest, event_id, sequence, event_json, in_window, durable, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)", params![run.as_str(), idempotency_digest, request_digest, event.event.as_str(), sequence, json, durable, chrono::Utc::now().to_rfc3339()]).map_err(sqlite_error("persist control-plane event"))?;
+    connection.execute("UPDATE control_plane_event_appends SET in_window = 0, event_json = CASE WHEN durable = 1 THEN event_json END WHERE run_id = ?1 AND in_window = 1 AND sequence <= ?2 - ?3", params![run.as_str(), sequence, CONTROL_PLANE_EVENT_RETENTION_LIMIT]).map_err(sqlite_error("prune control-plane event payloads"))?;
     Ok(event)
 }
 
@@ -582,7 +576,7 @@ mod tests {
         let durable: i64 = store
             .connection
             .query_row(
-                "SELECT COUNT(*) FROM control_plane_event_appends WHERE run_id = 'run-1' AND durable_event_json IS NOT NULL",
+                "SELECT COUNT(*) FROM control_plane_event_appends WHERE run_id = 'run-1' AND durable = 1",
                 [],
                 |row| row.get(0),
             )
