@@ -1071,7 +1071,10 @@ mod tests {
             completed_at: "2026-01-01T00:00:04Z".to_string(),
             outcome: ControlPlaneActionOutcome::Succeeded,
             resource: ControlPlaneRun::new(run),
-            result: ControlPlaneActionPayload::empty(),
+            result: ControlPlaneActionPayload {
+                schema: "test/result".to_string(),
+                data: serde_json::json!({"report": "single-copy-result"}),
+            },
             message: None,
         };
         let terminal = ControlPlaneEffectTerminal {
@@ -1094,7 +1097,23 @@ mod tests {
             .terminalize_control_plane_effect(&intent.effect_id, reclaimed.lease_fence, &terminal)
             .unwrap();
         assert_eq!(terminalized.state, ControlPlaneEffectState::Terminal);
-        assert_eq!(terminalized.terminal, Some(terminal));
+        assert_eq!(
+            store
+                .control_plane_effect_status(&intent.effect_id)
+                .unwrap()
+                .unwrap()
+                .terminal,
+            Some(terminal)
+        );
+        let row: String = store
+            .connection
+            .query_row(
+                "SELECT terminal_json FROM control_plane_action_claims WHERE effect_id = ?1",
+                [&intent.effect_id.0],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(row.matches("single-copy-result").count(), 1);
     }
 
     /// #19556: an owner whose lease expired while it worked records its
@@ -1206,7 +1225,7 @@ mod tests {
             let row_bytes: i64 = store
                 .connection
                 .query_row(
-                    "SELECT length(terminal_json) + coalesce(length(acknowledgement_json), 0) + coalesce(length(audit_json), 0) FROM control_plane_action_claims WHERE effect_id = ?1",
+                    "SELECT length(terminal_json) FROM control_plane_action_claims WHERE effect_id = ?1",
                     [&intent.effect_id.0],
                     |row| row.get(0),
                 )
