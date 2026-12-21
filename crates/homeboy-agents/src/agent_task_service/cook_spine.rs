@@ -1491,6 +1491,16 @@ pub(super) fn run_cook_spine(
                     // Host-level admission for this local attempt only. The
                     // slot is held while the provider runs and released when
                     // this dispatch scope ends.
+                    let heartbeat_provider_timeout_ms = dispatch_plan
+                        .tasks
+                        .first()
+                        .map(|task| {
+                            crate::agent_task_timeout::effective_provider_timeout_ms(
+                                task.limits.timeout_ms.or(dispatch_plan.options.timeout_ms),
+                                task.limits.max_runtime_ms,
+                            )
+                        })
+                        .unwrap_or(crate::agent_task_timeout::DEFAULT_PROVIDER_TIMEOUT_MS);
                     let _local_dispatch_lease =
                         super::cook_local_dispatch::admit_local_provider_attempt(
                             lifecycle_store,
@@ -1498,6 +1508,7 @@ pub(super) fn run_cook_spine(
                             &cook_id,
                             &run_id,
                             attempt,
+                            Duration::from_millis(heartbeat_provider_timeout_ms),
                         )?;
                     super::cook_task_pr::recheck_cook_task_pr(&dispatch_plan)?;
                     let (heartbeat_stop, heartbeat_wait) = mpsc::channel();
@@ -1532,16 +1543,6 @@ pub(super) fn run_cook_spine(
                         .tasks
                         .first()
                         .map(|task| task.executor.backend.clone());
-                    let heartbeat_provider_timeout_ms = dispatch_plan
-                        .tasks
-                        .first()
-                        .map(|task| {
-                            crate::agent_task_timeout::effective_provider_timeout_ms(
-                                task.limits.timeout_ms.or(dispatch_plan.options.timeout_ms),
-                                task.limits.max_runtime_ms,
-                            )
-                        })
-                        .unwrap_or(crate::agent_task_timeout::DEFAULT_PROVIDER_TIMEOUT_MS);
                     // Captured before the spawn: the budget lives in a
                     // thread-local, and the heartbeat runs on a thread of its
                     // own that would otherwise start unbudgeted.
@@ -1751,6 +1752,32 @@ pub(super) fn run_cook_spine(
                 }
             })();
             if let Err(error) = execution {
+                if error.details["pre_execution_phase"] == "local_dispatch_admission" {
+                    if provider_lookup_cancelled(lifecycle_store, &cook_id, &run_id) {
+                        return Ok(stores.report(CookReportInput {
+                            cook_id: cook_id.clone(),
+                            status: CookStatus::Cancelled,
+                            disposition: CookDisposition::Terminal,
+                            attempts,
+                            finalization: None,
+                            stop_reason: Some(
+                                "Cook cancelled while queued for local admission".into(),
+                            ),
+                            exit_code: 1,
+                            invocation_latest_run_id: Some(&run_id),
+                        }));
+                    }
+                    if let Some(deadline) = expired_cook_deadline() {
+                        return Ok(cook_deadline_report(
+                            stores,
+                            cook_id,
+                            attempts,
+                            &run_id,
+                            &deadline,
+                            &format!("attempt {attempt} could be admitted locally"),
+                        ));
+                    }
+                }
                 let cursor = CookAttemptCursor {
                     run_id,
                     attempt,

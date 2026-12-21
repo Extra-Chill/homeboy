@@ -1,7 +1,7 @@
-//! Host-wide admission for local deterministic gates (#18555).
+//! Host-wide admission for local Cook providers and deterministic gates.
 //!
 //! Every Homeboy process on a host that shares one data root queues its local
-//! gates through one registry. Ranking reuses the Lab step queue policy
+//! work through one registry. Ranking reuses the Lab step queue policy
 //! ([`crate::lab_capacity::admission_order`]): priority lane, then the
 //! least-occupied owner, then arrival, with the owner share cap while another
 //! owner waits. Leases are OS file locks, so a killed process cannot strand a
@@ -15,7 +15,7 @@
 //!
 //! Each gate reserves its [`GateWeight`] (#20171): running gates' reserved
 //! CPUs plus the candidate's must fit the host's CPUs, and light gates ride a
-//! bounded lane that load holds and heavy waiters never stop.
+//! lane that bypasses load and CPU weight holds but shares the global cap.
 use crate::lab_capacity::gate_weight::{light_lane_slots, GateWeight, GateWeightSource};
 use crate::lab_capacity::{
     admission_order, eta_upper_bound_seconds, owner_max_share_percent, owner_slot_cap, LabPriority,
@@ -30,14 +30,18 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// Positive slot limit for local gates on this host.
+/// Positive slot limit for local Cook providers and gates on this host.
 pub const LOCAL_GATE_SLOTS_ENV: &str = "HOMEBOY_LOCAL_GATE_SLOTS";
 /// Positive one-minute load at which heavy local gates stop being admitted
 /// while another heavy local gate already holds a slot.
 pub const LOCAL_GATE_MAX_LOAD_ENV: &str = "HOMEBOY_LOCAL_GATE_MAX_LOAD";
 const REGISTRY_DIR: &str = "local-gate-admission";
-/// How often a queued local gate re-checks admission.
+/// How often a queued request re-checks admission.
 const ADMISSION_POLL: Duration = Duration::from_millis(250);
+
+fn sample_load() -> Option<f64> {
+    crate::host_load::host_load_averages().map(|load| load[0])
+}
 
 /// What admitted local gates hold, by lane.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -73,9 +77,9 @@ struct Candidate {
 }
 
 /// The one local admission predicate: the constraint that holds `candidate`,
-/// or `None` when it would be admitted. A light gate is bounded only by the
-/// light lane's cap. A heavy gate is held by load at or above the threshold,
-/// by the slot limit, and by CPU weight that would exceed the host's CPUs,
+/// or `None` when it would be admitted. All work shares the slot limit.
+/// Light gates also have their own lane cap; heavy work is held by load at
+/// or above the threshold and by CPU weight that would exceed the host's CPUs,
 /// but load and weight only while another heavy gate runs, so one gate
 /// always makes forward progress. Pressure wins because it keeps holding
 /// after a slot frees.
@@ -85,13 +89,12 @@ fn admission_hold(
     held: Held,
     candidate: Candidate,
 ) -> Option<&'static str> {
-    if candidate.light {
-        return (held.light >= registry.light_slots).then_some("light_lane");
-    }
-    if held.heavy > 0 && load.is_some_and(|load| load >= registry.max_load) {
+    if !candidate.light && held.heavy > 0 && load.is_some_and(|load| load >= registry.max_load) {
         Some("pressure")
-    } else if held.heavy >= registry.limit {
+    } else if held.heavy + held.light >= registry.limit {
         Some("slots")
+    } else if candidate.light {
+        (held.light >= registry.light_slots).then_some("light_lane")
     } else if held.heavy > 0 && held.reserved + candidate.cpu_weight > registry.cpus {
         Some("cpu_weight")
     } else {
@@ -106,7 +109,8 @@ pub struct LocalGateClaim {
     /// otherwise the Cook.
     pub owner: String,
     pub cook_id: String,
-    /// Public gate label (`gate-<index>`); private command text never lands here.
+    pub run_id: Option<String>,
+    /// Public work label (`gate-<index>` or `provider`); never command text.
     pub gate: String,
     pub priority: LabPriority,
     /// Declared run time, used only for waiters' ETA estimates.
@@ -125,6 +129,8 @@ struct Entry {
     #[serde(default)]
     owner: String,
     cook_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_id: Option<String>,
     gate: String,
     #[serde(default)]
     priority: LabPriority,
@@ -162,18 +168,18 @@ impl Entry {
         }
     }
 
-    fn weight_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "cpu_weight": self.cpu_weight,
-            "weight_source": self.weight_source,
-            "light": self.light,
-        })
+    fn with_weight(&self, mut value: serde_json::Value) -> serde_json::Value {
+        value["cpu_weight"] = serde_json::json!(self.cpu_weight);
+        value["weight_source"] = serde_json::json!(self.weight_source);
+        value["light"] = serde_json::json!(self.light);
+        value
     }
 
     fn remaining(&self, now: u64) -> Option<Duration> {
         let budget = Duration::from_secs(self.budget_seconds?);
         let elapsed = Duration::from_millis(now.saturating_sub(self.started_at_ms.unwrap_or(now)));
-        Some(budget.saturating_sub(elapsed))
+        // A live holder that has already overrun its budget has no usable ETA.
+        budget.checked_sub(elapsed).filter(|left| !left.is_zero())
     }
 }
 
@@ -210,10 +216,18 @@ impl Registry {
         Self::configured(root).map(Some)
     }
 
+    /// Use the same queue against an explicitly bound Cook data root.
+    pub fn in_data_root(data_root: &std::path::Path) -> Result<Self> {
+        Self::configured(data_root.join(REGISTRY_DIR))
+    }
+
+    /// Read capacity and queue standing without acquiring or modifying a lease.
+    pub fn snapshot(&self) -> serde_json::Value {
+        snapshot_for(self, sample_load())
+    }
+
     fn configured(root: PathBuf) -> Result<Self> {
-        let cpus = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1);
+        let cpus = crate::host_load::host_cpu_count();
         let limit = std::env::var(LOCAL_GATE_SLOTS_ENV)
             .ok()
             .map(|value| {
@@ -227,7 +241,7 @@ impl Registry {
                     })
             })
             .transpose()?
-            .unwrap_or((cpus / 2).max(1));
+            .unwrap_or((cpus / 4).clamp(1, 4));
         let max_load = std::env::var(LOCAL_GATE_MAX_LOAD_ENV)
             .ok()
             .map(|value| {
@@ -270,8 +284,10 @@ impl Registry {
         lock.lock_exclusive().map_err(io)?;
         let state = self.root.join("queue.json");
         let mut entries: Vec<Entry> = match fs::read(&state) {
-            // A torn or foreign file must not wedge every local gate.
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            // Do not treat unreadable state as spare capacity.
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
+                Error::internal_unexpected(format!("invalid local admission queue: {error}"))
+            })?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => vec![],
             Err(error) => return Err(io(error)),
         };
@@ -309,9 +325,8 @@ impl Registry {
         })
     }
 
-    /// Why the next heavy gate would wait: the winning constraint, its
-    /// measured value against the threshold, what clears it, and when it is
-    /// re-checked. `remaining` covers the admitted heavy gates.
+    /// Why local work would wait, using the budgets of the holders that
+    /// consume the binding resource.
     fn hold(
         &self,
         load: Option<f64>,
@@ -338,6 +353,13 @@ impl Registry {
                         eta_upper_bound_seconds(remaining, 1, 1),
                     )
             }
+            "light_lane" => (
+                serde_json::json!(held.light),
+                serde_json::json!(self.light_slots),
+                format!("{} of {} light slots held", held.light, self.light_slots),
+                "a running light gate finishes".to_string(),
+                eta_upper_bound_seconds(remaining, 1, self.light_slots),
+            ),
             "cpu_weight" => (
                 serde_json::json!(held.reserved + next.cpu_weight),
                 serde_json::json!(self.cpus),
@@ -346,13 +368,13 @@ impl Registry {
                     held.reserved, next.cpu_weight, self.cpus
                 ),
                 "running local gates finish and release their CPU weight".to_string(),
-                eta_upper_bound_seconds(remaining, 1, active),
+                eta_upper_bound_seconds(remaining, 1, 1),
             ),
             _ => (
-                serde_json::json!(active),
+                serde_json::json!(active + held.light),
                 serde_json::json!(self.limit),
-                format!("{active} of {} slots held", self.limit),
-                "a running local gate finishes".to_string(),
+                format!("{} of {} slots held", active + held.light, self.limit),
+                "a running local provider or gate finishes".to_string(),
                 eta_upper_bound_seconds(remaining, 1, self.limit),
             ),
         };
@@ -385,6 +407,7 @@ impl Registry {
                 ticket: ticket.clone(),
                 owner: claim.owner,
                 cook_id: claim.cook_id,
+                run_id: claim.run_id,
                 gate: claim.gate,
                 priority: claim.priority,
                 budget_seconds: claim.budget.map(|budget| budget.as_secs().max(1)),
@@ -452,25 +475,46 @@ pub struct LocalGateQueueObservation {
 impl LocalGatePermit {
     fn queue_observation(&self, load: Option<f64>) -> LocalGateQueueObservation {
         let entries = live_entries(&self.registry.root);
-        let limit = self.registry.limit;
-        let (order, _) = ranked_waiters(&entries, limit, false);
-        let eta_seconds = order
-            .iter()
-            .position(|index| entries[*index].ticket == self.ticket)
-            .and_then(|position| {
-                let now = homeboy_engine_primitives::clock::now_ms();
-                let remaining = entries
-                    .iter()
-                    .filter(|entry| !entry.light && entry.started_at_ms.is_some())
-                    .map(|entry| entry.remaining(now))
-                    .collect::<Vec<_>>();
-                eta_upper_bound_seconds(&remaining, position + 1, limit)
-            });
+        let queue = QueueView::new(&self.registry, &entries, load);
+        let eta_seconds = self.standing(&queue)["eta_seconds"].as_u64();
         LocalGateQueueObservation {
             load,
             max_load: self.registry.max_load,
             eta_seconds,
         }
+    }
+
+    /// The same live wait evidence as capacity, selected by this permit's ticket.
+    pub fn waiting(&self) -> serde_json::Value {
+        let load = sample_load();
+        let entries = live_entries(&self.registry.root);
+        let queue = QueueView::new(&self.registry, &entries, load);
+        let mut wait = self.standing(&queue);
+        if wait.is_object() {
+            attach_wait_evidence(
+                &mut wait,
+                &serde_json::json!(queue.holders()),
+                self.registry.pressure(load),
+            );
+        }
+        wait
+    }
+
+    fn standing(&self, queue: &QueueView<'_>) -> serde_json::Value {
+        let entries = queue.entries;
+        let Some(index) = entries.iter().position(|entry| entry.ticket == self.ticket) else {
+            return serde_json::Value::Null;
+        };
+        let order = if entries[index].light {
+            &queue.light_order
+        } else {
+            &queue.order
+        };
+        order
+            .iter()
+            .position(|&waiter| waiter == index)
+            .map(|position| queue.waiter(order, position))
+            .unwrap_or_default()
     }
 
     /// Admit when this waiter heads its lane's ranked queue and
@@ -486,7 +530,12 @@ impl LocalGatePermit {
                     return Err("queue_order");
                 };
                 let candidate = entries[index].candidate();
-                let (order, _) = ranked_waiters(entries, limit, candidate.light);
+                let lane_slots = if candidate.light {
+                    registry.light_slots
+                } else {
+                    limit
+                };
+                let (order, _) = ranked_waiters(entries, lane_slots, candidate.light);
                 let hold = admission_hold(registry, load, held, candidate);
                 if hold.is_some() || order.first() != Some(&index) {
                     return Err(hold.unwrap_or("queue_order"));
@@ -545,7 +594,7 @@ impl LocalGatePermit {
             if cancelled() {
                 return Ok(ControlFlow::Continue(None));
             }
-            let load = homeboy_engine_primitives::host_telemetry::load_average().map(|l| l.one);
+            let load = sample_load();
             if let Some(recheck) = &mut before_admission {
                 let redirect = recheck(self.queue_observation(load));
                 // Remote observations may take time; cancellation still wins.
@@ -578,113 +627,86 @@ impl Drop for LocalGatePermit {
 /// needs no daemon transport. Field names follow the Lab step queue snapshot.
 pub fn snapshot() -> Result<serde_json::Value> {
     match Registry::host()? {
-        Some(registry) => snapshot_for(
-            &registry,
-            homeboy_engine_primitives::host_telemetry::load_average().map(|load| load.one),
-        ),
+        Some(registry) => Ok(registry.snapshot()),
         None => Ok(serde_json::json!({"available": false, "reason": "test isolation"})),
     }
 }
 
 /// Queue standing and the pressure hold for one Cook in a capacity snapshot.
 pub fn waiting_cook(snapshot: &serde_json::Value, ids: &[&str]) -> Option<serde_json::Value> {
-    let mut wait = snapshot["waiting"]
-        .as_array()?
+    let waiting = snapshot["waiting"].as_array()?;
+    let mut wait = ids
         .iter()
-        .find(|entry| {
-            entry["cook_id"]
-                .as_str()
-                .is_some_and(|id| ids.contains(&id))
+        .find_map(|id| {
+            waiting
+                .iter()
+                .find(|entry| entry["run_id"].as_str() == Some(*id))
+        })
+        .or_else(|| {
+            waiting.iter().find(|entry| {
+                entry["cook_id"]
+                    .as_str()
+                    .is_some_and(|id| ids.contains(&id))
+            })
         })?
         .clone();
-    if wait["hold"].is_null() {
-        wait["hold"] = snapshot["hold"].clone();
-    }
-    wait["holders"] = snapshot["holders"].clone();
-    wait["pressure"] = snapshot["pressure"].clone();
-    wait["eta_kind"] = snapshot["eta_kind"].clone();
+    attach_wait_evidence(
+        &mut wait,
+        &snapshot["holders"],
+        snapshot["pressure"].clone(),
+    );
     Some(wait)
 }
 
-fn snapshot_for(registry: &Registry, load: Option<f64>) -> Result<serde_json::Value> {
+fn attach_wait_evidence(
+    wait: &mut serde_json::Value,
+    holders: &serde_json::Value,
+    pressure: serde_json::Value,
+) {
+    if let Some(hold) = wait
+        .as_object_mut()
+        .and_then(|map| map.remove("hold_detail"))
+    {
+        wait["hold"] = hold;
+    }
+    let light = wait["light"].as_bool();
+    let all_lanes = matches!(
+        wait["hold"]["constraint"].as_str(),
+        Some("slots" | "queue_order")
+    );
+    wait["holders"] = serde_json::json!(holders
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|holder| all_lanes || holder["light"].as_bool() == light)
+        .collect::<Vec<_>>());
+    wait["pressure"] = pressure;
+}
+
+fn snapshot_for(registry: &Registry, load: Option<f64>) -> serde_json::Value {
     let limit = registry.limit;
-    let pressure = registry.pressure(load);
-    let entries = &live_entries(&registry.root);
-    let now = homeboy_engine_primitives::clock::now_ms();
-    let (order, cap) = ranked_waiters(entries, limit, false);
-    let (light_order, _) = ranked_waiters(entries, limit, true);
-    let held = Held::of(entries);
-    let holders = entries
-        .iter()
-        .filter(|entry| entry.started_at_ms.is_some())
+    let entries = live_entries(&registry.root);
+    let queue = QueueView::new(registry, &entries, load);
+    let held = queue.held;
+    let waiting = [&queue.order, &queue.light_order]
+        .into_iter()
+        .flat_map(|order| queue.lane_waiters(order))
         .collect::<Vec<_>>();
-    let remaining = holders
-        .iter()
-        .filter(|entry| !entry.light)
-        .map(|entry| entry.remaining(now))
-        .collect::<Vec<_>>();
-    let with_weight = |mut value: serde_json::Value, entry: &Entry| {
-        if let (Some(value), Some(weight)) =
-            (value.as_object_mut(), entry.weight_json().as_object())
-        {
-            value.extend(weight.clone());
-        }
-        value
-    };
-    let holder_values = holders
-        .iter()
-        .map(|entry| {
-            with_weight(
-                serde_json::json!({
-                    "owner": entry.owner(), "cook_id": entry.cook_id, "gate": entry.gate,
-                    "priority": entry.priority, "slot": entry.slot,
-                    "elapsed_seconds": now.saturating_sub(entry.started_at_ms.unwrap_or(now)) / 1000,
-                    "budget_seconds": entry.budget_seconds,
-                    "daemon_slot": entry.daemon_job.is_some(),
-                }),
-                entry,
-            )
-        })
-        .collect::<Vec<_>>();
-    let waiting = order
-        .iter()
-        .chain(&light_order)
-        .enumerate()
-        .map(|(index, ticket)| {
-            let entry = &entries[*ticket];
-            let position = if entry.light {
-                index + 1 - order.len()
-            } else {
-                index + 1
-            };
-            with_weight(
-                serde_json::json!({
-                    "queue_position": position, "owner": entry.owner(), "cook_id": entry.cook_id,
-                    "gate": entry.gate, "priority": entry.priority,
-                    "waited_seconds": now.saturating_sub(entry.queued_at_ms) / 1000,
-                    "eta_seconds": (!entry.light)
-                        .then(|| eta_upper_bound_seconds(&remaining, position, limit))
-                        .flatten(),
-                    "hold": admission_hold(registry, load, held, entry.candidate()),
-                }),
-                entry,
-            )
-        })
-        .collect::<Vec<_>>();
-    // The next heavy gate is the head heavy waiter, else a one-CPU gate.
-    let next = order
+    let next = queue
+        .order
         .first()
-        .map(|ticket| entries[*ticket].candidate())
+        .map(|&index| entries[index].candidate())
         .unwrap_or(Candidate {
             cpu_weight: 1,
             light: false,
         });
-    let hold = registry.hold(load, held, next, &remaining);
-    Ok(serde_json::json!({
+    let hold = queue.hold(next);
+    let active = held.heavy + held.light;
+    serde_json::json!({
         "available": true,
-        "active_slots": held.heavy,
+        "active_slots": active,
         // Effective: a slot that admission would hold is not free.
-        "free_slots": if hold.is_null() { limit.saturating_sub(held.heavy) } else { 0 },
+        "free_slots": if hold.is_null() { limit.saturating_sub(active) } else { 0 },
         "admissible": hold.is_null(),
         "hold": hold,
         "slot_limit": limit,
@@ -692,13 +714,116 @@ fn snapshot_for(registry: &Registry, load: Option<f64>) -> Result<serde_json::Va
         "reserved_cpu_weight": held.reserved,
         "light_lane": {"active": held.light, "slots": registry.light_slots},
         "owner_max_share_percent": owner_max_share_percent(),
-        "owner_slot_cap": cap,
-        "lab_charged_holders": count_charged(entries),
-        "holders": holder_values,
+        "owner_slot_cap": queue.cap,
+        "lab_charged_holders": count_charged(&entries),
+        "holders": queue.holders(),
         "waiting": waiting,
         "eta_kind": "upper_bound_from_declared_budgets",
-        "pressure": pressure,
-    }))
+        "pressure": registry.pressure(load),
+    })
+}
+
+struct QueueView<'a> {
+    registry: &'a Registry,
+    entries: &'a [Entry],
+    load: Option<f64>,
+    now: u64,
+    held: Held,
+    order: Vec<usize>,
+    light_order: Vec<usize>,
+    cap: usize,
+}
+
+impl<'a> QueueView<'a> {
+    fn new(registry: &'a Registry, entries: &'a [Entry], load: Option<f64>) -> Self {
+        let (order, cap) = ranked_waiters(entries, registry.limit, false);
+        let (light_order, _) = ranked_waiters(entries, registry.light_slots, true);
+        Self {
+            registry,
+            entries,
+            load,
+            order,
+            light_order,
+            cap,
+            now: homeboy_engine_primitives::clock::now_ms(),
+            held: Held::of(entries),
+        }
+    }
+
+    fn running(&self) -> impl Iterator<Item = &Entry> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.started_at_ms.is_some())
+    }
+
+    fn remaining(&self, light: Option<bool>) -> Vec<Option<Duration>> {
+        self.running()
+            .filter(|entry| light.is_none_or(|light| entry.light == light))
+            .map(|entry| entry.remaining(self.now))
+            .collect()
+    }
+
+    fn hold(&self, candidate: Candidate) -> serde_json::Value {
+        let constraint = admission_hold(self.registry, self.load, self.held, candidate);
+        let lane = match constraint {
+            Some("slots") => None,
+            _ => Some(candidate.light),
+        };
+        self.registry
+            .hold(self.load, self.held, candidate, &self.remaining(lane))
+    }
+
+    fn holders(&self) -> Vec<serde_json::Value> {
+        self.running().map(|entry| entry.with_weight(serde_json::json!({
+            "owner": entry.owner(), "cook_id": entry.cook_id, "run_id": entry.run_id,
+            "gate": entry.gate, "priority": entry.priority, "slot": entry.slot,
+            "elapsed_seconds": self.now.saturating_sub(entry.started_at_ms.unwrap_or(self.now)) / 1000,
+            "budget_seconds": entry.budget_seconds,
+            "daemon_slot": entry.daemon_job.is_some(),
+        }))).collect()
+    }
+
+    fn lane_waiters(&self, order: &[usize]) -> Vec<serde_json::Value> {
+        (0..order.len())
+            .map(|position| self.waiter(order, position))
+            .collect()
+    }
+
+    fn waiter(&self, order: &[usize], position: usize) -> serde_json::Value {
+        let entry = &self.entries[order[position]];
+        let mut hold = self.hold(entry.candidate());
+        let eta = if position == 0 {
+            if hold.is_null() {
+                Some(0)
+            } else {
+                hold["eta_seconds"].as_u64()
+            }
+        } else {
+            // A conservative bound for this ranking: wait for all current
+            // holders, then for each waiter ahead to run alone. This also
+            // works when high load or CPU weights prevent filling all slots.
+            eta_upper_bound_seconds(&self.remaining(None), 1, 1).and_then(|running| {
+                order[..position].iter().try_fold(running, |total, &index| {
+                    total.checked_add(self.entries[index].budget_seconds?)
+                })
+            })
+        };
+        if hold.is_null() {
+            hold = serde_json::json!({
+                "constraint": "queue_order",
+                "detail": if position == 0 { "at the head of the local queue" } else { "earlier-ranked local work has precedence" },
+                "clear_condition": if position == 0 { "this request next checks admission" } else { "earlier-ranked work is admitted and capacity is available" },
+                "recheck_seconds": ADMISSION_POLL.as_secs_f64(),
+            });
+        }
+        entry.with_weight(serde_json::json!({
+            "queue_position": position + 1, "owner": entry.owner(), "cook_id": entry.cook_id,
+            "run_id": entry.run_id, "gate": entry.gate, "priority": entry.priority,
+            "waited_seconds": self.now.saturating_sub(entry.queued_at_ms) / 1000,
+            "eta_seconds": eta, "eta_kind": "upper_bound_from_declared_budgets",
+            "hold": hold["constraint"], "hold_detail": hold,
+        }))
+    }
 }
 
 fn count_charged(entries: &[Entry]) -> usize {
@@ -708,7 +833,7 @@ fn count_charged(entries: &[Entry]) -> usize {
         .count()
 }
 
-/// Local gates holding a host slot that no daemon step slot already covers.
+/// Local work holding a host slot that no daemon step slot already covers.
 /// The Lab daemon charges these against its step and runner admission
 /// budgets. Read-only and lock-free (the registry is replaced atomically), so
 /// admission loops can poll it; entries whose lease is no longer held are not
@@ -752,6 +877,7 @@ mod tests {
         LocalGateClaim {
             owner: owner.into(),
             cook_id: cook.into(),
+            run_id: None,
             gate: gate.into(),
             priority: LabPriority::Normal,
             budget: None,
@@ -814,7 +940,7 @@ mod tests {
         assert_eq!(decision, ControlFlow::Break("lab"));
         assert_eq!(waiter.slot(), None);
         drop(waiter);
-        assert!(snapshot_for(&reg(), Some(1.0)).unwrap()["waiting"]
+        assert!(snapshot_for(&reg(), Some(1.0))["waiting"]
             .as_array()
             .unwrap()
             .is_empty());
@@ -859,8 +985,8 @@ mod tests {
         assert!(second.try_admit(hot).unwrap().is_ok());
         assert_eq!(third.try_admit(hot).unwrap(), Err("light_lane"));
 
-        let snapshot = snapshot_for(&reg(), hot).unwrap();
-        assert_eq!(snapshot["active_slots"], 4);
+        let snapshot = snapshot_for(&reg(), hot);
+        assert_eq!(snapshot["active_slots"], 6);
         assert_eq!(snapshot["reserved_cpu_weight"], 32);
         assert_eq!(snapshot["light_lane"]["active"], 2);
         assert_eq!(snapshot["holders"][0]["cpu_weight"], 8);
@@ -898,12 +1024,53 @@ mod tests {
         assert!(second.try_admit(None).unwrap().is_ok());
         let third = reg().enqueue(weighted("c", unseen())).unwrap();
         assert_eq!(third.try_admit(None).unwrap(), Err("cpu_weight"));
-        let hold = &snapshot_for(&reg(), None).unwrap()["hold"];
+        let hold = &snapshot_for(&reg(), None)["hold"];
         assert_eq!(hold["constraint"], "cpu_weight");
         assert_eq!(
             hold["detail"],
             format!("16 CPUs reserved + {} requested > 18 CPUs", unseen().cpus)
         );
+    }
+
+    #[test]
+    fn concurrent_local_gates_share_slots_with_cook_providers() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let reg = || registry(root, 2);
+        let provider = reg()
+            .enqueue(claim("provider-cook", "provider-cook", "provider"))
+            .unwrap();
+        assert_eq!(provider.try_admit(None).unwrap(), Ok(()));
+        let gate_count = 5;
+        let first_poll = std::sync::Barrier::new(gate_count + 1);
+        let release = std::sync::Barrier::new(gate_count + 1);
+        std::thread::scope(|scope| {
+            for n in 0..gate_count {
+                let (first_poll, release, reg) = (&first_poll, &release, &reg);
+                scope.spawn(move || {
+                    let cook = format!("cook-{n}");
+                    let permit = reg().enqueue(claim(&cook, &cook, "gate-1")).unwrap();
+                    let decision = permit.try_admit(None).unwrap();
+                    first_poll.wait();
+                    release.wait();
+                    assert!(
+                        decision == Ok(())
+                            || decision == Err("slots")
+                            || decision == Err("queue_order")
+                    );
+                });
+            }
+            first_poll.wait();
+            let snapshot = snapshot_for(&reg(), None);
+            release.wait();
+            assert_eq!(snapshot["active_slots"], 2, "{snapshot}");
+            let waiting = snapshot["waiting"].as_array().unwrap();
+            assert_eq!(waiting.len(), gate_count - 1);
+            for (index, entry) in waiting.iter().enumerate() {
+                assert_eq!(entry["queue_position"], index + 1);
+                assert_eq!(entry["hold"], "slots");
+            }
+        });
     }
 
     #[test]
@@ -919,7 +1086,7 @@ mod tests {
             .unwrap();
         assert!(second.try_admit(None).unwrap().is_err());
         assert_eq!(second.slot(), None);
-        let snapshot = snapshot_for(&registry(root.path(), 1), None).unwrap();
+        let snapshot = snapshot_for(&registry(root.path(), 1), None);
         assert_eq!(snapshot["active_slots"], 1);
         assert_eq!(snapshot["free_slots"], 0);
         assert_eq!(snapshot["waiting"][0]["cook_id"], "cook-b");
@@ -928,7 +1095,7 @@ mod tests {
         drop(first);
         assert!(second.try_admit(None).unwrap().is_ok());
         assert_eq!(
-            snapshot_for(&registry(root.path(), 1), None).unwrap()["holders"][0]["cook_id"],
+            snapshot_for(&registry(root.path(), 1), None)["holders"][0]["cook_id"],
             "cook-b"
         );
     }
@@ -964,7 +1131,7 @@ mod tests {
         let first = registry(root.path(), 4).enqueue(busy).unwrap();
         assert!(first.try_admit(None).unwrap().is_ok());
 
-        let snapshot = snapshot_for(&registry(root.path(), 4), Some(26.77)).unwrap();
+        let snapshot = snapshot_for(&registry(root.path(), 4), Some(26.77));
         assert_eq!(snapshot["active_slots"], 1);
         assert_eq!(snapshot["admissible"], false);
         assert_eq!(snapshot["free_slots"], 0, "{snapshot}");
@@ -980,12 +1147,12 @@ mod tests {
         assert_eq!(hold["eta_seconds"], 120);
         assert_eq!(hold["recheck_seconds"], 0.25);
 
-        let calm = snapshot_for(&registry(root.path(), 4), Some(1.0)).unwrap();
+        let calm = snapshot_for(&registry(root.path(), 4), Some(1.0));
         assert_eq!(calm["admissible"], true);
         assert_eq!(calm["free_slots"], 3);
         assert!(calm["hold"].is_null());
 
-        let full = snapshot_for(&registry(root.path(), 1), None).unwrap();
+        let full = snapshot_for(&registry(root.path(), 1), None);
         assert_eq!(full["hold"]["constraint"], "slots");
         assert_eq!(full["hold"]["detail"], "1 of 1 slots held");
     }
@@ -1056,7 +1223,7 @@ mod tests {
         stepped.daemon_job = Some("job-1".into());
         let stepped = registry(root.path(), 4).enqueue(stepped).unwrap();
         assert!(stepped.try_admit(None).unwrap().is_ok());
-        let snapshot = snapshot_for(&registry(root.path(), 4), None).unwrap();
+        let snapshot = snapshot_for(&registry(root.path(), 4), None);
         assert_eq!(snapshot["active_slots"], 2);
         assert_eq!(snapshot["lab_charged_holders"], 1);
         assert_eq!(counted_holders_in(root.path()), 1);

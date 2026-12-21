@@ -564,7 +564,7 @@ pub(super) fn run_gate_argv(
         declared_plan,
         command,
         gate_environment,
-        homeboy_core::local_dispatch_admission::host_cpu_count(),
+        homeboy_core::host_load::host_cpu_count(),
     );
     let recheck = (gate_environment.auto_offload
         && !weight.light()
