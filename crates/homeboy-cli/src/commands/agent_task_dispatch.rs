@@ -181,9 +181,9 @@ pub struct DispatchArgs {
     #[arg(long = "task", value_name = "PROMPT", hide = true)]
     pub tasks: Vec<String>,
 
-    /// Existing local repo checkout or worktree path to cook in. For Cook,
-    /// omitting --repo infers its configured component when the Git remote maps
-    /// unambiguously to one registered component.
+    /// Existing linked worktree to cook in, or a registered primary checkout
+    /// to use as the source for a managed worktree derived from --head or
+    /// --task-url. Cook infers --repo from an unambiguous Git remote mapping.
     #[arg(long, value_name = "PATH")]
     pub cwd: Option<String>,
 
