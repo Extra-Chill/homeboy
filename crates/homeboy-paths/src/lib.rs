@@ -335,6 +335,12 @@ pub fn homeboy_data() -> Result<PathBuf> {
         }
     }
 
+    default_homeboy_data()
+}
+
+/// Data root without the explicit `HOMEBOY_DATA_DIR` override. Use for
+/// protecting the operator store even when an override points back to it.
+pub fn default_homeboy_data() -> Result<PathBuf> {
     #[cfg(windows)]
     {
         let base = env::var("LOCALAPPDATA")
@@ -349,17 +355,7 @@ pub fn homeboy_data() -> Result<PathBuf> {
 
     #[cfg(not(windows))]
     {
-        // A registered override outranks `XDG_DATA_HOME` deliberately, and
-        // reading it avoids a second unsynchronized `getenv` on this hot path.
-        //
-        // Note this branch is only reached when `HOMEBOY_DATA_DIR` is unset.
-        // The test harness sets that variable to `<home>/data`, which the
-        // check above short-circuits on — so under test the resolved data root
-        // is NOT `<home>/.local/share/homeboy`. A test that hardcodes the XDG
-        // layout instead of calling these functions will look in the wrong
-        // place; `artifact_content_serves_encoded_artifact_store_locator` did
-        // exactly that and failed on main until it was pointed at
-        // `artifact_root()`.
+        // A registered test home outranks `XDG_DATA_HOME` deliberately.
         let override_home = {
             let guard = home_root_override()
                 .lock()

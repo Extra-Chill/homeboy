@@ -597,6 +597,7 @@ impl ObservationStore {
             });
         }
         let connection = schema::open_readonly_connection(&path)?;
+        schema::reject_newer_schema(&connection, &path)?;
         Ok(Self {
             connection,
             path,

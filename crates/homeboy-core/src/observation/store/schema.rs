@@ -476,7 +476,12 @@ static SCHEMA_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 /// Read local observation-store status without creating the database.
 pub fn status() -> Result<ObservationDbStatus> {
     let path = paths::observation_db()?;
-    if !path.exists() {
+    if !path.try_exists().map_err(|error| {
+        crate::Error::internal_io(
+            error.to_string(),
+            Some(format!("inspect {}", path.display())),
+        )
+    })? {
         return Ok(ObservationDbStatus {
             path: path.to_string_lossy().to_string(),
             exists: false,
@@ -498,9 +503,7 @@ pub(crate) fn ensure_schema(connection: &Connection, path: &Path) -> Result<()> 
         .lock()
         .map_err(|_| crate::Error::internal_unexpected("observation schema lock poisoned"))?;
 
-    // The common case is an existing current store; read it without taking
-    // the writer lock so ordinary opens stay as cheap as they were.
-    if store_state(connection)? == StoreState::Current {
+    if check_schema_initialization(connection, path)? == StoreState::Current {
         return Ok(());
     }
 
@@ -516,7 +519,10 @@ pub(crate) fn ensure_schema(connection: &Connection, path: &Path) -> Result<()> 
             record_schema_version(&tx)?;
             super::cook_scheduler_migration::mark_repaired(&tx)?;
         }
-        StoreState::UpgradeV32 => upgrade_v32(&tx)?,
+        StoreState::UpgradeV32 => {
+            check_dev_migration(path)?;
+            upgrade_v32(&tx)?;
+        }
         StoreState::Unsupported(found) => return Err(unsupported_store_error(path, found)),
     }
     tx.commit()
@@ -553,7 +559,60 @@ fn store_state(connection: &Connection) -> Result<StoreState> {
     })
 }
 
+fn check_schema_initialization(connection: &Connection, path: &Path) -> Result<StoreState> {
+    let state = store_state(connection)?;
+    match state {
+        StoreState::Unsupported(found) => return Err(unsupported_store_error(path, found)),
+        StoreState::UpgradeV32 => check_dev_migration(path)?,
+        _ => {}
+    }
+    Ok(state)
+}
+
+fn check_dev_migration(path: &Path) -> Result<()> {
+    const ALLOW_MIGRATION: &str = "HOMEBOY_ALLOW_DEV_STORE_MIGRATION";
+    if homeboy_product_identity::is_release_build()
+        || std::env::var(ALLOW_MIGRATION).as_deref() == Ok("1")
+    {
+        return Ok(());
+    }
+    let default = paths::observation_db_in_root(&paths::default_homeboy_data()?);
+    if default.exists() && canonical_database_path(path)? == canonical_database_path(&default)? {
+        return Err(crate::Error::new(
+            crate::ErrorCode::ConfigInvalidValue,
+            format!("Development build refused to migrate the default observation store {} in place from schema {PREVIOUS_SCHEMA_VERSION} to {SCHEMA_VERSION}", path.display()),
+            serde_json::json!({ "path": path, "found_schema_version": PREVIOUS_SCHEMA_VERSION,
+                "required_schema_version": SCHEMA_VERSION }),
+        )
+        .with_hint(format!(
+            "Use {} to point this build at an isolated data directory. To deliberately migrate the default store with a dev build, set {ALLOW_MIGRATION}=1.",
+            paths::HOMEBOY_DATA_DIR_ENV
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn reject_newer_schema(connection: &Connection, path: &Path) -> Result<()> {
+    let version = current_schema_version(connection)?;
+    if version > SCHEMA_VERSION {
+        return Err(unsupported_store_error(path, Some(version)));
+    }
+    Ok(())
+}
+
 fn unsupported_store_error(path: &Path, found: Option<i64>) -> crate::Error {
+    if let Some(version) = found.filter(|version| *version > SCHEMA_VERSION) {
+        return crate::Error::new(
+            crate::ErrorCode::ObservationStoreNewerSchema,
+            format!("Observation store {} has schema version {version}, newer than version {SCHEMA_VERSION} supported by this Homeboy", path.display()),
+            serde_json::json!({
+                "path": path,
+                "found_schema_version": version,
+                "required_schema_version": SCHEMA_VERSION,
+            }),
+        )
+        .with_hint("Run `homeboy upgrade`, or `homeboy runner refresh-homeboy <runner>` for a runner store, to install a Homeboy that supports the recorded schema.");
+    }
     let found_label = found.map_or_else(
         || "an unversioned schema".to_string(),
         |version| format!("schema version {version}"),
@@ -593,10 +652,15 @@ pub(crate) fn open_initialized_connection(path: &Path) -> Result<Connection> {
         initialized.remove(&canonical);
     }
     if initialized.contains(&canonical) {
-        return open_connection(path);
+        let connection = open_connection(path)?;
+        if check_schema_initialization(&connection, path)? == StoreState::Current {
+            return Ok(connection);
+        }
+        initialized.remove(&canonical);
     }
     let connection = with_initialization_lock(path, || {
         let connection = open_connection(path)?;
+        check_schema_initialization(&connection, path)?;
         ensure_incremental_auto_vacuum(&connection)?;
         ensure_wal_journal_mode(&connection)?;
         ensure_schema(&connection, path)?;
@@ -928,8 +992,11 @@ fn table_exists(connection: &Connection, table: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn store_file_name_keeps_the_v32_ledger_in_place() {
-        assert_eq!(crate::paths::OBSERVATION_DB_FILENAME, "homeboy-v32.sqlite");
+    fn store_filename_is_versioned_except_for_grandfathered_v33() {
+        let filename = crate::paths::OBSERVATION_DB_FILENAME;
+        if (SCHEMA_VERSION, filename) != (33, "homeboy-v32.sqlite") {
+            assert_eq!(filename, format!("homeboy-v{SCHEMA_VERSION}.sqlite"));
+        }
     }
 
     use super::*;
@@ -1125,6 +1192,40 @@ mod tests {
                 "refusing a version {version} store must not modify it"
             );
         }
+    }
+
+    #[test]
+    fn dev_build_refuses_default_store_migration_before_writing() {
+        if homeboy_product_identity::is_release_build() {
+            return;
+        }
+        crate::test_support::with_isolated_home(|home| {
+            let _allow =
+                crate::test_support::EnvVarGuard::unset("HOMEBOY_ALLOW_DEV_STORE_MIGRATION");
+            #[cfg(windows)]
+            let _app_data = crate::test_support::EnvVarGuard::set("LOCALAPPDATA", home.path());
+            let default_dir = paths::default_homeboy_data().unwrap();
+            assert!(default_dir.starts_with(home.path()));
+            std::fs::create_dir_all(&default_dir).unwrap();
+            let path = paths::observation_db_in_root(&default_dir);
+            let connection = Connection::open(&path).unwrap();
+            seed_schema_version(&connection, PREVIOUS_SCHEMA_VERSION);
+            drop(connection);
+            let before = std::fs::read(&path).unwrap();
+
+            let error = open_initialized_connection(&path).unwrap_err();
+            assert!(error.message.contains("refused to migrate"));
+            assert!(error.hints[0].message.contains("HOMEBOY_DATA_DIR"));
+            assert!(error.hints[0]
+                .message
+                .contains("HOMEBOY_ALLOW_DEV_STORE_MIGRATION=1"));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+
+            let _allow =
+                crate::test_support::EnvVarGuard::set("HOMEBOY_ALLOW_DEV_STORE_MIGRATION", "1");
+            let migrated = open_initialized_connection(&path).unwrap();
+            assert_eq!(current_schema_version(&migrated).unwrap(), SCHEMA_VERSION);
+        });
     }
 
     #[test]

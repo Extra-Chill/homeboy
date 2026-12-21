@@ -739,23 +739,18 @@ fn run_verified_target_admission(candidate: &Path) -> Result<()> {
 }
 
 fn ensure_candidate_schema(schema: Option<i64>) -> Result<()> {
-    if schema == Some(homeboy_core::observation::store::CURRENT_SCHEMA_VERSION) {
+    let store = homeboy_core::observation::store::status()?;
+    if store.exists && store.schema_version > 0 && schema == Some(store.schema_version) {
         return Ok(());
     }
     let mut live = super::admission::with_controller_upgrade_admission(|provider| {
         provider.non_terminal_work()
     })?;
-    let path = homeboy_core::paths::observation_db()?;
-    if homeboy_core::api_jobs::JobStore::exists_at_path(&path) {
-        let store = homeboy_core::api_jobs::JobStore::open_without_reconciliation(path)?;
-        live.extend(
-            store
-                .list()
-                .into_iter()
-                .filter(|job| !job.status.is_terminal())
-                .map(|job| format!("{} ({})", job.id, job.operation)),
-        );
-    }
+    live.extend(
+        homeboy_core::api_jobs::JobStore::active_jobs_at_path(Path::new(&store.path))?
+            .into_iter()
+            .map(|job| format!("{} ({})", job.id, job.operation)),
+    );
     schema_change_admission(schema, live)
 }
 
@@ -1903,18 +1898,7 @@ fn verify_staged_release_candidate(
             Some(&info),
         ));
     }
-    // Releases older than the schema query report nothing; that is only
-    // refused while live work would observe a schema change.
-    let schema = command_output_with_timeout(
-        Command::new(staged).arg("--observation-schema-version"),
-        Duration::from_secs(5),
-        "query candidate observation schema",
-    )
-    .ok()
-    .filter(|output| output.status.success())
-    .and_then(|output| String::from_utf8(output.stdout).ok())
-    .and_then(|value| value.trim().parse::<i64>().ok());
-    ensure_candidate_schema(schema)?;
+    run_verified_target_admission(staged)?;
     Ok(info)
 }
 
