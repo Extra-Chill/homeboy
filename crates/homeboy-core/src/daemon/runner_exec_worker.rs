@@ -269,11 +269,7 @@ impl RunnerExecWork {
             let pid = identity.pid;
             let process_group_id = identity.process_group_id;
             let discriminator = match &identity.start_identity {
-                Some(identity) => {
-                    crate::api_jobs::LocalChildStartDiscriminator::ProcessStartIdentity {
-                        identity: identity.clone(),
-                    }
-                }
+                Some(identity) => identity.clone().into(),
                 None if cfg!(any(target_os = "linux", target_os = "macos")) => {
                     return Err(Error::internal_unexpected(
                         "runner child process start identity was not captured at spawn",
