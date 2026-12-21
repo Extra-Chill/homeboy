@@ -2465,3 +2465,102 @@ fn active_lifecycle_metadata(run_id: &str, resource_run_id: &str) -> serde_json:
         }
     })
 }
+
+/// A root this host materialized into is reachable by its own cleanup: a
+/// terminal-owner workspace past retention is listed with its inodes and
+/// removed by apply; a workspace whose owner is live is kept, with the reason.
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_lab_host_root_reclaims_terminal_owner_and_keeps_live_owner() {
+    crate::test_support::with_isolated_home(|_| {
+        let runner_root = tempfile::tempdir().expect("runner root");
+        let lab_workspaces = runner_root.path().join("_lab_workspaces");
+        let source = runner_root.path().join("missing-source");
+        let terminal = lab_workspaces.join("terminal-owner");
+        let live = lab_workspaces.join("live-owner");
+        crate::record_lab_workspace(&terminal.display().to_string());
+        let root = runner_root.path().display().to_string();
+        assert_eq!(
+            crate::lab_host_workspace_roots().unwrap(),
+            vec![root.clone()]
+        );
+        let runner_id = crate::lab_host_runner_id(&root);
+
+        write_terminal_workspace(&terminal, &source, runner_root.path(), "run-terminal");
+        homeboy_agents::agent_task_lifecycle::persist_workspace_terminal_authority_for_test(
+            "run-terminal",
+            &runner_id,
+            "job-terminal",
+            &terminal.display().to_string(),
+        )
+        .expect("terminal authority");
+        write_orphan_workspace(&live);
+        for entry in [&terminal, &live] {
+            age_entry(entry);
+            age_entry(workspace_metadata_file(entry).parent().unwrap());
+        }
+        let mut holder = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .current_dir(&live)
+            .spawn()
+            .expect("hold live workspace");
+
+        let retention_hours = 24;
+        let reclaimable = crate::classify_workspace(&runner_id, &terminal, retention_hours)
+            .expect("classify terminal");
+        assert_eq!(reclaimable.owner, "run:run-terminal");
+        assert_eq!(reclaimable.state, "reclaimable", "{reclaimable:?}");
+        assert_eq!(reclaimable.reason, "terminal_resource_lifecycle");
+        assert!(reclaimable.inodes.is_some_and(|inodes| inodes > 0));
+        let kept =
+            crate::classify_workspace(&runner_id, &live, retention_hours).expect("classify live");
+        assert_eq!(kept.state, "retained", "{kept:?}");
+        assert!(kept.reason.starts_with("owner_live:"), "{kept:?}");
+
+        let prune = |apply| {
+            prune_workspaces(
+                &runner_id,
+                RunnerWorkspacePruneOptions {
+                    apply,
+                    min_age_hours: retention_hours,
+                    limit: 10,
+                    passes: 1,
+                    ..RunnerWorkspacePruneOptions::default()
+                },
+            )
+            .expect("prune lab host root")
+            .0
+        };
+        let preview = prune(false);
+        let terminal_path = terminal.display().to_string();
+        let listed = preview
+            .candidates
+            .iter()
+            .find(|entry| entry.remote_path == terminal_path)
+            .unwrap_or_else(|| panic!("{}", prune_diagnosis(&preview)));
+        assert_eq!(listed.owner, "run:run-terminal");
+        assert!(listed.inodes.is_some_and(|inodes| inodes > 0));
+        assert!(preview.total_candidate_inodes > 0);
+        assert_eq!(
+            preview.skipped_live_count,
+            1,
+            "{}",
+            prune_diagnosis(&preview)
+        );
+
+        let applied = prune(true);
+        assert!(
+            applied
+                .removed
+                .iter()
+                .any(|entry| entry.remote_path == terminal_path),
+            "{}",
+            prune_diagnosis(&applied)
+        );
+        assert!(!terminal.exists());
+        assert!(live.exists(), "a live owner keeps its workspace");
+        holder.kill().expect("stop holder");
+        holder.wait().expect("reap holder");
+    });
+}

@@ -1747,6 +1747,11 @@ pub struct CleanupInventoryOutput {
     pub failure: Option<CleanupInventoryCategoryFailure>,
     pub estimated_bytes: u64,
     pub reclaimed_bytes: u64,
+    /// Inodes summed across the categories that measure them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_inodes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reclaimed_inodes: Option<u64>,
     pub retention: CleanupRetentionManifest,
     pub categories: Vec<CleanupInventoryCategory>,
     #[serde(rename = "_homeboy_actionable")]
@@ -1791,6 +1796,11 @@ pub struct CleanupInventoryCategory {
     pub unsatisfied_native_contract_count: usize,
     pub estimated_bytes: u64,
     pub reclaimed_bytes: u64,
+    /// Inodes next to bytes, for categories that measure them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_inodes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reclaimed_inodes: Option<u64>,
     pub output: Value,
 }
 
@@ -2503,6 +2513,14 @@ impl<'a> CleanupSweep<'a> {
             .iter()
             .map(|category| category.reclaimed_bytes)
             .sum();
+        let measured_inodes = |inodes: fn(&CleanupInventoryCategory) -> Option<u64>| {
+            categories
+                .iter()
+                .filter_map(inodes)
+                .reduce(|total, inodes| total + inodes)
+        };
+        let estimated_inodes = measured_inodes(|category| category.estimated_inodes);
+        let reclaimed_inodes = measured_inodes(|category| category.reclaimed_inodes);
         let applied_category_count = applied_category_count(&categories);
         let continuation_category_count = categories
             .iter()
@@ -2539,6 +2557,8 @@ impl<'a> CleanupSweep<'a> {
             failure,
             estimated_bytes,
             reclaimed_bytes,
+            estimated_inodes,
+            reclaimed_inodes,
             retention: policy,
             categories,
             actionable,
@@ -3818,6 +3838,8 @@ fn cleanup_category_deferred(
         unsatisfied_native_contract_count: 0,
         estimated_bytes: 0,
         reclaimed_bytes: 0,
+        estimated_inodes: None,
+        reclaimed_inodes: None,
         output: serde_json::json!({
             "category": metadata.category,
             "outcome": CLEANUP_PHASE_OUTCOME_DEFERRED,
@@ -4017,6 +4039,8 @@ fn cleanup_category_timeout_failure(
         unsatisfied_native_contract_count: 0,
         estimated_bytes: 0,
         reclaimed_bytes: 0,
+        estimated_inodes: None,
+        reclaimed_inodes: None,
         output: serde_json::json!({
             "category": metadata.category,
             "outcome": "timed_out",
@@ -4176,6 +4200,8 @@ fn store_unavailable_category(
         unsatisfied_native_contract_count: 0,
         estimated_bytes: 0,
         reclaimed_bytes: 0,
+        estimated_inodes: None,
+        reclaimed_inodes: None,
         output: serde_json::to_value(store).unwrap_or(Value::Null),
     }
 }
@@ -4225,6 +4251,8 @@ fn cleanup_category_failure(
         unsatisfied_native_contract_count: 0,
         estimated_bytes: 0,
         reclaimed_bytes: 0,
+        estimated_inodes: None,
+        reclaimed_inodes: None,
         output: error.details,
     }
 }
@@ -4407,6 +4435,8 @@ fn repo_artifacts_category(
         unsatisfied_native_contract_count: 0,
         estimated_bytes: output.estimated_bytes,
         reclaimed_bytes: output.reclaimed_bytes,
+        estimated_inodes: None,
+        reclaimed_inodes: None,
         output: serde_json::to_value(output.diagnostics).map_err(|error| {
             homeboy::core::Error::internal_json(
                 error.to_string(),
@@ -4831,6 +4861,8 @@ fn category_from_command<T: Serialize>(
         unsatisfied_native_contract_count: 0,
         estimated_bytes: metrics.estimated_bytes,
         reclaimed_bytes: metrics.reclaimed_bytes,
+        estimated_inodes: None,
+        reclaimed_inodes: None,
         output: serde_json::to_value(output).map_err(|err| {
             homeboy::core::Error::internal_json(
                 err.to_string(),
@@ -4978,6 +5010,8 @@ fn remote_lab_workspace_categories(
                 unsatisfied_native_contract_count: 0,
                 estimated_bytes: 0,
                 reclaimed_bytes: 0,
+                estimated_inodes: None,
+                reclaimed_inodes: None,
                 output: serde_json::json!({ "runner_id": status.runner_id, "connected": status.connected }),
             });
             continue;
@@ -5002,6 +5036,29 @@ fn remote_lab_workspace_categories(
             }
         };
         categories.push(remote_workspace_category(output, apply)?);
+    }
+    // Roots this host materialized Lab workspaces into are local: no session
+    // to probe, and no controller-side runner config names them.
+    for root in runner::lab_host_workspace_roots()? {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            break;
+        }
+        let runner_id = runner::lab_host_runner_id(&root);
+        categories.push(
+            match prune_automatic_workspace_page(
+                &runner_id,
+                workspace_prune_page_options(policy, apply, cursor, &runner_id, deadline),
+            ) {
+                Ok((output, _)) => remote_workspace_category(output, apply)?,
+                Err(error) => cleanup_category_failure(
+                    REMOTE_LAB_WORKSPACES_METADATA,
+                    apply,
+                    None,
+                    Some(&runner_workspace_specialist_command(&runner_id, apply)),
+                    error,
+                ),
+            },
+        );
     }
     Ok(categories)
 }
@@ -5060,7 +5117,9 @@ fn remote_workspace_category(
     apply: bool,
 ) -> homeboy::core::Result<CleanupInventoryCategory> {
     let command = runner_workspace_specialist_command(&output.runner_id, apply);
-    category_from_command(
+    let (estimated_inodes, reclaimed_inodes) =
+        (output.total_candidate_inodes, output.total_removed_inodes);
+    let mut category = category_from_command(
         CleanupCategoryCommands {
             category: "remote_lab_workspaces",
             apply,
@@ -5076,7 +5135,10 @@ fn remote_workspace_category(
             reclaimed_bytes: output.total_removed_bytes,
         },
         output,
-    )
+    )?;
+    category.estimated_inodes = Some(estimated_inodes);
+    category.reclaimed_inodes = Some(reclaimed_inodes);
+    Ok(category)
 }
 
 fn runner_workspace_specialist_command(runner_id: &str, apply: bool) -> String {
@@ -7264,6 +7326,82 @@ mod tests {
                 assert!(saved, "pass {pass} did not persist its resume cursor");
                 assert_eq!(remaining(), BACKLOG - pass);
             }
+        });
+    }
+
+    /// An automatic retention pass reaches the Lab workspace roots this host
+    /// materialized into, with no runner config naming them: the inventory
+    /// lists the reclaimable workspace with bytes and inodes, and the apply
+    /// pass removes it under the configured retention window.
+    #[test]
+    fn automatic_retention_reclaims_lab_host_workspaces_with_inodes() {
+        homeboy::test_support::with_isolated_home(|root| {
+            let workspaces = root.path().join("lab-root/_lab_workspaces");
+            let workspace = workspaces.join("orphan-0123456789ab");
+            let state = workspaces.join("orphan-0123456789ab-homeboy-state");
+            std::fs::create_dir_all(&workspace).unwrap();
+            std::fs::write(workspace.join("file.txt"), "orphan\n").unwrap();
+            std::fs::create_dir_all(&state).unwrap();
+            std::fs::write(
+                state.join("runner-workspace.json"),
+                serde_json::json!({
+                    "schema": "homeboy/runner-workspace/v1",
+                    "run_id": "run-finished",
+                    "local_path": root.path().join("missing-source"),
+                })
+                .to_string(),
+            )
+            .unwrap();
+            for entry in [&workspace, &state] {
+                assert!(Command::new("touch")
+                    .args(["-t", "202001010000"])
+                    .arg(entry)
+                    .status()
+                    .unwrap()
+                    .success());
+            }
+            runner::record_lab_workspace(&workspace.display().to_string());
+            // The configured window, unchanged.
+            let policy = cleanup::resolve_cleanup_policy(Default::default()).unwrap();
+            let lab_host = |categories: Vec<CleanupInventoryCategory>| {
+                categories
+                    .into_iter()
+                    .find(|category| {
+                        category.output["runner_id"]
+                            .as_str()
+                            .is_some_and(|id| id.starts_with("lab-host-"))
+                    })
+                    .expect("lab host root category")
+            };
+
+            let inventory =
+                lab_host(remote_lab_workspace_categories(policy, false, None, None).unwrap());
+            assert_eq!(inventory.candidate_count, 1, "{:#}", inventory.output);
+            assert!(inventory.estimated_bytes > 0);
+            assert!(inventory.estimated_inodes.is_some_and(|inodes| inodes > 0));
+            assert_eq!(
+                inventory.output["candidates"][0]["owner"],
+                "run:run-finished"
+            );
+            assert!(workspace.exists(), "the inventory is a dry run");
+
+            let mut pass = cleanup::begin_automatic_retention_pass(
+                homeboy::core::observation::ObservationStore::open_initialized_for_lifecycle()
+                    .unwrap(),
+                cleanup::AutomaticRetentionKind::DaemonStorage,
+                SystemTime::now(),
+            )
+            .unwrap()
+            .unwrap();
+            let cursors = serde_json::to_string(pass.remote_workspace_cursors()).unwrap();
+            let applied =
+                remote_lab_workspace_categories(policy, true, Some(&cursors), None).unwrap();
+            save_remote_workspace_cursors(&mut pass, &applied);
+            pass.finish("completed", None).unwrap();
+            let applied = lab_host(applied);
+            assert_eq!(applied.applied_count, 1, "{:#}", applied.output);
+            assert!(applied.reclaimed_inodes.is_some_and(|inodes| inodes > 0));
+            assert!(!workspace.exists());
         });
     }
 

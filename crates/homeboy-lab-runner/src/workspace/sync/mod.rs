@@ -62,7 +62,12 @@ pub(super) mod blobs;
 mod cook_cost;
 mod origin;
 pub use cook_cost::{estimate_cook_materialization, CookMaterializationEstimate};
+mod classify;
+pub use classify::classify_workspace;
 mod gate_tree;
+mod lab_host_roots;
+pub(crate) use lab_host_roots::lab_host_runner_in_roots;
+pub use lab_host_roots::{lab_host_runner_id, lab_host_workspace_roots, record_lab_workspace};
 #[cfg(test)]
 mod materialization_failure_tests;
 mod materialization_stages;
@@ -3519,20 +3524,28 @@ fn local_process_liveness(path: &Path) -> RunnerWorkspaceLivenessEvidence {
             vec!["process_probe_unavailable:/proc".to_string()],
         );
     };
+    let invokers = linux_process_ancestors(std::process::id());
     let mut seen = 0usize;
     // Processes owned by another user (#12715). Counted, reported, and stepped
     // over -- see the note on `PermissionDenied` below.
     let mut foreign = 0usize;
     for process in processes.flatten() {
         let pid = process.file_name();
-        let Ok(_pid_number) = pid.to_string_lossy().parse::<u32>() else {
+        let Ok(pid_number) = pid.to_string_lossy().parse::<u32>() else {
             continue;
         };
+        // The probing process and its invokers name the workspace in their
+        // argv (e.g. `runner lifecycle --workspace <path>`); asking is not
+        // owning. An invoker whose cwd or descriptors are inside still holds it.
+        if pid_number == std::process::id() {
+            continue;
+        }
+        let invoker = invokers.contains(&pid_number);
         // nextest runs each unit test beneath a long-lived supervisor whose
         // `/proc` entries may be unreadable to its children. Unit tests own
         // only their own process tree; production still probes every process.
         #[cfg(test)]
-        if !linux_process_is_self_or_descendant(_pid_number, std::process::id()) {
+        if !linux_process_is_self_or_descendant(pid_number, std::process::id()) {
             continue;
         }
         seen += 1;
@@ -3572,7 +3585,9 @@ fn local_process_liveness(path: &Path) -> RunnerWorkspaceLivenessEvidence {
             }
             Err(_) => return liveness("unknown", vec!["process_probe_argv_failed".to_string()]),
         };
-        if cwd.starts_with(path) || String::from_utf8_lossy(&command).contains(target.as_ref()) {
+        if cwd.starts_with(path)
+            || (!invoker && String::from_utf8_lossy(&command).contains(target.as_ref()))
+        {
             return liveness("live", vec![format!("process:{}", pid.to_string_lossy())]);
         }
         let fds = match fs::read_dir(process_path.join("fd")) {
@@ -3623,28 +3638,29 @@ fn local_process_liveness(path: &Path) -> RunnerWorkspaceLivenessEvidence {
     liveness("inactive", Vec::new())
 }
 
-#[cfg(all(target_os = "linux", test))]
-fn linux_process_is_self_or_descendant(mut pid: u32, ancestor: u32) -> bool {
-    for _ in 0..64 {
-        if pid == ancestor {
-            return true;
-        }
-        let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
-            return false;
-        };
-        let Some(parent) = status
-            .lines()
-            .find_map(|line| line.strip_prefix("PPid:\t"))
-            .and_then(|parent| parent.trim().parse::<u32>().ok())
-        else {
-            return false;
-        };
-        if parent == 0 || parent == pid {
-            return false;
-        }
+#[cfg(target_os = "linux")]
+fn linux_process_parent(pid: u32) -> Option<u32> {
+    fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:\t"))
+        .and_then(|parent| parent.trim().parse::<u32>().ok())
+        .filter(|parent| *parent != 0 && *parent != pid)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_ancestors(mut pid: u32) -> Vec<u32> {
+    let mut ancestors = Vec::new();
+    while let Some(parent) = linux_process_parent(pid).filter(|_| ancestors.len() < 64) {
+        ancestors.push(parent);
         pid = parent;
     }
-    false
+    ancestors
+}
+
+#[cfg(all(target_os = "linux", test))]
+fn linux_process_is_self_or_descendant(pid: u32, ancestor: u32) -> bool {
+    pid == ancestor || linux_process_ancestors(pid).contains(&ancestor)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -3827,6 +3843,31 @@ fn parse_prune_scan_output(stdout: &str) -> Result<PruneScanPage> {
     })
 }
 
+/// Who owns a Lab workspace, from its runner-workspace metadata: the run or
+/// job that materialized it, else the resource lifecycle run, else the
+/// workspace lease. `unrecorded` when none was ever written.
+pub(crate) fn workspace_owner(metadata: Option<&serde_json::Value>) -> String {
+    let Some(metadata) = metadata else {
+        return "unrecorded".to_string();
+    };
+    let text = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(run_id) = text(&metadata["run_id"]) {
+        return format!("run:{run_id}");
+    }
+    if let Some(job_id) = text(&metadata["job_id"]) {
+        return format!("job:{job_id}");
+    }
+    if let Some(run_id) = text(&metadata["resource_lifecycle"]["run_id"]) {
+        return format!("run:{run_id}");
+    }
+    text(&metadata["workspace_lease"]).unwrap_or_else(|| "unrecorded".to_string())
+}
+
 /// Decide one inventoried entry from its producer's ownership proof.
 ///
 /// Runner workspaces (every `sync_workspace` checkout, whatever its name
@@ -3848,6 +3889,7 @@ fn classify_prune_scan_row(runner: &super::super::Runner, row: PruneScanRow) -> 
             age_seconds,
             bytes: 0,
             inodes: None,
+            owner: workspace_owner(None),
             reason,
             liveness: liveness("unknown", Vec::new()),
         }
@@ -3915,6 +3957,7 @@ fn classify_prune_scan_row(runner: &super::super::Runner, row: PruneScanRow) -> 
                 job_id: text("job_id"),
                 sync_mode: text("sync_mode"),
                 snapshot_identity: text("snapshot_identity"),
+                owner: workspace_owner(Some(&metadata)),
                 ..planned(remote_path, source_path, age_seconds, reason)
             };
             PruneScanOutcome::Planned(PlannedPruneEntry {
