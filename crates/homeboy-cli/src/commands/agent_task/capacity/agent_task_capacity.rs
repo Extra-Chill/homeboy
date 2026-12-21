@@ -502,6 +502,7 @@ fn pressure_hold_with_free_slots_names_load_and_queued_jobs_in_capacity_and_stat
             "held by homeboy-lab pressure (observed load 1.02/CPU ≥ budget 1.00/CPU)".into(),
         ),
         waiting_since: Some(now - chrono::Duration::minutes(151)),
+        ..Default::default()
     };
     let status = render_agent_task_summary(
         AgentTaskSummaryKind::Status,
@@ -515,7 +516,7 @@ fn pressure_hold_with_free_slots_names_load_and_queued_jobs_in_capacity_and_stat
     .unwrap();
     assert!(
         status.contains(
-            "Gate admission: gate queued on homeboy-lab 151m: held by homeboy-lab pressure (observed load 1.02/CPU ≥ budget 1.00/CPU)"
+            "Gate admission: gate queued=151m0s (held by homeboy-lab pressure (observed load 1.02/CPU ≥ budget 1.00/CPU); source: homeboy-lab) ran=0s"
         ),
         "{status}"
     );
@@ -531,7 +532,7 @@ fn queued_gate_cpu_reserve_is_visible_in_status_and_diagnose() {
         weight_source: None,
         runner_id: Some("homeboy-lab".into()),
         detail: Some("held by homeboy-lab gate CPU reserve".into()),
-        waiting_since: None,
+        ..Default::default()
     };
     let mut payload = json!({
         "schema": "homeboy/control-plane-run/v1",
@@ -546,7 +547,7 @@ fn queued_gate_cpu_reserve_is_visible_in_status_and_diagnose() {
     for summary in [status, diagnosis] {
         assert!(
             summary.contains(
-                "Gate admission: gate queued on homeboy-lab: held by homeboy-lab gate CPU reserve"
+                "Gate admission: gate queued=unknown (held by homeboy-lab gate CPU reserve; source: homeboy-lab) ran=0s"
             ),
             "{summary}"
         );

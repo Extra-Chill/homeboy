@@ -102,6 +102,7 @@ pub struct RunnerPressure {
     /// Hundredths of one percent. None means unavailable, not zero pressure.
     pub cpu: Option<u32>,
     pub io: Option<u32>,
+    pub io_source: Option<String>,
     pub memory: Option<u32>,
     pub load_fallback: bool,
     /// Five-minute load per logical CPU, in ten-thousandths (1.0 = 10000).
@@ -128,6 +129,9 @@ impl Serialize for RunnerPressure {
                 "observed_load_per_cpu": "ten_thousandths (1.0 = 10000), five-minute load per logical CPU"
             }
         });
+        if let Some(source) = &self.io_source {
+            value["io_source"] = serde_json::json!(source);
+        }
         if let Some(reservation) = &self.reservation {
             value["reservation"] = reservation.clone();
         }
@@ -243,8 +247,16 @@ impl RunnerPressure {
             )
         } else {
             format!(
-                "observed {dimension} pressure {:.2}% ≥ budget {limit}%",
-                f64::from(value) / 100.0
+                "observed {dimension} pressure {:.2}% > {limit}%{}",
+                f64::from(value) / 100.0,
+                if dimension == "io" {
+                    self.io_source
+                        .as_ref()
+                        .map(|source| format!("; source: {source}"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                }
             )
         })
     }
@@ -347,9 +359,19 @@ pub fn sample(thresholds: &PressureThresholds) -> RunnerPressure {
 }
 
 fn sample_host(thresholds: &PressureThresholds) -> RunnerPressure {
+    // PSI measures stall time, not bytes. Use the workload subtree directly;
+    // subtracting daemon I/O counters from host PSI cannot isolate its stalls.
+    #[cfg(target_os = "linux")]
+    let workload_io = crate::job_cgroup::jobs_dir()
+        .and_then(|directory| std::fs::read_to_string(directory.join("io.pressure")).ok())
+        .and_then(|text| parse_psi(&text, "full "));
+    #[cfg(not(target_os = "linux"))]
+    let workload_io: Option<u32> = None;
+    let (io, io_source) = io_pressure_sample(workload_io, || psi("io", "full "));
     let mut pressure = RunnerPressure {
         cpu: psi("cpu", "some "),
-        io: psi("io", "full "),
+        io,
+        io_source,
         memory: psi("memory", "full "),
         ..Default::default()
     };
@@ -368,9 +390,41 @@ fn sample_host(thresholds: &PressureThresholds) -> RunnerPressure {
     pressure
 }
 
+fn io_pressure_sample(
+    workload: Option<u32>,
+    host: impl FnOnce() -> Option<u32>,
+) -> (Option<u32>, Option<String>) {
+    match workload {
+        Some(value) => (
+            Some(value),
+            Some("Lab job cgroup io.pressure full avg60".into()),
+        ),
+        None => (host(), Some("/proc/pressure/io full avg60".into())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workload_psi_excludes_daemon_scope_and_falls_back_only_when_unavailable() {
+        let (io, io_source) = io_pressure_sample(Some(0), || panic!("host PSI includes daemon"));
+        let mut pressure = RunnerPressure {
+            io,
+            io_source,
+            ..Default::default()
+        };
+        let limits = PressureThresholds::default();
+        assert!(!pressure.above(&limits));
+        pressure.io = Some(2600);
+        assert!(pressure.above(&limits));
+        assert!(pressure
+            .held_observation(&limits)
+            .unwrap()
+            .contains("Lab job cgroup"));
+        assert_eq!(io_pressure_sample(None, || Some(2600)).0, Some(2600));
+    }
 
     #[test]
     fn pressure_wire_units_are_explicit_and_round_trip() {

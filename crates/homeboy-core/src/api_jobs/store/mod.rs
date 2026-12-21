@@ -3756,12 +3756,12 @@ impl JobStore {
         if stored.job.status != JobStatus::Queued {
             return Ok(Value::Null);
         }
-        let latest = stored
-            .events
-            .iter()
-            .rev()
-            .filter_map(|event| event.data.as_ref())
-            .find(|data| PendingAdmission::is_pending(data));
+        let latest = stored.events.iter().rev().find(|event| {
+            event.data.as_ref().is_some_and(|data| {
+                PendingAdmission::is_pending(data)
+                    && PendingAdmission::reason_of(data) == reason.map(String::as_str)
+            })
+        });
         let mut queued = inner
             .jobs
             .values()
@@ -3780,7 +3780,11 @@ impl JobStore {
             .filter_map(|event| event.data.as_ref())
             .find_map(|data| data.get("reservation_id"));
         let host = admission_host::AdmissionHost::of(&stored);
-        let recorded = |field: &str| latest.and_then(|data| data.get(field)).cloned();
+        let recorded = |field: &str| {
+            latest
+                .and_then(|event| event.data.as_ref()?.get(field))
+                .cloned()
+        };
         let wait = PendingAdmission {
             host: Some(host.id().to_string()),
             ..PendingAdmission::held(
@@ -3789,9 +3793,27 @@ impl JobStore {
                     .or_else(|| reservation.map(|_| "reservation")),
             )
         };
+        let gate_host = crate::lab_capacity::GateHost::observe();
+        let gate_weight = Self::gate_weight_evidence(&stored, &gate_host);
+        let mut holders = if gate_weight.is_null() {
+            Vec::new()
+        } else {
+            inner
+                .jobs
+                .values()
+                .filter(|candidate| {
+                    self.owns(candidate) && candidate.job.status == JobStatus::Running
+                })
+                .filter(|candidate| !Self::gate_weight_evidence(candidate, &gate_host).is_null())
+                .map(|candidate| candidate.job.id)
+                .collect::<Vec<_>>()
+        };
+        holders.sort_unstable();
+        holders.truncate(8);
         Ok(wait.record(serde_json::json!({
             "blocker": reservation,
-
+            "holders": holders,
+            "held_since_ms": latest.map(|event| event.timestamp_ms),
             "queue_position": position,
             "queue_length": queued.len(),
             "message": recorded("message").unwrap_or_else(|| host.default_message(reason.map(String::as_str)).into()),
@@ -3801,7 +3823,7 @@ impl JobStore {
             "pressure_summary": recorded("pressure_summary"),
             "load": recorded("load"),
             "budget": recorded("budget"),
-            "gate_weight": Self::gate_weight_evidence(&stored, &crate::lab_capacity::GateHost::observe()),
+            "gate_weight": gate_weight,
         })))
     }
 

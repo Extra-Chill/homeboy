@@ -8,8 +8,15 @@ pub(super) fn status(payload: &Value) -> Option<String> {
     if let Some(activity) = super::provider_activity_line(payload) {
         line.push_str(&format!("; {}", plain(&activity)));
     }
+    if let Some(gate) = super::gate_admission_line(payload) {
+        line.push_str(&format!("; {gate}"));
+    }
     if let Some(reason) = status_wait_reason(payload) {
         line.push_str(&format!("\nwaiting: {reason}"));
+    }
+    for timing in super::attempt_timing_lines(payload) {
+        line.push('\n');
+        line.push_str(&timing);
     }
     Some(format!("{line}\n"))
 }

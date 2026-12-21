@@ -3022,6 +3022,65 @@ fn status_diagnose_and_the_deadline_enforcer_share_one_verdict() {
     });
 }
 
+#[test]
+fn diagnose_names_an_over_budget_gate_hold_as_the_root_cause() {
+    with_temp_home(|| {
+        let cook = "gate-hold-cook";
+        let run = "gate-hold-attempt-1";
+        persist_recipe_only_cook(cook, run);
+        let recipes =
+            homeboy::agents::agent_task_service::CookRecipeStore::from_current_data_root().unwrap();
+        let plan = recipes.load_recipe(cook).unwrap().attempts[0].plan.clone();
+        agent_task_lifecycle::submit_plan(&plan, Some(run)).unwrap();
+        agent_task_lifecycle::record_cook_attempt_in_store(&test_lifecycle_store(), cook, 1, run)
+            .unwrap();
+        let now = chrono::Utc::now();
+        agent_task_lifecycle::rewrite_record_for_test(run, |record| {
+            record.metadata["cook_id"] = json!(cook);
+            record.set_state_for_test(RunExecutionState::CandidateRecoverable);
+            record.set_cook_continuation_for_test(Some(
+                agent_task_lifecycle::CookContinuation::claimed_by_this_process_for_test(cook),
+            ));
+            record.set_promotion_progress_for_test(Some(serde_json::from_value(json!({
+                "phase": "gate", "active": true,
+                "admission_wait": {
+                    "waiting_for": "pressure", "next_check_at": now.to_rfc3339(),
+                    "waiting_since": (now - chrono::Duration::seconds(6671)).to_rfc3339(),
+                    "budget_seconds": 1800, "queue_position": 3,
+                    "runner_id": "homeboy-lab", "holders": ["job-a"],
+                    "detail": "held by IO pressure 26% > 20%; source: Lab job cgroup io.pressure full avg60"
+                }
+            })).unwrap()));
+        }).unwrap();
+        let (diagnosis, _) = diagnose(DiagnoseArgs {
+            run_id: run.into(),
+            full: false,
+        })
+        .unwrap();
+        assert_eq!(
+            diagnosis["root_cause"]["class"], "gate_admission_over_budget",
+            "{diagnosis}"
+        );
+        let summary = diagnosis["summary"].as_str().unwrap();
+        for detail in [
+            "IO pressure 26% > 20%",
+            "Lab job cgroup io.pressure",
+            "homeboy-lab",
+            "position 3",
+            "holders: job-a",
+            "ran=0s",
+        ] {
+            assert!(summary.contains(detail), "{summary}");
+        }
+        assert!(
+            diagnosis["attempts"][0]["phase_totals_ms"]["queue"]
+                .as_u64()
+                .unwrap()
+                >= 6_671_000
+        );
+    });
+}
+
 /// Persist a Cook recipe whose single attempt never wrote its lifecycle
 /// record: the state Cook continuation (`agent-task recover`) materializes before provider work.
 fn persist_recipe_only_cook(cook_id: &str, run_id: &str) {

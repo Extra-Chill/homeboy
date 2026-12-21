@@ -105,6 +105,8 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         if let Some(line) = waiting_line {
             value["summary"] = json!(line);
         }
+        super::attach_attempt_timings(&mut value, cook_id);
+        attach_gate_hold_cause(&mut value, &record);
         return Ok((value, code));
     }
     let aggregate = durable_read.aggregate;
@@ -722,6 +724,8 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         summarize_pre_execution_dependency_setup(&mut value, &record);
     }
     attach_steers(&mut value, &record);
+    super::attach_attempt_timings(&mut value, cook_id);
+    attach_gate_hold_cause(&mut value, &record);
     Ok((value, 0))
 }
 
@@ -758,6 +762,23 @@ fn diagnose_live_cook(record: &AgentTaskRunRecord) -> CmdResult<Value> {
     );
     attach_steers(&mut value, record);
     Ok((value, 0))
+}
+
+fn attach_gate_hold_cause(value: &mut Value, record: &AgentTaskRunRecord) {
+    let Some(wait) =
+        agent_task_lifecycle::cook_live_phase(record).and_then(|phase| phase.admission_wait)
+    else {
+        return;
+    };
+    if let Some(message) = wait.over_budget(chrono::Utc::now()) {
+        value["summary"] = json!(message);
+        value["diagnosis_outcome"] = json!("root_cause_identified");
+        value["root_cause"] = json!({
+            "class": "gate_admission_over_budget",
+            "message": message,
+            "data": wait,
+        });
+    }
 }
 
 fn attach_steers(value: &mut Value, record: &AgentTaskRunRecord) {
