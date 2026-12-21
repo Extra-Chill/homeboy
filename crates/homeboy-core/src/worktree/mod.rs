@@ -109,7 +109,7 @@ pub fn list() -> Result<WorktreeListOutput> {
 pub fn run_ids_owning_active_worktrees_in_root(
     data_root: &Path,
 ) -> Result<std::collections::HashSet<String>> {
-    with_task_worktree_registry_read_lock(|| {
+    with_task_worktree_registry_read_lock_in_root(data_root, || {
         let (records, _) = store_ops::scan_registry(&metadata_dir_in_root(data_root))?;
         Ok(records
             .into_iter()

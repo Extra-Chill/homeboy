@@ -306,7 +306,7 @@ fn run_child_count(db: &rusqlite::Connection, run_ids: &[String]) -> i64 {
 }
 
 #[test]
-fn terminal_retention_batches_deletes_and_applies_per_kind_age_floors() {
+fn terminal_retention_batches_deletes_and_applies_age_floors() {
     with_isolated_home(|_home| {
         let _xdg = homeboy_core::test_support::EnvVarGuard::unset("XDG_DATA_HOME");
         let store = ObservationStore::open_initialized().expect("store");
@@ -316,13 +316,16 @@ fn terminal_retention_batches_deletes_and_applies_per_kind_age_floors() {
         let now = Utc::now();
         let ago = |days: i64| (now - Duration::days(days)).to_rfc3339();
         // (kind, finished days ago, status, expected removed)
-        let cohorts: [(&str, i64, &str, bool); 7] = [
+        let cohorts = [
             ("cli-invocation", 5, "pass", true),
             ("cleanup", 5, "fail", true),
             ("cleanup.artifacts", 3, "error", true),
-            ("review", 60, "pass", true),
-            ("review", 10, "pass", false),
+            ("review", 10, "pass", true),
+            ("review", 6, "pass", false),
+            ("review", 10, "fail", false),
+            ("review", 10, "skipped", false),
             ("agent-task", 10, "stale", false),
+            ("review", 31, "fail", true),
             ("cli-invocation", 1, "pass", false),
         ];
         let mut db = rusqlite::Connection::open(&path).expect("raw db");
@@ -358,7 +361,60 @@ fn terminal_retention_batches_deletes_and_applies_per_kind_age_floors() {
             retained.push(id);
         }
         tx.commit().expect("commit seed");
-        assert_eq!(removed.len(), 2_800);
+        assert_eq!(removed.len(), 3_500);
+
+        // Persisted rows follow the owning run's finish time, not the age of
+        // the artifact itself. Put a newly written artifact on each cohort.
+        let store = ObservationStore::open_initialized().expect("reopen store");
+        let root = store.artifact_root().expect("artifact root");
+        let source = _home.path().join("report.txt");
+        fs::write(&source, b"abc").expect("report bytes");
+        let mut local = Vec::new();
+        for (index, (kind, _, _, expect_removed)) in cohorts.iter().enumerate() {
+            let id = format!("{kind}-{index}-0");
+            let artifact = store
+                .record_artifact(&id, "report", &source)
+                .expect("artifact");
+            let path = std::path::PathBuf::from(&artifact.path);
+            local.push((index, artifact.id, root.join(path), *expect_removed));
+        }
+        for (policy, expected) in [
+            (TerminalRunAgePolicy::configured(30), &[0, 1, 2, 3, 8][..]),
+            (
+                TerminalRunAgePolicy::configured(4),
+                &[0, 1, 2, 3, 4, 5, 6, 7, 8][..],
+            ),
+            (TerminalRunAgePolicy::resolve(30, Some(20)), &[8][..]),
+        ] {
+            let dry = cleanup_persisted_artifacts_with_store(
+                &store,
+                &root,
+                PersistedArtifactCleanupOptions {
+                    apply: false,
+                    age_policy: policy,
+                    run_id: None,
+                    kind: Some("report".into()),
+                    artifact_type: Some("file".into()),
+                    run_kind: None,
+                    component_id: None,
+                    limit: 100,
+                },
+            )
+            .expect("persisted dry run");
+            let planned: Vec<_> = local
+                .iter()
+                .filter_map(|(index, id, path, _)| {
+                    assert!(path.exists());
+                    dry.rows
+                        .iter()
+                        .any(|row| row.artifact_id == *id && row.action == "remove")
+                        .then_some(*index)
+                })
+                .collect();
+            assert_eq!(planned, expected);
+            assert_eq!(dry.totals.planned_size_bytes, 3 * expected.len() as u64);
+        }
+        drop(store);
 
         let mut total_removed = 0;
         let mut cursor = None;
@@ -381,10 +437,13 @@ fn terminal_retention_batches_deletes_and_applies_per_kind_age_floors() {
             );
             assert_eq!(
                 pass.artifact_cleanup.inspected_count,
-                pass.removed_run_count
+                pass.removed_run_count + pass.artifact_cleanup.planned_record_count
             );
             assert!(pass.artifact_cleanup.blockers.is_empty());
-            assert_eq!(pass.reclaimed_bytes, 0);
+            assert_eq!(
+                pass.reclaimed_bytes,
+                pass.artifact_cleanup.planned_record_count as u64 * 3
+            );
             total_removed += pass.removed_run_count;
             cursor = pass.next_cursor;
             assert_eq!(pass.continuation_command.is_some(), cursor.is_some());
@@ -393,6 +452,14 @@ fn terminal_retention_batches_deletes_and_applies_per_kind_age_floors() {
             }
         }
         assert_eq!(total_removed, removed.len());
+        let store = ObservationStore::open_initialized().expect("reopen store");
+        for (_, id, path, removed) in &local {
+            assert_eq!(path.exists(), !removed);
+            assert_eq!(
+                store.get_artifact(id).expect("read artifact").is_some(),
+                !removed
+            );
+        }
 
         let remaining = |ids: &[String]| -> i64 {
             ids.iter()
@@ -409,7 +476,8 @@ fn terminal_retention_batches_deletes_and_applies_per_kind_age_floors() {
         assert_eq!(remaining(&retained), retained.len() as i64);
         assert_eq!(
             run_child_count(&db, &retained),
-            (retained.len() * crate::observation::store::RUN_OWNED_CHILD_TABLES.len()) as i64
+            (retained.len() * crate::observation::store::RUN_OWNED_CHILD_TABLES.len()
+                + local.iter().filter(|(_, _, _, removed)| !removed).count()) as i64
         );
     });
 }

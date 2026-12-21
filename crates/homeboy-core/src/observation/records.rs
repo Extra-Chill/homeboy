@@ -168,7 +168,7 @@ impl RunPage {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArtifactCleanupFilter {
-    pub created_before: Option<String>,
+    pub run_cutoffs: Option<super::TerminalRunCutoffs>,
     pub run_id: Option<String>,
     pub kind: Option<String>,
     pub artifact_type: Option<String>,

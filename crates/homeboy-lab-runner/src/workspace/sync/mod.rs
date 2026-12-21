@@ -3510,6 +3510,13 @@ fn liveness(state: &str, observations: Vec<String>) -> RunnerWorkspaceLivenessEv
 }
 
 #[cfg(target_os = "linux")]
+fn proc_entry_disappeared(error: &std::io::Error) -> bool {
+    // A proc entry may vanish before lookup (ENOENT), or its task may exit
+    // between opening and reading the entry (ESRCH, e.g. for cmdline).
+    error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(target_os = "linux")]
 fn local_process_liveness(path: &Path) -> RunnerWorkspaceLivenessEvidence {
     const MAX_PROCESSES: usize = 4096;
     // 1024 was below what ordinary hosts actually run (#12715). A CI runner
@@ -3569,7 +3576,7 @@ fn local_process_liveness(path: &Path) -> RunnerWorkspaceLivenessEvidence {
         // every CI run because CI is not root either.
         let cwd = match fs::read_link(process_path.join("cwd")) {
             Ok(cwd) => cwd,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) if proc_entry_disappeared(&err) => continue,
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
                 foreign += 1;
                 continue;
@@ -3578,7 +3585,7 @@ fn local_process_liveness(path: &Path) -> RunnerWorkspaceLivenessEvidence {
         };
         let command = match fs::read(process_path.join("cmdline")) {
             Ok(command) => command,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) if proc_entry_disappeared(&err) => continue,
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
                 foreign += 1;
                 continue;
@@ -3592,7 +3599,7 @@ fn local_process_liveness(path: &Path) -> RunnerWorkspaceLivenessEvidence {
         }
         let fds = match fs::read_dir(process_path.join("fd")) {
             Ok(fds) => fds,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) if proc_entry_disappeared(&err) => continue,
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
                 foreign += 1;
                 continue;
@@ -4581,6 +4588,24 @@ fn local_git_state(local_path: &Path) -> LocalGitState {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_lookup_skips_exited_tasks_but_not_probe_failures() {
+        for (errno, disappeared) in [
+            (libc::ENOENT, true),
+            (libc::ESRCH, true),
+            (libc::EACCES, false),
+            (libc::EIO, false),
+        ] {
+            let error = std::io::Error::from_raw_os_error(errno);
+            assert_eq!(
+                super::proc_entry_disappeared(&error),
+                disappeared,
+                "{error}"
+            );
+        }
+    }
+
     #[test]
     fn fused_identity_stats_match_standalone_walk() {
         use crate::workspace::{snapshot, WorkspaceControl};

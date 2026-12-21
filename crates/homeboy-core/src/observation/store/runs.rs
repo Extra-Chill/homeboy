@@ -2213,10 +2213,8 @@ impl ObservationStore {
         Ok(self.list_runs(filter)?.into_iter().next())
     }
 
-    /// Return a bounded page of terminal rows older than their kind's cutoff.
-    /// Kinds listed in `cutoffs.per_kind` use their own cutoff; every other
-    /// kind uses `cutoffs.default_before`. Unknown statuses are deliberately
-    /// retained rather than guessed terminal.
+    /// Return a bounded page of terminal rows older than their effective cutoff.
+    /// Unknown statuses are retained rather than guessed terminal.
     pub(crate) fn terminal_run_page(
         &self,
         cutoffs: &crate::observation::TerminalRunCutoffs,
@@ -2229,46 +2227,15 @@ impl ObservationStore {
         )>,
     > {
         let mut values: Vec<Option<&str>> = Vec::new();
-        let mut clauses = Vec::new();
-        for (kind, before) in &cutoffs.per_kind {
-            values.push(Some(kind));
-            values.push(Some(before));
-            clauses.push(format!(
-                "(kind = ?{} AND finished_at < ?{})",
-                values.len() - 1,
-                values.len()
-            ));
-        }
-        let mut default_clause = String::from("(");
-        if !cutoffs.per_kind.is_empty() {
-            let kinds = (1..=cutoffs.per_kind.len())
-                .map(|index| format!("?{}", index * 2 - 1))
-                .collect::<Vec<_>>()
-                .join(", ");
-            default_clause.push_str(&format!("kind NOT IN ({kinds}) AND "));
-        }
-        values.push(Some(&cutoffs.default_before));
-        default_clause.push_str(&format!("finished_at < ?{})", values.len()));
-        clauses.push(default_clause);
-        // Every per-kind clause implies this bound. Give SQLite an explicit
-        // range on (status, finished_at) before it applies the kind policy.
-        let latest_cutoff = cutoffs
-            .per_kind
-            .iter()
-            .map(|(_, before)| before.as_str())
-            .chain(std::iter::once(cutoffs.default_before.as_str()))
-            .max();
-        values.push(latest_cutoff);
-        let latest = values.len();
+        let age = cutoffs.sql_predicate("runs", "finished_at", &mut values);
         values.push(after.map(|key| key.finished_at.as_str()));
         values.push(after.map(|key| key.id.as_str()));
         let time = values.len() - 1;
         let id = values.len();
         let sql = format!(
-            "SELECT finished_at, id, kind FROM runs WHERE {TERMINAL_RUN_STATUS_PREDICATE} AND finished_at < ?{latest} AND ({}) \
+            "SELECT finished_at, id, kind FROM runs WHERE {TERMINAL_RUN_STATUS_PREDICATE} AND {age} \
              AND (?{time} IS NULL OR (finished_at, id) > (?{time}, ?{id})) \
              ORDER BY finished_at, id LIMIT {}",
-            clauses.join(" OR "),
             limit.clamp(1, MAX_RUN_PAGE_LIMIT) + 1
         );
         let mut statement = self
@@ -2292,11 +2259,17 @@ impl ObservationStore {
     pub(crate) fn is_terminal_retention_candidate(
         &self,
         position: &crate::observation::run_retention_policy::TerminalRunPosition,
+        cutoffs: &crate::observation::TerminalRunCutoffs,
     ) -> Result<bool> {
+        let mut values = vec![
+            Some(position.id.as_str()),
+            Some(position.finished_at.as_str()),
+        ];
+        let age = cutoffs.sql_predicate("runs", "finished_at", &mut values);
         self.connection
             .query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM runs WHERE id = ?1 AND finished_at = ?2 AND {TERMINAL_RUN_STATUS_PREDICATE})"),
-                params![position.id, position.finished_at],
+                &format!("SELECT EXISTS(SELECT 1 FROM runs WHERE id = ?1 AND finished_at = ?2 AND {TERMINAL_RUN_STATUS_PREDICATE} AND {age})"),
+                params_from_iter(values),
                 |row| row.get(0),
             )
             .map_err(sqlite_error("revalidate terminal run retention candidate"))

@@ -12,7 +12,7 @@ use super::persisted_cleanup::{
     classify_persisted_artifact, persisted_artifact_path_from_record, symlink_metadata_if_exists,
 };
 use super::terminal_file_state::{
-    FileStateCursor, FileStateSweep, TerminalRunFileStateSummary, RUN_STATE_ROOT,
+    cook_retains_run, FileStateCursor, FileStateSweep, TerminalRunFileStateSummary, RUN_STATE_ROOT,
 };
 use super::{remove_persisted_artifact_bytes, PersistedArtifactCleanupRow};
 use crate::cleanup::path_usage::{measure_path, PathUsageOptions};
@@ -261,6 +261,7 @@ pub fn retain_terminal_runs(
     let lifecycle_root = data_root.join(RUN_STATE_ROOT);
     let mut deleted = Vec::new();
     let mut processed = 0;
+    let ownership_deadline = super::terminal_file_state::ownership_deadline(options.deadline);
     for (index, (key, kind)) in page.iter().enumerate() {
         // The first run of a pass always proceeds, so a pass whose budget
         // is already spent still makes progress.
@@ -285,7 +286,9 @@ pub fn retain_terminal_runs(
         }
         let allowed = !truncated
             && !worktree_owners.contains(&key.id)
-            && (!options.apply || store.is_terminal_retention_candidate(key)?);
+            && (!options.apply || store.is_terminal_retention_candidate(key, &cutoffs)?)
+            && (kind != "agent-task"
+                || !cook_retains_run(&store, &data_root, &key.id, ownership_deadline)?);
         if !allowed
             || !process_run(
                 &key.id,
@@ -321,10 +324,9 @@ pub fn retain_terminal_runs(
     let rows_pending = more || processed < page.len();
     if !rows_pending {
         progress(json!({"phase": "terminal_file_state"}));
+        // Without a run row there is no outcome to age by.
         let stale_before = cursor_time(&cursor)?
-            .checked_sub_signed(Duration::days(
-                cursor.age_policy.days_for_kind("agent-task"),
-            ))
+            .checked_sub_signed(Duration::days(cursor.age_policy.default_days))
             .map(SystemTime::from)
             .unwrap_or(SystemTime::UNIX_EPOCH);
         let position = cursor
@@ -367,7 +369,7 @@ fn process_run(
     let mut paths = Vec::new();
     let mut blocked = false;
     for candidate in artifacts {
-        let row = classify_persisted_artifact(&candidate, artifact_root, true)?;
+        let row = classify_persisted_artifact(&candidate, artifact_root, None)?;
         summary.inspected_count += 1;
         if row.action == "remove" {
             paths.push((

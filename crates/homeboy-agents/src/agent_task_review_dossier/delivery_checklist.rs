@@ -111,6 +111,22 @@ pub fn checklist_items(body: &str) -> Vec<String> {
     items
 }
 
+/// Accumulate delivery reports in contribution order. A later explicit
+/// verdict replaces an earlier one, but an omitted item leaves it intact.
+pub(crate) fn merge_delivery(delivery: &mut Vec<CookDeliveryItem>, later: Vec<CookDeliveryItem>) {
+    for entry in later {
+        let key = normalized(&entry.item);
+        if let Some(previous) = delivery
+            .iter_mut()
+            .find(|item| normalized(&item.item) == key)
+        {
+            *previous = entry;
+        } else {
+            delivery.push(entry);
+        }
+    }
+}
+
 /// Reconcile the agent's reported `delivery` against the task `checklist`.
 /// Each checklist item takes the verdict of the reported entry that names it
 /// or, unreported, becomes `not_delivered`; reported entries that name no
