@@ -389,6 +389,7 @@ impl AgentTaskTransition {
         stored_aggregate: Option<AgentTaskAggregate>,
         write: &super::SealedWrite,
     ) -> Result<(AgentTaskRunRecord, Option<AgentTaskAggregate>)> {
+        let settles = !matches!(self, Self::Advance { .. });
         let was_cancelled = stored.state() == RunExecutionState::Cancelled;
         let (mut record, aggregate) = self.apply_record(stored, stored_aggregate, write)?;
         if record.state() == RunExecutionState::Cancelled && !was_cancelled {
@@ -396,6 +397,13 @@ impl AgentTaskTransition {
             // Keep the first writer even if daemon job receipts are pruned.
             cancellation.actor = Some(homeboy_core::process::current_actor());
             cancellation.runner_pending = None;
+        }
+        if settles && super::orphaned_promotion_progress(&record) {
+            super::durable_progress::close_promotion_progress(
+                &mut record,
+                write,
+                "run settled; promotion owner is gone",
+            );
         }
         Ok((record, aggregate))
     }
@@ -758,13 +766,6 @@ pub(crate) fn set_run_state(record: &mut AgentTaskRunRecord, state: RunExecution
     // migration path in `health.rs`.
     if state.is_terminal() {
         record.lifecycle.execution.finished_at = Some(timestamp.clone());
-        // Settling the run ends a promotion whose owner is gone (#20411).
-        if super::orphaned_promotion_progress(record) {
-            super::durable_progress::close_promotion_progress(
-                record,
-                "run settled; promotion owner is gone",
-            );
-        }
     }
     record.lifecycle.updated_at = Some(timestamp);
 }

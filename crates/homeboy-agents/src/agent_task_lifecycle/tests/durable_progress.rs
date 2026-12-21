@@ -11,6 +11,29 @@ use homeboy_control_plane_contract::{
     CONTROL_PLANE_EVENT_APPEND_REQUEST_SCHEMA,
 };
 
+#[test]
+fn annotation_cannot_replace_sealed_promotion_progress() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let run_id = "sealed-promotion-progress";
+    store
+        .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
+        .unwrap();
+    record_promotion_progress_in_store(&store, run_id, "gate", Some("true"), None, None).unwrap();
+    let before = store.read_record(run_id).unwrap();
+    store
+        .mutate_record(run_id, |record| {
+            record.set_promotion_progress_for_test(None);
+            record.metadata["test_annotation"] = json!(true);
+            true
+        })
+        .unwrap();
+    let after = store.read_record(run_id).unwrap();
+    assert_eq!(after.promotion_progress(), before.promotion_progress());
+    assert!(after.promotion_progress().unwrap().active);
+    assert_eq!(after.metadata["test_annotation"], true);
+}
+
 /// Persist a snapshot directly, bypassing the owning writer so no progress
 /// events are minted for it.
 fn persist_record_without_writer(store: &AgentTaskLifecycleStore, record: &AgentTaskRunRecord) {

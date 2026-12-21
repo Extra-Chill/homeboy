@@ -1,7 +1,5 @@
 //! Repair v32 lifecycle payloads in place. Repair 1 rewrites the payloads
-//! written before #19981 removed `Scheduled`. Repair 2 closes the promotion
-//! progress of settled agent-task runs whose promotion owner is dead, which
-//! builds before #20411 left active forever. Repair 3 stamps `metadata.cook_id`
+//! written before #19981 removed `Scheduled`. Repair 3 stamps `metadata.cook_id`
 //! on runs a Cook recipe declares, so a Cook attempt resolves its recipe
 //! without scanning every recipe (#16368). These are data repairs, not schema
 //! upgrades or lifecycle transitions.
@@ -13,7 +11,6 @@ use super::metadata_payloads::{load_metadata_reference, REFERENCE};
 use super::run_payload_migration::REPAIRED_VERSION;
 use super::{begin_control_plane_write, sqlite_error, ObservationStore};
 use crate::api_jobs::JobStatus;
-use crate::process::{recorded_process_identity_state, ProcessIdentityState, ProcessStartIdentity};
 use crate::{Error, Result};
 
 // The schema version lives in schema_migrations. Reserve user_version for
@@ -68,10 +65,6 @@ impl ObservationStore {
                     OR json_type(metadata_json, '$.agent_task_run.metadata_payload') IS NOT NULL
                     OR json_type(metadata_json, '$.agent_task_run.cook_continuation.metadata_payload') IS NOT NULL
                     OR json_type(metadata_json, '$.agent_task_run.cook_continuation.scheduler.metadata_payload') IS NOT NULL
-                    OR (
-                        json_extract(metadata_json, '$.agent_task_run.metadata.promotion_progress.active') = 1
-                        AND json_extract(metadata_json, '$.agent_task_run.state') NOT IN ('queued', 'running')
-                    )
                 )",
             ).map_err(sqlite_error(OPERATION))?;
             let mut rows = candidates.query([]).map_err(sqlite_error(OPERATION))?;
@@ -84,7 +77,7 @@ impl ObservationStore {
                 let mut metadata = serde_json::from_str(&raw)
                     .map_err(|error| Error::internal_json(error.to_string(), Some(id.clone())))?;
                 let scheduler = repair_scheduler(self, &tx, &mut metadata)?;
-                if close_orphaned_promotion(self, &mut metadata)? || scheduler {
+                if scheduler {
                     replacements.push((id, self.serialize_with_payloads(&metadata)?));
                 }
             }
@@ -255,54 +248,5 @@ fn repair_scheduler(
             }
         }
     }
-    Ok(true)
-}
-
-/// Close the active promotion progress of a settled run whose promotion owner
-/// process is dead or not recorded. Every progress write records its process
-/// as the promotion owner, so a missing owner carries nothing. A live owner, a
-/// claimed continuation, or a run still queued or running, is left untouched.
-fn close_orphaned_promotion(store: &ObservationStore, metadata: &mut Value) -> Result<bool> {
-    inline_reference(store, metadata)?;
-    let Some(record) = metadata.get_mut("agent_task_run") else {
-        return Ok(false);
-    };
-    inline_reference(store, record)?;
-    if matches!(record["state"].as_str(), Some("queued" | "running") | None)
-        || record["metadata"]["promotion_progress"]["active"] != true
-        || record["cook_continuation"]["work"]["state"] == "claimed"
-    {
-        return Ok(false);
-    }
-    let owner = record["run_owners"]
-        .as_array()
-        .and_then(|owners| owners.iter().find(|owner| owner["role"] == "promotion"));
-    let owner_dead = owner.is_none()
-        || owner
-            .and_then(|owner| {
-                let pid = u32::try_from(owner["pid"].as_u64()?).ok()?;
-                let start_identity =
-                    serde_json::from_value::<ProcessStartIdentity>(owner["start_identity"].clone())
-                        .ok();
-                Some(matches!(
-                    recorded_process_identity_state(
-                        pid,
-                        start_identity.as_ref(),
-                        owner["boot_id"].as_str()
-                    ),
-                    ProcessIdentityState::Dead | ProcessIdentityState::IdentityMismatch
-                ))
-            })
-            .unwrap_or(false);
-    if !owner_dead {
-        return Ok(false);
-    }
-    let detail = "promotion owner is gone";
-    let progress = &mut record["metadata"]["promotion_progress"];
-    progress["active"] = json!(false);
-    progress["phase"] = json!("terminal");
-    progress["detail"] = json!(detail);
-    progress["last_progress"] = json!(detail);
-    progress["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
     Ok(true)
 }
