@@ -102,9 +102,12 @@ pub struct ListArgs {
     /// Only Cooks for this task URL or that published this PR URL.
     #[arg(long)]
     pub task_url: Option<String>,
-    /// Return at most N Cooks, newest first.
-    #[arg(long, value_name = "N")]
-    pub limit: Option<usize>,
+    /// Inspect at most N recent runs (default 50, max 100), folded by Cook.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=100))]
+    pub limit: Option<u8>,
+    /// Continue from the previous page's JSON next_cursor.
+    #[arg(long)]
+    pub cursor: Option<String>,
     /// Print the structured Cook list.
     #[arg(long)]
     pub json: bool,

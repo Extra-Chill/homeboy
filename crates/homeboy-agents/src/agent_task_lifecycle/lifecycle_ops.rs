@@ -5438,7 +5438,18 @@ pub fn run_record_exists_resolved_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
 ) -> Result<bool> {
-    lifecycle_store.record_exists_readonly(&resolve_run_id_in_store(lifecycle_store, run_id)?)
+    let exact = sanitize_run_id(run_id);
+    // A Cook root can already be durable while its latest alias names an
+    // attempt the daemon has yet to materialize. The alias does not transfer
+    // the root's ownership to another placement.
+    if lifecycle_store.record_exists_readonly(&exact)? {
+        return Ok(true);
+    }
+    let resolved = resolve_run_id_in_store(lifecycle_store, &exact)?;
+    if resolved == exact {
+        return Ok(false);
+    }
+    lifecycle_store.record_exists_readonly(&resolved)
 }
 
 /// Stamp the resume request and re-enter Running inside an explicitly rooted

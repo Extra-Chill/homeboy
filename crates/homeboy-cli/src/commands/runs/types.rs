@@ -1030,8 +1030,8 @@ pub struct RunsArtifactCleanupPersistedArgs {
     // (#11139).
     #[command(flatten)]
     pub mutation: MutationArgs,
-    /// Only include artifacts older than this many days.
-    /// Defaults to the configured `retention.terminal_run_days`.
+    /// Override the owning run's retention window, measured from when it finished.
+    /// If omitted, use `retention.terminal_run_days` and the run age floors.
     #[arg(long)]
     pub older_than_days: Option<i64>,
     /// Limit cleanup to one run id.

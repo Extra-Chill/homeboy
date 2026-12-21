@@ -10863,6 +10863,7 @@ struct CaptureBackend {
     draft: bool,
     title: String,
     committed: bool,
+    commit_message: String,
     pushed: bool,
     pushed_sha: Option<String>,
     created: bool,
@@ -10911,6 +10912,7 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
             return Err(Error::git_command_failed("git commit failed"));
         }
         self.committed = true;
+        self.commit_message = _message.to_string();
         if self.commit_real {
             let sha = RealAgentTaskPrFinalizationBackend
                 .publish_tree(_path, _candidate, _parent, _head, _message, _dates)?;
@@ -15628,6 +15630,8 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
         options.identity.initial_run_id = first_run_id.to_string();
         options.identity.initial_plan.tasks[0].executor.backend = "first-provider".to_string();
         options.identity.initial_plan.tasks[0].executor.model = Some("first-model".to_string());
+        options.finalization.title.clear();
+        options.finalization.commit_message.clear();
         options.gates.verify = vec!["cargo test --locked agent_task_promotion --lib".to_string()];
         let first_plan = options.identity.initial_plan.clone();
         let task_id = first_plan.tasks[0].task_id.clone();
@@ -15667,9 +15671,36 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
             )
             .expect("index attempt");
         }
-        seed_review_form_aggregate(first_run_id, &first_plan);
+        for (run_id, plan, title, summary, change, delivery) in [
+            (
+                first_run_id,
+                &first_plan,
+                "feat(events): separate venue and address",
+                "Split the venue name from its address.",
+                "Add coverage for same-place evidence.",
+                serde_json::json!([
+                    {"item": "Split venue and address", "status": "delivered"},
+                    {"item": "Pass style checks", "status": "not_delivered", "reason": "Pending formatting"}
+                ]),
+            ),
+            (
+                green_run_id,
+                &green_plan,
+                "fix(events): align assignments",
+                "Align assignments for the style check.",
+                "Format the new assignment.",
+                serde_json::json!([{"item": "Pass style checks", "status": "delivered"}]),
+            ),
+        ] {
+            let mut aggregate = review_form_aggregate(plan);
+            let form = &mut aggregate.outcomes[0].outputs["review_form"];
+            form["pr_title"] = serde_json::json!(title);
+            form["summary"] = serde_json::json!(summary);
+            form["what_changed"] = serde_json::json!([change]);
+            form["delivery"] = delivery;
+            agent_task_lifecycle::record_run_aggregate(run_id, plan, &aggregate).unwrap();
+        }
         seed_review_form_aggregate(unchanged_run_id, &unchanged_plan);
-        seed_review_form_aggregate(green_run_id, &green_plan);
 
         let mut first_promotion = promotion(first_run_id);
         first_promotion.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
@@ -15744,7 +15775,15 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
             ),
         )
         .expect("a green candidate after a verified no-change attempt finalizes");
+        assert_eq!(backend.title, "feat(events): separate venue and address");
+        assert_eq!(backend.commit_message, backend.title);
+        assert!(!backend.body.contains("Pending formatting"));
         for expected in [
+            "Split the venue name from its address. Align assignments for the style check.",
+            "Add coverage for same-place evidence.",
+            "Format the new assignment.",
+            "Delivered: Split venue and address",
+            "Delivered: Pass style checks",
             "Implementation 1: first-provider · route first-model",
             "Implementation 2: third-provider · route third-model",
         ] {
@@ -21146,9 +21185,15 @@ fn cook_recovery_repairs_a_legacy_target_move_conflict_on_the_recorded_tip_if_of
 
 #[derive(Clone, Copy)]
 enum TargetMoveFixture {
+    DestinationAdvanced,
     Retained,
     LegacyLive,
     LegacyOffline,
+}
+
+#[test]
+fn recover_pins_a_clean_advanced_destination() {
+    recover_recorded_target_move_conflict(TargetMoveFixture::DestinationAdvanced);
 }
 
 fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
@@ -21157,7 +21202,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
     use crate::agent_task_service::CookRecoveryStep;
 
     const REMAINING: &str = "Six remaining files need migration.";
-    struct RepairExecutor(String, Arc<AtomicUsize>);
+    struct RepairExecutor(String, Arc<AtomicUsize>, bool);
     impl AgentTaskExecutorAdapter for RepairExecutor {
         fn execute(
             &self,
@@ -21169,7 +21214,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
                 homeboy_test_support::git::output(root, &["rev-parse", "HEAD"]),
                 self.0
             );
-            assert!(request.instructions.contains("conflict.txt"));
+            assert!(!self.2 || request.instructions.contains("conflict.txt"));
             assert!(request.instructions.contains(&self.0));
             std::fs::write(
                 std::path::Path::new(root).join("conflict.txt"),
@@ -21282,6 +21327,30 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
                 format!("homeboy agent-task recover {run_id}")
             );
             assert!(!performer.pushed.get());
+        } else if matches!(fixture, TargetMoveFixture::DestinationAdvanced) {
+            let git_destination =
+                |args: &[&str]| homeboy_test_support::git::output(&destination, args);
+            git_destination(&["reset", "--hard", &tip]);
+            let mut error =
+                Error::invalid_argument("promotion.candidate.base_sha", "base mismatch");
+            error.details["expected"] = serde_json::json!(options.workspace.task_base_sha);
+            error.details["actual"] = serde_json::json!(tip);
+            error.details["destination"] = serde_json::json!(destination);
+            std::fs::write(destination.join("dirty.txt"), "keep me").unwrap();
+            super::super::cook_attempt_workspace::record_moved_destination(
+                &store, &options, run_id, &error,
+            )
+            .unwrap();
+            assert!(super::super::cook_recovery::recorded_delivery_blocker(
+                &store.read_record(run_id).unwrap()
+            )
+            .is_none());
+            std::fs::remove_file(destination.join("dirty.txt")).unwrap();
+            super::super::cook_attempt_workspace::record_moved_destination(
+                &store, &options, run_id, &error,
+            )
+            .unwrap();
+            assert_eq!(git_destination(&["rev-parse", "HEAD"]), tip);
         } else {
             let error = TargetMove::Conflict {
                 tip: tip.clone(),
@@ -21315,7 +21384,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
                 run_git(&["remote", "set-url", "origin", "./unreachable-origin"]);
                 tip
             }
-            TargetMoveFixture::Retained => tip,
+            TargetMoveFixture::Retained | TargetMoveFixture::DestinationAdvanced => tip,
         };
         let (report, code) = super::super::recover_cook(
             run_id,
@@ -21330,10 +21399,18 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
             .unwrap();
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].candidate_sha, candidate);
-        assert!(findings[0].text.contains("conflict.txt"));
+        assert!(
+            matches!(fixture, TargetMoveFixture::DestinationAdvanced)
+                || findings[0].text.contains("conflict.txt")
+        );
+        let branch = if matches!(fixture, TargetMoveFixture::DestinationAdvanced) {
+            "cook"
+        } else {
+            "main"
+        };
         assert!(findings[0]
             .text
-            .contains(&format!("Target `main` at {tip}")));
+            .contains(&format!("Target `{branch}` at {tip}")));
 
         let recipe = super::super::load_recipe(cook_id).unwrap();
         let successor = &recipe.attempts[1];
@@ -21347,7 +21424,14 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
             .delivery_repair_base()
             .expect("reserved repair base");
         assert_eq!(pin.sha, tip);
-        assert_eq!(pin.branch, "main");
+        assert_eq!(
+            pin.branch,
+            if matches!(fixture, TargetMoveFixture::DestinationAdvanced) {
+                "cook"
+            } else {
+                "main"
+            }
+        );
         assert_eq!(successor.plan.delivery_repair_base.as_ref(), Some(pin));
         if matches!(fixture, TargetMoveFixture::LegacyOffline) {
             // The successor pin has already been reserved; bring origin back
@@ -21362,7 +21446,11 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
         let executed = Arc::new(AtomicUsize::new(0));
         let exit = execute_reserved_retry_fixture(
             &successor.run_id,
-            Arc::new(RepairExecutor(tip.clone(), Arc::clone(&executed))),
+            Arc::new(RepairExecutor(
+                tip.clone(),
+                Arc::clone(&executed),
+                !matches!(fixture, TargetMoveFixture::DestinationAdvanced),
+            )),
         );
         assert_eq!(
             exit,

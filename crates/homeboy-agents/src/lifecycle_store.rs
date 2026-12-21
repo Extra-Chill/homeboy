@@ -1170,10 +1170,25 @@ impl AgentTaskLifecycleStore {
         bool,
         Option<ObservationRunCursor>,
     )> {
+        self.read_filtered_record_keyset_page(after, limit, false)
+    }
+
+    pub(crate) fn read_filtered_record_keyset_page(
+        &self,
+        after: Option<ObservationRunCursor>,
+        limit: usize,
+        active: bool,
+    ) -> Result<(
+        Vec<AgentTaskRecordPageRecord>,
+        usize,
+        bool,
+        Option<ObservationRunCursor>,
+    )> {
         let page = self
             .open_observation_readonly()?
             .list_runs_page(RunListFilter {
                 kind: Some("agent-task".to_string()),
+                status: active.then(|| "running".to_string()),
                 limit: Some(i64::try_from(limit.clamp(1, 101)).expect("bounded page limit")),
                 after,
                 ..Default::default()
