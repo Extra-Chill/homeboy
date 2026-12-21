@@ -164,7 +164,7 @@ pub(super) fn dead_owned_run(id: &str) -> RunRecord {
         homeboy_version: Some("test-version".to_string()),
         git_sha: Some("abc123".to_string()),
         rig_id: Some("studio".to_string()),
-        metadata_json: serde_json::json!({ "homeboy_run_owner": { "pid": u32::MAX } }),
+        metadata_json: serde_json::json!({ (homeboy_core::observation::RUN_OWNER_METADATA_KEY): { "pid": u32::MAX } }),
     }
 }
 

@@ -5685,15 +5685,14 @@ mod tests {
 
     #[test]
     fn status_and_recover_agree_on_terminal_candidate_actions() {
-        let record = lifecycle_record(
+        let mut record = lifecycle_record(
             homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
             serde_json::json!({
                 "cook_id": "cook-17976",
-                "runner_id": "homeboy-lab",
-                "runner_job_id": "job-17976",
                 "cook_progress": { "phase": "terminal" },
             }),
         );
+        record.set_runner_binding_for_test(Some("homeboy-lab"), Some("job-17976"));
         let state = agent_task_lifecycle::CookRunState::of(&record);
         assert_eq!(
             state.status.cook_status(),
@@ -5754,17 +5753,16 @@ mod tests {
     /// reported `queued`.
     #[test]
     fn regression_17384_transport_retry_candidate_is_recoverable_everywhere() {
-        let record = lifecycle_record(
+        let mut record = lifecycle_record(
             homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
             serde_json::json!({
                 "cook_id": "cook-17384",
                 "kind": "lab_offload_controller_proxy",
                 "phase": "retry",
-                "runner_id": "homeboy-lab",
-                "runner_job_id": "job-17384-transport-retry",
                 "cook_progress": { "phase": "terminal" },
             }),
         );
+        record.set_runner_binding_for_test(Some("homeboy-lab"), Some("job-17384-transport-retry"));
         use homeboy_control_plane_contract::{ControlPlaneAction, ControlPlaneActionAvailability};
         let resume = eligibility(&record, ControlPlaneAction::Recover);
         assert_eq!(

@@ -1513,7 +1513,7 @@ fn unprojected_successful_runner_result_does_not_rerun_the_provider() {
             agent_task_lifecycle::rewrite_record_for_test(&run_id, |record| {
                 record.set_state_for_test(state);
                 record.clear_cancellation_for_test();
-                record.metadata["runner_job_status"] = serde_json::json!("succeeded");
+                record.set_runner_status_for_test(homeboy_core::api_jobs::JobStatus::Succeeded);
                 record.observe_runner_job_events(&[homeboy_core::api_jobs::JobEvent {
                     sequence: 1,
                     job_id: uuid::Uuid::nil(),
@@ -1563,7 +1563,7 @@ fn a_resource_guard_stop_before_the_aggregate_fails_the_attempt_without_transpor
         agent_task_lifecycle::rewrite_record_for_test(&run_id, |record| {
             record.set_state_for_test(RunExecutionState::Failed);
             record.clear_cancellation_for_test();
-            record.metadata["runner_job_status"] = serde_json::json!("failed");
+            record.set_runner_status_for_test(homeboy_core::api_jobs::JobStatus::Failed);
             record.metadata["runner_failure_diagnostics"] = serde_json::json!({
                 "exit_code": 137,
                 "metrics": {
@@ -3019,7 +3019,7 @@ impl AgentTaskCookAttemptDispatcher for RetryableTransportFailingAttemptDispatch
     ) -> Result<()> {
         self.dispatches.fetch_add(1, Ordering::SeqCst);
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["runner_id"] = serde_json::json!("fixture-lab");
+            record.set_runner_binding_for_test(Some("fixture-lab"), None);
         })?;
         let io_error = std::io::Error::new(
             std::io::ErrorKind::BrokenPipe,
@@ -7748,7 +7748,7 @@ fn retryable_lab_pre_provider_cook(cook_id: &str, message: &str) -> CookRequest 
     super::super::persist_initial_recipe(&options).expect("persist Cook recipe");
     super::super::materialize_initial_cook_attempt(&options).expect("materialize first attempt");
     agent_task_lifecycle::rewrite_record_for_test(&options.identity.initial_run_id, |record| {
-        record.metadata["runner_id"] = serde_json::json!("fixture-lab");
+        record.set_runner_binding_for_test(Some("fixture-lab"), None);
         record.metadata["source_checkout"] = serde_json::json!({ "commit": "source-a" });
     })
     .expect("seed Lab identity");

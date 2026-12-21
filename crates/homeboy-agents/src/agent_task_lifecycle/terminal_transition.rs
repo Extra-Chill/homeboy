@@ -118,6 +118,8 @@ pub enum AgentTaskAdvance {
     /// Start, interrupt or close adoption without changing run state.
     CandidateAdoption,
     RecordDaemonOwner,
+    /// Bind runner-local execution without changing the run state.
+    BindRunnerExecution,
     /// Record delivery evidence without changing run state.
     CookDelivery,
     /// Record `recover`'s takeover from an owner that only waited for
@@ -147,6 +149,7 @@ impl AgentTaskAdvance {
             Self::ProviderExecution => "provider_execution",
             Self::ReplacementGate => "replacement_gate",
             Self::CandidateAdoption => "candidate_adoption",
+            Self::BindRunnerExecution => "bind_runner_execution",
             Self::RecordDaemonOwner => "record_daemon_owner",
             Self::CookDelivery => "cook_delivery",
             Self::AdmissionWaitTakeover => "admission_wait_takeover",
@@ -210,6 +213,8 @@ impl AgentTaskAdvance {
         }
         match self {
             Self::Submit => None,
+            Self::BindRunnerExecution => (stored.state() != prepared.state())
+                .then_some("runner binding cannot change run state"),
             Self::RequestCancellation => (ownership_change(stored, prepared).is_some()
                 || cancellation_settlement_changed(stored, prepared))
                 .then_some("a cancellation request cannot change ownership, run state or settled evidence"),
@@ -809,9 +814,6 @@ pub(crate) fn reset_for_requeue(record: &mut AgentTaskRunRecord, write: &super::
     }
     record.clear_execution_step_process(write);
     record.release_run_owner(write, super::RunOwnerRole::Runner);
-    if let Some(metadata) = record.metadata.as_object_mut() {
-        metadata.remove("runner_started_at");
-    }
 }
 
 /// Project a task's state from durable aggregate evidence (its latest event or

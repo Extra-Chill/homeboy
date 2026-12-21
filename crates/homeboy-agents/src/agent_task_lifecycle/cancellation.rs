@@ -759,12 +759,7 @@ fn cancel_resolved_run_in_store(
         &record.run_id,
     )?);
     record = lifecycle_store.read_record(&record.run_id)?;
-    let submission_state = record
-        .metadata
-        .pointer("/runner_submission_intent/state")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let submission_handoff_open = submission_state.as_deref() == Some("preparing");
+    let submission_handoff_open = record.runner_submission_open();
     if submission_handoff_open && !record.state().is_terminal() {
         lifecycle_store.advance_when(
             &record.run_id,
@@ -1596,7 +1591,9 @@ pub(crate) fn stop_owned_gate_jobs(
             .ok()
             .flatten()
             .is_some_and(|run| {
-                run.metadata_json["runner_job_id"].as_str() == Some(job.as_str())
+                run.metadata_json[crate::agent_task_lifecycle::runner_exec::RUNNER_JOB_ID_FIELD]
+                    .as_str()
+                    == Some(job.as_str())
                     && homeboy_core::observation::RunStatus::from_label(&run.status)
                         .is_some_and(homeboy_core::observation::RunStatus::is_terminal)
             })

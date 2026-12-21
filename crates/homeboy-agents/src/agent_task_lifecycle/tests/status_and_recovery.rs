@@ -1206,11 +1206,11 @@ fn accepted_handoff_waits_for_authoritative_aggregate_after_terminal_daemon_stat
             .expect("terminal daemon result records pending synchronization");
 
         assert_eq!(record.state(), RunExecutionState::Running);
-        assert_eq!(record.metadata["runner_job_status"], json!(job_status));
-        assert_eq!(
-            record.metadata["runner_result_synchronization"]["state"],
-            "pending"
-        );
+        assert_eq!(record.runner_job_status(), Some(job_status));
+        assert!(matches!(
+            record.runner_synchronization(),
+            Some(RunnerSynchronization::Pending)
+        ));
         assert_eq!(record.metadata["phase"], "awaiting_runner_synchronization");
     }
 }
@@ -1363,19 +1363,14 @@ fn transport_proxy_snapshot_reconciliation_advances_queued_lifecycle() {
     )
     .expect("planned proxy");
     let job_id = "00000000-0000-0000-0000-000000000123";
-    let metadata = record.ensure_metadata_object();
-    metadata.insert("runner_job_id".to_string(), json!(job_id));
-    metadata.insert(
-        "runner_execution_record".to_string(),
-        serde_json::to_value(
-            homeboy_core::runner_execution_envelope::RunnerExecutionRecord::in_flight(
-                job_id,
-                "homeboy-lab",
-                "daemon",
-            )
-            .with_job_id(job_id),
+    record.set_runner_binding_for_test(Some("homeboy-lab"), Some(job_id));
+    record.set_runner_execution_for_test(
+        homeboy_core::runner_execution_envelope::RunnerExecutionRecord::in_flight(
+            job_id,
+            "homeboy-lab",
+            "daemon",
         )
-        .expect("execution record"),
+        .with_job_id(job_id),
     );
 
     let aggregate = succeeded_aggregate(&test_plan());
@@ -1388,9 +1383,15 @@ fn transport_proxy_snapshot_reconciliation_advances_queued_lifecycle() {
 
     assert_eq!(record.state(), RunExecutionState::Succeeded);
     assert_eq!(record.tasks[0].state(), ControlPlaneState::Succeeded);
-    assert_eq!(record.metadata["runner_job_status"], "succeeded");
     assert_eq!(
-        record.metadata["runner_execution_record"]["status"],
+        record
+            .runner_job_status()
+            .map(|status| status.as_str())
+            .unwrap_or_default(),
+        "succeeded"
+    );
+    assert_eq!(
+        record.runner_execution_status().unwrap_or_default(),
         "succeeded"
     );
 }
@@ -1929,7 +1930,7 @@ fn sparse_aggregate_only_remote_dispatch_failure_adds_remote_evidence_refs() {
 
         assert_eq!(loaded.tasks[0].task_id, "cook-conductor");
         assert_eq!(loaded.tasks[0].backend, "fixture.agent-task-executor");
-        assert_eq!(loaded.metadata["remote_run_id"], "remote-run");
+        assert_eq!(loaded.remote_run_id().unwrap_or_default(), "remote-run");
         assert!(artifacts
             .evidence_refs
             .iter()

@@ -146,7 +146,7 @@ pub fn seed_status_purity_fixtures_for_test() -> super::Result<Vec<StatusPurityF
     })?;
     let (status, events) = terminal_runner_observation(lab_run, &purity_aggregate(&plan));
     rewrite_record_for_test(lab_run, |record| {
-        record.metadata["runner_job_status"] = status.clone();
+        record.runner_observation_mut().status = Some(status);
         record.observe_runner_job_events(&events);
     })?;
     push("pending_runner_snapshot", lab_run);
@@ -335,9 +335,12 @@ fn purity_aggregate(
 fn terminal_runner_observation(
     run_id: &str,
     aggregate: &crate::agent_task_scheduler::AgentTaskAggregate,
-) -> (serde_json::Value, Vec<homeboy_core::api_jobs::JobEvent>) {
+) -> (
+    homeboy_core::api_jobs::JobStatus,
+    Vec<homeboy_core::api_jobs::JobEvent>,
+) {
     (
-        serde_json::json!("succeeded"),
+        homeboy_core::api_jobs::JobStatus::Succeeded,
         serde_json::from_value(serde_json::json!([{
             "sequence": 1,
             "job_id": PURITY_RUNNER_JOB_ID,

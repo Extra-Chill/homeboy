@@ -834,8 +834,7 @@ mod tests {
         // A runner-backed run with a fresh heartbeat: the reconciler leaves it
         // alone, so Reconcile must not be advertised.
         let mut runner_fresh = record(RunExecutionState::Running);
-        runner_fresh.metadata["runner_id"] = serde_json::json!("homeboy-lab");
-        runner_fresh.metadata["runner_job_id"] = serde_json::json!("accepted-job");
+        runner_fresh.set_runner_binding_for_test(Some("homeboy-lab"), Some("accepted-job"));
         runner_fresh.updated_at = Some(fresh);
 
         // A queued run with no owner and an old timestamp: the reconciler
@@ -913,7 +912,7 @@ mod tests {
     fn queued_runner_proxy_retry_is_not_resumable_but_local_queue_is() {
         let mut proxy = record(RunExecutionState::Queued);
         proxy.metadata["kind"] = serde_json::json!("lab_offload_controller_proxy");
-        proxy.metadata["runner_id"] = serde_json::json!("runner-7");
+        proxy.set_runner_binding_for_test(Some("runner-7"), None);
         proxy.metadata["phase"] = serde_json::json!("retry");
 
         let resume = lifecycle_action_eligibility(&proxy, None)
@@ -937,8 +936,7 @@ mod tests {
     #[test]
     fn candidate_recoverable_cook_resume_names_recover() {
         let mut record = record(RunExecutionState::CandidateRecoverable);
-        record.metadata["runner_id"] = serde_json::json!("runner-7");
-        record.metadata["runner_job_id"] = serde_json::json!("job-7");
+        record.set_runner_binding_for_test(Some("runner-7"), Some("job-7"));
         record.metadata["cook_id"] = serde_json::json!("cook-15732");
 
         let resume = lifecycle_action_eligibility(&record, None)
@@ -1045,11 +1043,7 @@ mod tests {
         staging.metadata["lab_staging_controller_job_id"] = serde_json::json!("controller-job");
 
         let mut submission = record(RunExecutionState::Queued);
-        submission.metadata["runner_submission_intent"] = serde_json::json!({
-            "state": "pending",
-            "runner_id": "homeboy-lab",
-            "submission_key": "agent-task:v1:homeboy-lab:run",
-        });
+        submission.set_runner_binding_for_test(Some("homeboy-lab"), None);
 
         for (label, record) in [
             ("live owner after candidate recovery", recovered),
