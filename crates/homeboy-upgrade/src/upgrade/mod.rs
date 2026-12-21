@@ -10,6 +10,7 @@ pub mod release_catalog;
 pub mod release_slot;
 mod runner_admission_provider;
 mod runner_upgrade_provider;
+mod schema_drain;
 mod services;
 mod types;
 pub mod update_check;
@@ -18,13 +19,14 @@ mod validation;
 pub use admission::{
     controller_upgrade_admission, register_controller_upgrade_admission_provider,
     ControllerUpgradeAdmission, ControllerUpgradeAdmissionProvider, ControllerUpgradeBlocker,
+    SchemaChangeWork,
 };
 pub use execution::{
     controller_source_checkout, verified_controller_binary, RELEASE_INSTALLER_SCRIPT,
 };
 pub use helpers::{
     current_build_version, current_version, detect_install_method, fetch_latest_version,
-    run_upgrade_with_operation, start_installed_daemon,
+    run_upgrade_with_drain, run_upgrade_with_operation, start_installed_daemon,
 };
 pub use operation::{
     latest_upgrade_operation_status, load_upgrade_operation_status, UpgradeOperationFailure,

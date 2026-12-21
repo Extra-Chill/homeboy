@@ -1046,13 +1046,28 @@ fn is_unmaterialized_runtime_convergence_blocker(record: &AgentTaskRunRecord) ->
 struct AgentTaskControllerUpgradeAdmissionProvider;
 
 impl ControllerUpgradeAdmissionProvider for AgentTaskControllerUpgradeAdmissionProvider {
-    fn non_terminal_work(&self) -> Result<Vec<String>> {
+    fn non_terminal_work(
+        &self,
+        draining: bool,
+    ) -> Result<Vec<homeboy_upgrade::upgrade::SchemaChangeWork>> {
+        use homeboy_lifecycle_contract::RunExecutionState;
         let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
         let (records, _) = store.read_active_records()?;
         Ok(records
             .into_iter()
-            .filter(|record| !record.state().is_terminal())
-            .map(|record| record.run_id)
+            .filter(|record| {
+                let state = record.state();
+                !(state.is_terminal() || draining && state == RunExecutionState::Queued)
+            })
+            .map(|record| homeboy_upgrade::upgrade::SchemaChangeWork {
+                inspect_command: format!(
+                    "homeboy agent-task status -- {}",
+                    homeboy_core::error::posix_quote_arg(&record.run_id)
+                ),
+                id: record.run_id,
+                operation: "agent-task".to_string(),
+                linked_run_id: None,
+            })
             .collect())
     }
 

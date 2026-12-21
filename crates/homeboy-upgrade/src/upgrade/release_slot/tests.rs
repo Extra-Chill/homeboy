@@ -62,6 +62,7 @@ fn selected_release_upgrade_downloads_once_cold_and_zero_when_prefetched() {
                 None,
                 Some(&release),
                 Some(&lease),
+                &mut super::super::schema_drain::Admission::new(None),
                 &mut |_| Ok(()),
                 &mut |_| Ok(()),
             )

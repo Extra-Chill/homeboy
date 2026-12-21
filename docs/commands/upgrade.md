@@ -51,16 +51,23 @@ If runner binary convergence fails, there is no follow-up service restart. A zer
 
 Controller upgrades install the verified binary, stop the resident daemon by
 its exact lease, and start the installed binary in the same state directory.
-Startup recovery resumes in-flight work; upgrades do not drain, cancel, or
-block new Cook admission. A candidate with a different observation-store schema
-is refused while non-terminal work exists, naming that work and leaving all
-binaries unchanged.
+For a same-schema upgrade, startup recovery resumes in-flight work without a
+schema drain. By default, a staged candidate with a different or unknown
+observation-store schema is refused while non-terminal work exists. The upgrade
+result and `homeboy self status` list the blockers and their inspection commands.
+
+Use `homeboy upgrade --drain` for a schema-changing binary or source upgrade.
+The controller holds new starts, reports progress while it waits for in-flight
+work to finish, and resumes queued work after switching binaries. The drain does
+not cancel jobs. If the wait expires, no binary is replaced and admission resumes.
 
 ## Options
 
 - `status [ID]`: Inspect a persisted upgrade operation. Reports whether binary promotion and optional extension/runner refresh completed. Omit `ID` to read the latest upgrade run. Also available as `homeboy runs show <id>`.
 - `--check`: Check for updates without installing. Returns version information without making changes.
 - `--force`: Force upgrade even if already at the latest version; does not cancel active work.
+- `--drain`: Hold new starts and wait for in-flight work before a schema-changing binary or source upgrade.
+- `--drain-timeout <SECONDS>`: Bound the drain wait. Requires `--drain`; defaults to 300 seconds and accepts 1–3600.
 - `--skip-extensions`: Skip automatic extension updates.
 - `--upgrade-runner`: Select configured runners to converge with the controller upgrade. Repeat to target multiple runners.
 - `--runner-only`: Preserve the controller and refresh only runners: those selected with `--upgrade-runner`, or connected SSH runners and configured local pins when none is selected. The response explicitly reports this partial scope and the exact controller-plus-runner convergence command. A controller upgrade hands its runner phase to the newly installed binary this way, so runner convergence follows the installed release's policy rather than the replaced binary's.

@@ -15,6 +15,14 @@ pub struct UpgradeArgs {
     #[arg(long)]
     pub force: bool,
 
+    /// Wait for in-flight work before a schema-changing source or binary upgrade.
+    #[arg(long, conflicts_with_all = ["check", "runner_only"])]
+    pub drain: bool,
+
+    /// Maximum seconds to wait for in-flight work with --drain.
+    #[arg(long, requires = "drain", value_parser = clap::value_parser!(u64).range(1..=3600))]
+    pub drain_timeout: Option<u64>,
+
     /// Skip extension updates (only upgrade the binary)
     #[arg(long)]
     pub skip_extensions: bool,
@@ -77,7 +85,7 @@ pub fn run(args: UpgradeArgs) -> CmdResult<Value> {
         })
         .transpose()?;
 
-    let result = upgrade::run_upgrade_with_operation(
+    let result = upgrade::run_upgrade_with_drain(
         args.force,
         method_override,
         args.skip_extensions,
@@ -86,6 +94,8 @@ pub fn run(args: UpgradeArgs) -> CmdResult<Value> {
         &args.runners,
         args.source_path.as_deref(),
         args.pin_version.as_deref(),
+        args.drain
+            .then(|| std::time::Duration::from_secs(args.drain_timeout.unwrap_or(300))),
     );
     waiting_upgrade_response(result)
 }

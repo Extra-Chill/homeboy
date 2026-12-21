@@ -138,6 +138,31 @@ pub fn run_upgrade_with_operation(
     source_path: Option<&Path>,
     pinned_version: Option<&str>,
 ) -> Result<UpgradeResult> {
+    run_upgrade_with_drain(
+        force,
+        method_override,
+        skip_extensions,
+        skip_services,
+        runner_only,
+        runner_targets,
+        source_path,
+        pinned_version,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_upgrade_with_drain(
+    force: bool,
+    method_override: Option<InstallMethod>,
+    skip_extensions: bool,
+    skip_services: bool,
+    runner_only: bool,
+    runner_targets: &[String],
+    source_path: Option<&Path>,
+    pinned_version: Option<&str>,
+    drain_timeout: Option<Duration>,
+) -> Result<UpgradeResult> {
     if runner_only {
         if pinned_version.is_some() {
             return Err(pinned_version_scope_error(
@@ -155,6 +180,7 @@ pub fn run_upgrade_with_operation(
     }
 
     let mut operation = UpgradeOperation::start_durable("homeboy upgrade")?;
+    let mut schema_admission = super::schema_drain::Admission::new(drain_timeout);
     let upgrade_result = run_controller_upgrade_with_operation(
         force,
         method_override,
@@ -164,6 +190,7 @@ pub fn run_upgrade_with_operation(
         source_path,
         pinned_version,
         &mut operation,
+        &mut schema_admission,
     );
     match upgrade_result {
         Ok(result) => complete_upgrade_operation(operation, result),
@@ -417,6 +444,7 @@ fn run_controller_upgrade_with_operation(
     source_path: Option<&Path>,
     pinned_version: Option<&str>,
     operation: &mut UpgradeOperation,
+    schema_admission: &mut super::schema_drain::Admission,
 ) -> Result<UpgradeResult> {
     let skip_runners = runner_targets.is_empty();
     let (install_method, inferred_from_pin) =
@@ -437,6 +465,14 @@ fn run_controller_upgrade_with_operation(
         .with_hint("Or reinstall using: brew install homeboy"));
     }
     validate_pinned_version(pinned_version, install_method)?;
+    if install_method == InstallMethod::Homebrew && schema_admission.wait_requested() {
+        return Err(Error::validation_invalid_argument(
+            "drain",
+            "--drain requires a staged binary or source upgrade",
+            None,
+            None,
+        ));
+    }
     // Pinning is as deliberate as `--force`: it names one release, possibly an
     // older one, and must not be silently discarded by the "already at the
     // latest release" gate (#11750).
@@ -742,6 +778,7 @@ fn run_controller_upgrade_with_operation(
                             previous_build_identity.as_deref(),
                             selected_release.as_ref(),
                             Some(&controller_mutation_lease),
+                            schema_admission,
                             &mut report_phase,
                             &mut replacement_evidence,
                         )
@@ -901,7 +938,11 @@ fn run_controller_upgrade_with_operation(
                 restart_resident_services_after_reconciliation(completion_superseded, || {
                     restart_resident_services_after_swap(success, skip_services)
                 });
-            converge_resident_daemon_after_controller_reconciliation(&completion)?;
+            // The replacement daemon may migrate the ledger on open. Finish all
+            // old-schema operation writes before asking it to start.
+            if schema_admission.pause.is_none() {
+                converge_resident_daemon_after_controller_reconciliation(&completion)?;
+            }
 
             let runner_disposition = runner_convergence_disposition(
                 runner_completion_is_skipped(upgrade_completed, completion_superseded),
@@ -1012,7 +1053,15 @@ fn run_controller_upgrade_with_operation(
             if completion_superseded {
                 invalidate_superseded_evidence(&mut result);
             }
-            finish_completed_under_selection(operation, &result, final_selection_guard)?;
+            if schema_admission.pause.is_some() {
+                operation.finish_completed_durable(&result)?;
+                if success && !completion_superseded {
+                    restart_daemon_after_schema_change(&completion)?;
+                }
+                drop(final_selection_guard);
+            } else {
+                finish_completed_under_selection(operation, &result, final_selection_guard)?;
+            }
             Ok(result)
         })();
         join_acquisition(operation);
@@ -2165,6 +2214,23 @@ fn converge_resident_daemon_after_controller_reconciliation(
                 .map(|_| ())
         }
     }
+}
+
+fn restart_daemon_after_schema_change(completion: &ControllerCompletionIdentity) -> Result<()> {
+    let identity = completion.build_identity.as_deref().ok_or_else(|| {
+        upgrade_daemon_start_error("the promoted binary has no verifiable build identity")
+    })?;
+    let status = homeboy_core::daemon::read_status()?;
+    let lease = if status.running {
+        Some(status.freshness.lease_id.as_deref().ok_or_else(|| {
+            upgrade_daemon_start_error(
+                "the resident daemon has no exact lease identity to stop safely",
+            )
+        })?)
+    } else {
+        None
+    };
+    start_installed_daemon(identity, lease).map(|_| ())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

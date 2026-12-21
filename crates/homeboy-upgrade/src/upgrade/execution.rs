@@ -149,6 +149,7 @@ pub(crate) fn execute_upgrade(
     previous_build_identity: Option<&str>,
     selected_release: Option<&SelectedRelease>,
     promotion_lease: Option<&homeboy_core::runtime_promotion::RuntimePromotionLease>,
+    schema_drain: &mut super::schema_drain::Admission,
     phase: &mut dyn FnMut(&str) -> Result<()>,
     replacement_evidence: &mut dyn FnMut(&ReplacementEvidence) -> Result<()>,
 ) -> UpgradeExecutionResult {
@@ -169,7 +170,7 @@ pub(crate) fn execute_upgrade(
             )?,
         )?;
     }
-    if method != InstallMethod::Source {
+    if method == InstallMethod::Homebrew {
         phase("running_candidate_admission")?;
         phase("installing_controller")?;
     }
@@ -244,6 +245,7 @@ pub(crate) fn execute_upgrade(
                 previous_build_identity,
                 source_revision,
                 promotion_lease,
+                schema_drain,
                 phase,
                 replacement_evidence,
             );
@@ -281,7 +283,10 @@ pub(crate) fn execute_upgrade(
             .expect("release upgrades capture a destination");
         // Admit the slot binary, never the live destination. A cache hit skips
         // acquisition work, not today's candidate admission or promotion fence.
+        phase("running_candidate_admission")?;
         let candidate = verify_staged_release_candidate(selected_version, staged)?;
+        schema_drain.admit(candidate_schema(staged), phase)?;
+        phase("installing_controller")?;
         let replacement = ReplacementEvidence::new(
             destination,
             candidate.version.as_deref(),
@@ -698,7 +703,6 @@ fn verify_source_candidate_target_admission(
         }
     }
 
-    run_verified_target_admission(built_binary)?;
     Ok(candidate)
 }
 
@@ -723,10 +727,9 @@ fn source_workspace_package_version(workspace_root: &Path) -> Result<String> {
         .ok_or_else(|| Error::internal_unexpected("source workspace has no package version"))
 }
 
-/// The candidate's observation schema, or `None` when it cannot say (a
-/// release older than the query). An unknown schema is treated as a change.
-fn run_verified_target_admission(candidate: &Path) -> Result<()> {
-    let schema = command_output_with_timeout(
+/// An unknown candidate schema is treated as a change.
+fn candidate_schema(candidate: &Path) -> Option<i64> {
+    command_output_with_timeout(
         Command::new(candidate).arg("--observation-schema-version"),
         Duration::from_secs(5),
         "query candidate observation schema",
@@ -734,49 +737,7 @@ fn run_verified_target_admission(candidate: &Path) -> Result<()> {
     .ok()
     .filter(|output| output.status.success())
     .and_then(|output| String::from_utf8(output.stdout).ok())
-    .and_then(|value| value.trim().parse::<i64>().ok());
-    ensure_candidate_schema(schema)
-}
-
-fn ensure_candidate_schema(schema: Option<i64>) -> Result<()> {
-    if schema == Some(homeboy_core::observation::store::CURRENT_SCHEMA_VERSION) {
-        return Ok(());
-    }
-    let mut live = super::admission::with_controller_upgrade_admission(|provider| {
-        provider.non_terminal_work()
-    })?;
-    let path = homeboy_core::paths::observation_db()?;
-    if homeboy_core::api_jobs::JobStore::exists_at_path(&path) {
-        let store = homeboy_core::api_jobs::JobStore::open_without_reconciliation(path)?;
-        live.extend(
-            store
-                .list()
-                .into_iter()
-                .filter(|job| !job.status.is_terminal())
-                .map(|job| format!("{} ({})", job.id, job.operation)),
-        );
-    }
-    schema_change_admission(schema, live)
-}
-
-fn schema_change_admission(schema: Option<i64>, live: Vec<String>) -> Result<()> {
-    if live.is_empty() {
-        return Ok(());
-    }
-    let mut error =
-        Error::validation_invalid_argument(
-            "controller_upgrade",
-            format!(
-            "observation schema change to {} would hide live work: {}; no binaries were replaced",
-            schema.map_or_else(|| "an unknown version".to_string(), |schema| schema.to_string()),
-            live.join(", ")
-        ),
-            None,
-            None,
-        );
-    error.details["kind"] = serde_json::json!("schema_change");
-    error.details["live_work"] = serde_json::json!(live);
-    Err(error)
+    .and_then(|value| value.trim().parse().ok())
 }
 
 pub(super) fn bounded_upgrade_cause(detail: &str) -> String {
@@ -849,6 +810,7 @@ fn complete_source_upgrade(
     previous_build_identity: Option<&str>,
     source_revision: Option<String>,
     promotion_lease: Option<&homeboy_core::runtime_promotion::RuntimePromotionLease>,
+    schema_drain: &mut super::schema_drain::Admission,
     phase: &mut dyn FnMut(&str) -> Result<()>,
     replacement_evidence: &mut dyn FnMut(&ReplacementEvidence) -> Result<()>,
 ) -> UpgradeExecutionResult {
@@ -888,6 +850,7 @@ fn complete_source_upgrade(
         &built_binary,
         source_revision.as_deref(),
     )?;
+    schema_drain.admit(candidate_schema(&built_binary), phase)?;
     promotion_lease.assert_generation()?;
     phase("installing_controller")?;
     let replacement = ReplacementEvidence::new(
@@ -1903,18 +1866,6 @@ fn verify_staged_release_candidate(
             Some(&info),
         ));
     }
-    // Releases older than the schema query report nothing; that is only
-    // refused while live work would observe a schema change.
-    let schema = command_output_with_timeout(
-        Command::new(staged).arg("--observation-schema-version"),
-        Duration::from_secs(5),
-        "query candidate observation schema",
-    )
-    .ok()
-    .filter(|output| output.status.success())
-    .and_then(|output| String::from_utf8(output.stdout).ok())
-    .and_then(|value| value.trim().parse::<i64>().ok());
-    ensure_candidate_schema(schema)?;
     Ok(info)
 }
 

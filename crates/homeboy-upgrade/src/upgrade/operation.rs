@@ -75,6 +75,8 @@ pub struct UpgradeOperationFailure {
     pub diagnostic_references: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runners: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_work: Vec<super::admission::SchemaChangeWork>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1101,6 +1103,7 @@ fn failure_from_metadata(metadata: &Value, status: &str) -> Option<UpgradeOperat
         observed_identity: None,
         diagnostic_references: Vec::new(),
         runners: Vec::new(),
+        live_work: Vec::new(),
     })
 }
 
@@ -1144,6 +1147,11 @@ fn failure_from_error(error: &Error, elapsed_seconds: u64) -> Option<UpgradeOper
             })
             .unwrap_or_default(),
         runners: Vec::new(),
+        live_work: details
+            .get("live_work")
+            .cloned()
+            .and_then(|work| serde_json::from_value(work).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -1213,6 +1221,7 @@ fn failure_from_result(
         observed_identity,
         diagnostic_references,
         runners,
+        live_work: Vec::new(),
     })
 }
 

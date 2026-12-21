@@ -66,6 +66,7 @@ mod runner_exec_worker;
 pub mod runner_health;
 pub mod runner_staging;
 pub(crate) mod runner_watch;
+pub mod schema_drain;
 mod serve;
 mod service_manager;
 mod shutdown_deadline;
@@ -2569,6 +2570,7 @@ fn daemon_endpoint_identity(path: &str) -> Result<serde_json::Value> {
     Ok(json!({
         "protocol": DAEMON_ENDPOINT_IDENTITY_PROTOCOL,
         "nonce": nonce,
+        "schema_drain": true,
         "daemon": {
             "schema": state.schema,
             "lease_id": state.lease_id,
@@ -3531,6 +3533,18 @@ fn enqueue_exec_job(
     job_store: &JobStore,
 ) -> Result<serde_json::Value> {
     let request = decode_exec_request(body)?;
+    if schema_drain::paused()
+        && !schema_drain::owns_running_run(
+            job_store,
+            request
+                .envelope
+                .lifecycle
+                .as_ref()
+                .and_then(|lifecycle| lifecycle.durable_run_id.as_deref()),
+        )
+    {
+        return Err(schema_drain::paused_error());
+    }
     enqueue_exec_request(request, job_store, None)
 }
 
@@ -4173,7 +4187,9 @@ pub(crate) fn admit_controller_job(
             },
         )
     })?;
-    if !post_admits_owned_work("/controller/jobs", Some(&json!(request)), job_store) {
+    if schema_drain::holds_controller_job(&controller_job, job_store)
+        || !post_admits_owned_work("/controller/jobs", Some(&json!(request)), job_store)
+    {
         controller_job.pending_admission_reason =
             Some(DAEMON_DRAINING_ADMISSION_REASON.to_string());
     }
@@ -4278,6 +4294,13 @@ pub(crate) fn start_controller_job(
     }
     let controller = job_store.controller_job_state(job_id)?;
     if job_store.get(job_id)?.status != JobStatus::Queued {
+        return job_store.get(job_id);
+    }
+    // Serialize the queued-to-running transition with the schema drain.
+    let _admission = acquire_daemon_admission_lock()?;
+    if schema_drain::holds_controller_job(&controller, job_store) {
+        job_store
+            .set_direct_pending_admission(job_id, Some(DAEMON_DRAINING_ADMISSION_REASON.into()))?;
         return job_store.get(job_id);
     }
     // Queued for the replacement: this draining lease never starts it.
@@ -8344,7 +8367,7 @@ fn converge_then_guard_admission<Guard>(
     }
 }
 
-pub(super) fn with_daemon_job_admission<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn with_daemon_job_admission<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
     let _guard = acquire_daemon_admission_lock()?;
     operation()
 }

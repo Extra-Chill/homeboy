@@ -135,7 +135,31 @@ impl JobLedgerReader {
     }
 }
 
+/// Minimal read-only inventory for observation-schema replacement admission.
+#[derive(Debug)]
+pub struct UpgradeJobWork {
+    pub job: Job,
+    pub linked_run_id: Option<String>,
+    pub in_flight: bool,
+}
+
 impl JobStore {
+    pub fn upgrade_work_at_path(path: &Path) -> Result<Vec<UpgradeJobWork>> {
+        let mut jobs = sql_store::read_active_jobs_readonly(path)?.unwrap_or_default();
+        jobs.sort_by_key(|stored| (stored.job.created_at_ms, stored.job.id));
+        Ok(jobs
+            .into_iter()
+            .map(|stored| UpgradeJobWork {
+                linked_run_id: stored_job_durable_run_id(&stored),
+                in_flight: stored.job.status != JobStatus::Queued
+                    || stored.job.claim_id.is_some()
+                    || stored.admission_lease.is_some()
+                    || stored.local_child.is_some(),
+                job: stored.job,
+            })
+            .collect())
+    }
+
     /// Inspect one exact controller driver generation. An active match blocks
     /// pruning rather than silently excluding work that could resume later.
     pub fn terminal_controller_job_ids(&self, job_type: &str, version: u32) -> Result<Vec<Uuid>> {
@@ -3452,15 +3476,27 @@ impl JobStore {
                             return;
                         }
                     };
-                match worker_store.reserve_local_child_with_runner_capacity(
-                    job_id,
-                    &request
-                        .local_runner
-                        .as_ref()
-                        .expect("capacity admission requires a local runner")
-                        .runner_id,
-                    capacity,
-                ) {
+                match crate::daemon::with_daemon_job_admission(|| {
+                    if crate::daemon::schema_drain::paused()
+                        && !crate::daemon::schema_drain::owns_running_run(
+                            &worker_store,
+                            request.local_runner.as_ref().and_then(|runner| {
+                                runner.lifecycle.as_ref()?.durable_run_id.as_deref()
+                            }),
+                        )
+                    {
+                        return Ok(false);
+                    }
+                    worker_store.reserve_local_child_with_runner_capacity(
+                        job_id,
+                        &request
+                            .local_runner
+                            .as_ref()
+                            .expect("capacity admission requires a local runner")
+                            .runner_id,
+                        capacity,
+                    )
+                }) {
                     Ok(true) => break cgroup,
                     Ok(false) => {
                         drop(cgroup);

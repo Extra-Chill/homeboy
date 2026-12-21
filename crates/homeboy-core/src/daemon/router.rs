@@ -309,7 +309,12 @@ where
         ("POST", "/admissions") => endpoint(
             "admissions.reserve",
             400,
-            with_daemon_job_admission(|| reserve_admission(body, job_store)),
+            with_daemon_job_admission(|| {
+                if schema_drain::paused() {
+                    return Err(schema_drain::paused_error());
+                }
+                reserve_admission(body, job_store)
+            }),
         ),
         ("POST", path) if path.starts_with("/admissions/") && path.ends_with("/release") => {
             endpoint(

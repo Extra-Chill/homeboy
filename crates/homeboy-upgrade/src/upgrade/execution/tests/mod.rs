@@ -12,6 +12,10 @@ fn release_candidate_is_queried_before_rename_and_proven_by_hash_after() {
         calls.display(), homeboy_core::observation::store::CURRENT_SCHEMA_VERSION,
     ));
     let identity = verify_staged_release_candidate("0.376.1", &staged).unwrap();
+    assert_eq!(
+        candidate_schema(&staged),
+        Some(homeboy_core::observation::store::CURRENT_SCHEMA_VERSION)
+    );
     let evidence = ReplacementEvidence::new(
         &destination,
         identity.version.as_deref(),

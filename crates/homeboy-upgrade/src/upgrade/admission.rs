@@ -35,18 +35,22 @@ impl ControllerUpgradeAdmission {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SchemaChangeWork {
+    pub id: String,
+    pub operation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked_run_id: Option<String>,
+    pub inspect_command: String,
+}
+
 /// Supplies agent-task liveness evidence before the controller binary changes.
 pub trait ControllerUpgradeAdmissionProvider: Send + Sync {
     fn controller_upgrade_admission(&self) -> Result<ControllerUpgradeAdmission>;
 
     /// Schema switches must preserve all non-terminal work, not just live owners.
-    fn non_terminal_work(&self) -> Result<Vec<String>> {
-        Ok(self
-            .controller_upgrade_admission()?
-            .blockers
-            .into_iter()
-            .map(|blocker| blocker.run_id)
-            .collect())
+    fn non_terminal_work(&self, _draining: bool) -> Result<Vec<SchemaChangeWork>> {
+        Ok(Vec::new())
     }
 }
 

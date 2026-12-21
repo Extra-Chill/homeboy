@@ -47,13 +47,14 @@ fn candidate_schema_query_admits_live_job_only_for_unchanged_schema() {
                 None => "#!/bin/sh\necho 'unexpected argument' >&2\nexit 2\n".to_string(),
             };
             homeboy_test_support::write_executable(&candidate, script, 0o700).unwrap();
-            let admission = run_verified_target_admission(&candidate);
+            let admission = super::super::super::schema_drain::Admission::new(None)
+                .admit(candidate_schema(&candidate), &mut |_| Ok(()));
             if schema == Some(current) {
                 admission.expect("live work must not block same-schema replacement");
             } else {
                 let error = admission.unwrap_err();
                 assert_eq!(error.details["kind"], "schema_change");
-                assert!(error.message.contains(&job.id.to_string()));
+                assert_eq!(error.details["live_work"][0]["id"], job.id.to_string());
                 assert!(error.message.contains("no binaries were replaced"));
             }
         }
@@ -142,7 +143,10 @@ fn staged_source_candidate_owns_admission_and_preserves_installed_bytes_on_failu
         homeboy_test_support::write_executable(&candidate, "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'homeboy 0.352.0+new\\n'; exit 0; fi\nexit 1\n", 0o755)
     .expect("failing staged candidate");
 
-        let error = verify_source_candidate_target_admission(workspace.path(), &candidate, None)
+        verify_source_candidate_target_admission(workspace.path(), &candidate, None)
+            .expect("identity admission is independent of the schema query");
+        let error = crate::upgrade::schema_drain::Admission::new(None)
+            .admit(candidate_schema(&candidate), &mut |_| Ok(()))
             .expect_err("candidate admission failure blocks promotion");
 
         assert!(error
