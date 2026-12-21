@@ -4,6 +4,17 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.560.2] - 2026-12-21
+
+### Changed
+- hydrate only changed components in Lab review loops
+- compress dependency cache publications without reflinks
+
+### Fixed
+- account for inode pressure and resume scratch retention
+- share npm downloads across isolated gate homes
+- exclude reaped job writes from daemon pressure attribution
+
 ## [0.560.1] - 2026-12-21
 
 ### Fixed
