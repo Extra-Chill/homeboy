@@ -41,6 +41,7 @@ pub(super) struct RunnerExecInput {
     pub print_handoff: bool,
     pub detach: bool,
     pub allow_concurrent: bool,
+    pub cpus: Option<u64>,
     pub extension_env_providers: Vec<String>,
 }
 
@@ -73,6 +74,7 @@ impl RunnerExecInput {
             print_handoff: false,
             detach: false,
             allow_concurrent: false,
+            cpus: None,
             extension_env_providers: Vec::new(),
         }
     }
@@ -106,6 +108,7 @@ pub(super) fn execute(input: RunnerExecInput) -> CmdResult<RunnerExecOutput> {
         print_handoff,
         detach,
         allow_concurrent,
+        cpus,
         extension_env_providers,
     } = input;
     validate_runner_exec_invocation_shape(script_file.as_deref(), &command)?;
@@ -177,6 +180,7 @@ pub(super) fn execute(input: RunnerExecInput) -> CmdResult<RunnerExecOutput> {
         run_id_owns_generic_exec: true,
         detach_after_handoff: detach,
         allow_concurrent,
+        cpus,
         mirror_evidence: !read_only_artifact,
         print_handoff: print_handoff && !read_only_artifact,
         setup_step: None,

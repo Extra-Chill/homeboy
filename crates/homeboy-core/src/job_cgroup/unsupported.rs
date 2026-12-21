@@ -20,7 +20,24 @@ pub fn jobs_dir() -> Option<&'static Path> {
     None
 }
 
+#[derive(Debug)]
 pub struct JobCgroup;
+
+pub enum CpuAdmission {
+    Unavailable,
+    Waiting,
+    Granted(JobCgroup),
+}
+
+pub fn try_admit_cpu(_job_id: &str, _requested: Option<u64>) -> io::Result<CpuAdmission> {
+    Ok(CpuAdmission::Unavailable)
+}
+
+pub fn live_cpu_grant(
+    _job_id: uuid::Uuid,
+) -> Option<homeboy_engine_primitives::resource_usage::CpuGrant> {
+    None
+}
 
 impl JobCgroup {
     pub fn create(
@@ -50,6 +67,14 @@ impl JobCgroup {
     pub fn join_before_exec(&self, _command: &mut Command) {}
 
     pub fn kill(&self) {}
+
+    pub fn configure_runner(&self, _process_limit: u64, _concurrency: u64) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn cpu_grant(&self) -> homeboy_engine_primitives::resource_usage::CpuGrant {
+        Default::default()
+    }
 
     pub fn members(&self) -> Vec<i32> {
         Vec::new()

@@ -1284,6 +1284,7 @@ impl ProductionStagingProvider {
                 execution.source.ref_id = Some(envelope_id);
                 execution.dispatch = Some(homeboy_runner_contract::RunnerExecutionDispatch {
                     runner_id: envelope.handoff.runner_id.clone(),
+                    cpus: None,
                     project_id: None,
                     operation: "runner_staged_execution".to_string(),
                     command: envelope.handoff.recipe.normalized_args.clone(),

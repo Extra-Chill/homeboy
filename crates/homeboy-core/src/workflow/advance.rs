@@ -498,6 +498,8 @@ pub struct StepSubmission {
     /// The step declared `capacity: none`: spawn without a Lab capacity slot.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uncapped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -935,6 +937,7 @@ impl Machine<'_> {
     fn launch_item(&mut self, id: &str, index: usize, not_before_ms: Option<u64>) {
         let definition = self.step_definition(id).clone();
         let uncapped = definition.capacity == super::definition::StepCapacity::None;
+        let cpus = definition.cpus;
         let scope = ItemScope {
             state: &self.state,
             item: &self.state.steps[id].items[index].item,
@@ -988,6 +991,7 @@ impl Machine<'_> {
             kind,
             not_before_ms,
             uncapped,
+            cpus,
         }));
     }
 
@@ -1174,6 +1178,7 @@ impl Machine<'_> {
     fn launch(&mut self, id: &str, not_before_ms: Option<u64>) {
         let definition = self.step_definition(id).clone();
         let uncapped = definition.capacity == super::definition::StepCapacity::None;
+        let cpus = definition.cpus;
         if definition.foreach.is_some() {
             self.expand(id);
             return;
@@ -1226,6 +1231,7 @@ impl Machine<'_> {
             kind,
             not_before_ms,
             uncapped,
+            cpus,
         }));
     }
 

@@ -15,6 +15,7 @@ use super::{is_internal_control_env, runner_exec_secret_env_plan};
 
 pub(super) struct RunnerApiExecutionInput {
     pub runner_id: String,
+    pub cpus: Option<u64>,
     pub project_id: Option<String>,
     pub command: Vec<String>,
     pub cwd: String,
@@ -108,6 +109,7 @@ pub(super) fn runner_api_execution_envelope(
     envelope.secret_env = Some(secret_env_plan);
     envelope.dispatch = Some(RunnerExecutionDispatch {
         runner_id: input.runner_id,
+        cpus: input.cpus,
         project_id: input.project_id,
         operation: "runner.exec".to_string(),
         command: input.command,
@@ -220,6 +222,7 @@ mod tests {
         .execution_envelope();
 
         let actual = runner_api_execution_envelope(RunnerApiExecutionInput {
+            cpus: None,
             runner_id: "homeboy-lab".to_string(),
             project_id: Some("project".to_string()),
             command,
@@ -253,6 +256,7 @@ mod tests {
         let env = HashMap::from([("PUBLIC_FLAG".to_string(), "1".to_string())]);
 
         let envelope = runner_api_execution_envelope(RunnerApiExecutionInput {
+            cpus: None,
             runner_id: "homeboy-lab".to_string(),
             project_id: None,
             command: vec!["homeboy".to_string(), "status".to_string()],
@@ -300,6 +304,7 @@ mod tests {
         )]);
 
         let error = runner_api_execution_envelope(RunnerApiExecutionInput {
+            cpus: None,
             runner_id: "homeboy-lab".to_string(),
             project_id: None,
             command: vec!["homeboy".to_string(), "status".to_string()],

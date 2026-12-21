@@ -58,6 +58,8 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const CONTROLLERS: &str = "+memory +pids";
+const CPU_PERIOD_USEC: u64 = 100_000;
+const DEFAULT_CPUS: u64 = 2;
 const OPTIONAL_CONTROLLERS: &str = "+io";
 /// Names the delegated sibling unit that holds the job tree.
 pub const JOB_TREE_UNIT_ENV: &str = "HOMEBOY_JOB_CGROUP_UNIT";
@@ -148,6 +150,15 @@ fn delegate_in(
     let jobs = service.join(JOBS_DIR);
     create_dir(&jobs)?;
     write(&jobs.join("cgroup.subtree_control"), CONTROLLERS)?;
+    // CPU delegation can fail independently (e.g. a parent omitted it).
+    if controllers.split_whitespace().any(|name| name == "cpu") {
+        for cgroup in [service, jobs.as_path()] {
+            if let Err(error) = fs::write(cgroup.join("cgroup.subtree_control"), "+cpu") {
+                crate::log_status!("job-cgroup", "CPU grants unavailable: {error}");
+                break;
+            }
+        }
+    }
     // `io.stat` is usage evidence, not a limit: enable it where delegated.
     for cgroup in [service, jobs.as_path()] {
         let _ = fs::write(cgroup.join("cgroup.subtree_control"), OPTIONAL_CONTROLLERS);
@@ -333,6 +344,8 @@ pub struct JobCgroupCounters {
     pub cpu_usage_usec: Option<u64>,
     pub cpu_user_usec: Option<u64>,
     pub cpu_system_usec: Option<u64>,
+    pub cpu_nr_throttled: Option<u64>,
+    pub cpu_throttled_usec: Option<u64>,
     /// `io.stat`, summed over devices; present when `io` is enabled.
     pub io_read_bytes: Option<u64>,
     pub io_write_bytes: Option<u64>,
@@ -362,6 +375,7 @@ impl JobCgroupCounters {
 }
 
 /// One job's own cgroup. Dropping it kills and removes the cgroup.
+#[derive(Debug)]
 pub struct JobCgroup {
     dir: PathBuf,
     procs: fs::File,
@@ -417,6 +431,20 @@ impl JobCgroup {
             procs,
             stopped: AtomicBool::new(false),
         }))
+    }
+
+    /// Configure a runner's existing admission cgroup before spawning its child.
+    pub fn configure_runner(&self, process_limit: u64, concurrency: u64) -> io::Result<()> {
+        if let Some(jobs) = self.dir.parent() {
+            fs::write(
+                jobs.join("pids.max"),
+                limit_value(task_limit(process_limit).saturating_mul(concurrency.max(1))),
+            )?;
+        }
+        fs::write(
+            self.dir.join("pids.max"),
+            limit_value(task_limit(process_limit)),
+        )
     }
 
     /// Re-open only the cgroup named for this job, even after its root exits.
@@ -583,7 +611,22 @@ impl JobCgroup {
         &self,
         wall_ms: u64,
     ) -> Option<homeboy_engine_primitives::resource_usage::ResourceUsage> {
-        self.counters().usage(wall_ms)
+        let counters = self.counters();
+        let mut usage = counters.usage(wall_ms)?;
+        usage.cpu_grant = Some(self.cpu_grant_from(&counters));
+        Some(usage)
+    }
+
+    pub fn cpu_grant(&self) -> homeboy_engine_primitives::resource_usage::CpuGrant {
+        self.cpu_grant_from(&self.counters())
+    }
+
+    pub fn cpu_grant_from(&self, counters: &JobCgroupCounters) -> CpuGrant {
+        cpu_grant(
+            &self.dir,
+            counters.cpu_nr_throttled,
+            counters.cpu_throttled_usec,
+        )
     }
 
     pub fn counters(&self) -> JobCgroupCounters {
@@ -615,6 +658,8 @@ impl JobCgroup {
             cpu_usage_usec: cpu("usage_usec"),
             cpu_user_usec: cpu("user_usec"),
             cpu_system_usec: cpu("system_usec"),
+            cpu_nr_throttled: cpu("nr_throttled"),
+            cpu_throttled_usec: cpu("throttled_usec"),
             io_read_bytes: io.map(|(read, _)| read),
             io_write_bytes: io.map(|(_, write)| write),
         }
@@ -625,6 +670,88 @@ impl Drop for JobCgroup {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+/// Create the cgroup and reserve its CPU grant atomically. The quota files
+/// double as reservations, including pre-spawn claims and jobs that outlive
+/// a daemon. Hold the parent directory lock across counting and creation.
+pub fn try_admit_cpu(job_id: &str, requested: Option<u64>) -> io::Result<CpuAdmission> {
+    let Some(jobs) = jobs_dir() else {
+        return Ok(CpuAdmission::Unavailable);
+    };
+    let control = fs::read_to_string(jobs.join("cgroup.subtree_control"))?;
+    if !control.split_whitespace().any(|name| name == "cpu") {
+        return Ok(CpuAdmission::Unavailable);
+    }
+    let capacity = std::thread::available_parallelism().map_or(1, |count| count.get() as u64);
+    let grant = requested.unwrap_or(DEFAULT_CPUS.min(capacity));
+    if grant == 0 || grant > capacity {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cpus must be between 1 and {capacity}, got {grant}"),
+        ));
+    }
+    let lock = fs::File::open(jobs)?;
+    lock.lock()?;
+    let mut used = 0_u64;
+    for entry in fs::read_dir(jobs)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            used = used.saturating_add(quota_cpus(&entry.path()).unwrap_or(0));
+        }
+    }
+    if used.saturating_add(grant) > capacity {
+        return Ok(CpuAdmission::Waiting);
+    }
+    let Some(job) = JobCgroup::create_in(jobs, Some(job_id), 0)? else {
+        return Ok(CpuAdmission::Unavailable);
+    };
+    fs::write(
+        job.dir.join("cpu.max"),
+        format!("{} {CPU_PERIOD_USEC}", grant * CPU_PERIOD_USEC),
+    )?;
+    Ok(CpuAdmission::Granted(job))
+}
+
+pub enum CpuAdmission {
+    Unavailable,
+    Waiting,
+    Granted(JobCgroup),
+}
+
+use homeboy_engine_primitives::resource_usage::CpuGrant;
+
+/// Observe status without taking ownership of or stopping the cgroup.
+pub fn live_cpu_grant(job_id: uuid::Uuid) -> Option<CpuGrant> {
+    let dir = jobs_dir()?.join(job_id.to_string());
+    let stat = fs::read_to_string(dir.join("cpu.stat")).ok()?;
+    Some(cpu_grant(
+        &dir,
+        event_count(&stat, "nr_throttled"),
+        event_count(&stat, "throttled_usec"),
+    ))
+}
+
+fn cpu_grant(dir: &Path, nr_throttled: Option<u64>, throttled_usec: Option<u64>) -> CpuGrant {
+    let cpus = quota_cpus(dir);
+    CpuGrant {
+        cpus,
+        enforced: cpus.is_some(),
+        nr_throttled,
+        throttled_usec,
+    }
+}
+
+fn quota_cpus(dir: &Path) -> Option<u64> {
+    let value = fs::read_to_string(dir.join("cpu.max")).ok()?;
+    let mut fields = value.split_whitespace();
+    let quota = fields.next()?.parse::<u64>().ok()?;
+    let period = fields
+        .next()?
+        .parse::<u64>()
+        .ok()
+        .filter(|period| *period != 0)?;
+    Some(quota.div_ceil(period))
 }
 
 fn task_limit(process_count_limit: u64) -> u64 {

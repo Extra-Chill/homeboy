@@ -77,6 +77,7 @@ pub struct PreparedDaemonExec {
     pub output_dir: Option<std::path::PathBuf>,
     /// Affinity chosen by daemon admission, applied at the actual spawn site.
     pub cpus: Option<Vec<usize>>,
+    pub job_cgroup: Option<Arc<crate::job_cgroup::JobCgroup>>,
     /// Opaque driver-owned plan handle carried back into `execute`. The daemon
     /// never inspects it; it exists so the driver can reconstruct the full
     /// runner process without re-preparing.
@@ -128,6 +129,7 @@ impl PreparedDaemonExec {
             extension_env_provenance,
             output_dir: None,
             cpus: None,
+            job_cgroup: None,
             plan_token,
         }
     }

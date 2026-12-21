@@ -3345,11 +3345,12 @@ impl JobStore {
         request: LocalRunnerJobRequest,
         capacity: usize,
         existing_job: Option<(Job, bool)>,
+        requested_cpus: Option<u64>,
         run: F,
     ) -> Result<(JobRunner, bool)>
     where
         T: Serialize + Send + 'static,
-        F: FnOnce(JobHandle) -> Result<T> + Send + 'static,
+        F: FnOnce(JobHandle, Option<crate::job_cgroup::JobCgroup>) -> Result<T> + Send + 'static,
     {
         let (job, created) = match existing_job {
             Some(job) => job,
@@ -3377,7 +3378,7 @@ impl JobStore {
                 store: handle_store,
                 job_id,
             };
-            loop {
+            let cgroup = loop {
                 if job_handle.is_cancelled() {
                     return;
                 }
@@ -3412,6 +3413,27 @@ impl JobStore {
                         return;
                     }
                 }
+                use crate::job_cgroup::CpuAdmission;
+                let cgroup =
+                    match crate::job_cgroup::try_admit_cpu(&job_id.to_string(), requested_cpus) {
+                        Ok(CpuAdmission::Unavailable) => None,
+                        Ok(CpuAdmission::Granted(group)) => Some(group),
+                        Ok(CpuAdmission::Waiting) => {
+                            if worker_store
+                                .set_direct_pending_admission(job_id, Some("cpu_capacity".into()))
+                                .is_err()
+                            {
+                                return;
+                            }
+                            thread::sleep(std::time::Duration::from_secs(1));
+                            continue;
+                        }
+                        Err(error) => {
+                            let _ = worker_store
+                                .fail(job_id, format!("CPU grant admission failed: {error}"));
+                            return;
+                        }
+                    };
                 match worker_store.reserve_local_child_with_runner_capacity(
                     job_id,
                     &request
@@ -3421,8 +3443,11 @@ impl JobStore {
                         .runner_id,
                     capacity,
                 ) {
-                    Ok(true) => break,
-                    Ok(false) => thread::sleep(std::time::Duration::from_millis(10)),
+                    Ok(true) => break cgroup,
+                    Ok(false) => {
+                        drop(cgroup);
+                        thread::sleep(std::time::Duration::from_millis(10));
+                    }
                     Err(error) => {
                         // A successor generation re-admitted this job (#18147);
                         // it owns the job now, so this stale waiter stands down.
@@ -3432,11 +3457,12 @@ impl JobStore {
                         return;
                     }
                 }
-            }
+            };
             let _ = job_handle.progress(serde_json::json!({
                 "phase": "local_child_worker_started",
+                "cpu_grant": cgroup.as_ref().map(|group| group.cpu_grant()).unwrap_or_default(),
             }));
-            match run(job_handle) {
+            match run(job_handle, cgroup) {
                 Ok(output) => {
                     let _ = worker_store.complete(job_id, serde_json::to_value(output).ok());
                 }
@@ -3575,7 +3601,9 @@ impl JobStore {
         }
         let admitted = pressure.admission_reason.is_none();
         // The wait is recorded once when it starts, not on every probe.
-        if previous == pressure.admission_reason {
+        if previous == pressure.admission_reason
+            || (admitted && previous.as_deref() == Some("cpu_capacity"))
+        {
             return Ok(admitted);
         }
         self.set_direct_pending_admission(job_id, pressure.admission_reason.clone())?;

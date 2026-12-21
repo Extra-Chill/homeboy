@@ -123,6 +123,121 @@ fn direct_submission(command: Vec<&str>, submission_key: &str) -> serde_json::Va
     )
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn resource_metrics_cpu_grants_queue_through_daemon_exec() {
+    homeboy_core::job_cgroup::test_support::run_in_delegated_scope(
+        "execution::tests::daemon_exec::delegated_cpu_grants_queue_through_daemon_exec",
+        &[],
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "inner half of resource_metrics_cpu_grants_queue_through_daemon_exec"]
+fn delegated_cpu_grants_queue_through_daemon_exec() {
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    if !homeboy_core::job_cgroup::test_support::inside_delegated_scope() {
+        return;
+    }
+    let jobs = crate::initialize_job_cgroups().expect("delegated job tree");
+    let subtree = std::fs::read_to_string(jobs.join("cgroup.subtree_control")).unwrap();
+    let host = std::thread::available_parallelism().unwrap().get();
+    if host < 2 || !subtree.split_whitespace().any(|name| name == "cpu") {
+        eprintln!("skipping CPU grant test: needs CPU delegation and at least two CPUs");
+        return;
+    }
+    let _home = create_lab_local_runner();
+    let workspace = tempfile::tempdir().unwrap();
+    let _pressure = homeboy_core::test_support::EnvVarGuard::set(
+        homeboy_core::runner_pressure::SAMPLE_ENV,
+        "{}",
+    );
+    register_driver();
+    let store = JobStore::default();
+    let ready = workspace.path().join("ready");
+    let release = workspace.path().join("release");
+    let executable = std::env::current_exe().unwrap();
+    let submit = |key: &str, command: serde_json::Value, cpus: usize| {
+        let mut payload = direct_exec_body(
+            json!({
+                "runner_id": "lab-local", "cwd": workspace.path(), "command": command,
+            }),
+            key,
+        );
+        payload["submission"]["envelope"]["dispatch"]["cpus"] = json!(cpus);
+        let reply = route_with_body("POST", "/exec", Some(payload), &store);
+        assert_eq!(reply.status_code, 200, "{}", reply.body);
+        reply.body["body"]["job"]["id"].as_str().unwrap().to_owned()
+    };
+    let script = format!(
+        "'{}' --ignored --exact execution::tests::daemon_exec::cpu_worker_probe --nocapture || exit; touch '{}'; for i in $(seq 300); do [ ! -e '{}' ] || exit 0; sleep 0.1; done; exit 1",
+        executable.display(), ready.display(), release.display(),
+    );
+    let first = submit("cpu-first", json!(["/bin/sh", "-c", script]), 1);
+    let poll = |condition: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !condition() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out observing CPU admission"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    poll(&mut || ready.exists());
+    let quota = std::fs::read_to_string(jobs.join(&first).join("cpu.max")).unwrap();
+    assert_eq!(quota.trim(), "100000 100000");
+    let status = |id: &str| {
+        let reply = route_with_body("GET", &format!("/jobs/{id}"), None, &store);
+        assert_eq!(reply.status_code, 200, "{}", reply.body);
+        reply.body["body"].clone()
+    };
+    let active_grant = status(&first)["cpu_grant"].clone();
+    assert_eq!(active_grant["cpus"], 1, "{active_grant}");
+    assert_eq!(active_grant["enforced"], true);
+    let second = submit("cpu-second", json!(["/bin/true"]), host);
+    poll(&mut || status(&second)["admission"]["pending_admission_reason"] == "cpu_capacity");
+    assert_eq!(status(&second)["job"]["status"], "queued");
+    assert!(!jobs.join(&second).exists());
+    std::fs::write(release, "").unwrap();
+    assert_eq!(wait_for_job(&store, &first).status, JobStatus::Succeeded);
+    assert_eq!(wait_for_job(&store, &second).status, JobStatus::Succeeded);
+    let events = route_with_body("GET", &format!("/jobs/{first}/events"), None, &store);
+    assert_eq!(events.status_code, 200, "{}", events.body);
+    let result = events.body["body"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "result")
+        .expect("result event");
+    let grant = &result["data"]["metrics"]["usage"]["cpu_grant"];
+    assert_eq!(grant["cpus"], 1, "{result}");
+    assert_eq!(grant["enforced"], true);
+    assert!(grant["nr_throttled"].is_number());
+    assert!(grant["throttled_usec"].is_number());
+    assert_eq!(&status(&first)["cpu_grant"], grant);
+    let stdout = result["data"]["stdout"].as_str().unwrap();
+    assert!(stdout.contains("self-sized workers=1"), "{stdout}");
+    eprintln!("CPU admission evidence: host={host}, cpu.max={}, grant={grant}, self-sized workers=1; second waited for cpu_capacity", quota.trim());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "runs as a self-sizing child inside a runner job"]
+fn cpu_worker_probe() {
+    let count = std::thread::available_parallelism().unwrap().get();
+    let workers = (0..count)
+        .map(|_| std::thread::spawn(|| ()))
+        .collect::<Vec<_>>();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    println!("self-sized workers={count}");
+}
+
 #[test]
 fn typed_daemon_exec_resubmission_reuses_the_active_job() {
     if crate::test_support::isolated_process() {

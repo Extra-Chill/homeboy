@@ -23,6 +23,15 @@ pub const USAGE_SOURCE_PROCESS_TREE: &str = "process_tree";
 /// Usage from `getrusage` deltas around a phase: estimated.
 pub const USAGE_SOURCE_RUSAGE: &str = "rusage";
 
+/// CPU quota and throttling observed in the job's own cgroup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuGrant {
+    pub cpus: Option<u64>,
+    pub enforced: bool,
+    pub nr_throttled: Option<u64>,
+    pub throttled_usec: Option<u64>,
+}
+
 /// The usage block one step or phase records on its run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceUsage {
@@ -32,6 +41,8 @@ pub struct ResourceUsage {
     pub cpu_user_usec: u64,
     /// `cpu.stat` `system_usec`.
     pub cpu_system_usec: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_grant: Option<CpuGrant>,
     /// The part of `cpu_usage_usec` Homeboy itself spent (daemon, controller),
     /// as opposed to the workload it ran.
     #[serde(default, skip_serializing_if = "is_zero")]

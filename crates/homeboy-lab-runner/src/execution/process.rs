@@ -535,6 +535,7 @@ pub(crate) fn execute_runner_process_until_cancelled_with_progress(
     #[cfg(unix)] verified_cwd_fd: Option<std::os::fd::RawFd>,
     output_dir: Option<&Path>,
     cpus: Option<&[usize]>,
+    job_cgroup: Option<Arc<homeboy_core::job_cgroup::JobCgroup>>,
 ) -> Result<ProcessOutput> {
     let temp_owner = runner_temp_owner(&plan.env, output_dir)?;
     let mut command = match output_dir {
@@ -546,7 +547,7 @@ pub(crate) fn execute_runner_process_until_cancelled_with_progress(
         }
     };
     command.current_dir(&plan.cwd);
-    if let Some(cpus) = cpus {
+    if let Some(cpus) = cpus.filter(|_| job_cgroup.is_none()) {
         homeboy_core::lab_capacity::pin_command(&mut command, cpus);
     }
     #[cfg(unix)]
@@ -572,7 +573,7 @@ pub(crate) fn execute_runner_process_until_cancelled_with_progress(
         &plan.env,
         &plan.secret_env_names,
         plan.runner.settings.concurrency_limit,
-        output_dir,
+        (output_dir, job_cgroup),
     )
 }
 
@@ -678,6 +679,7 @@ mod tests {
             false,
             None,
             Some(directory.as_raw_fd()),
+            None,
             None,
             None,
         )
@@ -2014,7 +2016,10 @@ pub(super) fn command_output_until_cancelled_with_progress(
     env: &HashMap<String, String>,
     secret_env_names: &[String],
     concurrency_limit: Option<usize>,
-    output_dir: Option<&Path>,
+    containment: (
+        Option<&Path>,
+        Option<Arc<homeboy_core::job_cgroup::JobCgroup>>,
+    ),
 ) -> Result<ProcessOutput> {
     let stdout_line_observer = progress_sink.as_ref().map(|sink| {
         let sink = Arc::clone(sink);
@@ -2056,7 +2061,7 @@ pub(super) fn command_output_until_cancelled_with_progress(
         stdout_line_observer,
         child_started,
         concurrency_limit,
-        output_dir,
+        containment,
     )?;
     let output = measured.output;
     Ok(ProcessOutput {

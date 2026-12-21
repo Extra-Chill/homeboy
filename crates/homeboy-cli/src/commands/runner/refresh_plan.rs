@@ -586,6 +586,7 @@ fn execution_envelope_plan(
         .with_source_ref(&args.run_id)
         .with_dispatch(RunnerExecutionDispatch {
             runner_id: args.runner.clone(),
+            cpus: None,
             project_id: None,
             operation: "lab_refresh".to_string(),
             command: args.command.clone(),
