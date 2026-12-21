@@ -527,9 +527,32 @@ pub(super) struct LocalChildProcessIdentity {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum LocalChildStartDiscriminator {
-    ProcessStartIdentity { identity: ProcessStartIdentity },
-    LinuxProcStatStarttimeTicks { ticks: u64 },
-    Unsupported { evidence: String },
+    ProcessStartIdentity {
+        identity: ProcessStartIdentity,
+    },
+    LinuxProcStatStarttimeTicks {
+        ticks: u64,
+    },
+    Unsupported {
+        evidence: String,
+    },
+    /// A newer daemon wrote a discriminator this binary cannot interpret.
+    #[serde(other)]
+    Unknown,
+}
+
+impl From<ProcessStartIdentity> for LocalChildStartDiscriminator {
+    fn from(identity: ProcessStartIdentity) -> Self {
+        match identity {
+            // Keep writing the discriminator understood by older Lab binaries.
+            ProcessStartIdentity::Linux { starttime_ticks } => Self::LinuxProcStatStarttimeTicks {
+                ticks: starttime_ticks,
+            },
+            identity @ ProcessStartIdentity::Macos { .. } => {
+                Self::ProcessStartIdentity { identity }
+            }
+        }
+    }
 }
 
 impl LocalChildStartDiscriminator {
@@ -539,7 +562,7 @@ impl LocalChildStartDiscriminator {
             Self::LinuxProcStatStarttimeTicks { ticks } => Some(ProcessStartIdentity::Linux {
                 starttime_ticks: *ticks,
             }),
-            Self::Unsupported { .. } => None,
+            Self::Unsupported { .. } | Self::Unknown => None,
         }
     }
 }
@@ -4523,6 +4546,11 @@ pub(super) fn reap_cancelled_local_child(child: Option<&LocalChildProcessIdentit
                 )));
             }
         }
+    } else if child.discriminator == LocalChildStartDiscriminator::Unknown {
+        return Err(Error::internal_unexpected(format!(
+            "cannot verify local child {}/process group {process_group_id}: unrecognized start identity discriminator",
+            child.pid
+        )));
     }
     crate::process::terminate_isolated_process_group(
         process_group_id,
@@ -4783,14 +4811,15 @@ fn local_child_liveness_with_root(
                     ))
                 }
             }
-        } else if let LocalChildStartDiscriminator::Unsupported { evidence } = &child.discriminator
-        {
-            if homeboy_engine_primitives::command::process_is_running(child.pid) {
-                return LocalChildLiveness::Unsupported(format!(
-                    "{evidence}; PID {} still exists and Homeboy cannot distinguish PID reuse on this platform",
-                    child.pid
-                ));
-            }
+        } else if homeboy_engine_primitives::command::process_is_running(child.pid) {
+            let evidence = match &child.discriminator {
+                LocalChildStartDiscriminator::Unsupported { evidence } => evidence.as_str(),
+                _ => "unrecognized process start identity discriminator",
+            };
+            return LocalChildLiveness::Unsupported(format!(
+                "{evidence}; PID {} still exists and Homeboy cannot verify ownership",
+                child.pid
+            ));
         }
         // Only an absent/exited root can fall back to checking for surviving
         // descendants. A mismatched root may lead an entirely different group.
@@ -5222,6 +5251,80 @@ mod local_child_tests {
             Some(ProcessStartIdentity::Linux {
                 starttime_ticks: 42
             })
+        );
+    }
+
+    #[test]
+    fn unknown_child_discriminator_does_not_block_reopening_the_ledger() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join(crate::paths::OBSERVATION_DB_FILENAME);
+        let store = JobStore::open_without_reconciliation(&path).expect("open store");
+        let job = store.create("runner.exec");
+        let unrelated = store.create("other-job");
+        let pid = std::process::id();
+        store
+            .reserve_local_child_at_with_runner_capacity(job.id, timestamp_ms(), None)
+            .expect("reserve child");
+        store
+            .start_with_reserved_child_identity(
+                job.id,
+                pid,
+                None,
+                LocalChildStartDiscriminator::LinuxProcStatStarttimeTicks { ticks: 42 },
+            )
+            .expect("record child");
+        drop(store);
+
+        let connection = rusqlite::Connection::open(&path).expect("open ledger");
+        let updated = connection
+            .execute(
+                "UPDATE daemon_jobs
+                 SET body = json_set(body, '$.local_child.process.discriminator', json(?1))
+                 WHERE job_id = ?2",
+                [
+                    r#"{"kind":"future_identity","identity":{"ticks":42}}"#.to_string(),
+                    job.id.to_string(),
+                ],
+            )
+            .expect("write newer job row");
+        assert_eq!(updated, 1);
+        drop(connection);
+
+        let reopened = JobStore::open_without_reconciliation(&path).expect("reopen newer ledger");
+        assert_eq!(
+            reopened.get(unrelated.id).unwrap().status,
+            JobStatus::Queued
+        );
+        assert_eq!(reopened.get(job.id).unwrap().status, JobStatus::Running);
+        let recovery = reopened
+            .active_daemon_job_recovery_evidence(None)
+            .into_iter()
+            .find(|entry| entry.job_id == job.id)
+            .expect("running job recovery evidence");
+        assert_eq!(
+            recovery.disposition,
+            crate::api_jobs::DaemonActiveJobRecoveryDisposition::BlockingAmbiguous
+        );
+        let mut child = reopened.local_child_process(job.id).unwrap().unwrap();
+        // Use an invalid signal target so a regression cannot signal a real group.
+        child.pid = u32::MAX;
+        child.process_group_id = Some(child.pid);
+        let error = reap_cancelled_local_child(Some(&child)).unwrap_err();
+        assert!(error.message.contains("unrecognized start identity"));
+    }
+
+    #[test]
+    fn linux_child_discriminator_is_written_in_the_legacy_format() {
+        // The reader still accepts the portable Linux records written before this fix.
+        let portable: LocalChildStartDiscriminator = serde_json::from_value(serde_json::json!({
+            "kind": "process_start_identity",
+            "identity": { "platform": "linux", "starttime_ticks": 42 },
+        }))
+        .unwrap();
+        let discriminator = LocalChildStartDiscriminator::from(portable.start_identity().unwrap());
+        assert_eq!(
+            serde_json::to_value(discriminator).unwrap(),
+            serde_json::json!({ "kind": "linux_proc_stat_starttime_ticks", "ticks": 42 }),
         );
     }
 
