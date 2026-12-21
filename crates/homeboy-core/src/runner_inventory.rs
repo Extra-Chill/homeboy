@@ -41,6 +41,10 @@ pub struct RootUsage {
     pub root: PathBuf,
     pub bytes: u64,
     pub entries: u64,
+    #[serde(default)]
+    pub inodes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filesystem: Option<VolumeUsage>,
     pub measurement: Measurement,
     pub source: SizeSource,
     pub complete: bool,
@@ -55,6 +59,9 @@ pub struct VolumeUsage {
     pub total_bytes: Option<u64>,
     pub used_bytes: Option<u64>,
     pub free_bytes: Option<u64>,
+    pub total_inodes: Option<u64>,
+    pub used_inodes: Option<u64>,
+    pub free_inodes: Option<u64>,
 }
 
 use homeboy_engine_primitives::host_telemetry::{load_average, probe_system_memory, SystemMemory};
@@ -176,6 +183,7 @@ fn root_sizes(
                 return RootUsage {
                     measurement: Measurement::Estimated,
                     source: SizeSource::Recorded,
+                    filesystem: volume_usage(&root),
                     ..recorded.clone()
                 };
             }
@@ -203,9 +211,11 @@ fn record_is_fresh(recorded: &RootUsage, now: chrono::DateTime<chrono::Utc>) -> 
 fn unwalked(name: String, root: PathBuf) -> RootUsage {
     RootUsage {
         name,
+        filesystem: volume_usage(&root),
         root,
         bytes: 0,
         entries: 0,
+        inodes: 0,
         measurement: Measurement::Estimated,
         source: SizeSource::Walk,
         complete: false,
@@ -224,12 +234,14 @@ fn walk(name: String, root: PathBuf, deadline: Instant) -> RootUsage {
         PathUsageOptions {
             deadline: Some(deadline),
             ignore_errors: true,
+            dedupe_hard_links: true,
             max_pending: Some(MAX_PENDING),
             ..Default::default()
         },
     );
     if let Ok(measured) = measured {
         usage.bytes = measured.usage.allocated_bytes;
+        usage.inodes = measured.inodes;
         usage.entries = measured.visited.saturating_sub(1) as u64;
         usage.errors = measured.errors as u64;
         // An absent root is an empty inventory, not an inspection failure.
@@ -262,6 +274,12 @@ fn volume_usage(data: &Path) -> Option<VolumeUsage> {
             .zip(budget.available_bytes)
             .map(|(total, free)| total.saturating_sub(free)),
         free_bytes: budget.available_bytes,
+        total_inodes: budget.total_inodes,
+        used_inodes: budget
+            .total_inodes
+            .zip(budget.available_inodes)
+            .map(|(total, free)| total.saturating_sub(free)),
+        free_inodes: budget.available_inodes,
     })
 }
 
@@ -293,6 +311,7 @@ mod tests {
         let first = root_sizes(roots.clone(), Duration::from_secs(1), &record);
         assert_eq!(first[0].measurement, Measurement::Measured);
         assert_eq!(first[0].entries, 1);
+        assert_eq!(first[0].inodes, 2);
         assert!(first[0].bytes < 8192);
         std::fs::write(root.path().join("tree/new"), vec![0; 8192]).unwrap();
         let recorded = root_sizes(roots, Duration::ZERO, &record);

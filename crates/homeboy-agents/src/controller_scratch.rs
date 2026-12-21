@@ -279,7 +279,7 @@ pub fn release_attempt_with_compaction_authorization(
 /// without forging the index layout this module owns.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub fn release_attempt_by_exited_owner_for_test(
+pub fn release_aged_attempt_by_exited_owner_for_test(
     allocation: &ControllerScratchAllocation,
 ) -> Result<()> {
     release_attempt(allocation, "test", serde_json::Value::Null)?;
@@ -291,6 +291,7 @@ pub fn release_attempt_by_exited_owner_for_test(
             .filter(|resource| resource.lease_id == allocation.lease_id)
         {
             resource.owner_pid = u32::MAX;
+            resource.finalized_at = Some("2020-01-01T00:00:00Z".to_owned());
         }
         write_index_at_unlocked(&allocation.index_path, &index)
     })
@@ -577,6 +578,10 @@ pub struct ControllerScratchCleanupOutput {
     pub skipped_count: usize,
     /// Byte totals exclude resources whose size was unavailable within budget.
     pub estimated_bytes: u64,
+    /// Measured inode estimates; unknown trees are excluded from the totals.
+    pub estimated_inodes: u64,
+    pub reclaimed_inodes: u64,
+    pub unknown_reclaimed_inode_count: usize,
     pub unknown_candidate_size_count: usize,
     pub unknown_reclaimed_size_count: usize,
     /// Bytes that would be eligible under the DEFAULT lifecycle retention
@@ -629,6 +634,7 @@ pub struct ControllerScratchCandidate {
     pub run_id: String,
     pub task_id: String,
     pub size_bytes: Option<u64>,
+    pub inodes: Option<u64>,
     pub owner_pid: u32,
     pub lease_id: String,
     pub reason: String,
@@ -674,7 +680,7 @@ pub struct ControllerScratchCleanupOptions {
     /// Return all detail rows rather than the normal agent-facing response budget.
     pub full: bool,
     /// Optional override for interrupted/orphaned retention, in seconds,
-    /// exposed by `--older-than-days`. Released scratch has no time window.
+    /// exposed by `--older-than-days`, which also overrides the released-lease age.
     /// This only affects time comparisons, never owner, run, finalization,
     /// or dirty/unpushed safety guards.
     pub retention_override_seconds: Option<i64>,
@@ -759,6 +765,7 @@ pub struct ControllerScratchRecovery {
     pub state: ControllerScratchRecoveryState,
     pub age_seconds: u64,
     pub size_bytes: Option<u64>,
+    pub inodes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -797,6 +804,7 @@ impl ControllerScratchRecoveryState {
 struct RecoveryRetention {
     artifact_root: PathBuf,
     min_age: std::time::Duration,
+    released_min_age: std::time::Duration,
 }
 
 impl RecoveryRetention {
@@ -807,6 +815,7 @@ impl RecoveryRetention {
         Ok(Self {
             artifact_root: paths::artifact_root()?,
             min_age: policy.controller_scratch_recovery_min_age(),
+            released_min_age: policy.controller_scratch_recovery_min_age(),
         })
     }
 }
@@ -950,8 +959,10 @@ fn recovery_inventory_page(
         } else {
             ControllerScratchRecoveryState::Reclaimable
         };
+        let measurement = sizing.measure_tree(&path);
         recoveries.push(ControllerScratchRecovery {
-            size_bytes: sizing.measure(&path),
+            size_bytes: measurement.map(|(bytes, _)| bytes),
+            inodes: measurement.map(|(_, inodes)| inodes),
             path: path.display().to_string(),
             run_id: run_ids[0].to_string(),
             state,
@@ -1290,6 +1301,8 @@ fn cleanup_unlocked(
     let mut all_skips: Vec<(String, Option<String>)> = Vec::new();
     let mut applied_count = 0;
     let mut reclaimed_bytes = 0;
+    let mut reclaimed_inodes = 0;
+    let mut unknown_reclaimed_inode_count = 0;
     // Bytes among the eligible set that would also clear the DEFAULT retention
     // window (no override). Used to report override-unlocked bytes separately.
     let mut default_policy_eligible_bytes: u64 = 0;
@@ -1302,13 +1315,8 @@ fn cleanup_unlocked(
     // stranded in its source repository indefinitely (#10568).
     let mut stranded: Vec<usize> = Vec::new();
     let mut registered_worktree_count = 0;
-    // `limit` bounds admitted candidates, not inspected resources. Every pass
-    // the aggregate and automatic retention run starts at the head of this
-    // order, so bounding inspection let retained leases that sort first fill
-    // the page on every pass: 1000 inspected, 6920 never reached, ~6 GB of a
-    // 393 GB root ever considered. Retained leases are walked past (their
-    // block reason is decided before any size walk), and the deadline bounds
-    // the walk so a pass returns what it found instead of being killed.
+    // Retained leases do not consume candidate slots. The deadline bounds
+    // inspection; the saved cursor advances even on a page with no candidates.
     let mut retained_bytes_by_reason = BTreeMap::new();
     let mut retained_unknown_bytes_count_by_reason = BTreeMap::new();
     let mut preserved_workspaces = Vec::new();
@@ -1323,7 +1331,9 @@ fn cleanup_unlocked(
         now + end.saturating_duration_since(now) / 2
     });
     let mut sizing = ScratchSizing::new(walk_deadline);
-    for &(_, position) in &ordered {
+    let mut last_checkpoint = Instant::now();
+    for (digest, position) in &ordered {
+        let position = *position;
         if eligible.len() >= options.limit
             || (inspected_count > 0
                 && walk_deadline.is_some_and(|deadline| Instant::now() >= deadline))
@@ -1360,6 +1370,7 @@ fn cleanup_unlocked(
                 &path,
                 now,
                 options.retention_override_seconds,
+                recovery.released_min_age,
             )?
             .is_none()
             && terminal_recovery_inputs_established(resource, &path);
@@ -1388,6 +1399,7 @@ fn cleanup_unlocked(
                 &path,
                 now,
                 options.retention_override_seconds,
+                recovery.released_min_age,
             )?
         };
         if let Some(reason) = reason {
@@ -1417,15 +1429,30 @@ fn cleanup_unlocked(
                     reason,
                 },
             )?;
+            // Save a walked prefix even if a subsequent Git probe overruns
+            // the supervisor deadline. Never advance past an admitted lease
+            // until the mutation phase has settled it.
+            if resumes_walk && eligible.is_empty() && last_checkpoint.elapsed().as_secs() >= 1 {
+                index.walk_resume = Some(format!("controller-scratch:{digest}"));
+                write_index_at_unlocked(index_path, &index)?;
+                last_checkpoint = Instant::now();
+            }
             continue;
         }
-        let size_bytes = resource.size_bytes.or_else(|| sizing.measure(&path));
+        let measurement = sizing.measure_tree(&path);
+        let size_bytes = resource.size_bytes.or(measurement.map(|(bytes, _)| bytes));
         // Would this candidate also be eligible under the DEFAULT policy (no
         // override)? The override only relaxes the retention time window, and
         // every other guard has already passed, so default-eligibility reduces
         // to the default retention window still being expired.
         let owning_run = observation.get_run(&resource.run_id)?;
-        if resource_retention_window_expired(resource, owning_run.as_ref(), &path, now) {
+        if resource_retention_window_expired(
+            resource,
+            owning_run.as_ref(),
+            &path,
+            now,
+            recovery.released_min_age,
+        ) {
             default_policy_eligible_bytes += size_bytes.unwrap_or(0);
         }
         eligible.push(ControllerScratchCandidate {
@@ -1433,6 +1460,7 @@ fn cleanup_unlocked(
             run_id: resource.run_id.clone(),
             task_id: resource.task_id.clone(),
             size_bytes,
+            inodes: measurement.map(|(_, inodes)| inodes),
             owner_pid: resource.owner_pid,
             lease_id: resource.lease_id.clone(),
             reason: if recovery_pending {
@@ -1474,6 +1502,7 @@ fn cleanup_unlocked(
         .iter()
         .filter_map(|candidate| candidate.size_bytes)
         .sum();
+    let mut estimated_inodes: u64 = eligible.iter().filter_map(|row| row.inodes).sum();
     let mut unknown_candidate_size_count = eligible
         .iter()
         .filter(|candidate| candidate.size_bytes.is_none())
@@ -1509,6 +1538,7 @@ fn cleanup_unlocked(
                 candidate,
                 now,
                 options.retention_override_seconds,
+                recovery.released_min_age,
             );
             let removal = match removal {
                 Ok(removal) => removal,
@@ -1524,6 +1554,8 @@ fn cleanup_unlocked(
                     unknown_reclaimed_size_count += usize::from(candidate.size_bytes.is_none());
                     let bytes = candidate.size_bytes.unwrap_or(0);
                     reclaimed_bytes += bytes;
+                    reclaimed_inodes += candidate.inodes.unwrap_or(0);
+                    unknown_reclaimed_inode_count += usize::from(candidate.inodes.is_none());
                     if let Some(recovery) = index
                         .resources
                         .iter()
@@ -1614,6 +1646,10 @@ fn cleanup_unlocked(
         .iter()
         .filter_map(|recovery| recovery.size_bytes)
         .sum();
+    estimated_inodes += recovery_candidates
+        .iter()
+        .filter_map(|row| row.inodes)
+        .sum::<u64>();
     unknown_candidate_size_count += recovery_candidates
         .iter()
         .filter(|candidate| candidate.size_bytes.is_none())
@@ -1635,6 +1671,8 @@ fn cleanup_unlocked(
             applied_count += 1;
             unknown_reclaimed_size_count += usize::from(candidate.size_bytes.is_none());
             reclaimed_bytes += candidate.size_bytes.unwrap_or(0);
+            reclaimed_inodes += candidate.inodes.unwrap_or(0);
+            unknown_reclaimed_inode_count += usize::from(candidate.inodes.is_none());
             resume = Path::new(&candidate.path)
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -1682,6 +1720,9 @@ fn cleanup_unlocked(
         applied_count,
         skipped_count,
         estimated_bytes,
+        estimated_inodes,
+        reclaimed_inodes,
+        unknown_reclaimed_inode_count,
         unknown_candidate_size_count,
         unknown_reclaimed_size_count,
         default_policy_eligible_bytes,
@@ -2010,6 +2051,7 @@ fn cleanup_lifecycle_block_reason(
     path: &Path,
     now: chrono::DateTime<chrono::Utc>,
     retention_override_seconds: Option<i64>,
+    released_min_age: std::time::Duration,
 ) -> Result<Option<String>> {
     if !resource.reconstructable {
         return Ok(Some(
@@ -2031,7 +2073,7 @@ fn cleanup_lifecycle_block_reason(
     let owning_run = observation.get_run(&resource.run_id)?;
     let terminal = owning_run
         .as_ref()
-        .map(|run| run.status != "running")
+        .map(|run| !matches!(run.status.as_str(), "queued" | "running"))
         .unwrap_or(true);
     if !terminal {
         return Ok(Some("owning run is still active".to_string()));
@@ -2047,6 +2089,14 @@ fn cleanup_lifecycle_block_reason(
         return Ok(Some(
             "resource has not been finalized by its owning run".to_string(),
         ));
+    }
+    let released_age_seconds = retention_override_seconds
+        .unwrap_or_else(|| i64::try_from(released_min_age.as_secs()).unwrap_or(i64::MAX));
+    if lifecycle_state == "released"
+        && released_age_seconds > 0
+        && !retention_expired(finalized_at, &format!("{released_age_seconds}s"), path, now)
+    {
+        return Ok(Some("retention has not expired".to_string()));
     }
     let interrupted_owner_dead = lifecycle_state == "interrupted"
         && !homeboy_engine_primitives::command::process_is_running(resource.owner_pid)
@@ -2080,6 +2130,7 @@ fn cleanup_block_reason_with_observation(
     path: &Path,
     now: chrono::DateTime<chrono::Utc>,
     retention_override_seconds: Option<i64>,
+    released_min_age: std::time::Duration,
 ) -> Result<Option<String>> {
     let reason = cleanup_lifecycle_block_reason(
         observation,
@@ -2087,6 +2138,7 @@ fn cleanup_block_reason_with_observation(
         path,
         now,
         retention_override_seconds,
+        released_min_age,
     )?;
     if reason.is_some() {
         return Ok(reason);
@@ -2133,10 +2185,24 @@ fn resource_retention_window_expired(
     owning_run: Option<&homeboy_core::observation::RunRecord>,
     path: &Path,
     now: chrono::DateTime<chrono::Utc>,
+    released_min_age: std::time::Duration,
 ) -> bool {
     let (lifecycle_state, finalized_at) = effective_lifecycle(resource, owning_run);
-    !matches!(lifecycle_state, "interrupted" | "orphaned")
-        || retention_expired(finalized_at, INTERRUPTED_RETENTION, path, now)
+    match lifecycle_state {
+        "released" => {
+            released_min_age.is_zero()
+                || retention_expired(
+                    finalized_at,
+                    &format!("{}s", released_min_age.as_secs()),
+                    path,
+                    now,
+                )
+        }
+        "interrupted" | "orphaned" => {
+            retention_expired(finalized_at, INTERRUPTED_RETENTION, path, now)
+        }
+        _ => true,
+    }
 }
 
 fn retention_expired(
@@ -2194,6 +2260,7 @@ fn remove_candidate_at(
         candidate,
         now,
         retention_override_seconds,
+        std::time::Duration::ZERO,
     );
     write_index_at_unlocked(index_path, &index)?;
     removal
@@ -2205,6 +2272,7 @@ fn remove_candidate_from_index(
     candidate: &ControllerScratchCandidate,
     now: chrono::DateTime<chrono::Utc>,
     retention_override_seconds: Option<i64>,
+    released_min_age: std::time::Duration,
 ) -> Result<ScratchRemoval> {
     let Some(position) = index.resources.iter().position(|resource| {
         resource.lease_id == candidate.lease_id
@@ -2224,6 +2292,7 @@ fn remove_candidate_from_index(
             &path,
             now,
             retention_override_seconds,
+            released_min_age,
         )?
         .is_some()
     {
@@ -2328,18 +2397,11 @@ fn cleanup_command(options: ControllerScratchCleanupOptions) -> String {
 
 fn git_dirty_or_unpushed(path: &Path) -> bool {
     // Gitignore declares disposable output; only non-ignored work needs preservation.
-    let status = git::run_git(
-        path,
-        &["status", "--porcelain=v1", "--ignored"],
-        "git status",
-    );
+    let status = git::run_git(path, &["status", "--porcelain=v1"], "git status");
     let Ok(status) = status else {
         return true;
     };
-    if status
-        .lines()
-        .any(|line| !line.trim().is_empty() && !line.starts_with("!! "))
-    {
+    if !status.trim().is_empty() {
         return true;
     }
     git_unpushed(path)
@@ -3010,21 +3072,32 @@ impl ScratchSizing {
         let ceiling = Instant::now() + std::time::Duration::from_secs(2);
         Self {
             deadline: deadline.map_or(ceiling, |end| end.min(ceiling)),
-            remaining_entries: 20_000,
+            remaining_entries: 250_000,
         }
     }
 
     fn measure(&mut self, path: &Path) -> Option<u64> {
+        self.measure_tree(path).map(|(bytes, _)| bytes)
+    }
+
+    fn measure_tree(&mut self, path: &Path) -> Option<(u64, u64)> {
         let deadline = self
             .deadline
-            .min(Instant::now() + std::time::Duration::from_millis(50));
-        path_size(path, deadline, &mut self.remaining_entries)
+            .min(Instant::now() + std::time::Duration::from_millis(500));
+        let mut seen = std::collections::HashSet::new();
+        let bytes = path_size(path, deadline, &mut self.remaining_entries, &mut seen)?;
+        Some((bytes, seen.len() as u64))
     }
 }
 
 /// Entries that vanish mid-walk count as zero; an incomplete walk never
 /// produces a byte estimate. Symlinks are measured without following them.
-fn path_size(path: &Path, deadline: Instant, remaining_entries: &mut usize) -> Option<u64> {
+fn path_size(
+    path: &Path,
+    deadline: Instant,
+    remaining_entries: &mut usize,
+    seen: &mut std::collections::HashSet<(u64, u64)>,
+) -> Option<u64> {
     if *remaining_entries == 0 || Instant::now() >= deadline {
         return None;
     }
@@ -3037,6 +3110,13 @@ fn path_size(path: &Path, deadline: Instant, remaining_entries: &mut usize) -> O
         Err(error) if vanished(&error) => return Some(0),
         Err(_) => return None,
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        seen.insert((metadata.dev(), metadata.ino()));
+    }
+    #[cfg(not(unix))]
+    seen.insert((0, *remaining_entries as u64));
     if !metadata.is_dir() {
         return Some(metadata.len());
     }
@@ -3046,7 +3126,7 @@ fn path_size(path: &Path, deadline: Instant, remaining_entries: &mut usize) -> O
         Err(_) => return None,
     };
     entries.try_fold(metadata.len(), |total, entry| match entry {
-        Ok(entry) => Some(total + path_size(&entry.path(), deadline, remaining_entries)?),
+        Ok(entry) => Some(total + path_size(&entry.path(), deadline, remaining_entries, seen)?),
         Err(error) if vanished(&error) => Some(total),
         Err(_) => None,
     })
@@ -3353,6 +3433,7 @@ mod tests {
             path,
             chrono::Utc::now(),
             retention_override_seconds,
+            std::time::Duration::ZERO,
         )
         .expect("cleanup eligibility")
     }
@@ -3379,6 +3460,7 @@ mod tests {
         RecoveryRetention {
             artifact_root: data_root.join("artifacts"),
             min_age: std::time::Duration::from_secs(14 * 86_400),
+            released_min_age: std::time::Duration::ZERO,
         }
     }
 
@@ -5367,13 +5449,20 @@ mod tests {
             fs::create_dir(&path).expect("lease dir");
             fs::write(path.join("bytes"), "generated").expect("lease bytes");
             let mut resource = resource(&path, root.path());
-            resource.lifecycle_state = "interrupted".to_string();
+            resource.lifecycle_state = "released".to_string();
             resource.ephemeral = true;
+            resource.finalized_at = Some(
+                if minutes == 0 {
+                    chrono::Utc::now()
+                } else {
+                    created
+                }
+                .to_rfc3339(),
+            );
             resource.created_at = (created + chrono::Duration::minutes(minutes)).to_rfc3339();
             resource
         };
-        let mut retained = lease("retained", 0);
-        retained.reconstructable = false;
+        let retained = lease("retained", 0);
         let reclaimable = lease("reclaimable", 1);
         let reclaimable_path = PathBuf::from(&reclaimable.path);
         write_index_at(
@@ -5384,31 +5473,38 @@ mod tests {
                 walk_resume: None,
             },
         );
-        let pass = || {
+        let pass = |deadline| {
             cleanup_at_index(
                 &data_root.path().join("controller-scratch/resources.json"),
                 &observation,
-                &test_recovery_retention(data_root.path()),
+                &RecoveryRetention {
+                    released_min_age: std::time::Duration::from_secs(86_400),
+                    ..test_recovery_retention(data_root.path())
+                },
                 ControllerScratchCleanupOptions {
                     apply: true,
                     limit: 10,
                     full: false,
-                    retention_override_seconds: Some(0),
+                    retention_override_seconds: None,
                 },
                 None,
-                // An exhausted budget admits one row per pass.
-                Some(Instant::now()),
+                deadline,
             )
             .expect("cleanup pass")
         };
 
-        assert_eq!(
-            pass().applied_count,
-            0,
-            "the first pass only reaches the retained head"
-        );
-        assert_eq!(pass().applied_count, 1);
+        // An exhausted budget admits one row. The next invocation must
+        // resume past that row even though the first applied nothing.
+        let first = pass(Some(Instant::now()));
+        assert_eq!(first.applied_count, 0);
+        assert!(first.next_cursor.is_some());
+        let second = pass(None);
+        assert_eq!(second.inspected_count, 1);
+        assert_eq!(second.applied_count, 1);
+        assert_eq!(second.reclaimed_inodes, 2);
+        assert!(second.next_cursor.is_none());
         assert!(!reclaimable_path.exists());
+        assert!(root.path().join("retained").exists());
     }
 
     #[test]
@@ -5648,6 +5744,7 @@ mod tests {
             run_id: "missing-terminal-run".to_string(),
             task_id: "task-1".to_string(),
             size_bytes: Some(0),
+            inodes: None,
             owner_pid: u32::MAX,
             lease_id: "test-lease".to_string(),
             reason: String::new(),

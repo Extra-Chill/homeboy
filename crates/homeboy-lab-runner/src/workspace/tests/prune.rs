@@ -1922,7 +1922,7 @@ fn prune_size_command_bounds_each_measurement() {
     // A timed-out measurement reports an empty size, never a guessed one.
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        format!("\t{}\n\t{}\n", paths[0], paths[1])
+        format!("\t\t{}\n\t\t{}\n", paths[0], paths[1])
     );
 
     let measured = Command::new("sh")
@@ -1932,8 +1932,13 @@ fn prune_size_command_bounds_each_measurement() {
         .expect("run real prune size command");
     let measured = String::from_utf8_lossy(&measured.stdout);
     for line in measured.lines() {
-        let (blocks, _) = line.split_once('\t').expect("size row");
-        assert!(blocks.parse::<u64>().is_ok(), "{measured}");
+        let mut fields = line.splitn(3, '\t');
+        assert!(fields.next().unwrap().parse::<u64>().is_ok(), "{measured}");
+        let inodes = fields.next().unwrap();
+        if cfg!(target_os = "linux") && !inodes.is_empty() {
+            assert!(inodes.parse::<u64>().unwrap() > 0, "{measured}");
+        }
+        assert!(paths.contains(&fields.next().unwrap()));
     }
 }
 

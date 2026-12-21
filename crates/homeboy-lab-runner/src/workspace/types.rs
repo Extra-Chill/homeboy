@@ -458,6 +458,8 @@ pub struct RunnerWorkspacePruneOutput {
     pub total_candidate_count: usize,
     pub total_candidate_bytes: u64,
     pub total_removed_bytes: u64,
+    pub total_candidate_inodes: u64,
+    pub total_removed_inodes: u64,
     pub remaining_candidate_count: usize,
     pub remaining_candidate_bytes: u64,
     /// `has_more` includes an incomplete scan, so remaining totals can be partial.
@@ -512,6 +514,9 @@ pub struct RunnerWorkspacePruneEntry {
     pub snapshot_identity: Option<String>,
     pub age_seconds: u64,
     pub bytes: u64,
+    /// Unknown if the runner cannot measure inodes within the scan budget.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inodes: Option<u64>,
     pub reason: String,
     pub liveness: RunnerWorkspaceLivenessEvidence,
 }

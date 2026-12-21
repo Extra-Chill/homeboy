@@ -465,6 +465,7 @@ fn compact_pressure(
         "schema": pressure.schema,
         "disk": pressure.disk.as_ref().map(|disk| serde_json::json!({
             "used_bytes": disk.used_bytes, "free_bytes": disk.free_bytes,
+            "used_inodes": disk.used_inodes, "free_inodes": disk.free_inodes,
         })),
         "memory": pressure.memory,
         "load_per_cpu": pressure.load.as_ref().map(|load| load.load_per_cpu),
@@ -472,6 +473,7 @@ fn compact_pressure(
             "name": truncate_chars(&root.name, COMPACT_TEXT_LIMIT, "..."),
             "bytes": root.bytes,
             "entries": root.entries,
+            "inodes": root.inodes,
             "measurement": root.measurement,
         })).collect::<Vec<_>>(),
         "deadline_ms": pressure.deadline_ms,

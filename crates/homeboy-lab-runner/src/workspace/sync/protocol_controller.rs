@@ -505,6 +505,9 @@ fn sync_workspace_batch_once(
     if runner_workspace_disk_is_critical(RunnerWorkspaceDiskProbe {
         available_bytes: response.available_bytes,
         total_bytes: response.total_bytes,
+        available_inodes: (response.available_inodes != u64::MAX)
+            .then_some(response.available_inodes),
+        total_inodes: None,
     }) || !snapshot_probe_has_capacity(&probe, requirement)
     {
         return Err(snapshot_capacity_error(&probe, requirement, runner, None));
@@ -908,6 +911,10 @@ pub(super) fn invoke(
                             output.status, runner.id, if blobs.is_some() { "commit" } else { "plan" },
                         ).into_bytes();
                     }
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    if homeboy_core::error::message_reports_storage_exhaustion(&stderr) {
+                        return Err(remote_materialization_enospc(root, &stderr));
+                    }
                     return super::super::util::shell_output_failure(output, "runner materialization call").map(|()| serde_json::Value::Null).map_err(|mut error| {
                     if error.message.contains("contract version mismatch") {
                         error.message.push_str(&format!("; run homeboy runner refresh-homeboy {}", runner.id));
@@ -942,6 +949,33 @@ pub(super) fn invoke(
     let response = response?;
     control.checkpoint()?;
     Ok(response)
+}
+
+fn remote_materialization_enospc(root: &str, stderr: &str) -> Error {
+    let number = |prefix| {
+        stderr
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix)?.parse::<u64>().ok())
+    };
+    homeboy_core::capacity::storage_exhaustion_at(
+        &Path::new(root).join(".homeboy-tmp"),
+        number("homeboy capacity bytes_kib=").map(|blocks| blocks.saturating_mul(1024)),
+        number("homeboy capacity inodes="),
+        super::super::util::bounded_command_output(stderr.as_bytes()),
+    )
+    .with_retryable(true)
+}
+
+#[test]
+fn materialization_enospc_reports_the_remote_filesystem_and_dimension() {
+    for (bytes, inodes, dimension) in [(100, 0, "inodes exhausted"), (0, 100, "bytes exhausted")] {
+        let error = remote_materialization_enospc("/lab", &format!(
+            "mktemp: No space left on device\nhomeboy capacity bytes_kib={bytes}\nhomeboy capacity inodes={inodes}"
+        ));
+        assert!(error.is_storage_exhausted());
+        assert!(error.message.contains("/lab/.homeboy-tmp"));
+        assert!(error.message.contains(dimension));
+    }
 }
 
 /// The EXIT trap covers setup, extraction, binary execution and response read.
