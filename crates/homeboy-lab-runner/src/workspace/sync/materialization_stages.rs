@@ -115,6 +115,7 @@ pub(super) fn scan(
             age_seconds: age.parse().unwrap_or(0),
             bytes: blocks.parse::<u64>().unwrap_or(0).saturating_mul(1024),
             inodes: None,
+            owner: "materialization_stage".into(),
             reason: reason.into(),
             liveness: liveness("inactive", vec![reason.into()]),
         };

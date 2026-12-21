@@ -568,6 +568,8 @@ pub(super) fn materialization_commit_controlled(
         if !destination.exists() {
             fs::rename(&source, destination).materialization("rename", &source, "runner")?;
         }
+        // This host's own cleanup reaches the root only if it is recorded.
+        super::record_lab_workspace(&root.summary.remote_path);
     }
     control.checkpoint()?;
     super::blobs::prune(&store)?;
