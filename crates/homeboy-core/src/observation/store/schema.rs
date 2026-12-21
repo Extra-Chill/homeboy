@@ -592,8 +592,15 @@ fn check_dev_migration(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Refuse a read-only store recorded at a schema newer than this build.
+///
+/// This is the first statement a read-only open runs, so under writer
+/// contention it is the step that spends the read-only busy budget; a busy or
+/// locked result must surface as `observation_store.busy` like the open
+/// itself, so callers that treat busy as "stop" do not pay a second budget.
 pub(super) fn reject_newer_schema(connection: &Connection, path: &Path) -> Result<()> {
-    let version = current_schema_version(connection)?;
+    let version = read_schema_version(connection)
+        .map_err(|error| read_store_error(path, READ_SCHEMA_VERSION_OPERATION, error))?;
     if version > SCHEMA_VERSION {
         return Err(unsupported_store_error(path, Some(version)));
     }
@@ -651,12 +658,11 @@ pub(crate) fn open_initialized_connection(path: &Path) -> Result<Connection> {
     if !path.exists() {
         initialized.remove(&canonical);
     }
+    // The cache records that this process already verified the store at
+    // SCHEMA_VERSION, so reopening it costs no schema query. A newer schema
+    // lives in a differently named store file, never in place under this path.
     if initialized.contains(&canonical) {
-        let connection = open_connection(path)?;
-        if check_schema_initialization(&connection, path)? == StoreState::Current {
-            return Ok(connection);
-        }
-        initialized.remove(&canonical);
+        return open_connection(path);
     }
     let connection = with_initialization_lock(path, || {
         let connection = open_connection(path)?;
@@ -927,6 +933,9 @@ pub(crate) fn open_maintenance_connection(path: &Path) -> Result<Connection> {
     Ok(connection)
 }
 
+/// Busy-classified operation name for the read-only schema version check.
+const READ_SCHEMA_VERSION_OPERATION: &str = "read observation store schema version";
+
 pub(super) fn read_store_error(
     path: &Path,
     operation: &str,
@@ -943,17 +952,24 @@ pub(super) fn read_store_error(
 }
 
 fn current_schema_version(connection: &Connection) -> Result<i64> {
-    if !table_exists(connection, "schema_migrations")? {
+    read_schema_version(connection).map_err(sqlite_error("read current schema version"))
+}
+
+/// The recorded schema version, or 0 when `schema_migrations` is absent.
+fn read_schema_version(connection: &Connection) -> rusqlite::Result<i64> {
+    let recorded: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !recorded {
         return Ok(0);
     }
-
-    connection
-        .query_row(
-            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(sqlite_error("read current schema version"))
+    connection.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )
 }
 
 fn migration_count(connection: &Connection) -> Result<i64> {
