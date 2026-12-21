@@ -3857,8 +3857,12 @@ impl AgentTaskExecutorAdapter for LocalDispatchLeaseObservingExecutor {
         context: crate::agent_task_scheduler::AgentTaskExecutionContext,
     ) -> crate::agent_task::AgentTaskOutcome {
         let data_root = homeboy_core::paths::homeboy_data().expect("data root");
-        let holders = homeboy_core::local_dispatch_admission::local_dispatch_holders(&data_root)
-            .expect("read local dispatch holders")
+        let snapshot = homeboy_core::local_gate_admission::Registry::in_data_root(&data_root)
+            .expect("local capacity registry")
+            .snapshot();
+        let holders = snapshot["holders"]
+            .as_array()
+            .unwrap()
             .iter()
             .filter_map(|holder| holder["run_id"].as_str().map(str::to_string))
             .collect();
@@ -3878,7 +3882,7 @@ impl AgentTaskExecutorAdapter for LocalDispatchLeaseObservingExecutor {
 fn queued_retry_acquires_the_local_dispatch_lease_a_fresh_cook_does() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let _load = homeboy_core::test_support::EnvVarGuard::set(
-            homeboy_core::local_dispatch_admission::TEST_LOAD_AVERAGES_ENV,
+            homeboy_core::host_load::TEST_LOAD_AVERAGES_ENV,
             "0,0,0",
         );
         let (_remote, _source, root, destination) = behind_explicit_cwd_destination();
@@ -3901,8 +3905,11 @@ fn queued_retry_acquires_the_local_dispatch_lease_a_fresh_cook_does() {
         };
         let data_root = homeboy_core::paths::homeboy_data().expect("data root");
         let active = || {
-            homeboy_core::local_dispatch_admission::active_local_dispatch_count(&data_root)
-                .expect("active local dispatch count")
+            homeboy_core::local_gate_admission::Registry::in_data_root(&data_root)
+                .expect("local capacity registry")
+                .snapshot()["active_slots"]
+                .as_u64()
+                .unwrap()
         };
 
         let fresh = LocalDispatchLeaseObservingExecutor::default();
@@ -7535,7 +7542,7 @@ fn recover_published_cook_from_feedback(reaped: bool) {
                 root.path(),
             );
         let _load = homeboy_core::test_support::EnvVarGuard::set(
-            homeboy_core::local_dispatch_admission::TEST_LOAD_AVERAGES_ENV,
+            homeboy_core::host_load::TEST_LOAD_AVERAGES_ENV,
             "0,0,0",
         );
         options.provider_transport.attempt_dispatcher = None;

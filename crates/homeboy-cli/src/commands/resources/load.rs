@@ -1,6 +1,6 @@
 use super::classification::classify_load;
 use super::{round1, LoadSummary};
-use homeboy::core::local_dispatch_admission::{host_cpu_count, host_load_averages};
+use homeboy::core::host_load::{host_cpu_count, host_load_averages};
 
 pub(super) fn collect_load_summary() -> LoadSummary {
     let cpu_count = host_cpu_count();

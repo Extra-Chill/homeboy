@@ -129,7 +129,7 @@ fn human_status_and_latest_cooks() {
         );
         stdout
     };
-    let blocked = "waiting: held by pressure: load 24.74 >= 18.00; clears when pressure drops below its admission threshold, ETA <= 240s; position 1; est. 4m; holder: cook-holder";
+    let blocked = "waiting: held by pressure: load 24.74 >= 18.00; clears when pressure drops below its admission threshold, ETA <= 240s; position 1; est. <= 240s from declared budgets; holder: cook-holder";
     let running = run(&["status", "cook-active", "--human"]);
     let waiting = run(&["status", "cook-blocked", "--human"]);
     let published = run(&["status", COOK, "--human"]);
@@ -178,7 +178,7 @@ fn piped_status_prints_the_json_envelope_with_phase_and_wait_reason() {
     assert_eq!(blocked["data"]["phase"], "queued_local_pressure");
     assert_eq!(
         blocked["data"]["wait_reason"],
-        "held by pressure: load 24.74 >= 18.00; clears when pressure drops below its admission threshold, ETA <= 240s; position 1; est. 4m; holder: cook-holder"
+        "held by pressure: load 24.74 >= 18.00; clears when pressure drops below its admission threshold, ETA <= 240s; position 1; est. <= 240s from declared budgets; holder: cook-holder"
     );
 
     // A Cook queued at source materialization that no driver owns.

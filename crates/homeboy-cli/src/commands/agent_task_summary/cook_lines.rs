@@ -120,27 +120,61 @@ fn admission_wait_reason(wait: &Value) -> Option<String> {
     let position = wait["queue_position"]
         .as_u64()
         .map(|n| n.to_string())
-        .unwrap_or_else(|| "unknown".into());
+        .unwrap_or_else(|| "unavailable (no ranked queue entry reported)".into());
     let eta = wait["eta_seconds"]
         .as_u64()
-        .or_else(|| wait["hold"]["eta_seconds"].as_u64());
-    let holder = wait["holders"][0]["cook_id"]
-        .as_str()
-        .or_else(|| {
+        .map(|seconds| format!("<= {seconds}s from declared budgets"))
+        .unwrap_or_else(|| {
+            let reason = wait["eta_unavailable_reason"]
+                .as_str()
+                .unwrap_or("missing or exhausted budgets, or no queue estimate reported");
+            format!("unavailable ({reason})")
+        });
+    let mut holders = wait["holders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(local_holder_label)
+        .collect::<Vec<_>>();
+    if holders.is_empty() {
+        holders.extend(
             wait["pressure_holders"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .find_map(|entry| {
+                .flat_map(|entry| {
                     entry["run_id"]
                         .as_str()
-                        .or_else(|| entry["holder_run_ids"][0].as_str())
-                })
-        })
-        .unwrap_or("unknown");
+                        .into_iter()
+                        .chain(
+                            entry["holder_run_ids"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str),
+                        )
+                        .map(plain)
+                }),
+        );
+    }
+    let holders = if holders.is_empty() {
+        "none reported (no live holder identified)".into()
+    } else {
+        holders.join(", ")
+    };
     Some(format!(
-        "{hold}; position {position}; est. {}; holder: {holder}",
-        eta.map(|s| duration(Some(s)))
-            .unwrap_or_else(|| "unknown".into())
+        "{hold}; position {position}; est. {eta}; holder: {holders}"
     ))
+}
+
+pub(super) fn local_holder_label(holder: &Value) -> Option<String> {
+    let mut label = plain(holder["cook_id"].as_str()?);
+    if let Some(gate) = holder["gate"].as_str() {
+        label.push(' ');
+        label.push_str(&plain(gate));
+    }
+    if let Some(seconds) = holder["elapsed_seconds"].as_u64() {
+        label.push_str(&format!(" ({seconds}s elapsed)"));
+    }
+    Some(label)
 }
