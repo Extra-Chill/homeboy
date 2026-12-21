@@ -1512,9 +1512,7 @@ fn unprojected_successful_runner_result_does_not_rerun_the_provider() {
             agent_task_lifecycle::cancel_run(&run_id, Some("runner result projected")).unwrap();
             agent_task_lifecycle::rewrite_record_for_test(&run_id, |record| {
                 record.set_state_for_test(state);
-                if let Some(metadata) = record.metadata.as_object_mut() {
-                    metadata.retain(|key, _| !key.starts_with("cancel"));
-                }
+                record.clear_cancellation_for_test();
                 record.metadata["runner_job_status"] = serde_json::json!("succeeded");
                 record.observe_runner_job_events(&[homeboy_core::api_jobs::JobEvent {
                     sequence: 1,
@@ -1564,9 +1562,7 @@ fn a_resource_guard_stop_before_the_aggregate_fails_the_attempt_without_transpor
         agent_task_lifecycle::cancel_run(&run_id, Some("runner job failed")).unwrap();
         agent_task_lifecycle::rewrite_record_for_test(&run_id, |record| {
             record.set_state_for_test(RunExecutionState::Failed);
-            if let Some(metadata) = record.metadata.as_object_mut() {
-                metadata.retain(|key, _| !key.starts_with("cancel"));
-            }
+            record.clear_cancellation_for_test();
             record.metadata["runner_job_status"] = serde_json::json!("failed");
             record.metadata["runner_failure_diagnostics"] = serde_json::json!({
                 "exit_code": 137,
@@ -7905,7 +7901,7 @@ fn recover_redispatches_a_cook_whose_controller_daemon_stopped() {
             let record = agent_task_lifecycle::exact_record(run)?;
             assert_eq!(record.state(), RunExecutionState::Cancelled);
             assert_ne!(
-                record.metadata["cancellation_provenance"]["cause"],
+                record.cancellation().unwrap().provenance.as_ref().unwrap()["cause"],
                 "operator_requested"
             );
             Ok((

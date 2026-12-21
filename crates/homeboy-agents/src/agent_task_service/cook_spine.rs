@@ -3113,9 +3113,7 @@ fn decide_cook_attempt(
             } else if cancelled {
                 Some(format!(
                     "Cook was cancelled: {}",
-                    record.metadata["cancel_reason"]
-                        .as_str()
-                        .unwrap_or("cancel requested")
+                    record.cancellation_reason().unwrap_or("cancel requested")
                 ))
             } else {
                 Some(terminal_stop_reason(&run_id, record.state(), &aggregate))

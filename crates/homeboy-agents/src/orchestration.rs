@@ -56,7 +56,7 @@ use crate::agent_task_gate::AgentTaskGateStatus;
 use crate::agent_task_lifecycle::{
     canonical_control_plane_identities, cook_cancellation_fence,
     lifecycle_action_eligibility_fenced, now_timestamp, AgentTaskLifecycleStore,
-    AgentTaskRunRecord, CanonicalControlPlaneIdentities,
+    AgentTaskRunRecord, CanonicalControlPlaneIdentities, ControllerCancellationPhase,
 };
 use crate::agent_task_promotion::AgentTaskPromotionStatus;
 use crate::agent_task_schedule::AgentTaskPlan;
@@ -2652,9 +2652,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
         Ok(if let Some(admission) = record.unmaterialized_admission() {
             if record.state().is_terminal() {
                 let terminal_error = record
-                    .metadata
-                    .get("cancel_reason")
-                    .and_then(serde_json::Value::as_str)
+                    .cancellation_reason()
                     .or_else(|| {
                         record
                             .detached_handoff()
@@ -3778,8 +3776,8 @@ impl OrchestrationService<LifecycleStoreLookup> {
                     observed = status.record;
                     if observed.state().is_terminal()
                         || observed
-                            .metadata
-                            .get("cancellation_deferred_for_terminal_provider")
+                            .cancellation()
+                            .and_then(|c| c.deferred_for_terminal_provider.as_ref())
                             .is_some()
                     {
                         return (
@@ -3889,8 +3887,9 @@ impl CancellationAttempt {
                         .map(|(pid, _)| pid)
                         .collect::<Vec<_>>();
                 if let Some(survivors) = record
-                    .metadata
-                    .pointer("/live_cancellation/surviving_pids")
+                    .cancellation()
+                    .and_then(|c| c.live.as_ref())
+                    .and_then(|live| live.get("surviving_pids"))
                     .and_then(Value::as_array)
                 {
                     pids.extend(
@@ -3945,8 +3944,8 @@ fn cancel_result_for_record(
     } else if record.state().is_terminal() {
         ControlPlaneCancelDisposition::TerminalWithoutCancellation
     } else if record
-        .metadata
-        .get("cancellation_deferred_for_terminal_provider")
+        .cancellation()
+        .and_then(|c| c.deferred_for_terminal_provider.as_ref())
         .is_some()
     {
         ControlPlaneCancelDisposition::DeferredForTerminalProvider
@@ -3957,39 +3956,26 @@ fn cancel_result_for_record(
         observation_error
     } else {
         observation_error.or_else(|| {
-            let (blocker, recovery_action) = if record
-                .metadata
-                .pointer("/controller_job_cancellation/phase")
-                .and_then(Value::as_str)
-                == Some("requested")
-            {
+            let cancellation = record.cancellation();
+            let controller = cancellation
+                .and_then(|c| c.controller_job.as_ref())
+                .filter(|job| job.phase == ControllerCancellationPhase::Requested);
+            let runner = cancellation.and_then(|c| c.runner_pending.as_ref());
+            let (blocker, recovery_action) = if let Some(job) = controller {
                 (
-                    record
-                        .metadata
-                        .pointer("/controller_job_cancellation/controller_job_id")
-                        .and_then(Value::as_str)
-                        .map(|id| format!("controller staging job {id} is still cancelling")),
-                    record
-                        .metadata
-                        .pointer("/controller_job_cancellation/recovery_action")
-                        .and_then(Value::as_str),
+                    Some(format!(
+                        "controller staging job {} is still cancelling",
+                        job.controller_job_id
+                    )),
+                    job.request.recovery_action.as_deref(),
                 )
-            } else if record
-                .metadata
-                .pointer("/runner_cancellation_pending/state")
-                .and_then(Value::as_str)
-                == Some("requested")
-            {
+            } else if let Some(job) = runner {
                 (
-                    record
-                        .metadata
-                        .pointer("/runner_cancellation_pending/runner_job_id")
-                        .and_then(Value::as_str)
-                        .map(|id| format!("runner job {id} is still cancelling")),
-                    record
-                        .metadata
-                        .pointer("/runner_cancellation_pending/recovery_action")
-                        .and_then(Value::as_str),
+                    Some(format!(
+                        "runner job {} is still cancelling",
+                        job.runner_job_id
+                    )),
+                    Some(job.recovery_action.as_str()),
                 )
             } else if record
                 .metadata
@@ -3999,13 +3985,12 @@ fn cancel_result_for_record(
                 (
                     Some("runner submission acceptance could not be resolved".to_string()),
                     record
-                        .metadata
-                        .pointer("/runner_submission_cancellation/recovery_action")
-                        .and_then(Value::as_str),
+                        .cancellation()
+                        .and_then(|c| c.runner_submission.as_ref()?.recovery_action.as_deref()),
                 )
             } else if record
-                .metadata
-                .get("cancellation_deferred_for_terminal_provider")
+                .cancellation()
+                .and_then(|c| c.deferred_for_terminal_provider.as_ref())
                 .is_some()
             {
                 (
@@ -5761,7 +5746,7 @@ fn recorded_terminal_cause_blocker(record: &AgentTaskRunRecord) -> Option<Contro
         RunExecutionState::Failed | RunExecutionState::PartialFailure => {
             runner_job_failure_blocker(record)
         }
-        RunExecutionState::Cancelled => cancellation_blocker(&record.metadata),
+        RunExecutionState::Cancelled => cancellation_blocker(record),
         _ => None,
     }
 }
@@ -5836,18 +5821,19 @@ pub(crate) fn runner_job_failure_blocker(
 }
 
 /// Who cancelled the run and why, including the Cook that superseded it.
-fn cancellation_blocker(metadata: &Value) -> Option<ControlPlaneBlocker> {
-    let provenance = &metadata["cancellation_provenance"];
+fn cancellation_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {
+    let cancellation = record.cancellation()?;
+    let provenance = cancellation.provenance.as_ref().unwrap_or(&Value::Null);
     let reason = provenance["reason"]
         .as_str()
-        .or_else(|| metadata["cancel_reason"].as_str())
+        .or(cancellation.reason.as_deref())
         .map(str::trim)
         .filter(|reason| !reason.is_empty())?;
     let mut message = match provenance["actor"].as_str() {
         Some(actor) => format!("cancelled by {actor}: {}", reason.replace('_', " ")),
         None => format!("cancelled: {}", reason.replace('_', " ")),
     };
-    let superseded = &metadata["superseded_by_active_cook"];
+    let superseded = &record.metadata["superseded_by_active_cook"];
     if let Some(cook_id) = superseded["cook_id"].as_str() {
         message.push_str(&format!(" (active Cook `{cook_id}`"));
         if let Some(worktree) = superseded["worktree"].as_str() {
@@ -8316,12 +8302,17 @@ mod tests {
     fn cancelled_run_projects_its_cancellation_provenance() {
         let mut snapshot =
             bare_terminal_snapshot("superseded-attempt", RunExecutionState::Cancelled);
-        snapshot.record.metadata["cancel_reason"] = json!("superseded_by_active_cook");
-        snapshot.record.metadata["cancellation_provenance"] = json!({
-            "actor": "controller",
-            "cause": "operator_requested",
-            "reason": "superseded_by_active_cook",
-        });
+        snapshot
+            .record
+            .set_cancellation_for_test(crate::agent_task_lifecycle::RunCancellation {
+                reason: Some("superseded_by_active_cook".into()),
+                provenance: Some(json!({
+                    "actor": "controller",
+                    "cause": "operator_requested",
+                    "reason": "superseded_by_active_cook",
+                })),
+                ..Default::default()
+            });
         snapshot.record.metadata["superseded_by_active_cook"] = json!({
             "cook_id": "cook-2",
             "worktree": "repo@branch",

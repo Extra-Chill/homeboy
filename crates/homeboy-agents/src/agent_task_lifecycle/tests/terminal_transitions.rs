@@ -7,9 +7,9 @@
 use super::{succeeded_aggregate, test_plan};
 use crate::agent_task_lifecycle::terminal_transition::TerminalRecordCommit;
 use crate::agent_task_lifecycle::{
-    apply_aggregate_transition_in_store, set_run_state, AgentTaskAggregateTransition,
-    AgentTaskLifecycleStore, AgentTaskRunRecord, AgentTaskTransition, AgentTaskTransitionError,
-    RunExecutionState,
+    apply_aggregate_transition_in_store, set_run_state, AgentTaskAdvance,
+    AgentTaskAggregateTransition, AgentTaskLifecycleStore, AgentTaskRunRecord, AgentTaskTransition,
+    AgentTaskTransitionError, RunExecutionState, AGENT_TASK_ILLEGAL_TRANSITION,
 };
 use homeboy_core::run_lifecycle_record::RunLifecycleRecord;
 use serde_json::json;
@@ -295,7 +295,6 @@ fn a_projection_rebases_over_live_writes_but_not_over_another_terminal_state() {
 
 fn prepared_cancellation(snapshot: &AgentTaskRunRecord) -> AgentTaskRunRecord {
     let mut prepared = snapshot.clone();
-    prepared.metadata["cancellation_provenance"] = json!({ "cause": "stale caller" });
     set_run_state(&mut prepared, RunExecutionState::Cancelled);
     prepared
 }
@@ -346,6 +345,24 @@ fn a_terminal_record_commit_rebases_over_live_writes_but_yields_to_a_terminal_wi
     assert_eq!(transition_events(&store).len(), 1);
 }
 
+#[test]
+fn an_annotation_cannot_replace_typed_cancellation() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = seeded(&context);
+    let before = store.read_record(RUN_ID).unwrap();
+    let error = store
+        .mutate_record(RUN_ID, |record| {
+            record.set_cancellation_for_test(crate::agent_task_lifecycle::RunCancellation {
+                reason: Some("not a transition".into()),
+                ..Default::default()
+            });
+            true
+        })
+        .expect_err("an annotation cannot replace sealed cancellation");
+    assert_eq!(error.details["reason_code"], AGENT_TASK_ILLEGAL_TRANSITION);
+    assert_eq!(store.read_record(RUN_ID).unwrap(), before);
+}
+
 /// Cancellation is a write invariant (#15718): a record carries
 /// `cancellation_provenance` only in the commit that makes it `Cancelled`.
 ///
@@ -354,22 +371,26 @@ fn a_terminal_record_commit_rebases_over_live_writes_but_yields_to_a_terminal_wi
 /// `Cancelled`, while `runs.status` and the active-run SQL kept answering
 /// `running`: reads and admission disagreed about the same run.
 #[test]
-fn a_non_terminal_annotation_cannot_mint_a_cancellation_receipt() {
+fn a_cancellation_request_cannot_mint_a_cancellation_receipt() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let store = seeded(&context);
     let before = store.read_record(RUN_ID).unwrap().revision;
-    let committed = store.mutate_record(RUN_ID, |annotated| {
-        assert_eq!(annotated.state(), RunExecutionState::Running);
-        annotated.metadata["cancellation_provenance"] = json!({
-            "actor": "runner",
-            "cause": "runner_job_cancelled",
-            "reason": "runner job was cancelled",
-            "timestamp": "2026-10-20T00:00:00Z",
-            "recovery_action": "inspect retained runner cancellation evidence",
-        });
+    let committed = store.advance_when(
+        RUN_ID,
+        AgentTaskAdvance::RequestCancellation,
+        |annotated, write| {
+            assert_eq!(annotated.state(), RunExecutionState::Running);
+            annotated.cancellation_mut(write).provenance = Some(json!({
+                "actor": "runner",
+                "cause": "runner_job_cancelled",
+                "reason": "runner job was cancelled",
+                "timestamp": "2026-10-20T00:00:00Z",
+                "recovery_action": "inspect retained runner cancellation evidence",
+            }));
 
-        true
-    });
+            true
+        },
+    );
 
     let read = store.read_record(RUN_ID).unwrap();
     let row = store
@@ -389,11 +410,14 @@ fn a_non_terminal_annotation_cannot_mint_a_cancellation_receipt() {
     );
     let error = committed.expect_err("a live run cannot carry cancellation provenance");
     assert_eq!(
-        error.details["field"], "cancellation_provenance",
+        error.details["reason_code"], AGENT_TASK_ILLEGAL_TRANSITION,
         "{error:?}"
     );
     assert_eq!(read.revision, before, "a refused commit writes nothing");
-    assert!(read.metadata.get("cancellation_provenance").is_none());
+    assert!(read
+        .cancellation()
+        .and_then(|c| c.provenance.as_ref())
+        .is_none());
     let run = homeboy_control_plane_contract::RunId::new(RUN_ID).unwrap();
     assert!(
         store

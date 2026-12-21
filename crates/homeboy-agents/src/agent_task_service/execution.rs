@@ -3913,14 +3913,27 @@ mod tests {
                 homeboy_lifecycle_contract::RunExecutionState::Cancelled
             );
             assert_eq!(
-                cancelled.metadata["cancellation_provenance"]["actor"],
+                cancelled
+                    .cancellation()
+                    .unwrap()
+                    .provenance
+                    .as_ref()
+                    .unwrap()["actor"],
                 "fleet-reconciler"
             );
             assert_eq!(
-                cancelled.metadata["cancellation_provenance"]["cause"],
+                cancelled
+                    .cancellation()
+                    .unwrap()
+                    .provenance
+                    .as_ref()
+                    .unwrap()["cause"],
                 "reconcile"
             );
-            assert_eq!(cancelled.metadata["cancel_reason"], "runner_job_not_found");
+            assert_eq!(
+                cancelled.cancellation_reason(),
+                Some("runner_job_not_found")
+            );
 
             let retry = retryable_cook_attempt(&store, &cancelled)
                 .expect("reconcile cancellation leaves the Cook admitted")
