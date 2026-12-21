@@ -1668,6 +1668,34 @@ impl ObservationStore {
             .map_err(|error| self.read_error("read run record", error))
     }
 
+    /// Check an exact run or its resource alias for a metadata path, without
+    /// decoding the row or resolving externalized metadata.
+    pub fn run_has_metadata(
+        &self,
+        id: &str,
+        kind: &str,
+        json_path: &str,
+        alias_type: Option<&str>,
+    ) -> Result<bool> {
+        let exact = "SELECT EXISTS (SELECT 1 FROM runs WHERE id = ?1 AND kind = ?2 AND json_type(metadata_json, ?3) IS NOT NULL)";
+        let by_alias = "SELECT EXISTS (SELECT 1 FROM runs WHERE id IN (?1, (SELECT resource_id FROM control_plane_resource_aliases WHERE resource_type = ?4 AND alias = ?1)) AND kind = ?2 AND json_type(metadata_json, ?3) IS NOT NULL)";
+        let result = if let Some(alias_type) = alias_type {
+            if !self.control_plane_resource_authority_readable()? {
+                return self.run_has_metadata(id, kind, json_path, None);
+            }
+            self.connection
+                .prepare_cached(by_alias)
+                .and_then(|mut query| {
+                    query.query_row(params![id, kind, json_path, alias_type], |row| row.get(0))
+                })
+        } else {
+            self.connection.prepare_cached(exact).and_then(|mut query| {
+                query.query_row(params![id, kind, json_path], |row| row.get(0))
+            })
+        };
+        result.map_err(|error| self.read_error("check run metadata", error))
+    }
+
     /// Follow a durable resource alias and read its run in one query.
     pub fn get_run_by_alias(&self, id: &str, resource_type: &str) -> Result<Option<RunRecord>> {
         validate_required("run_id", id)?;

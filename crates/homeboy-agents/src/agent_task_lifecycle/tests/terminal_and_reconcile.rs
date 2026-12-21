@@ -21,6 +21,77 @@ fn test_lifecycle_store() -> AgentTaskLifecycleStore {
     AgentTaskLifecycleStore::from_environment().expect("lifecycle store")
 }
 
+#[test]
+fn reconcile_releases_recorded_cook_reservations_without_reading_payloads() {
+    use crate::agent_task_service::{admit_task_cook, TaskCookAdmission};
+    use homeboy_core::observation::store::metadata_payloads::payload_file_reads_for_test;
+
+    with_isolated_home(|_| {
+        const COOKS: usize = 8;
+        let store = test_lifecycle_store();
+        for i in 0..COOKS {
+            let cook = format!("recorded-cook-{i}");
+            let task = format!("https://github.com/Extra-Chill/homeboy/issues/{i}");
+            admit_task_cook(TaskCookAdmission {
+                task_url: &task,
+                own_cook_id: Some(&cook),
+                ..Default::default()
+            })
+            .unwrap();
+            let mut record =
+                AgentTaskRunRecord::new_queued(&cook, "plan", "/plan", now_timestamp());
+            record.set_state_for_test(RunExecutionState::Cancelled);
+            store.write_record(&record).unwrap();
+        }
+        // Seed cold payloads directly through the observation writer, so the
+        // lifecycle write's read-back cannot warm the content cache.
+        let observations = store.open_observation_initialized().unwrap();
+        for i in 0..COOKS {
+            let cook = format!("recorded-cook-{i}");
+            let mut row = observations.get_run(&cook).unwrap().unwrap().metadata_json;
+            row["agent_task_run"]["metadata"]["gate_feedback_baseline"]["current_diff"] =
+                json!(format!("{cook}: {}", "x".repeat(64 * 1024)));
+            let stored = observations.update_run_metadata(&cook, row).unwrap();
+            assert!(
+                stored.metadata_json["agent_task_run"]["metadata"]["gate_feedback_baseline"]
+                    ["current_diff"]["metadata_payload"]
+                    .is_object()
+            );
+        }
+        let data = store.roots().data();
+        let reservations = data.join("agent-task-task-reservations");
+        let count_reservations = || {
+            std::fs::read_dir(&reservations)
+                .unwrap()
+                .filter(|entry| {
+                    entry
+                        .as_ref()
+                        .unwrap()
+                        .path()
+                        .extension()
+                        .is_some_and(|e| e == "json")
+                })
+                .count()
+        };
+        assert_eq!(count_reservations(), COOKS);
+        let before = payload_file_reads_for_test();
+        reconcile_stale_active_runs(false).unwrap();
+        let first = payload_file_reads_for_test() - before;
+        let remaining = count_reservations();
+        reconcile_stale_active_runs(false).unwrap();
+        let second = payload_file_reads_for_test() - before - first;
+        eprintln!("reconcile payload file reads: {first} then {second}; reservation files after first sweep: {remaining}");
+        assert_eq!((first, second, remaining), (0, 0, 0));
+        #[cfg(unix)]
+        assert_eq!(std::fs::read_dir(&reservations).unwrap().count(), 0);
+
+        // Positive control: a payload consumer still reads and hydrates it.
+        let record = store.read_record_bounded("recorded-cook-0").unwrap();
+        assert!(record.metadata["gate_feedback_baseline"]["current_diff"].is_string());
+        assert!(payload_file_reads_for_test() > before);
+    });
+}
+
 struct TerminalSnapshotProvider {
     snapshot: Mutex<Option<homeboy_core::api_jobs::RunnerJobLogSnapshot>>,
 }

@@ -286,13 +286,14 @@ pub fn admit_task_cook(request: TaskCookAdmission<'_>) -> Result<TaskCookAdmissi
     }
     let lifecycle = AgentTaskLifecycleStore::from_environment()?;
     let lock = TaskCookReservationLock::acquire(&pr_url_path(query).to_ascii_lowercase())?;
-    let reservations = lock.held(&lifecycle);
+    let observations = lifecycle.open_observation_without_repair()?;
+    let reservations = lock.settle(&lifecycle, &observations)?;
     let decision = decide_task_cook(&lifecycle, &reservations, request)?;
     if let (TaskCookAdmissionDecision::Admit(derived), Some(cook)) =
         (&decision, request.own_cook_id)
     {
         lock.record(
-            &lifecycle,
+            reservations,
             TaskCookReservation {
                 cook_id: cook.to_string(),
                 // A Cook without a head starts on the task's default branch.
@@ -313,7 +314,7 @@ pub fn admit_task_cook(request: TaskCookAdmission<'_>) -> Result<TaskCookAdmissi
 
 fn decide_task_cook(
     lifecycle: &AgentTaskLifecycleStore,
-    reservations: &[(TaskCookReservation, Value)],
+    reservations: &[TaskCookReservation],
     request: TaskCookAdmission<'_>,
 ) -> Result<TaskCookAdmissionDecision> {
     if request.allow_concurrent_task && (request.head.is_some() || request.slice_base.is_none()) {
@@ -423,7 +424,11 @@ fn differing_input(
         }
     }
     if let Some(existing) = &cook.slice.gates {
-        if request.gates.iter().any(|gate| !existing.contains(gate)) {
+        if request
+            .gates
+            .iter()
+            .any(|gate| !existing.contains(&task_cook_reservation::gate_ref(gate)))
+        {
             return Some("gates");
         }
     }
@@ -457,14 +462,14 @@ struct InFlightTaskCook {
 /// does (#19799).
 fn in_flight_task_cooks(
     lifecycle: &AgentTaskLifecycleStore,
-    reservations: &[(TaskCookReservation, Value)],
+    reservations: &[TaskCookReservation],
     request: &TaskCookAdmission<'_>,
 ) -> Result<Vec<InFlightTaskCook>> {
     let query = request.task_url.trim();
     let recipes = CookRecipeStore::from_current_data_root()?;
     let mut seen = std::collections::BTreeSet::new();
     let mut found = Vec::new();
-    for (reservation, status) in reservations {
+    for reservation in reservations {
         if request.own_cook_id == Some(reservation.cook_id.as_str())
             || !seen.insert(reservation.cook_id.clone())
             || distinct_slice(reservation.head.as_deref(), request.head)
@@ -472,12 +477,18 @@ fn in_flight_task_cooks(
             continue;
         }
         found.push(InFlightTaskCook {
-            status: status.clone(),
+            status: reservation.launching_status(),
             slice: SliceIdentity {
                 head: reservation.head.clone(),
                 prompt_ref: reservation.prompt_ref.clone(),
                 base: reservation.base.clone(),
-                gates: Some(reservation.gates.clone()),
+                gates: Some(
+                    reservation
+                        .gates
+                        .iter()
+                        .map(|gate| task_cook_reservation::gate_ref(gate))
+                        .collect(),
+                ),
             },
         });
     }
@@ -513,6 +524,16 @@ struct SliceIdentity {
     gates: Option<Vec<String>>,
 }
 
+fn handoff_slice(record: &AgentTaskRunRecord) -> Option<task_cook_reservation::TaskCookSlice> {
+    serde_json::from_value(
+        record
+            .metadata
+            .get(task_cook_reservation::TASK_COOK_SLICE)?
+            .clone(),
+    )
+    .ok()
+}
+
 fn slice_identity(
     recipes: &CookRecipeStore,
     lifecycle: &AgentTaskLifecycleStore,
@@ -536,12 +557,20 @@ fn slice_identity(
                             .cloned()
                             .unwrap_or_default()
                     })
-                    .filter_map(|gate| gate.as_str().map(str::to_string))
+                    .filter_map(|gate| gate.as_str().map(task_cook_reservation::gate_ref))
                     .collect(),
             ),
         };
     }
     let record = lifecycle.read_record(cook).ok();
+    if let Some(slice) = record.as_ref().and_then(handoff_slice) {
+        return SliceIdentity {
+            head: slice.head,
+            prompt_ref: slice.prompt_ref,
+            base: slice.base,
+            gates: Some(slice.gate_refs),
+        };
+    }
     let binding = record
         .as_ref()
         .and_then(|record| record.unmaterialized_admission())
@@ -654,6 +683,9 @@ fn is_detached_root(record: &AgentTaskRunRecord) -> bool {
 
 fn history_task_url(record: &AgentTaskRunRecord, recipes: &CookRecipeStore) -> Option<String> {
     discovery_identity(record).task_url.or_else(|| {
+        if let Some(slice) = handoff_slice(record) {
+            return Some(slice.task_url);
+        }
         // A detached Cook's own plan is a placeholder with no tasks. Follow
         // its indexed attempt for older Cooks without a retained recipe.
         if is_detached_root(record) {
@@ -1146,6 +1178,32 @@ mod tests {
         });
     }
 
+    #[test]
+    fn recorded_detached_handoff_still_deduplicates_after_reservation_release() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            launch("cook-first").unwrap();
+            let lifecycle = AgentTaskLifecycleStore::from_environment().unwrap();
+            crate::agent_task_lifecycle::record_detached_cook_handoff_parent_in_store(
+                &lifecycle,
+                "cook-first",
+            )
+            .unwrap();
+            crate::agent_task_service::reconcile_stale_active_runs(false).unwrap();
+            let TaskCookAdmissionDecision::AlreadyRunning(existing) =
+                launch("cook-second").unwrap()
+            else {
+                panic!(
+                    "history must still deduplicate the recorded handoff before its recipe exists"
+                );
+            };
+            assert_eq!(existing["cook_id"], "cook-first");
+            assert!(history_18812()
+                .entries
+                .iter()
+                .any(|entry| entry.cook_id == "cook-first"));
+        });
+    }
+
     /// The reconcile sweep records an abandoned admission without waiting for
     /// another launch for its task URL.
     #[test]
@@ -1158,20 +1216,17 @@ mod tests {
                 "cook-swept",
                 killed_launcher(),
             );
+            crate::agent_task_service::reconcile_stale_active_runs(false).unwrap();
             let lifecycle = AgentTaskLifecycleStore::from_environment().unwrap();
-            assert_eq!(
-                task_cook_reservation::settle_abandoned_task_cook_reservations(&lifecycle).unwrap(),
-                vec!["cook-swept".to_string()]
-            );
             assert!(lifecycle
                 .read_record("cook-swept")
                 .unwrap()
                 .state()
                 .is_terminal());
             assert!(
-                task_cook_reservation::settle_abandoned_task_cook_reservations(&lifecycle)
+                super::super::super::unrecorded_cook_admission_status("cook-swept")
                     .unwrap()
-                    .is_empty()
+                    .is_none()
             );
         });
     }

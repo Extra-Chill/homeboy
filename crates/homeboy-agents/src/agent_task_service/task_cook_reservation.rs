@@ -7,8 +7,9 @@
 //! lock is released. A second admission for the same task URL waits for the
 //! lock and sees the first Cook's head and prompt identity.
 //!
-//! A reservation stops counting once its Cook is terminal. A Cook that has not
-//! written a lifecycle record yet holds the task URL while the launcher that
+//! Once a Cook has a lifecycle record, history owns its admission identity and
+//! the next sweep removes the reservation. Until then, it holds the task URL
+//! while the launcher that
 //! reserved it is alive (or, when its liveness cannot be observed, for
 //! [`UNRECORDED_RESERVATION_TTL_SECS`]). `status` and `history` report that
 //! launching Cook from its reservation, so the Cook a duplicate launch follows
@@ -31,9 +32,10 @@ use sha2::{Digest, Sha256};
 use super::cook_recipe::CookRecipeStore;
 use crate::agent_task_lifecycle::run_owner::OwnerLiveness;
 use crate::agent_task_lifecycle::{
-    AgentTaskLifecycleStore, CookRunPhase, CookRunStatus, ProcessOwner,
+    sanitize_run_id, AgentTaskLifecycleStore, CookRunPhase, CookRunStatus, ProcessOwner,
 };
 use homeboy_core::cook_status::CookStatus;
+use homeboy_core::observation::ObservationStore;
 use homeboy_core::{Error, Result};
 
 /// How long a reservation whose Cook never wrote a lifecycle record holds its
@@ -59,6 +61,28 @@ pub(super) struct TaskCookReservation {
     /// The process that admitted the Cook and must record it.
     #[serde(default)]
     pub launcher: Option<ProcessOwner>,
+}
+
+/// The slice of an early detached handoff, before its recipe exists.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct TaskCookSlice {
+    pub task_url: String,
+    pub head: Option<String>,
+    pub prompt_ref: Option<String>,
+    pub base: Option<String>,
+    pub gate_refs: Vec<String>,
+}
+
+pub(super) fn gate_ref(gate: &str) -> String {
+    homeboy_engine_primitives::content_hash::sha256_hex(gate.as_bytes())
+}
+
+pub(crate) const TASK_COOK_SLICE: &str = "task_cook_slice";
+
+impl TaskCookReservation {
+    pub fn launching_status(&self) -> Value {
+        unrecorded_status(self, ReservationState::Launching)
+    }
 }
 
 /// Why a reserved Cook released its task URL without ever writing a
@@ -114,19 +138,23 @@ pub(super) enum ReservationState {
 }
 
 fn reservation_state(
-    lifecycle: &AgentTaskLifecycleStore,
+    observations: &ObservationStore,
     reservation: &TaskCookReservation,
     now: u64,
-) -> ReservationState {
-    if super::cook_observation_in_store(lifecycle, &reservation.cook_id).is_ok() {
-        return ReservationState::Recorded;
+) -> Result<ReservationState> {
+    if AgentTaskLifecycleStore::record_exists_in_observations(
+        observations,
+        &sanitize_run_id(&reservation.cook_id),
+        true,
+    )? {
+        return Ok(ReservationState::Recorded);
     }
     let liveness = reservation
         .launcher
         .as_ref()
         .filter(|launcher| launcher.start_identity.is_some())
         .map(ProcessOwner::liveness);
-    match liveness {
+    Ok(match liveness {
         Some(OwnerLiveness::Dead) => {
             ReservationState::Abandoned(AbandonedAdmission::LauncherExited)
         }
@@ -135,7 +163,7 @@ fn reservation_state(
             ReservationState::Launching
         }
         _ => ReservationState::Abandoned(AbandonedAdmission::ReservationExpired),
-    }
+    })
 }
 
 /// The status of a reserved Cook that has no lifecycle record, as a duplicate
@@ -197,11 +225,15 @@ impl TaskCookReservationLock {
             Error::internal_io(error.to_string(), Some(root.display().to_string()))
         })?;
         let path = reservation_path(&root, task_key);
-        let lock = Self::open_lock(&path)?;
-        lock.lock_exclusive().map_err(|error| {
-            Error::internal_io(error.to_string(), Some(path.display().to_string()))
-        })?;
-        Ok(Self { _lock: lock, path })
+        loop {
+            let lock = Self::open_lock(&path)?;
+            lock.lock_exclusive().map_err(|error| {
+                Error::internal_io(error.to_string(), Some(path.display().to_string()))
+            })?;
+            if Self::is_current_lock(&path, &lock)? {
+                return Ok(Self { _lock: lock, path });
+            }
+        }
     }
 
     /// Take the admission lock of an existing reservation file without
@@ -211,8 +243,10 @@ impl TaskCookReservationLock {
 
         let lock = Self::open_lock(&path)?;
         match lock.try_lock_exclusive() {
-            Ok(true) => Ok(Some(Self { _lock: lock, path })),
-            Ok(false) => Ok(None),
+            Ok(true) if Self::is_current_lock(&path, &lock)? => {
+                Ok(Some(Self { _lock: lock, path }))
+            }
+            Ok(_) => Ok(None),
             Err(error) => Err(Error::internal_io(
                 error.to_string(),
                 Some(path.display().to_string()),
@@ -233,65 +267,89 @@ impl TaskCookReservationLock {
             })
     }
 
-    /// The reservations still holding the task URL, each with the in-flight
-    /// status a refusal or follow reports. Released reservations are dropped;
-    /// an abandoned one first leaves its Cook's terminal record.
-    pub fn held(&self, lifecycle: &AgentTaskLifecycleStore) -> Vec<(TaskCookReservation, Value)> {
+    // The sweep can unlink an idle lock while an admission waits on it.
+    // Check the inode after acquiring so a waiter never uses a retired lock.
+    #[cfg(unix)]
+    fn is_current_lock(path: &std::path::Path, lock: &File) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+
+        let lock_path = path.with_extension("lock");
+        let result = (|| -> std::io::Result<bool> {
+            let opened = lock.metadata()?;
+            let current = fs::metadata(&lock_path)?;
+            Ok(opened.dev() == current.dev() && opened.ino() == current.ino())
+        })();
+        match result {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            other => other.map_err(|error| {
+                Error::internal_io(error.to_string(), Some(lock_path.display().to_string()))
+            }),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn is_current_lock(_path: &std::path::Path, _lock: &File) -> Result<bool> {
+        Ok(true)
+    }
+
+    /// Release recorded and abandoned entries under the admission lock. Only
+    /// unrecorded Cooks still launching are returned to admission dedupe.
+    pub fn settle(
+        &self,
+        lifecycle: &AgentTaskLifecycleStore,
+        observations: &ObservationStore,
+    ) -> Result<Vec<TaskCookReservation>> {
         let now = now_secs();
+        let reservations = read_reservations(&self.path)?;
+        let count = reservations.len();
         let mut held = Vec::new();
-        for reservation in read_reservations(&self.path) {
-            let cook = reservation.cook_id.as_str();
-            match reservation_state(lifecycle, &reservation, now) {
-                ReservationState::Recorded => {
-                    if let Some(status) = super::cook_admission_key::in_flight_cook(lifecycle, cook)
-                    {
-                        held.push((reservation, status));
-                    }
-                }
-                state @ ReservationState::Launching => {
-                    let status = unrecorded_status(&reservation, state);
-                    held.push((reservation, status));
-                }
+        for reservation in reservations {
+            match reservation_state(observations, &reservation, now)? {
+                ReservationState::Recorded => {}
+                ReservationState::Launching => held.push(reservation),
                 ReservationState::Abandoned(reason) => {
-                    if let Err(error) = record_abandoned(lifecycle, &reservation, reason) {
-                        // The task URL is released either way; a later sweep
-                        // retries the record only while the entry remains.
-                        eprintln!(
-                            "homeboy: could not record abandoned Cook admission {cook}: {}",
-                            error.message
-                        );
-                    }
+                    record_abandoned(lifecycle, &reservation, reason)?;
                 }
             }
         }
-        held
+        if held.is_empty() {
+            remove_reservation_file(&self.path)?;
+        } else if held.len() != count {
+            homeboy_core::engine::local_files::write_json_file_owner_only(&self.path, &held)?;
+        }
+        Ok(held)
     }
 
-    /// Record `reservation`, replacing the Cook's earlier one and pruning
-    /// reservations that no longer hold the task URL.
+    /// Record a new admission alongside the still-launching Cooks.
     pub fn record(
         &self,
-        lifecycle: &AgentTaskLifecycleStore,
+        mut held: Vec<TaskCookReservation>,
         reservation: TaskCookReservation,
     ) -> Result<()> {
-        let mut held: Vec<TaskCookReservation> = self
-            .held(lifecycle)
-            .into_iter()
-            .map(|(held, _)| held)
-            .filter(|held| held.cook_id != reservation.cook_id)
-            .collect();
+        held.retain(|entry| entry.cook_id != reservation.cook_id);
         held.push(reservation);
         homeboy_core::engine::local_files::write_json_file_owner_only(&self.path, &held)
     }
+}
 
-    /// Rewrite the file with only the reservations still holding the task URL.
-    fn prune(&self, lifecycle: &AgentTaskLifecycleStore) -> Result<()> {
-        let held: Vec<TaskCookReservation> = self
-            .held(lifecycle)
-            .into_iter()
-            .map(|(held, _)| held)
-            .collect();
-        homeboy_core::engine::local_files::write_json_file_owner_only(&self.path, &held)
+#[cfg(unix)]
+impl Drop for TaskCookReservationLock {
+    fn drop(&mut self) {
+        // Unlink only while we own the lock, after removing the entries.
+        if matches!(self.path.try_exists(), Ok(false)) {
+            let _ = fs::remove_file(self.path.with_extension("lock"));
+        }
+    }
+}
+
+fn remove_reservation_file(path: &std::path::Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::internal_io(
+            error.to_string(),
+            Some(path.display().to_string()),
+        )),
     }
 }
 
@@ -306,22 +364,73 @@ fn reservation_path(root: &std::path::Path, task_key: &str) -> PathBuf {
     root.join(format!("{digest}.json"))
 }
 
-fn read_reservations(path: &std::path::Path) -> Vec<TaskCookReservation> {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+fn read_reservations(path: &std::path::Path) -> Result<Vec<TaskCookReservation>> {
+    match fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|error| {
+            Error::internal_json(error.to_string(), Some(path.display().to_string()))
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(Error::internal_io(
+            error.to_string(),
+            Some(path.display().to_string()),
+        )),
+    }
 }
 
-fn reservation_files() -> Result<Vec<PathBuf>> {
-    let root = reservations_root()?;
-    let Ok(entries) = fs::read_dir(&root) else {
-        return Ok(Vec::new());
+fn reservation_files(root: &std::path::Path, include_idle_locks: bool) -> Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(Error::internal_io(
+                error.to_string(),
+                Some(root.display().to_string()),
+            ))
+        }
     };
-    Ok(entries
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .collect())
+    let mut files = Vec::new();
+    for entry in entries {
+        let path = entry
+            .map_err(|error| {
+                Error::internal_io(error.to_string(), Some(root.display().to_string()))
+            })?
+            .path();
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("json") => files.push(path),
+            // Retire old sidecars left by admissions or interrupted sweeps.
+            Some("lock")
+                if cfg!(unix) && include_idle_locks && !path.with_extension("json").exists() =>
+            {
+                files.push(path.with_extension("json"));
+            }
+            _ => {}
+        }
+    }
+    Ok(files)
+}
+
+/// Capture the reservation identity in a detached handoff's initial row, so
+/// task history can dedupe it as soon as that row replaces the reservation.
+pub(crate) fn handoff_task_slice(
+    lifecycle: &AgentTaskLifecycleStore,
+    cook_id: &str,
+) -> Result<Option<TaskCookSlice>> {
+    let root = lifecycle.data_root().join("agent-task-task-reservations");
+    for path in reservation_files(&root, false)? {
+        if let Some(entry) = read_reservations(&path)?
+            .into_iter()
+            .find(|entry| sanitize_run_id(&entry.cook_id) == cook_id)
+        {
+            return Ok(entry.task_url.map(|task_url| TaskCookSlice {
+                task_url,
+                head: entry.head,
+                prompt_ref: entry.prompt_ref,
+                base: entry.base,
+                gate_refs: entry.gates.iter().map(|gate| gate_ref(gate)).collect(),
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// Leave the terminal lifecycle record of a Cook whose admission was abandoned
@@ -349,7 +458,6 @@ fn record_abandoned(
         binding,
         &reason.message(reservation),
     )
-    .map(|_| ())
 }
 
 /// The status of an admitted Cook that has no lifecycle record yet, read from
@@ -360,12 +468,13 @@ fn record_abandoned(
 pub fn unrecorded_cook_admission_status(cook_id: &str) -> Result<Option<Value>> {
     let lifecycle = AgentTaskLifecycleStore::from_environment()?;
     let now = now_secs();
-    for path in reservation_files()? {
-        if let Some(reservation) = read_reservations(&path)
+    for path in reservation_files(&reservations_root()?, false)? {
+        if let Some(reservation) = read_reservations(&path)?
             .into_iter()
             .find(|reservation| reservation.cook_id == cook_id)
         {
-            return Ok(match reservation_state(&lifecycle, &reservation, now) {
+            let observations = lifecycle.open_observation_without_repair()?;
+            return Ok(match reservation_state(&observations, &reservation, now)? {
                 ReservationState::Recorded => None,
                 state => Some(unrecorded_status(&reservation, state)),
             });
@@ -382,50 +491,43 @@ pub(super) fn unrecorded_task_cooks(
 ) -> Result<Vec<(TaskCookReservation, ReservationState)>> {
     let now = now_secs();
     let path = reservation_path(&reservations_root()?, task_key);
-    Ok(read_reservations(&path)
-        .into_iter()
-        .filter_map(
-            |reservation| match reservation_state(lifecycle, &reservation, now) {
-                ReservationState::Recorded => None,
-                state => Some((reservation, state)),
-            },
-        )
-        .collect())
+    let reservations = read_reservations(&path)?;
+    if reservations.is_empty() {
+        return Ok(Vec::new());
+    }
+    let observations = lifecycle.open_observation_without_repair()?;
+    let mut unrecorded = Vec::new();
+    for reservation in reservations {
+        let state = reservation_state(&observations, &reservation, now)?;
+        if state != ReservationState::Recorded {
+            unrecorded.push((reservation, state));
+        }
+    }
+    Ok(unrecorded)
 }
 
-/// Record every abandoned admission and prune released reservations across
-/// all task URLs. A task URL whose admission lock is held is skipped; its
-/// admission prunes it. Returns the Cooks newly recorded as abandoned.
-pub(crate) fn settle_abandoned_task_cook_reservations(
-    lifecycle: &AgentTaskLifecycleStore,
-) -> Result<Vec<String>> {
-    let now = now_secs();
-    let mut settled = Vec::new();
-    for path in reservation_files()? {
-        let abandoned: Vec<String> = read_reservations(&path)
-            .into_iter()
-            .filter(|reservation| {
-                matches!(
-                    reservation_state(lifecycle, reservation, now),
-                    ReservationState::Abandoned(_)
-                )
-            })
-            .map(|reservation| reservation.cook_id)
-            .collect();
-        if abandoned.is_empty() {
-            continue;
-        }
-        let Some(lock) = TaskCookReservationLock::try_acquire_path(path)? else {
-            continue;
-        };
-        lock.prune(lifecycle)?;
-        settled.extend(
-            abandoned
-                .into_iter()
-                .filter(|cook| lifecycle.read_record(cook).is_ok()),
-        );
+/// Release recorded reservations and record abandoned admissions across all
+/// task URLs. Skip URLs whose admission lock is held by another process.
+pub(crate) fn settle_task_cook_reservations(lifecycle: &AgentTaskLifecycleStore) -> Result<()> {
+    let files = reservation_files(
+        &lifecycle.data_root().join("agent-task-task-reservations"),
+        true,
+    )?;
+    if files.is_empty() {
+        return Ok(());
     }
-    Ok(settled)
+    let observations = lifecycle.open_observation_without_repair()?;
+    for path in files {
+        if let Some(lock) = TaskCookReservationLock::try_acquire_path(path)? {
+            if let Err(error) = lock.settle(lifecycle, &observations) {
+                eprintln!(
+                    "homeboy: could not settle Cook reservations: {}",
+                    error.message
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -435,7 +537,7 @@ pub(super) fn set_reservation_launcher_for_test(
     launcher: ProcessOwner,
 ) {
     let path = reservation_path(&reservations_root().unwrap(), task_key);
-    let mut reservations = read_reservations(&path);
+    let mut reservations = read_reservations(&path).unwrap();
     for reservation in &mut reservations {
         if reservation.cook_id == cook_id {
             reservation.launcher = Some(launcher.clone());
