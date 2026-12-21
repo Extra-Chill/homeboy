@@ -797,6 +797,7 @@ pub(crate) const CONTROLLER_PRE_PROVIDER_PHASES: &[&str] = &[
     "gate_toolchain_preflight",
     "dependency_tool_preflight",
     "repro_base_check",
+    crate::agent_task_service::cook_test_baseline::PHASE,
     "provider_ready",
     "provider_start",
     "retry",
