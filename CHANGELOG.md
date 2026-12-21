@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.561.4] - 2026-12-21
+
+### Fixed
+- page Cook list, resolve Cook IDs across placements, always print the ID on --detach
+- typed newer-store error, schema-aware upgrade guard, and runner doctor schema check
+
 ## [0.561.3] - 2026-12-21
 
 ### Fixed
