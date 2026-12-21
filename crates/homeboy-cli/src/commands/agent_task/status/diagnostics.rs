@@ -872,11 +872,12 @@ pub(super) fn runner_cancellation_diagnostic(
 /// Admission is queueing, not a stalled provider execution. Preserve the same
 /// driver-lock observation used by the recovery planner.
 pub(super) fn attach_local_dispatch_wait(value: &mut Value, record: &AgentTaskRunRecord) {
-    if record
-        .metadata
-        .pointer("/cook_progress/phase")
-        .and_then(Value::as_str)
-        != Some("queued_local_pressure")
+    if record.state().is_terminal()
+        || record
+            .metadata
+            .pointer("/cook_progress/phase")
+            .and_then(Value::as_str)
+            != Some("queued_local_pressure")
     {
         return;
     }
@@ -887,7 +888,7 @@ pub(super) fn attach_local_dispatch_wait(value: &mut Value, record: &AgentTaskRu
         value["local_dispatch_wait"] = wait.clone();
         value["blocker"] = json!({
             "code": "local_pressure",
-            "message": "Local dispatch waiting for host pressure to drop",
+            "message": wait["hold"]["detail"].as_str().unwrap_or("Waiting for local admission"),
             "details": wait,
         });
         value["next_attempt_at"] = wait["next_attempt_at"].clone();

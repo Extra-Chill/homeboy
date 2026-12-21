@@ -84,6 +84,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         homeboy::agents::agent_task_feedback::CookFeedbackStore::from_current_data_root()?
             .status_value(cook_id)?;
     let cook_state = agent_task_lifecycle::CookRunState::of_in_store(&record, &store);
+    let recovery_attempt = agent_task_service::recovery_step_projection(&store, &record);
     let local = homeboy::core::local_gate_admission::snapshot().unwrap_or_default();
     let admission_wait = homeboy::core::local_gate_admission::waiting_cook(
         &local,
@@ -93,6 +94,13 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             record.metadata["cook_id"].as_str().unwrap_or(""),
         ],
     )
+    .or_else(|| {
+        recovery_attempt
+            .as_ref()
+            .filter(|step| step["state"] == "queued")
+            .and_then(|step| step.get("blocker"))
+            .cloned()
+    })
     .or_else(|| agent_task_service::admission_queue_blocker(&record));
     let waiting_line = admission_wait
         .as_ref()
@@ -104,6 +112,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         value["cook_feedback"] = feedback;
         if let Some(line) = waiting_line {
             value["summary"] = json!(line);
+            value["admission_wait"] = json!(admission_wait);
         }
         return Ok((value, code));
     }
@@ -216,9 +225,6 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     if let Some(diagnostic) = runner_result_not_projected.clone() {
         ranked_reasons.insert(0, diagnostic);
     }
-    let recovery_attempt = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
-        .ok()
-        .and_then(|store| agent_task_service::recovery_step_projection(&store, &record));
     // A failed regate may never have reached a gate. Its step job's failure
     // is newer evidence than the candidate's original gate output (#18657).
     if let Some(message) = recovery_attempt
@@ -254,7 +260,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     }
     // A queued run's current blocker is the admission queue it waits in;
     // it leads older failure history (#20094).
-    if let Some(wait) = admission_wait {
+    if let Some(wait) = &admission_wait {
         ranked_reasons.insert(
             0,
             CollectedDiagnostic {
@@ -265,7 +271,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
                     .or_else(|| wait["message"].as_str().map(str::to_owned))
                     .unwrap_or_else(|| "waiting for admission".into()),
                 source: "admission".into(),
-                data: wait,
+                data: wait.clone(),
             },
         );
     }
@@ -704,6 +710,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     attach_verify_ci(&mut value, run_id);
     if let Some(line) = waiting_line {
         value["summary"] = json!(line);
+        value["admission_wait"] = json!(admission_wait);
     }
     // Whatever owns the summary, name where the gates spent their time.
     if let (Some(summary), Some(slowest)) = (
