@@ -28,9 +28,9 @@ use super::download::{
     fetch_daemon_artifact, resolve_placement, verify_artifact_body,
 };
 use super::mirror::{
-    bounded_remote_events, controller_artifact_metadata, import_mirrored_artifact_with_downloader,
-    mirror_daemon_evidence, mirror_job_run, mirror_job_run_request,
-    mirror_remote_observation_runs_by_id_with,
+    bounded_remote_events, controller_artifact_metadata, controller_artifact_metadata_with,
+    import_mirrored_artifact_with_downloader, mirror_daemon_evidence, mirror_job_run,
+    mirror_job_run_request, mirror_remote_observation_runs_by_id_with,
     mirror_remote_observation_runs_by_id_with_downloader, mirrored_patch_result,
     mirrored_runner_job_identity, primary_mirrored_run, refresh_mirrored_daemon_evidence_with,
     runner_job_log_snapshot_with_owner_recovery_with, MirrorEvidenceRequest,
@@ -227,6 +227,87 @@ fn controller_terminal_metadata_uses_exact_visual_artifact_shape_and_validates_b
             Some(value) => std::env::set_var("HOMEBOY_PUBLIC_ARTIFACT_BASE_URL", value),
             None => std::env::remove_var("HOMEBOY_PUBLIC_ARTIFACT_BASE_URL"),
         }
+    });
+}
+
+#[test]
+fn controller_terminal_metadata_mirrors_agent_task_remote_file_before_registration() {
+    crate::test_support::with_isolated_home(|home| {
+        use homeboy_agents::agent_task_lifecycle::{
+            canonical_runner_artifact_ref, controller_projection_artifact_id,
+        };
+        let store = ObservationStore::open_initialized().expect("store");
+        let run = store
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("agent-task").build())
+            .expect("run");
+        let source = canonical_runner_artifact_ref("lab", &run.id, "cook", "result");
+        let token = RemoteArtifactToken::parse(&source).expect("canonical token");
+        let mirror_id = controller_projection_artifact_id(&token.artifact_id);
+        let path = home.path().join("result.json");
+        let bytes = b"{\"result\":true}";
+        fs::write(&path, bytes).expect("artifact bytes");
+        let sha256 = homeboy_core::artifact_metadata::sha256_file(&path).expect("sha256");
+        store
+            .import_artifact(&ArtifactRecord {
+                id: token.artifact_id.clone(),
+                run_id: run.id.clone(),
+                kind: "result".to_string(),
+                artifact_type: "remote_file".to_string(),
+                path: source.clone(),
+                sha256: Some(sha256.clone()),
+                size_bytes: Some(bytes.len() as i64),
+                metadata_json: json!({
+                    "agent_task": { "task_id": "cook", "logical_artifact_id": "result" },
+                }),
+                created_at: run.started_at.clone(),
+                ..Default::default()
+            })
+            .expect("retained runner artifact ref");
+        let runs = std::slice::from_ref(&run);
+
+        let error = controller_artifact_metadata_with(&store, runs, |_| {
+            Err(Error::internal_unexpected("runner connection lost"))
+        })
+        .expect_err("no terminal metadata without verified bytes");
+        assert_eq!(error.code, ErrorCode::RunnerLabTransportFailure);
+        assert_eq!(error.retryable, Some(true));
+        assert!(store.get_artifact(&mirror_id).unwrap().is_none());
+
+        let corrupt_path = home.path().join("corrupt.json");
+        fs::write(&corrupt_path, vec![0; bytes.len()]).expect("corrupt bytes");
+        let error = controller_artifact_metadata_with(&store, runs, |_| Ok(corrupt_path.clone()))
+            .expect_err("reject a download that disagrees with the source checksum");
+        assert_eq!(error.details["field"], "artifact.sha256");
+        assert!(store.get_artifact(&mirror_id).unwrap().is_none());
+
+        let mirrored = controller_artifact_metadata_with(&store, runs, |reference| {
+            assert_eq!(reference, source);
+            Ok(path.clone())
+        })
+        .expect("terminal registration after download");
+        assert_eq!(mirrored.len(), 1);
+        assert_eq!(mirrored[0].id, mirror_id);
+        assert_eq!(mirrored[0].sha256.as_deref(), Some(sha256.as_str()));
+        let retained_path = mirrored[0].path.as_deref().expect("controller path");
+        assert_ne!(retained_path, source);
+        fs::remove_file(path).expect("remove transient download");
+        assert_eq!(fs::read(retained_path).unwrap(), bytes);
+        assert_eq!(
+            store
+                .get_artifact(&token.artifact_id)
+                .unwrap()
+                .unwrap()
+                .artifact_type,
+            "remote_file"
+        );
+
+        // Both the ref and its mirror remain in the inventory, but terminal
+        // metadata must expose the verified controller file exactly once.
+        let replayed =
+            controller_artifact_metadata(runs).expect("replay without a runner connection");
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0].id, mirror_id);
+        assert_eq!(replayed[0].path.as_deref(), Some(retained_path));
     });
 }
 
