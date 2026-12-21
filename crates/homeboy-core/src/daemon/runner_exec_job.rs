@@ -600,9 +600,9 @@ mod tests {
             assert_eq!(evidence[0].job_id, job_id);
             assert_eq!(
                 evidence[0].disposition,
-                crate::api_jobs::DaemonActiveJobRecoveryDisposition::ProtectedLive,
+                crate::api_jobs::DaemonActiveJobRecoveryDisposition::ChildAdoption,
             );
-            assert!(evidence[0].disposition.blocks_daemon_replacement());
+            assert!(!evidence[0].disposition.blocks_daemon_replacement());
             assert!(child.try_wait().unwrap().is_none());
             fs::write(release, "").unwrap();
             // The child's real parent is gone with the daemon; reap it as init would.

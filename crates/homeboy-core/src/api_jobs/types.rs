@@ -198,10 +198,9 @@ pub struct ActiveRunnerJobSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_cell_count: Option<u64>,
     /// The daemon that owns this job can be restarted in place without losing
-    /// it: a restarted daemon on the same state directory re-adopts it. Set
-    /// from typed store facts only — a running runner exec job whose child
-    /// identity was recorded, or a resumable step job. A daemon that does not
-    /// report it is treated as not re-adoptable.
+    /// it: startup re-admits its queued request, resumes its controller, or
+    /// re-adopts its recorded child. A daemon that does not report this field
+    /// is treated as not re-adoptable.
     #[serde(default)]
     pub re_adoptable: bool,
 }
@@ -365,6 +364,8 @@ pub enum DaemonActiveJobRecoveryDisposition {
     /// either no external execution remains, or the driver re-adopts the live
     /// detached process it supervises.
     DriverRecovery,
+    /// Startup adopts the child or collects its durable exit result.
+    ChildAdoption,
     MissingChildIdentityRecoverable,
     /// A dead generation's job with no recorded child identity. Nothing in
     /// process can prove its workload is gone, so it waits for
@@ -372,9 +373,8 @@ pub enum DaemonActiveJobRecoveryDisposition {
     NeedsAttestation,
     ProtectedLive,
     BlockingAmbiguous,
-    /// Admitted while its daemon drained and held in
-    /// `pending_resource_admission`: nothing has started, and the replacement
-    /// daemon's startup admission starts it.
+    /// Held for admission with no claim or child reservation; the successor
+    /// can re-admit it from its durable request.
     QueuedForReplacement,
 }
 
@@ -382,14 +382,15 @@ impl DaemonActiveJobRecoveryDisposition {
     /// Whether a job with this disposition protects its daemon from being
     /// replaced. Durable terminal evidence proves no workload remains; a job
     /// awaiting attestation is left untouched by a replacement exactly as by
-    /// this daemon; and a driver-recovery job resumes in the successor's
-    /// startup recovery, which re-adopts any live process it supervises.
+    /// this daemon. Jobs with a startup handoff are re-admitted, resumed, or
+    /// re-adopted by the successor.
     pub fn blocks_daemon_replacement(self) -> bool {
         !matches!(
             self,
             Self::TerminalEvidence
                 | Self::NeedsAttestation
                 | Self::DriverRecovery
+                | Self::ChildAdoption
                 | Self::QueuedForReplacement
         )
     }

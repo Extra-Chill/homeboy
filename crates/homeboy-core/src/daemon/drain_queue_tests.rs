@@ -113,6 +113,7 @@ fn admission_during_drain_queues_for_the_replacement_daemon_to_admit() {
         );
         assert_eq!(payload(&started)["job"]["status"], "queued");
         assert_eq!(daemon_freshness_report(&store).unwrap().active_jobs, 0);
+        assert!(store.active_runner_jobs()[0].re_adoptable);
         assert!(store.has_pending_admissions());
         assert_eq!(EXECUTIONS.load(Ordering::SeqCst), 0);
 

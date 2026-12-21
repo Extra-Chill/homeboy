@@ -585,6 +585,45 @@ pub(super) struct RemoteRunnerExecutionReceipt {
     pub(super) consumed_at_ms: u64,
 }
 
+/// A pre-worker local exec is replayable only with a durable request and a
+/// predecessor lease. A queue entry alone cannot recreate the worker.
+pub(super) fn unreserved_direct_execution_runner_id(stored: &StoredJob) -> Option<&str> {
+    if stored.job.status != JobStatus::Queued
+        || stored.job.operation != "runner.exec"
+        || stored.job.started_at_ms.is_some()
+        || stored.job.claim_id.is_some()
+        || stored.job.daemon_lease_id.is_none()
+        || stored.local_child.is_some()
+        || stored.remote_runner.is_some()
+        || stored.controller_job.is_some()
+    {
+        return None;
+    }
+    let runner_id = stored.local_runner.as_ref()?.runner_id.as_str();
+    if stored
+        .job
+        .target_runner_id
+        .as_deref()
+        .is_some_and(|target| target != runner_id)
+    {
+        return None;
+    }
+    let has_envelope = stored.pending_execution_envelope.is_some()
+        || (stored.job.target_runner_id.as_deref() == Some(runner_id)
+            && adopted_staged_execution_envelope(stored).is_some());
+    has_envelope.then_some(runner_id)
+}
+
+fn adopted_staged_execution_envelope(stored: &StoredJob) -> Option<RunnerExecutionEnvelope> {
+    stored.events.iter().rev().find_map(|event| {
+        let data = event.data.as_ref()?;
+        (data.get("phase").and_then(Value::as_str) == Some("staged_execution_adopted"))
+            .then(|| data.get("staged_execution_envelope"))?
+            .cloned()
+            .and_then(|envelope| serde_json::from_value(envelope).ok())
+    })
+}
+
 /// Only the sealed staging pipeline may convert a remote runner submission
 /// into a direct daemon child.
 fn is_runner_staged_execution(stored: &StoredJob) -> bool {
@@ -669,37 +708,16 @@ impl JobStore {
                 .as_ref()
                 .map(|remote| remote.envelope.clone()));
         }
-        Ok(stored.events.iter().rev().find_map(|event| {
-            let data = event.data.as_ref()?;
-            (data.get("phase").and_then(Value::as_str) == Some("staged_execution_adopted"))
-                .then(|| data.get("staged_execution_envelope"))?
-                .cloned()
-                .and_then(|envelope| serde_json::from_value(envelope).ok())
-        }))
+        Ok(adopted_staged_execution_envelope(&stored))
     }
 
-    /// The runner of a queued direct `runner.exec` job that never reserved a
-    /// child. Its durable envelope is the whole admission request, so a
-    /// successor daemon may re-admit it after its owner died (#18147).
     pub(crate) fn unreserved_direct_execution_runner_id(
         &self,
         job_id: Uuid,
     ) -> Result<Option<String>> {
         let inner = self.inner.lock().expect("job store mutex poisoned");
         let stored = self.read_stored_job(&inner, job_id, false)?;
-        if stored.job.status != JobStatus::Queued
-            || stored.job.operation != "runner.exec"
-            || stored.local_child.is_some()
-            || stored.remote_runner.is_some()
-            || stored.controller_job.is_some()
-            || stored.pending_execution_envelope.is_none()
-        {
-            return Ok(None);
-        }
-        Ok(stored
-            .local_runner
-            .as_ref()
-            .map(|local| local.runner_id.clone()))
+        Ok(unreserved_direct_execution_runner_id(&stored).map(str::to_owned))
     }
 
     /// Select direct execution before any runner-side source preparation. This

@@ -5408,12 +5408,7 @@ mod local_child_tests {
             )
             .expect("record mismatched identity");
 
-        {
-            let inner = store.inner.lock().unwrap();
-            assert!(!store
-                .restart_disposition(&inner.jobs[&job.id])
-                .continues_after_restart());
-        }
+        assert!(!store.active_runner_jobs()[0].re_adoptable);
         assert!(store.adopt_runner_exec_job(job.id).is_err());
         store
             .reconcile_dead_generation_jobs("successor-lease")

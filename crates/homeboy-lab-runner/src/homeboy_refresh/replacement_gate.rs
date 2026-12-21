@@ -62,25 +62,30 @@ mod tests {
         serde_json::from_value(jobs).unwrap()
     }
 
-    fn job(id: &str, re_adoptable: bool) -> serde_json::Value {
-        serde_json::json!({"runner_id": "lab", "job_id": id, "operation": "runner.exec", "source": "runner-daemon", "kind": "cook", "status": "running", "command": "cook", "started_at_ms": 1, "elapsed_ms": 0, "re_adoptable": re_adoptable})
+    fn job(id: &str, status: &str, re_adoptable: bool) -> serde_json::Value {
+        serde_json::json!({"runner_id": "lab", "job_id": id, "operation": "runner.exec", "source": "runner-daemon", "kind": "cook", "status": status, "command": "cook", "started_at_ms": 1, "elapsed_ms": 0, "re_adoptable": re_adoptable})
     }
 
     #[test]
     fn a_busy_daemon_is_replaced_only_when_every_job_is_handed_off() {
-        let adoptable = jobs(serde_json::json!([job("step", true)]));
+        let adoptable = jobs(serde_json::json!([
+            job("step", "running", true),
+            job("pending", "queued", true),
+        ]));
         assert_eq!(
             replacement_deferral(ReplacementTarget::Connected(Some(&adoptable))),
             None
         );
 
         let cook = jobs(serde_json::json!([
-            job("step", true),
-            job("cook-owner", false)
+            job("step", "running", true),
+            job("pending", "queued", true),
+            job("cook-owner", "running", false),
+            job("missing-request", "queued", false),
         ]));
         let reason = replacement_deferral(ReplacementTarget::Connected(Some(&cook))).unwrap();
         assert!(
-            reason.contains("1 active job(s)") && reason.ends_with("cook-owner"),
+            reason.contains("2 active job(s)") && reason.ends_with("cook-owner, missing-request"),
             "{reason}"
         );
 
