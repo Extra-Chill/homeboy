@@ -758,6 +758,24 @@ impl LabChangedScopeArgs {
             .map(parse_lab_changed_files_json)
             .transpose()
     }
+
+    pub(crate) fn resolve_for_source(
+        &self,
+        source: &std::path::Path,
+    ) -> homeboy::core::Result<Option<Vec<String>>> {
+        if let Some(files) = self.resolve()? {
+            return Ok(Some(files));
+        }
+        match (self.changed_since(), gate_diff_head()) {
+            (Some(base), Some(head)) => homeboy::core::git::get_committed_files_changed_between(
+                &source.to_string_lossy(),
+                base,
+                &head,
+            )
+            .map(Some),
+            _ => Ok(None),
+        }
+    }
 }
 
 /// [`LabChangedScopeArgs`] plus working-tree (`--changed-only`) scoping.
@@ -792,6 +810,14 @@ impl ChangedScopeArgs {
     pub fn resolve(&self) -> homeboy::core::Result<Option<Vec<String>>> {
         self.lab.resolve()
     }
+}
+
+/// Promotion gates use the immutable candidate, even after runner setup writes
+/// to the checkout. Outside a gate, leave changed-since behavior unchanged.
+pub(crate) fn gate_diff_head() -> Option<String> {
+    std::env::var("HOMEBOY_GATE_DIFF_HEAD")
+        .ok()
+        .filter(|head| !head.is_empty())
 }
 
 /// Parse a Lab changed-file handoff payload.

@@ -534,6 +534,7 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
             .collect();
         Ok((
             crate::agent_task::AgentTaskCandidate {
+                excluded_dependency_paths: 0,
                 base_sha: base.into(),
                 candidate_sha,
                 tree_sha,
@@ -1591,6 +1592,7 @@ mod remote_base_tests {
         git(root, &["commit", "-qam", "candidate edits shared"]);
         let base = read(&["rev-parse", "main"]);
         let candidate = crate::agent_task::AgentTaskCandidate {
+            excluded_dependency_paths: 0,
             base_sha: base.clone(),
             candidate_sha: read(&["rev-parse", "HEAD"]),
             tree_sha: read(&["rev-parse", "HEAD^{tree}"]),
@@ -1925,6 +1927,7 @@ mod remote_base_tests {
                 "cook",
             );
             let candidate = crate::agent_task::AgentTaskCandidate {
+                excluded_dependency_paths: 0,
                 base_sha: gated_base.clone(),
                 candidate_sha: read(&["rev-parse", "HEAD"]),
                 tree_sha: read(&["rev-parse", "HEAD^{tree}"]),
@@ -2181,6 +2184,7 @@ mod remote_base_tests {
         git(root, &["add", "cook.txt", "feature.txt"]);
         git(root, &["commit", "-m", "cook"]);
         let candidate = crate::agent_task::AgentTaskCandidate {
+            excluded_dependency_paths: 0,
             base_sha: gated_head.clone(),
             candidate_sha: read(&["rev-parse", "HEAD"]),
             tree_sha: read(&["rev-parse", "HEAD^{tree}"]),
@@ -2344,6 +2348,7 @@ mod remote_base_tests {
         options.head = Some("fix/cook".into());
         options.verified_base_sha = Some(base.clone());
         options.candidate = Some(crate::agent_task::AgentTaskCandidate {
+            excluded_dependency_paths: 0,
             base_sha: base.clone(),
             candidate_sha,
             tree_sha: tree.clone(),

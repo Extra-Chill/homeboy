@@ -145,6 +145,15 @@ pub fn sync_workspace(
     options: RunnerWorkspaceSyncOptions,
     control: &WorkspaceControl,
 ) -> Result<(RunnerWorkspaceSyncOutput, i32)> {
+    sync_workspace_with_prepared_source(runner_id, options, control, true)
+}
+
+pub(crate) fn sync_workspace_with_prepared_source(
+    runner_id: &str,
+    options: RunnerWorkspaceSyncOptions,
+    control: &WorkspaceControl,
+    reuse_prepared_source: bool,
+) -> Result<(RunnerWorkspaceSyncOutput, i32)> {
     control.checkpoint()?;
     let runner = load(runner_id)?;
     let local_path = canonical_workspace_path(&options.path)?;
@@ -256,12 +265,13 @@ pub fn sync_workspace(
             // ownership boundary.
             let prepared_cache =
                 prepared_source_cache_path(workspace_root, &git.remote_url, &git.head);
-            let reused_prepared_source = materialize_prepared_source_view_controlled(
-                &runner,
-                &prepared_cache,
-                &remote_path,
-                control,
-            )?;
+            let reused_prepared_source = reuse_prepared_source
+                && materialize_prepared_source_view_controlled(
+                    &runner,
+                    &prepared_cache,
+                    &remote_path,
+                    control,
+                )?;
             let materialized = if reused_prepared_source {
                 materialization_plan.actual_materialization_mode =
                     Some(GitMaterializationMode::PreparedSourceView.as_str().into());

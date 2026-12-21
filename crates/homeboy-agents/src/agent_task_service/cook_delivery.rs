@@ -1896,6 +1896,7 @@ mod step_tests {
                 base_sha: base.clone(),
                 candidate_sha: sha.clone(),
                 tree_sha: tree,
+                excluded_dependency_paths: 0,
             });
             let mut record = AgentTaskRunRecord::new_queued(
                 run.to_string(),

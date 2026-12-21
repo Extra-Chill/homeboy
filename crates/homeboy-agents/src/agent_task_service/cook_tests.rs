@@ -3605,6 +3605,7 @@ fn explicit_cwd_behind_origin_pins_its_head_and_passes_destination_validation() 
         git(&["add", "candidate"]);
         git(&["commit", "-m", "candidate"]);
         let candidate = crate::agent_task::AgentTaskCandidate {
+            excluded_dependency_paths: 0,
             base_sha: options.workspace.task_base_sha.clone().unwrap(),
             candidate_sha: git(&["rev-parse", "HEAD"]),
             tree_sha: git(&["rev-parse", "HEAD^{tree}"]),
@@ -10889,6 +10890,7 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
     ) -> Result<(crate::agent_task::AgentTaskCandidate, Vec<String>)> {
         Ok((
             crate::agent_task::AgentTaskCandidate {
+                excluded_dependency_paths: 0,
                 base_sha: base.into(),
                 candidate_sha: "candidate-sha".into(),
                 tree_sha: "candidate-tree".into(),
@@ -18865,6 +18867,7 @@ echo https://github.com/example/fixture/pull/1
             failed.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
             failed.target.path = Some(path.display().to_string());
             failed.candidate = Some(crate::agent_task::AgentTaskCandidate {
+                excluded_dependency_paths: 0,
                 base_sha: base_sha.clone(),
                 candidate_sha: git(path, &["rev-parse", "HEAD"]),
                 tree_sha: git(path, &["rev-parse", "HEAD^{tree}"]),
@@ -21291,6 +21294,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
             .clone_from(&base);
         promotion.changed_files = vec!["conflict.txt".into()];
         promotion.candidate = Some(crate::agent_task::AgentTaskCandidate {
+            excluded_dependency_paths: 0,
             base_sha: base,
             candidate_sha: candidate.clone(),
             tree_sha: tree,

@@ -35,6 +35,7 @@ pub(crate) fn snapshot(root: &Path, base: &str, run_id: &str) -> AgentTaskCandid
         &sha,
     ]);
     AgentTaskCandidate {
+        excluded_dependency_paths: 0,
         base_sha: base.to_string(),
         candidate_sha: sha,
         tree_sha: tree,
