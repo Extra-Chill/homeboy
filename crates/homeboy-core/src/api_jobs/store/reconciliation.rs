@@ -271,12 +271,8 @@ impl JobStore {
     /// generation that is gone, whether or not its `state.json` survived. Jobs
     /// of another scope in the shared ledger are never selected.
     ///
-    /// A job whose recorded child still runs is protected; one whose recorded
-    /// child is dead is terminalized with its retained evidence. Controller
-    /// jobs are left to `recover_controller_jobs`, which owns their resume.
-    /// A running job with no recorded child identity is left untouched and
-    /// reported in `needs_attestation_job_ids`: nothing in process can prove
-    /// its workload is gone.
+    /// Preserve jobs that can continue, settle retained outcomes, and fail jobs
+    /// the successor cannot recover. Remote claims keep their own custody.
     pub fn reconcile_dead_generation_jobs(
         &self,
         current_lease_id: &str,
@@ -595,7 +591,7 @@ impl JobStore {
             diagnostics.matching_job_ids.push(job_id);
             match recovery {
                 DeadGenerationRecovery::Terminal => continue,
-                DeadGenerationRecovery::Controller => {
+                DeadGenerationRecovery::Controller if restart.continues_after_restart() => {
                     diagnostics.preserved_controller_job_ids.push(job_id);
                     continue;
                 }
@@ -603,11 +599,7 @@ impl JobStore {
                     diagnostics.preserved_remote_job_ids.push(job_id);
                     continue;
                 }
-                DeadGenerationRecovery::NeedsAttestation => {
-                    diagnostics.needs_attestation_job_ids.push(job_id);
-                    continue;
-                }
-                DeadGenerationRecovery::ProtectChild => {
+                DeadGenerationRecovery::ProtectChild if restart.continues_after_restart() => {
                     diagnostics.protected_job_ids.push(job_id);
                     continue;
                 }
@@ -641,7 +633,8 @@ impl JobStore {
                 continue;
             }
             let recovered = match recovery {
-                DeadGenerationRecovery::Fail { recover_linked_result: true } => terminal_child_result(stored),
+                DeadGenerationRecovery::Fail { recover_linked_result: true }
+                | DeadGenerationRecovery::NeedsAttestation => terminal_child_result(stored),
                 _ => None,
             };
             if let Some(recovered) = recovered {
@@ -680,34 +673,13 @@ impl JobStore {
                 stored.job.event_count = stored.events.len();
                 continue;
             }
-            if let DeadGenerationRecovery::UnverifiableChild(evidence) = recovery {
-                diagnostics.protected_job_ids.push(job_id);
-                let reason = "local_child_identity_unsupported";
-                let duplicate = stored.events.last().is_some_and(|event| {
-                    event.data.as_ref().is_some_and(|data| {
-                        data["reason"] == reason
-                            && data["evidence"] == evidence
-                    })
-                });
-                if !duplicate {
-                    let sequence = self.next_event_sequence.fetch_add(1, Ordering::SeqCst) + 1;
-                    stored.events.push(JobEvent {
-                        sequence,
-                        job_id,
-                        kind: JobEventKind::Progress,
-                        timestamp_ms: now,
-                        message: Some("execution-owner recovery deferred".to_string()),
-                        data: Some(serde_json::json!({
-                            "reason": reason,
-                            "evidence": evidence,
-                            "recovery": "Execution-owner absence is not proven; work stays protected until authoritative process or driver evidence is available.",
-                        })),
-                    });
-                    stored.job.event_count = stored.events.len();
+            let cause = restart.restart_failure_cause();
+            let reason = match recovery {
+                DeadGenerationRecovery::UnverifiableChild(evidence) => {
+                    format!("job cannot continue after daemon restart: {cause}: {evidence}")
                 }
-                continue;
-            }
-            let reason = "daemon lease owner process was not running".to_string();
+                _ => format!("job cannot continue after daemon restart: {cause}"),
+            };
             stored.job.status = JobStatus::Failed;
             stored.job.updated_at_ms = now;
             stored.job.finished_at_ms = Some(now);
@@ -720,6 +692,7 @@ impl JobStore {
                     serde_json::json!({
                         "reason": "dead_daemon_lease",
                         "classification": classification,
+                        "cause": cause,
                         "daemon_lease_id": dead_lease_id,
                     }),
                 ),

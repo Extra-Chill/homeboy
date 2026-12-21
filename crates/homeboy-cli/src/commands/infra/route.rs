@@ -3125,8 +3125,7 @@ fn defer_until_runner_eligible(
         not_before: None,
         runner_eligible: Some(runner_id.clone()),
     });
-    let client =
-        homeboy::core::daemon::LocalControllerJobClient::connect_current_build_recovering_idle()?;
+    let client = homeboy::core::daemon::LocalControllerJobClient::connect_current_build()?;
     let job_id = local_detach::submit_step(&client, &request)?;
     let job = client.status(&job_id)?;
     let mut handoff = serde_json::json!({

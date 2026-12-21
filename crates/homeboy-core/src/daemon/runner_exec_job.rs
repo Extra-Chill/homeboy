@@ -276,18 +276,32 @@ fn recorded_exit_code(dir: &Path) -> Option<i32> {
 }
 
 /// Re-adopt every running runner exec child whose supervising daemon is gone.
-pub(crate) fn recover_runner_exec_jobs(store: &JobStore) {
+pub(crate) fn recover_runner_exec_jobs(store: &JobStore) -> Result<()> {
     for (job_id, pid, identity) in store.foreign_runner_exec_children() {
-        let Ok(Some(custody)) = RunnerExecCustody::try_acquire(job_id) else {
-            continue;
+        let cause = match RunnerExecCustody::try_acquire(job_id) {
+            Ok(Some(custody)) => match store.adopt_runner_exec_job(job_id) {
+                Ok(()) => {
+                    let store = store.clone();
+                    std::thread::spawn(move || {
+                        supervise_adopted(&store, job_id, pid, identity, custody)
+                    });
+                    continue;
+                }
+                Err(error) => {
+                    custody.abandon();
+                    error.message
+                }
+            },
+            Ok(None) => "runner exec output or exclusive supervision is unavailable".to_string(),
+            Err(error) => error.message,
         };
-        if store.adopt_runner_exec_job(job_id).is_err() {
-            custody.abandon();
-            continue;
-        }
-        let store = store.clone();
-        std::thread::spawn(move || supervise_adopted(&store, job_id, pid, identity, custody));
+        store.fail_with_data(
+            job_id,
+            format!("runner exec cannot continue after daemon restart: {cause}"),
+            Some(serde_json::json!({"reason": "runner_exec_readoption_failed", "cause": cause})),
+        )?;
     }
+    Ok(())
 }
 
 /// Supervise a child this daemon did not spawn and cannot reap.
@@ -590,7 +604,7 @@ mod tests {
             let (job_id, child) = spawn_then_lose_daemon(&path, &script);
             let mut child = crate::child_reaper::ReapingChild::from(child);
             let store = restarted_daemon(&path);
-            recover_runner_exec_jobs(&store);
+            recover_runner_exec_jobs(&store).unwrap();
             let running = store.get(job_id).unwrap();
             assert_eq!(running.status, JobStatus::Running);
             assert_eq!(running.daemon_lease_id.as_deref(), Some("restarted-daemon"));
@@ -648,7 +662,7 @@ mod tests {
             let (job_id, mut child) = spawn_then_lose_daemon(&path, &script);
             let store = restarted_daemon(&path);
             let reaper = std::thread::spawn(move || child.wait());
-            recover_runner_exec_jobs(&store);
+            recover_runner_exec_jobs(&store).unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             let grandchild_pid = loop {
                 if let Some(pid) = std::fs::read_to_string(&grandchild)
@@ -734,7 +748,7 @@ mod tests {
                 .with_daemon_lease("other-controller-daemon".to_string())
                 .with_daemon_scope(scope("other"));
             assert!(other.foreign_runner_exec_children().is_empty());
-            recover_runner_exec_jobs(&other);
+            recover_runner_exec_jobs(&other).unwrap();
             assert!(other.adopt_runner_exec_job(job_id).is_err());
             let untouched = other.get(job_id).unwrap();
             assert_eq!(untouched.status, JobStatus::Running);
@@ -747,8 +761,8 @@ mod tests {
                 vec![job_id],
                 "the owning scope sees only its own child, never the scope-less one"
             );
-            recover_runner_exec_jobs(&store);
-            recover_runner_exec_jobs(&store);
+            recover_runner_exec_jobs(&store).unwrap();
+            recover_runner_exec_jobs(&store).unwrap();
             let job = wait_terminal(&store, job_id);
             reaper.join().unwrap().unwrap();
             legacy_reaper.join().unwrap().unwrap();
