@@ -55,7 +55,7 @@ impl ObservationStore {
         if !exists {
             return Ok(Vec::new());
         }
-        let mut statement = self.connection.prepare("SELECT json_extract(durable_event_json, '$.data') FROM control_plane_event_appends WHERE json_extract(durable_event_json, '$.kind') = 'operator.intervention' AND (?1 IS NULL OR created_at >= ?1) ORDER BY created_at DESC, rowid DESC LIMIT ?2")
+        let mut statement = self.connection.prepare("SELECT json_extract(event_json, '$.data') FROM control_plane_event_appends WHERE durable = 1 AND json_extract(event_json, '$.kind') = 'operator.intervention' AND (?1 IS NULL OR created_at >= ?1) ORDER BY created_at DESC, rowid DESC LIMIT ?2")
             .map_err(sqlite_error("list interventions"))?;
         let rows = statement
             .query_map(params![since, limit.clamp(1, 1000)], |row| {

@@ -773,7 +773,7 @@ const CLEANUP_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
     paths_safety(
         &["compact-store"],
         operator_safety(None, &["compact-store"]),
-        "offline maintenance: rewrites the SQLite store when converting from legacy auto-vacuum mode",
+        "offline maintenance: may rewrite the SQLite store to reclaim free pages or enable incremental vacuum",
     ),
 ];
 

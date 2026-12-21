@@ -5,7 +5,11 @@ observation records. Its dry-run output lists candidate runs and reports one
 aggregate artifact plan with counts, estimated bytes, and a bounded sample of
 unsafe paths. Apply revalidates local paths, removes eligible artifact bytes
 and lifecycle directories, then deletes the terminal database records. Unsafe
-local paths and active task worktree ownership keep the run.
+local paths and active task worktree ownership keep the run. When a run is
+removed, the same database transaction removes its control-plane event
+payloads and replay receipts, and its action claims and terminal results.
+These records stay available for active runs and terminal runs still within
+retention.
 
 The existing cleanup inventory remains the only planner. This change does not
 add a second cleanup engine.
