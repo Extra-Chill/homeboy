@@ -3857,6 +3857,17 @@ impl JobStore {
         wait["reason"] = wait["pending_admission_reason"].clone();
         wait["job_id"] = serde_json::json!(job.id);
         wait["waiting_since"] = serde_json::json!(since);
+        if wait["host_role"] == "controller" && wait["reason"] == "pressure" {
+            // This is the daemon queue, before the step can join local work
+            // admission. Its load threshold can stay exceeded after all
+            // Homeboy holders finish, so their budgets cannot bound this ETA.
+            if let Ok(local) = crate::local_gate_admission::snapshot() {
+                wait["holders"] = local["holders"].clone();
+            }
+            wait["eta_unavailable_reason"] = serde_json::json!(
+                "controller pressure can persist after all Homeboy slot holders finish"
+            );
+        }
         Ok(Some(wait))
     }
 

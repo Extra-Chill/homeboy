@@ -565,11 +565,34 @@ fn assert_detached_cook_materializes_attempt(force_pressure: bool) {
     // Hot pressure queues only behind a running local dispatch; this live
     // test process holds one for the Cook to wait behind.
     let _running_dispatch = force_pressure.then(|| {
-        homeboy_core::local_dispatch_admission::acquire_local_dispatch_lease(
-            &context.data_dir(),
-            "running-local-dispatch",
-        )
-        .expect("hold a running local dispatch")
+        use homeboy_core::lab_capacity::{gate_weight::GateWeight, LabPriority};
+        use homeboy_core::local_gate_admission::{
+            LocalGateClaim, LocalGateQueueObservation, Registry,
+        };
+        let permit = Registry::in_data_root(&context.data_dir())
+            .unwrap()
+            .enqueue(LocalGateClaim {
+                owner: "running-local-dispatch".into(),
+                cook_id: "running-local-dispatch".into(),
+                run_id: None,
+                gate: "provider".into(),
+                priority: LabPriority::Normal,
+                budget: Some(Duration::from_secs(600)),
+                daemon_job: None,
+                weight: GateWeight::derive(&[], Some(1), 1),
+            })
+            .unwrap();
+        assert!(matches!(
+            permit
+                .wait_with_recheck(
+                    || false,
+                    |_, _| Ok(()),
+                    None::<fn(LocalGateQueueObservation) -> Option<()>>,
+                )
+                .unwrap(),
+            std::ops::ControlFlow::Continue(Some(_))
+        ));
+        permit
     });
     if force_pressure {
         command.env("HOMEBOY_TEST_LOAD_AVERAGES", "1000000,1000000,1000000");
@@ -702,6 +725,11 @@ fn assert_detached_cook_materializes_attempt(force_pressure: bool) {
         let stdout = String::from_utf8_lossy(&status.stdout);
         assert!(status.status.success(), "{stdout}");
         assert!(stdout.contains("queued_local_pressure"), "{stdout}");
+        let value: serde_json::Value = serde_json::from_str(&stdout).expect("status JSON");
+        let wait = &value["data"]["local_admission"];
+        assert_eq!(wait["queue_position"], 1, "{stdout}");
+        assert_eq!(wait["holders"][0]["cook_id"], "running-local-dispatch");
+        assert!(wait["eta_seconds"].as_u64().is_some(), "{stdout}");
     }
 
     // Cancel through the durable Cook alias, then wait on the returned attempt.

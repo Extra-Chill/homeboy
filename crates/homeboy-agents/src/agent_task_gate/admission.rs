@@ -95,6 +95,7 @@ pub(super) fn acquire(
         owner: env(homeboy_core::daemon::workflow_job::WORKFLOW_INSTANCE_ENV)
             .unwrap_or_else(|| cook_id.clone()),
         cook_id,
+        run_id: homeboy_core::observation::phase_context::current().map(|(_, id)| id),
         // Only a public gate index is persisted: private command text is never a capacity channel.
         gate: format!("gate-{index}"),
         priority: LabPriority::from_env_value(env(LAB_PRIORITY_ENV).as_deref()),
