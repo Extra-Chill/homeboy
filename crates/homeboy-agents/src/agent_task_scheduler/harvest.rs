@@ -2430,12 +2430,10 @@ mod committed_harvest_tests {
             let head = git(&workspace, &["rev-parse", "HEAD"]);
             let mut running =
                 committed_harvest_running_task(temp.path(), &workspace, None, base.clone());
-            running.request.metadata = serde_json::json!({
-                "cook_workspace_base_snapshot": {
-                    "resolved_base": base,
-                    "destination_head": head,
-                },
-            });
+            crate::agent_task::WorkspaceEvidence::BaseSnapshot.set(
+                &mut running.request.metadata,
+                serde_json::json!({"resolved_base": base, "destination_head": head}),
+            );
             let preflight = prepare_committed_harvest(
                 &running.request,
                 None,

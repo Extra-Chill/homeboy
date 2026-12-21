@@ -239,7 +239,7 @@ pub enum CookTerminalOutcome {
         error_code: String,
     },
     SupersededByActiveCook {
-        owner: Value,
+        owner: super::ActiveCookWorkspaceOwner,
     },
     /// The task was resolved outside the Cook; `reason` names the evidence
     /// (#20209).
@@ -334,6 +334,8 @@ pub struct AgentTaskRunRecord {
     /// The exact base bound to a delivery repair by its queued submission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery_repair_base: Option<Box<crate::agent_task_schedule::DeliveryRepairBase>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cook_workspace_binding: Option<Box<super::CookWorkspaceBinding>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     promotion_progress: Option<Box<super::PromotionProgress>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -853,6 +855,7 @@ impl AgentTaskRunRecord {
             promotion_progress: None,
             promotion_progress_frames: Vec::new(),
             replacement_gate_execution: Default::default(),
+            cook_workspace_binding: None,
             cook_continuation_deadline_seconds: None,
             cook_declaration: None,
             execution_placement_decision: None,
@@ -920,7 +923,10 @@ impl AgentTaskRunRecord {
                 })
         });
         Some(
-            if let Some(owner) = self.metadata.get("superseded_by_active_cook") {
+            if let Some(owner) = self
+                .cook_workspace_binding()
+                .and_then(|binding| binding.superseded_by_active_cook.as_ref())
+            {
                 CookTerminalOutcome::SupersededByActiveCook {
                     owner: owner.clone(),
                 }
@@ -1472,6 +1478,8 @@ impl AgentTaskRunRecord {
     /// continuation on a record about to replace it. Only a typed transition
     /// changes those, so a replacement that is not one carries them forward.
     pub(crate) fn keep_sealed_state_from(&mut self, write: &SealedWrite, stored: Option<&Self>) {
+        self.cook_workspace_binding =
+            stored.and_then(|stored| stored.cook_workspace_binding.clone());
         self.execution_custody = stored.and_then(|stored| stored.execution_custody.clone());
         self.detached_handoff = stored.and_then(|stored| stored.detached_handoff.clone());
         self.cook_continuation = stored.and_then(|stored| stored.cook_continuation.clone());
@@ -1512,9 +1520,51 @@ impl AgentTaskRunRecord {
         self.delivery_repair_base = existing.delivery_repair_base.clone();
         self.cancellation = existing.cancellation.clone();
         self.keep_promotion_state_from(write, Some(existing));
+        self.cook_workspace_binding = existing.cook_workspace_binding.clone();
         if keep_lab_handoff {
             self.lab_handoff = existing.lab_handoff.clone();
         }
+    }
+
+    pub fn cook_workspace_binding(&self) -> Option<&super::CookWorkspaceBinding> {
+        self.cook_workspace_binding.as_deref()
+    }
+
+    pub fn caller_workspace(&self) -> Option<&super::CallerWorkspace> {
+        self.cook_workspace_binding()?.caller_workspace.as_ref()
+    }
+
+    pub(crate) fn superseded_by_run_id(&self) -> Option<&str> {
+        self.cook_workspace_binding()?
+            .superseded_by_run_id
+            .as_deref()
+    }
+
+    pub(crate) fn active_cook_workspace_owner(&self) -> Option<&super::ActiveCookWorkspaceOwner> {
+        self.cook_workspace_binding()?
+            .superseded_by_active_cook
+            .as_ref()
+    }
+
+    pub(crate) fn set_cook_workspace_binding(
+        &mut self,
+        _: &SealedWrite,
+        binding: Option<super::CookWorkspaceBinding>,
+    ) {
+        self.cook_workspace_binding = binding.map(Box::new);
+    }
+
+    pub(crate) fn cook_workspace_binding_mut(
+        &mut self,
+        _: &SealedWrite,
+    ) -> &mut super::CookWorkspaceBinding {
+        self.cook_workspace_binding
+            .get_or_insert_with(Default::default)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn cook_workspace_binding_for_test(&mut self) -> &mut super::CookWorkspaceBinding {
+        self.cook_workspace_binding_mut(&SealedWrite::for_test())
     }
 
     pub(crate) fn execution_custody_mut(&mut self, _: &SealedWrite) -> &mut ExecutionCustody {

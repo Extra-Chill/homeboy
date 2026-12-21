@@ -3481,14 +3481,7 @@ fn reconstruct_recipe_options(
                 .map_err(recipe_value_error("source_worktree_path"))?,
             task_base_sha: serde_json::from_value::<Option<String>>(field("task_base_sha")?)
                 .map_err(recipe_value_error("task_base_sha"))?
-                .or_else(|| {
-                    initial
-                        .plan
-                        .metadata
-                        .pointer("/cook_workspace_base/sha")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                }),
+                .or_else(|| initial.plan.pinned_workspace_base_sha().map(str::to_string)),
             source_refs: recipe.source_refs.clone(),
         },
         provider_transport: CookProviderTransport {
@@ -5554,11 +5547,16 @@ mod tests {
     }
 
     #[test]
-    fn adoption_reconstruction_hydrates_a_legacy_plan_task_base() {
+    fn adoption_reconstruction_hydrates_a_typed_plan_task_base() {
         let mut historical = recipe();
         historical.finalization["task_base_sha"] = Value::Null;
-        historical.attempts[0].plan.metadata["cook_workspace_base"] =
-            serde_json::json!({"sha": "immutable-plan-base"});
+        historical.attempts[0].plan.cook_workspace_base =
+            Some(crate::agent_task_lifecycle::CookWorkspaceBase {
+                base: "main".into(),
+                sha: "immutable-plan-base".into(),
+                provenance: "fixture".into(),
+                remote_freshness: "fixture".into(),
+            });
 
         let adoption = reconstruct_options_without_dispatcher(&historical)
             .expect("reconstruct historical adoption");

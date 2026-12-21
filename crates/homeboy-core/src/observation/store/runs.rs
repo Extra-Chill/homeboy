@@ -27,57 +27,30 @@ pub const MAX_RUN_PAGE_LIMIT: i64 = 1000;
 /// answer. A wrong answer is worse than a loud one.
 pub const MAX_EXHAUSTIVE_RUN_ROWS: i64 = 100_000;
 
-// Each branch names a predicate shared by the existing and fresh partial
-// indexes. A single OR with a subset of the old predicates does not imply
-// the old index predicate to SQLite's query planner.
-macro_rules! active_task_scope_branch {
-    ($predicate:literal) => {
-        concat!(r#"
+// Use the existing status index so looking up caller scope or a pending
+// admission never scans the terminal history. The original scope index is
+// left in the frozen observation schema; its JSON keys are no longer written.
+const ACTIVE_TASK_SCOPE_QUERY: &str = r#"
     SELECT id,
-           COALESCE(
-               json_extract(metadata_json, '$.agent_task_run.metadata.caller_workspace.repository'),
-               json_extract(metadata_json, '$.agent_task_run.detached_handoff.unmaterialized.binding.caller_workspace.repository')
-           ),
-           COALESCE(
-               json_extract(metadata_json, '$.agent_task_run.metadata.caller_workspace.working_directory'),
-               json_extract(metadata_json, '$.agent_task_run.detached_handoff.unmaterialized.binding.caller_workspace.working_directory')
-           )
-    FROM runs INDEXED BY idx_agent_task_active_scope
-    WHERE kind = 'agent-task'
+           json_extract(metadata_json, '$.agent_task_run.cook_workspace_binding.caller_workspace.repository'),
+           json_extract(metadata_json, '$.agent_task_run.cook_workspace_binding.caller_workspace.working_directory')
+    FROM runs INDEXED BY idx_runs_status_started_at_desc
+    WHERE status = 'running' AND kind = 'agent-task'
       AND json_extract(metadata_json, '$.agent_task_run.state') IN ('queued', 'running')
       AND json_extract(metadata_json, '$.agent_task_run.metadata.client_context.caller_context') = ?1
-      AND "#, $predicate)
-    };
-}
-
-const ACTIVE_TASK_SCOPE_QUERY: &str = concat!(
-    active_task_scope_branch!(
-        "json_type(metadata_json, '$.agent_task_run.metadata.caller_workspace') IS NOT NULL"
-    ),
-    " UNION ALL ",
-    active_task_scope_branch!(
-        "json_type(metadata_json, '$.agent_task_run.metadata.cook_id') = 'text'
-        AND json_type(metadata_json, '$.agent_task_run.metadata.caller_workspace') IS NULL"
-    ),
-    " LIMIT 33",
-);
+      AND (json_type(metadata_json, '$.agent_task_run.cook_workspace_binding.caller_workspace') = 'object'
+           OR json_extract(metadata_json, '$.agent_task_run.cook_workspace_binding.caller_checkout_pending') = 1
+           OR json_type(metadata_json, '$.agent_task_run.detached_handoff') = 'object'
+           OR json_type(metadata_json, '$.agent_task_run.metadata.cook_id') = 'text')
+    LIMIT 33
+"#;
 
 /// Whether any live agent-task record holds an unmaterialized Cook admission.
-///
-/// A detached root always publishes a caller workspace slot, so that term
-/// selects the active-scope partial index in both existing and fresh stores.
-///
-/// `INDEXED BY` is load-bearing. Without statistics the planner prefers the
-/// `kind = 'agent-task'` equality search, which decodes the metadata of every
-/// historical agent-task row; the daemon lifetime monitor runs this every
-/// second, so that walk re-read the whole run history continuously (#17673).
-/// The partial index holds only live rows, so the cost tracks active work.
 const PENDING_UNMATERIALIZED_COOK_ADMISSION_QUERY: &str = r#"
     SELECT EXISTS (
-        SELECT 1 FROM runs INDEXED BY idx_agent_task_active_scope
-        WHERE kind = 'agent-task'
+        SELECT 1 FROM runs INDEXED BY idx_runs_status_started_at_desc
+        WHERE status = 'running' AND kind = 'agent-task'
           AND json_extract(metadata_json, '$.agent_task_run.state') IN ('queued', 'running')
-          AND json_type(metadata_json, '$.agent_task_run.metadata.caller_workspace') IS NOT NULL
           AND json_type(metadata_json, '$.agent_task_run.detached_handoff.unmaterialized') = 'object'
     )
 "#;
@@ -2916,10 +2889,11 @@ mod tests {
         );
         run.metadata_json = serde_json::json!({ "agent_task_run": {
             "state": state,
-            "metadata": {
-                "client_context": { "caller_context": caller },
+            "cook_workspace_binding": {
                 "caller_workspace": repo.map(|repo| serde_json::json!({ "repository": repo, "working_directory": format!("/fixtures/{repo}") })),
-            }
+                "caller_checkout_pending": repo.is_none(),
+            },
+            "metadata": { "client_context": { "caller_context": caller } }
         }});
         run
     }
@@ -2955,7 +2929,7 @@ mod tests {
                 .collect::<Vec<_>>();
             assert!(
                 details.iter().any(|detail| detail.contains("SEARCH")
-                    && detail.contains("idx_agent_task_active_scope")),
+                    && detail.contains("idx_runs_status_started_at_desc")),
                 "{details:?}"
             );
             store
@@ -3133,7 +3107,7 @@ mod tests {
                 "pending Cook admission",
                 PENDING_UNMATERIALIZED_COOK_ADMISSION_QUERY,
                 vec![],
-                "idx_agent_task_active_scope",
+                "idx_runs_status_started_at_desc",
             ),
             (
                 "running runs",
@@ -3304,10 +3278,10 @@ mod tests {
             for number in 0..100 {
                 let mut maintenance =
                     scoped_run(&format!("maintenance-{number}"), "caller", "queued", None);
-                maintenance.metadata_json["agent_task_run"]["metadata"]
+                maintenance.metadata_json["agent_task_run"]
                     .as_object_mut()
                     .unwrap()
-                    .remove("caller_workspace");
+                    .remove("cook_workspace_binding");
                 store.upsert_imported_run(&maintenance).unwrap();
             }
             store
@@ -3319,12 +3293,9 @@ mod tests {
                 scope["workspaces"][0]["run_ids"],
                 serde_json::json!(["owner"])
             );
-            let mut pending_cook = scoped_run("pending-cook", "caller", "queued", None);
-            // A detached root publishes a caller workspace slot even while its
-            // checkout is not known, so its active scope is reported as pending.
-            pending_cook.metadata_json["agent_task_run"]["metadata"]["caller_workspace"] =
-                serde_json::Value::Null;
-            store.upsert_imported_run(&pending_cook).unwrap();
+            store
+                .upsert_imported_run(&scoped_run("pending-cook", "caller", "queued", None))
+                .unwrap();
             assert_eq!(
                 store.active_task_scope("caller").unwrap()["pending_run_ids"],
                 serde_json::json!(["pending-cook"])
@@ -3333,7 +3304,7 @@ mod tests {
     }
 
     #[test]
-    fn active_scope_resolves_admission_binding_workspace_or_reports_pending() {
+    fn active_scope_resolves_sealed_workspace_or_reports_pending() {
         with_isolated_home(|_| {
             let store = ObservationStore::open_initialized().unwrap();
             let cases = [
@@ -3346,11 +3317,12 @@ mod tests {
                 ("admitted-unbound", None),
             ];
             for (id, workspace) in cases {
-                // The root's caller workspace slot is null until its checkout
-                // is known; the admission binding supplies it meanwhile.
+                // A detached admission can be pending without a checkout.
                 let mut run = scoped_run(id, "caller", "queued", None);
                 run.metadata_json["agent_task_run"]["detached_handoff"]["unmaterialized"] =
-                    serde_json::json!({"binding": {"caller_workspace": workspace}});
+                    serde_json::json!({});
+                run.metadata_json["agent_task_run"]["cook_workspace_binding"]["caller_workspace"] =
+                    serde_json::json!(workspace);
                 store.upsert_imported_run(&run).unwrap();
             }
 

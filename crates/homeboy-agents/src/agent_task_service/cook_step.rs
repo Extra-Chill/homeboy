@@ -291,7 +291,10 @@ pub(super) fn workflow_cook_outcome(cook_id: &str) -> WorkflowRunOutcome {
             Ok(record) => record,
             Err(outcome) => return outcome,
         };
-        match record.metadata["superseded_by_active_cook"]["cook_id"].as_str() {
+        match record
+            .active_cook_workspace_owner()
+            .map(|owner| owner.cook_id.as_str())
+        {
             Some(owner) if !followed.iter().any(|seen| seen == owner) => {
                 followed.push(owner.to_string());
             }

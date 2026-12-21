@@ -965,7 +965,7 @@ pub(super) fn cook_workspace_path(value: &str) -> homeboy::core::Result<Option<P
 /// provisioning owner materializes them.
 pub(crate) fn existing_cook_caller_workspace(
     args: &AgentTaskCookArgs,
-) -> homeboy::core::Result<Option<Value>> {
+) -> homeboy::core::Result<Option<homeboy::agents::agent_task_lifecycle::CallerWorkspace>> {
     let Some(destination) = args.dispatch.cwd.as_deref().or(args.to_worktree.as_deref()) else {
         return Ok(None);
     };
@@ -977,10 +977,12 @@ pub(crate) fn existing_cook_caller_workspace(
     if registered_primary_cook_cwd(&resolved).is_some() {
         return Ok(None);
     }
-    Ok(Some(serde_json::json!({
-        "repository": resolved.dispatch.repo.primary(),
-        "working_directory": path,
-    })))
+    Ok(resolved.dispatch.repo.primary().map(|repository| {
+        homeboy::agents::agent_task_lifecycle::CallerWorkspace {
+            repository: repository.to_owned(),
+            working_directory: path,
+        }
+    }))
 }
 
 pub(crate) fn canonical_remote_identity(remote_url: &str) -> Option<String> {
