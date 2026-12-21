@@ -2,11 +2,17 @@
 
 ## Cook gate execution
 
-Cook runs ordinary verification gates on the candidate, not on the pinned base.
-After admission, Cook starts the provider without running ordinary gates. A
-failed candidate gate blocks successful delivery; Cook does not run the same
-gate on the base to decide whether to accept the failure. Declaration and
-toolchain preflight can still reject a gate that cannot be run.
+For directly declared `cargo test`, Vitest, and Jest suite commands, Cook
+measures the pinned base before dispatch when it has a controller checkout.
+It reuses measurements for the same repository, commit, command, and gate
+environment. A partially failing base is comparable only when the report
+names all its failures. A compile or setup failure, missing identities, or an
+all-red suite stops admission as `baseline_red` with the reason.
+
+On the candidate, shared failures are recorded as `pre_existing`. A new
+failure gets one bounded rerun; if it clears, Cook records it as `flaky`.
+Remaining new failures block delivery. Opaque commands, changed-since gates,
+and linked-component gates still require a clean candidate run.
 
 Explicit repro gates are different: `--repro` and `--repro-file` must fail on
 the pinned base and pass on the candidate. A repro that passes on base stops
