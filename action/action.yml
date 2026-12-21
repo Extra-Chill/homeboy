@@ -315,8 +315,8 @@ runs:
       id: resolve-scope
       shell: bash
       env:
-        BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         SCOPE_INPUT: ${{ inputs.scope }}
         COMMANDS_INPUT: ${{ inputs.commands }}
@@ -698,7 +698,7 @@ runs:
       shell: bash
       env:
         COMPONENT_NAME: ${{ steps.read-config.outputs.portable-id }}
-        HOMEBOY_LINT_DIFF_HEAD: ${{ github.event.pull_request.head.sha }}
+        HOMEBOY_LINT_DIFF_HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         EXTRA_ARGS: ${{ inputs.args }}
         BENCH_RIG: ${{ inputs.rig }}
         BENCH_SCENARIO: ${{ inputs.scenario }}
@@ -827,7 +827,7 @@ runs:
       continue-on-error: true
       if: |
         steps.check-pr-state.outputs.active != 'false'
-        && github.event_name == 'pull_request'
+        && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
         && inputs.differential-gating == 'true'
         && steps.resolve-commands.outputs.resolved-commands != ''
       shell: bash
