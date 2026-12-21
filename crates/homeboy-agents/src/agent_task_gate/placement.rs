@@ -2199,9 +2199,20 @@ fn execute_with_context_and_resources(
         Vec::new()
     } else {
         emit_lab_gate_phase("gate.lab.materialize.dependency_hydration");
-        match materialize_timing.time("gate.lab.materialize.dependency_hydration", || {
-            hydrate_lab_gate_workspace(cwd, &environment, setup_limit, &request)
-        }) {
+        let phase = materialize_timing.start("gate.lab.materialize.dependency_hydration");
+        let writes_before = telemetry::write_bytes();
+        let setup = hydrate_lab_gate_workspace(cwd, &environment, setup_limit, &request);
+        let mut phase = match telemetry::writes_since(writes_before) {
+            Some(bytes) => phase.with_attribute("proc_write_bytes", bytes),
+            None => phase,
+        };
+        phase.complete(setup.as_ref().map_or(true, |outcomes| {
+            outcomes.iter().any(|outcome| {
+                outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed
+            })
+        }));
+        drop(phase);
+        match setup {
             Ok(setup) => setup,
             Err(error) => {
                 run_dir.finish(false);
@@ -2281,9 +2292,7 @@ fn execute_with_context_and_resources(
                 .as_ref()
                 .is_some_and(|verdict| verdict.reused)
             {
-                report.environment.write_bytes = telemetry::write_bytes()
-                    .zip(writes_before)
-                    .map(|(after, before)| after.saturating_sub(before));
+                report.environment.write_bytes = telemetry::writes_since(writes_before);
             }
             budget.name_limit(&mut report, started.elapsed(), setup_elapsed);
             report
