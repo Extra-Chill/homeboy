@@ -45,6 +45,8 @@ pub struct PathUsageOptions<'a> {
 pub struct PathUsageWalk {
     pub usage: PathUsage,
     pub visited: usize,
+    /// Objects counted by the walk, respecting its hard-link policy.
+    pub inodes: u64,
     pub errors: usize,
     /// Unvisited paths, suitable for resuming an interrupted measurement.
     pub pending: Vec<PathBuf>,
@@ -105,6 +107,7 @@ pub(super) fn walk_paths(
         #[cfg(not(unix))]
         let _ = &mut seen as &mut HashSet<(u64, u64)>;
         let usage = &mut result.usage;
+        result.inodes = result.inodes.saturating_add(1);
         if let Ok(modified) = metadata.modified() {
             usage.newest_modified = Some(
                 usage

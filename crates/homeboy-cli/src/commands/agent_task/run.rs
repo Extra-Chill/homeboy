@@ -270,7 +270,7 @@ pub(super) fn changed_component_gate_label<'a>(
 /// a component has no changes.
 fn changed_path_guarded_gate(base: &str, path: &str, gate: &str) -> String {
     format!(
-        "if git diff --quiet --no-renames {} -- {}; then :; else changed=$?; if [ \"$changed\" -gt 1 ]; then exit \"$changed\"; fi; {} || exit $?; fi",
+        "if git --no-optional-locks diff --quiet --no-renames {} -- {}; then :; else changed=$?; if [ \"$changed\" -gt 1 ]; then exit \"$changed\"; fi; {} || exit $?; fi",
         quote_args(&[base.to_string()]),
         quote_args(&[format!(":(literal){path}")]),
         gate,

@@ -1,4 +1,118 @@
 use super::*;
+use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
+
+// Model one minute at two durable progress events per second, alternating
+// handles so every update sees the generation advanced by its peer. The
+// optional #20855 fixture must be a closed, checkpointed ledger copy.
+#[test]
+fn peer_progress_wal_is_bounded() {
+    const UPDATES: usize = 120;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join(crate::paths::OBSERVATION_DB_FILENAME);
+    if let Some(seed) = std::env::var_os("HOMEBOY_RETENTION_BENCH_LEDGER") {
+        std::fs::copy(seed, &path).unwrap();
+    }
+    let first = JobStore::open_without_reconciliation(&path).unwrap();
+    let second = JobStore::open_without_reconciliation(&path).unwrap();
+    let a = first.create("first writer");
+    let b = second.create("second writer");
+    first.start(a.id).unwrap();
+    second.start(b.id).unwrap();
+    for store in [&first, &second] {
+        let guard = store.persistence.as_ref().unwrap().connection().unwrap();
+        guard
+            .as_ref()
+            .unwrap()
+            .execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    let page_size = {
+        let guard = first.persistence.as_ref().unwrap().connection().unwrap();
+        guard
+            .as_ref()
+            .unwrap()
+            .query_row("PRAGMA page_size", [], |row| row.get::<_, u64>(0))
+            .unwrap()
+    };
+    let frame_size = page_size + 24;
+    let wal_path = path.with_extension("sqlite-wal");
+    let mut end = 0;
+    for tick in 0..UPDATES {
+        let (store, id) = if tick % 2 == 0 {
+            (&first, a.id)
+        } else {
+            (&second, b.id)
+        };
+        store
+            .handle(id)
+            .progress(serde_json::json!({"tick": tick}))
+            .unwrap();
+        let next_end = std::fs::metadata(&wal_path).unwrap().len();
+        let bytes = next_end - end;
+        assert!(
+            bytes > 0 && bytes <= 20 * frame_size + 32,
+            "tick {tick}: {bytes} WAL bytes"
+        );
+        end = next_end;
+    }
+    // The first handle's in-memory view predates the last peer commit.
+    let reader = JobStore::open_without_reconciliation(&path).unwrap();
+    for id in [a.id, b.id] {
+        let events = reader.events(id).unwrap();
+        assert!(events
+            .windows(2)
+            .all(|pair| pair[0].sequence < pair[1].sequence));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == JobEventKind::Progress)
+                .count(),
+            UPDATES / 2
+        );
+    }
+
+    // No checkpoint or WAL reuse during the sample. Attribute each appended
+    // frame by the page's final B-tree owner (including its indexes).
+    let guard = first.persistence.as_ref().unwrap().connection().unwrap();
+    let conn = guard.as_ref().unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT pageno, COALESCE(sqlite_schema.tbl_name, dbstat.name)
+         FROM dbstat LEFT JOIN sqlite_schema ON sqlite_schema.name = dbstat.name",
+        )
+        .unwrap();
+    let owners: HashMap<u32, String> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let mut wal = std::fs::File::open(wal_path).unwrap();
+    assert_eq!((end - 32) % frame_size, 0);
+    let mut bytes_by_table = BTreeMap::new();
+    let mut distinct_pages = HashSet::new();
+    for offset in (32..end).step_by(frame_size as usize) {
+        wal.seek(SeekFrom::Start(offset)).unwrap();
+        let mut page = [0; 4];
+        wal.read_exact(&mut page).unwrap();
+        let page = u32::from_be_bytes(page);
+        distinct_pages.insert(page);
+        let owner = owners.get(&page).map_or("unmapped", String::as_str);
+        *bytes_by_table.entry(owner).or_insert(0) += frame_size;
+    }
+    let (_, frames, checkpointed): (u32, u64, u64) = conn
+        .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(frames, (end - 32) / frame_size);
+    assert_eq!(checkpointed, frames);
+    eprintln!("{UPDATES} progress events: {end} WAL bytes (32-byte header + {bytes_by_table:?}); {checkpointed} frames processed in one checkpoint across {} distinct WAL pages", distinct_pages.len());
+    assert!(bytes_by_table.keys().all(|table| matches!(
+        *table,
+        "daemon_job_events" | "daemon_jobs" | "daemon_store_state" | "sqlite_schema" | "unmapped"
+    )));
+}
 
 // Run with HOMEBOY_RETENTION_BENCH_LEDGER pointing at a copy of the #20855
 // synthetic ledger. Otherwise seed a smaller fixture for the regression.

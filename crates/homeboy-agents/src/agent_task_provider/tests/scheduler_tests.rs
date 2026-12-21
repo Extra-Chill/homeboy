@@ -393,6 +393,7 @@ fn cook_admission_and_production_provider_execute_the_first_ready_fallback() {
 
 #[test]
 fn executor_materializes_runner_local_artifacts_for_no_op_and_editing_requests() {
+    let _home = homeboy_core::test_support::HomeGuard::new();
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let roots = context.path_roots();
     let lifecycle_store = crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(roots.clone());
@@ -1521,6 +1522,7 @@ fn provider_command_receives_only_the_declared_launch_environment() {
 
 #[test]
 fn provider_command_receives_canonical_secret_env_plan_without_values() {
+    let _home = homeboy_core::test_support::HomeGuard::new();
     let secret_name = format!("HOMEBOY_TEST_AGENT_TASK_PLAN_SECRET_{}", std::process::id());
     std::env::set_var(&secret_name, "hydrated-secret");
     let fake = node_pi(&format!("let plan=JSON.parse(process.env.{});if(!plan.secret_env_names.includes('{secret_name}')||JSON.stringify(plan).includes('hydrated-secret')||process.env['{secret_name}']!=='hydrated-secret')process.exit(23);answer(JSON.stringify(plan));", homeboy_core::secret_env_plan::AGENT_TASK_SECRET_ENV_PLAN_JSON_ENV));
@@ -1585,6 +1587,7 @@ fn missing_declared_secret_env_fails_before_provider_spawn() {
 
 #[test]
 fn fixture_backend_produces_deterministic_smoke_artifacts() {
+    let _home = homeboy_core::test_support::HomeGuard::new();
     let artifact_root = tempfile::tempdir().expect("artifact root");
     let (mut request, _provider) = request("task-fixture", "unused".to_string());
     request.executor.backend = "fixture".to_string();
@@ -1595,7 +1598,11 @@ fn fixture_backend_produces_deterministic_smoke_artifacts() {
     let scheduler =
         AgentTaskScheduler::new(Arc::new(ExtensionProviderAgentTaskExecutor::default()));
 
-    let aggregate = scheduler.run(AgentTaskPlan::new("plan-fixture", vec![request]));
+    let store = crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+    homeboy_core::paths::assert_isolated_test_data_root(store.roots().data());
+    let aggregate = scheduler
+        .with_lifecycle_store(store)
+        .run(AgentTaskPlan::new("plan-fixture", vec![request]));
 
     assert_eq!(aggregate.totals.succeeded, 1);
     let outcome = &aggregate.outcomes[0];
@@ -1664,6 +1671,7 @@ fn fixture_provider_timeout_retains_edits_but_not_a_clean_worktree() {
 
 #[test]
 fn fixture_backend_classifies_empty_runtime_bundle() {
+    let _home = homeboy_core::test_support::HomeGuard::new();
     let artifact_root = tempfile::tempdir().expect("artifact root");
     let (mut request, _provider) = request("task-empty-runtime", "unused".to_string());
     request.executor.backend = "fixture".to_string();
