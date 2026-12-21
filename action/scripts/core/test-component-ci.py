@@ -71,7 +71,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert base_tip != branch_point
     # Leave HEAD at the base tip to verify the explicit HEAD_SHA is used.
     env.update(BASE_SHA=base_tip, HEAD_SHA=head)
-    for event in ('pull_request', 'pull_request_target', 'push'):
+    for event in ('pull_request', 'pull_request_target', 'merge_group', 'push'):
         env['GITHUB_EVENT_NAME'] = event
         plan(matrix)
         args = json.loads((tmp / 'args.json').read_text())
@@ -127,7 +127,8 @@ for name in ['commands', 'extension', 'auto-setup', 'php-version', 'node-version
 assert step['with']['pr-policy-merge'] == 'false'
 assert '0.436.4' in str(jobs['detect-components'])
 detect = next(step for step in jobs['detect-components']['steps'] if step.get('id') == 'detect')
-assert detect['env']['BASE_SHA'] == '${{ github.event.pull_request.base.sha || github.event.before }}'
+assert detect['env']['BASE_SHA'] == '${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}'
+assert detect['env']['HEAD_SHA'] == '${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}'
 checkout = jobs['detect-components']['steps'][0]
 assert checkout['with']['fetch-depth'] == 0
 assert checkout['with']['ref'] == '${{ github.event.pull_request.head.sha || github.sha }}'

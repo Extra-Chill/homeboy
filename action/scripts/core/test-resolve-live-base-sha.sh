@@ -32,6 +32,21 @@ CURRENT_SHA=2222222222222222222222222222222222222222 \
 
 grep -qx 'sha=2222222222222222222222222222222222222222' "${TMP_DIR}/push-output"
 
+GITHUB_OUTPUT="${TMP_DIR}/mg-output" \
+EVENT_NAME=merge_group \
+MERGE_GROUP_BASE_SHA=3333333333333333333333333333333333333333 \
+CURRENT_SHA=4444444444444444444444444444444444444444 \
+  bash "${RESOLVER}"
+
+# A queue entry baselines against the queue's base, never the group head.
+grep -qx 'sha=3333333333333333333333333333333333333333' "${TMP_DIR}/mg-output"
+
+if GITHUB_OUTPUT="${TMP_DIR}/mg-missing" EVENT_NAME=merge_group CURRENT_SHA=4444444444444444444444444444444444444444 \
+  bash "${RESOLVER}" 2>/dev/null; then
+  echo 'FAIL: merge_group without MERGE_GROUP_BASE_SHA must fail' >&2
+  exit 1
+fi
+
 python3 - "${SCRIPT_DIR}/../../.github/workflows/ci.yml" <<'PY'
 import sys
 import yaml
@@ -40,6 +55,8 @@ workflow = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
 jobs = workflow["jobs"]
 plan = jobs["plan"]
 assert plan["outputs"]["base-sha"] == "${{ steps.base-sha.outputs.sha }}"
+base_step = next(step for step in plan["steps"] if step.get("id") == "base-sha")
+assert base_step["env"]["MERGE_GROUP_BASE_SHA"] == "${{ github.event.merge_group.base_sha }}"
 
 baseline_checkout = jobs["baseline"]["steps"][0]
 assert baseline_checkout["with"]["ref"] == "${{ needs.plan.outputs.base-sha }}"

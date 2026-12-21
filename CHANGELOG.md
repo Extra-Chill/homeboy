@@ -4,6 +4,24 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.560.0] - 2026-12-21
+
+### Added
+- fetch staged source directly from origin
+- land published PRs with --ship
+
+### Changed
+- store cancel request and live-cancel custody as one typed field
+- use Git trees for exec patch capture
+- reuse immutable Cargo cache files
+- plan dependency setup without running providers
+
+### Fixed
+- avoid scanning protected job payloads during retention
+- bound controller scratch sizing and resume retention
+- stop SSH workspace prune from mistaking its wrapper for an owner
+- make cook-batch plan-only results explicit
+
 ## [0.559.3] - 2026-12-20
 
 ### Fixed

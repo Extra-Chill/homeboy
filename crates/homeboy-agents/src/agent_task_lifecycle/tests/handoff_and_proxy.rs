@@ -652,7 +652,10 @@ fn accepted_runner_binding_fails_if_terminalization_wins_before_identity_persist
             .read_record(run_id)
             .expect("planned handoff");
         set_run_state(&mut terminal, RunExecutionState::Cancelled);
-        terminal.metadata["cancel_reason"] = json!("missing_runner_pid");
+        terminal.set_cancellation_for_test(crate::agent_task_lifecycle::RunCancellation {
+            reason: Some("missing_runner_pid".into()),
+            ..Default::default()
+        });
         lifecycle_store
             .write_record(&terminal)
             .expect("terminalization wins before accepted identity is bound");
@@ -2825,11 +2828,11 @@ fn cancel_run_marks_queued_record_cancelled() {
         .read_record("run-cancel-queued")
         .expect("durable record");
     assert_eq!(
-        persisted.metadata["cancellation_actor"]["pid"],
+        persisted.cancellation().unwrap().actor.as_ref().unwrap()["pid"],
         std::process::id()
     );
     assert_eq!(
-        persisted.metadata["cancellation_actor"]["argv"],
+        persisted.cancellation().unwrap().actor.as_ref().unwrap()["argv"],
         homeboy_core::process::current_actor()["argv"]
     );
     let loaded = reconcile_status_in_store(
@@ -2843,9 +2846,9 @@ fn cancel_run_marks_queued_record_cancelled() {
 
     assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
     assert_eq!(cancelled.tasks[0].state(), ControlPlaneState::Cancelled);
-    assert_eq!(cancelled.metadata["cancel_reason"], json!("loser cell"));
+    assert_eq!(cancelled.cancellation_reason(), Some("loser cell"));
     assert_eq!(
-        cancelled.metadata["live_cancellation"]["cancellation"],
+        cancelled.cancellation().unwrap().live.as_ref().unwrap()["cancellation"],
         "runner_job_cancel"
     );
     assert_eq!(loaded.state(), RunExecutionState::Cancelled);

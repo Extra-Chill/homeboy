@@ -1528,7 +1528,10 @@ mod tests {
                 homeboy_lifecycle_contract::RunExecutionState::Queued
             );
             assert!(!refreshed.is_stale_running());
-            assert!(refreshed.metadata.get("cancel_reason").is_none());
+            assert!(refreshed
+                .cancellation()
+                .and_then(|c| c.reason.as_ref())
+                .is_none());
 
             let accepted = agent_task_lifecycle::record_detached_lab_run(
                 agent_task_lifecycle::DetachedLabRunRecord {
@@ -1564,7 +1567,7 @@ mod tests {
                 terminal.state(),
                 homeboy_lifecycle_contract::RunExecutionState::Cancelled
             );
-            assert_eq!(terminal.metadata["cancel_reason"], "missing_runner_pid");
+            assert_eq!(terminal.cancellation_reason(), Some("missing_runner_pid"));
         });
     }
 
@@ -1633,7 +1636,10 @@ mod tests {
                 "Lab proxy must survive initiating-client exit: {:?}",
                 retained.state()
             );
-            assert!(retained.metadata.get("cancel_reason").is_none());
+            assert!(retained
+                .cancellation()
+                .and_then(|c| c.reason.as_ref())
+                .is_none());
             assert_eq!(retained.runner_id(), Some("homeboy-lab"));
             assert!(retained.runner_job_id().is_none());
         });
@@ -1696,7 +1702,10 @@ mod tests {
                 retained.state(),
                 homeboy_lifecycle_contract::RunExecutionState::Queued
             );
-            assert!(retained.metadata.get("cancel_reason").is_none());
+            assert!(retained
+                .cancellation()
+                .and_then(|c| c.reason.as_ref())
+                .is_none());
         });
     }
 
@@ -1801,7 +1810,10 @@ mod tests {
                     Some(std::process::id())
                 );
                 assert!(record.owner_process_is_running());
-                assert!(record.metadata.get("cancel_reason").is_none());
+                assert!(record
+                    .cancellation()
+                    .and_then(|c| c.reason.as_ref())
+                    .is_none());
             }
         });
     }
@@ -1839,7 +1851,7 @@ mod tests {
                 cancelled.state(),
                 homeboy_lifecycle_contract::RunExecutionState::Cancelled
             );
-            assert_eq!(cancelled.metadata["cancel_reason"], "missing_runner_pid");
+            assert_eq!(cancelled.cancellation_reason(), Some("missing_runner_pid"));
         });
     }
 
@@ -1894,7 +1906,10 @@ mod tests {
                 retained.state(),
                 homeboy_lifecycle_contract::RunExecutionState::Queued
             );
-            assert!(retained.metadata.get("cancel_reason").is_none());
+            assert!(retained
+                .cancellation()
+                .and_then(|c| c.reason.as_ref())
+                .is_none());
         });
     }
 
@@ -2224,8 +2239,14 @@ mod tests {
                 retained.state(),
                 homeboy_lifecycle_contract::RunExecutionState::Running
             );
-            assert!(retained.metadata.get("cancel_reason").is_none());
-            assert!(retained.metadata.get("cancellation_provenance").is_none());
+            assert!(retained
+                .cancellation()
+                .and_then(|c| c.reason.as_ref())
+                .is_none());
+            assert!(retained
+                .cancellation()
+                .and_then(|c| c.provenance.as_ref())
+                .is_none());
             assert!(
                 retained.metadata.get("stale_running").is_none(),
                 "reconcile never persists a stale-running latch"
@@ -2342,8 +2363,16 @@ mod tests {
                 cancelled.state(),
                 homeboy_lifecycle_contract::RunExecutionState::Cancelled
             );
-            assert_eq!(cancelled.metadata["cancel_reason"], "runner_job_not_found");
-            let provenance = &cancelled.metadata["cancellation_provenance"];
+            assert_eq!(
+                cancelled.cancellation_reason(),
+                Some("runner_job_not_found")
+            );
+            let provenance = cancelled
+                .cancellation()
+                .unwrap()
+                .provenance
+                .as_ref()
+                .unwrap();
             assert_eq!(provenance["actor"], "fleet-reconciler");
             assert_eq!(provenance["cause"], "reconcile");
             assert_eq!(provenance["reason"], "runner_job_not_found");
@@ -2534,7 +2563,10 @@ mod tests {
             } else {
                 assert!(!after.state().is_terminal());
                 assert!(after.cook_continuation().is_none());
-                assert!(after.metadata.get("cancel_reason").is_none());
+                assert!(after
+                    .cancellation()
+                    .and_then(|c| c.reason.as_ref())
+                    .is_none());
                 assert_eq!(after.state(), before.state());
             }
         });
@@ -2574,10 +2606,14 @@ mod tests {
             let report = reconcile_stale_active_runs(false).expect("fleet reconcile");
             assert_eq!(report.reconciled, 1, "{report:?}");
             let cancelled = agent_task_lifecycle::exact_record(run_id).expect("cancelled run");
-            assert_eq!(cancelled.metadata["cancel_reason"], "runner_job_terminal");
+            assert_eq!(cancelled.cancellation_reason(), Some("runner_job_terminal"));
             assert_eq!(
-                cancelled.metadata["cancellation_provenance"]["evidence"]["runner_job"]
-                    ["job_status"],
+                cancelled
+                    .cancellation()
+                    .unwrap()
+                    .provenance
+                    .as_ref()
+                    .unwrap()["evidence"]["runner_job"]["job_status"],
                 "cancelled"
             );
         });
