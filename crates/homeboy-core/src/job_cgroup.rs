@@ -59,7 +59,7 @@ use std::time::{Duration, Instant};
 
 const CONTROLLERS: &str = "+memory +pids";
 const CPU_PERIOD_USEC: u64 = 100_000;
-const DEFAULT_CPUS: u64 = 2;
+const JOB_CPU_WEIGHT: &str = "100";
 const OPTIONAL_CONTROLLERS: &str = "+io";
 /// Names the delegated sibling unit that holds the job tree.
 pub const JOB_TREE_UNIT_ENV: &str = "HOMEBOY_JOB_CGROUP_UNIT";
@@ -672,9 +672,9 @@ impl Drop for JobCgroup {
     }
 }
 
-/// Create the cgroup and reserve its CPU grant atomically. The quota files
-/// double as reservations, including pre-spawn claims and jobs that outlive
-/// a daemon. Hold the parent directory lock across counting and creation.
+/// Create an equal-weight cgroup, or atomically reserve a declared CPU grant.
+/// Quota files double as reservations, including pre-spawn claims and jobs
+/// that outlive a daemon. Only quota admission needs the parent lock.
 pub fn try_admit_cpu(job_id: &str, requested: Option<u64>) -> io::Result<CpuAdmission> {
     let Some(jobs) = jobs_dir() else {
         return Ok(CpuAdmission::Unavailable);
@@ -683,8 +683,16 @@ pub fn try_admit_cpu(job_id: &str, requested: Option<u64>) -> io::Result<CpuAdmi
     if !control.split_whitespace().any(|name| name == "cpu") {
         return Ok(CpuAdmission::Unavailable);
     }
+    let Some(grant) = requested else {
+        let Some(job) = JobCgroup::create_in(jobs, Some(job_id), 0)? else {
+            return Ok(CpuAdmission::Unavailable);
+        };
+        // A new cgroup starts with cpu.max = max: share under contention,
+        // without reserving capacity or limiting use of otherwise idle CPUs.
+        fs::write(job.dir.join("cpu.weight"), JOB_CPU_WEIGHT)?;
+        return Ok(CpuAdmission::Granted(job));
+    };
     let capacity = std::thread::available_parallelism().map_or(1, |count| count.get() as u64);
-    let grant = requested.unwrap_or(DEFAULT_CPUS.min(capacity));
     if grant == 0 || grant > capacity {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -719,7 +727,7 @@ pub enum CpuAdmission {
     Granted(JobCgroup),
 }
 
-use homeboy_engine_primitives::resource_usage::CpuGrant;
+use homeboy_engine_primitives::resource_usage::{CpuGrant, CpuMode};
 
 /// Observe status without taking ownership of or stopping the cgroup.
 pub fn live_cpu_grant(job_id: uuid::Uuid) -> Option<CpuGrant> {
@@ -734,9 +742,17 @@ pub fn live_cpu_grant(job_id: uuid::Uuid) -> Option<CpuGrant> {
 
 fn cpu_grant(dir: &Path, nr_throttled: Option<u64>, throttled_usec: Option<u64>) -> CpuGrant {
     let cpus = quota_cpus(dir);
+    let mode = if cpus.is_some() {
+        Some(CpuMode::Max)
+    } else if dir.join("cpu.weight").is_file() {
+        Some(CpuMode::Weight)
+    } else {
+        None
+    };
     CpuGrant {
+        mode,
         cpus,
-        enforced: cpus.is_some(),
+        enforced: mode.is_some(),
         nr_throttled,
         throttled_usec,
     }

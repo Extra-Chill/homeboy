@@ -23,13 +23,23 @@ pub const USAGE_SOURCE_PROCESS_TREE: &str = "process_tree";
 /// Usage from `getrusage` deltas around a phase: estimated.
 pub const USAGE_SOURCE_RUSAGE: &str = "rusage";
 
-/// CPU quota and throttling observed in the job's own cgroup.
+/// CPU scheduling and throttling observed in the job's own cgroup.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CpuGrant {
+    #[serde(default)]
+    pub mode: Option<CpuMode>,
     pub cpus: Option<u64>,
     pub enforced: bool,
     pub nr_throttled: Option<u64>,
     pub throttled_usec: Option<u64>,
+}
+
+/// How the job's CPU controller allocates time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CpuMode {
+    Weight,
+    Max,
 }
 
 /// The usage block one step or phase records on its run.
