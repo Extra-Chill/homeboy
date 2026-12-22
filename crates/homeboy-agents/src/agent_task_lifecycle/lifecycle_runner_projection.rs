@@ -1374,6 +1374,7 @@ fn aggregate_projection_plan_from_outcomes(aggregate: &AgentTaskAggregate) -> Ag
             runtime_tools: Vec::new(),
             metadata: outcome.metadata.clone(),
             provider_readiness_routing: None,
+            cook_baseline: None,
         })
         .collect();
     AgentTaskPlan::new(&aggregate.plan_id, tasks)

@@ -928,17 +928,7 @@ pub fn admit_plan_provider_dispatchability(
     let runner_owned =
         placement.is_some_and(|placement| placement.selected == EffectiveExecutionPlacement::Lab);
     if runner_owned {
-        // A rotation plan is judged as a complete effective chain on the runner, so
-        // an unavailable primary cannot hide a valid fallback here either.
-        let has_rotation = plan
-            .options
-            .rotation
-            .as_ref()
-            .is_some_and(|rotation| !rotation.entries.is_empty());
-        if !has_rotation {
-            preflight_plan_provider_dispatchability_without_runtime(plan, catalog, cache)?;
-        }
-        return Ok(plan.clone());
+        return admit_deferred_plan_provider_dispatchability(plan, catalog, cache);
     }
     let mut admitted = plan.clone();
     let plan_rotation = plan.options.rotation.clone();
@@ -1117,6 +1107,28 @@ fn rotation_failure_detail(
     detail
 }
 
+/// Admit a plan whose execution placement binds later: a Lab runner, or a
+/// queued admission that selects its placement when it replays. Only the
+/// probe-free contract checks apply here; the eventual placement proves live
+/// readiness with its own credentials and returns the effective route.
+pub fn admit_deferred_plan_provider_dispatchability(
+    plan: &AgentTaskPlan,
+    catalog: &AgentTaskProviderCatalog,
+    cache: &mut ProviderRuntimeReadinessCache,
+) -> homeboy_core::Result<AgentTaskPlan> {
+    // A rotation plan is judged as a complete effective chain where it runs, so
+    // an unavailable primary cannot hide a valid fallback here either.
+    let has_rotation = plan
+        .options
+        .rotation
+        .as_ref()
+        .is_some_and(|rotation| !rotation.entries.is_empty());
+    if !has_rotation {
+        preflight_plan_provider_dispatchability_without_runtime(plan, catalog, cache)?;
+    }
+    Ok(plan.clone())
+}
+
 /// Reject deterministic provider contract defects after the effective executor
 /// config has been compiled, without invoking provider-owned live readiness.
 pub fn preflight_plan_provider_dispatchability_without_runtime(
@@ -1211,6 +1223,7 @@ mod tests {
             runtime_tools: Vec::new(),
             metadata: Value::Null,
             provider_readiness_routing: None,
+            cook_baseline: None,
         }
     }
 

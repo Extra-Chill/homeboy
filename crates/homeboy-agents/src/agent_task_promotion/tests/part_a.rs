@@ -98,12 +98,7 @@ fn recoverable_promotion_projection_uses_the_explicit_observation_store() {
         "base_ref": "base-sha",
         "provider_backend": "test",
         "repository_identity": "repo",
-        "workspace_identity": "workspace",
-        "gate_feedback_baseline": {
-            "source_run_id": run_id,
-            "source_task_id": task_id,
-            "candidate": { "base_sha": "base", "candidate_sha": artifact_id, "tree_sha": "tree" }
-        }
+        "workspace_identity": "workspace"
     });
     source["outcomes"][0]["artifacts"][0]
         .as_object_mut()

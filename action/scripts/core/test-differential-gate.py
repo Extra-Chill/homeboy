@@ -175,6 +175,36 @@ def main() -> None:
             "an uncompared candidate baseline does not decide the verdict",
         )
 
+        # An analyzer that never ran is a tool error, whatever the counts say
+        # (Extra-Chill/homeboy#20852). The first payload is the shape that went
+        # green on Extra-Chill/extrachill#2711 with base=4.
+        base_findings = {"success": False, "data": {"status": "failed", "findings": [{"id": n} for n in range(4)]}}
+        write_json(lint_base / "review-lint.json", base_findings)
+        write_json(lint_base / "baseline-status.json", {"review lint": {"status": "fail", "exit_code": 1, "structured_output": True}})
+        errored = [{"tool": "phpstan", "status": "error", "finding_count": 0}]
+        for findings, category, label in (
+            ([], "infrastructure", "an analyzer start failure with no findings stays failed"),
+            ([{"id": n} for n in range(4)], "findings", "inherited findings do not excuse an analyzer that did not run"),
+        ):
+            write_json(
+                lint_current / "review-lint.json",
+                {
+                    "success": False,
+                    "data": {
+                        "findings": findings,
+                        "failure": {"category": category, "summary": "phpstan unavailable: Duplicated key 'scanFiles'"},
+                        "producer_summaries": errored,
+                    },
+                },
+            )
+            assert_equal({"review lint": "fail"}, run_gate({"review lint": "fail"}, lint_current, lint_base), label)
+        write_json(lint_base / "review-lint.json", {"success": False, "data": {"findings": [], "producer_summaries": errored}})
+        assert_equal(
+            {"review lint": "fail"},
+            run_gate({"review lint": "fail"}, lint_current, lint_base),
+            "an analyzer that is also broken on the base is not inherited",
+        )
+
     print("All differential gate checks passed.")
 
 

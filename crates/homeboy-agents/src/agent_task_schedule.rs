@@ -43,6 +43,9 @@ mod plan {
         pub options: AgentTaskScheduleOptions,
         pub metadata: Value,
         pub cook_workspace_base: Option<crate::agent_task_lifecycle::CookWorkspaceBase>,
+        /// The base a Cook preview resolved for this plan. It is an input to
+        /// pinning; the pin itself is `cook_workspace_base`.
+        pub cook_prepared_base_sha: Option<String>,
         pub delivery_repair_base: Option<DeliveryRepairBase>,
         /// Set when Lab routing replaced the attempt's earlier placement
         /// decision before staging. Execution evidence, not work.
@@ -74,6 +77,7 @@ mod plan {
                 options: AgentTaskScheduleOptions::default(),
                 metadata: Value::Null,
                 cook_workspace_base: None,
+                cook_prepared_base_sha: None,
                 delivery_repair_base: None,
                 execution_placement_invalidation: None,
                 workspace_identity: None,
@@ -164,6 +168,7 @@ mod plan {
                 options,
                 metadata,
                 cook_workspace_base: None,
+                cook_prepared_base_sha: None,
                 delivery_repair_base: None,
                 execution_placement_invalidation: None,
                 workspace_identity: None,
@@ -197,6 +202,7 @@ mod plan {
             // Workspace authority is plan-level durable state, not a step input.
             // Keep it through the generic Homeboy-plan normalization projection.
             canonical.cook_workspace_base = self.cook_workspace_base;
+            canonical.cook_prepared_base_sha = self.cook_prepared_base_sha;
             canonical.delivery_repair_base = self.delivery_repair_base;
             canonical.execution_placement_invalidation = self.execution_placement_invalidation;
             canonical.workspace_identity = self.workspace_identity;
@@ -344,6 +350,8 @@ mod plan {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cook_workspace_base: Option<crate::agent_task_lifecycle::CookWorkspaceBase>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        cook_prepared_base_sha: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         delivery_repair_base: Option<DeliveryRepairBase>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         execution_placement_invalidation:
@@ -379,6 +387,7 @@ mod plan {
                 options: self.options,
                 metadata: self.metadata,
                 cook_workspace_base: self.cook_workspace_base,
+                cook_prepared_base_sha: self.cook_prepared_base_sha,
                 delivery_repair_base: self.delivery_repair_base,
                 execution_placement_invalidation: self.execution_placement_invalidation,
                 workspace_identity: self.workspace_identity,
@@ -405,6 +414,7 @@ mod plan {
                 options: plan.options.clone(),
                 metadata: plan.metadata.clone(),
                 cook_workspace_base: plan.cook_workspace_base.clone(),
+                cook_prepared_base_sha: plan.cook_prepared_base_sha.clone(),
                 delivery_repair_base: plan.delivery_repair_base.clone(),
                 execution_placement_invalidation: plan.execution_placement_invalidation.clone(),
                 workspace_identity: plan.workspace_identity.clone(),

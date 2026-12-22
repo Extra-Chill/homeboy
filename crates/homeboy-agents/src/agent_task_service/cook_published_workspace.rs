@@ -82,9 +82,9 @@ impl PublishedWorkspace<'_> {
             // The published commit is authoritative, not a previous attempt's
             // scratch baseline or a patch replay from that baseline.
             if let Some(metadata) = task.metadata.as_object_mut() {
-                metadata.remove("cook_initial_candidate_baseline");
                 WorkspaceEvidence::Continuation.remove(metadata);
             }
+            task.clear_initial_candidate_baseline();
             if let Some(cook_loop) = task
                 .inputs
                 .get_mut("cook_loop")

@@ -1724,6 +1724,7 @@ mod tests {
             runtime_tools: Vec::new(),
             metadata: serde_json::Value::Null,
             provider_readiness_routing: None,
+            cook_baseline: None,
         }
     }
     /// #18243: a Lab gate-feedback retry runs in the synced Cook-derived
@@ -1775,6 +1776,7 @@ mod tests {
         crate::lab::offload::attach_verified_cook_baseline(
             &mut lab,
             Some(&serde_json::json!({
+                "source_run_id": "cook-run",
                 "source_task_id": "cook-task",
                 "bound_task_id": request.task_id,
                 "baseline_commit": baseline,

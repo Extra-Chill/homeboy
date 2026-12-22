@@ -184,7 +184,7 @@ fn agent_task_component_preflight_materializes_repository_not_invocation_cwd() {
 }
 
 /// #20440: an unregistered local checkout gates from that checkout, never
-/// from the invocation directory, and its replay (`--detach`, queued Lab
+/// from the invocation directory, and its replay (detached launch, queued Lab
 /// admission) re-resolves the same checkout instead of a bare repository name.
 #[test]
 fn unregistered_checkout_preflight_and_replay_gate_the_checkout_not_invocation_cwd() {
@@ -569,6 +569,8 @@ fn cook_validation_uses_valid_fallback_without_mutating_durable_primary() {
         AgentTaskProviderRotationEntry, AgentTaskProviderRotationPolicy,
     };
 
+    // Validation reads the captured placement; keep another test's capture out.
+    let _scope = crate::core::parsed_command_preflight::isolate_captured_result_for_test();
     let fake = FakePi::with_probes("exit 99", "printf 'test fallback\\n'");
     let provider = fake.provider();
     let catalog = homeboy::agents::agent_task_provider::AgentTaskProviderCatalog {
@@ -602,6 +604,7 @@ fn cook_validation_uses_valid_fallback_without_mutating_durable_primary() {
         runtime_tools: Vec::new(),
         metadata: Value::Null,
         provider_readiness_routing: None,
+        cook_baseline: None,
     };
     let mut plan = AgentTaskPlan::new("cook-model-fallback", vec![request]);
     plan.options.rotation = Some(AgentTaskProviderRotationPolicy {

@@ -127,6 +127,29 @@ fn lint_verdict(result: &LintRunWorkflowResult) -> (i32, PhaseReport, Option<Pha
         } else {
             None
         };
+    if let Some(base) = result.invalid_base() {
+        let summary = format!(
+            "{finding_count} lint finding(s) could not be compared with the base: {}",
+            base.summary()
+        );
+        return (
+            exit_code,
+            PhaseReport {
+                phase: VerificationPhase::Lint,
+                status: homeboy_extension_contract::PhaseStatus::Error,
+                exit_code: Some(exit_code),
+                summary,
+            },
+            Some(PhaseFailure {
+                phase: VerificationPhase::Lint,
+                category: PhaseFailureCategory::BaselineInvalid,
+                summary: format!(
+                    "{finding_count} lint finding(s) could not be compared with the base: {}",
+                    base.message()
+                ),
+            }),
+        );
+    }
     let context = failure_context(
         exit_code,
         findings,
@@ -411,7 +434,7 @@ fn lint_phase_failure(
     PhaseFailure {
         phase: VerificationPhase::Lint,
         summary: match category {
-            PhaseFailureCategory::Infrastructure => {
+            PhaseFailureCategory::Infrastructure | PhaseFailureCategory::BaselineInvalid => {
                 format!("lint runner infrastructure failure (exit {exit_code}){context}")
             }
             PhaseFailureCategory::Findings => {

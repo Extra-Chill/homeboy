@@ -7,7 +7,7 @@ use crate::agent_task_lifecycle::{
     AgentTaskLifecycleStore, AgentTaskRunRecord, CallerWorkspace,
 };
 use homeboy_core::run_lifecycle_record::RunLifecycleRecord;
-use serde_json::json;
+use serde_json::{json, Value};
 
 fn record(store: &AgentTaskLifecycleStore, run_id: &str, marker: &str) -> AgentTaskRunRecord {
     let plan = test_plan();
@@ -418,14 +418,95 @@ fn superseded_cook_outcome_preserves_owner_and_is_not_recoverable() {
 fn cook_workspace_execution_rejects_retired_run_evidence() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let store = AgentTaskLifecycleStore::new(context.path_roots());
-    let mut run = record(&store, "old-workspace", "old-workspace");
-    // Simulate a pre-upgrade row, not a supported workspace writer.
-    run.metadata = json!({"cook_workspace_base_snapshot": {"resolved_base": "obsolete"}});
-    store.write_record(&run).unwrap();
-    let stored = store.read_record(&run.run_id).unwrap();
-    assert!(stored.cook_workspace_binding().is_none());
-    let error = super::super::load_plan_for_execution_in_store(&store, &run.run_id).unwrap_err();
-    assert!(error.message.contains("retired workspace evidence"));
+    // Simulate pre-upgrade rows, not supported workspace or baseline writers.
+    for key in [
+        "cook_workspace_base_snapshot",
+        "cook_repro_base",
+        "cook_prior_attempt_candidate_preservation",
+    ] {
+        let mut run = record(&store, key, "old-workspace");
+        run.metadata = json!({ key: {"resolved_base": "obsolete"} });
+        store.write_record(&run).unwrap();
+        let stored = store.read_record(&run.run_id).unwrap();
+        assert!(stored.cook_workspace_binding().is_none());
+        assert!(stored.cook_baseline().is_none());
+        let error =
+            super::super::load_plan_for_execution_in_store(&store, &run.run_id).unwrap_err();
+        assert!(
+            error.message.contains("retired workspace evidence"),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn cook_baseline_survives_record_rewrites() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let stale = record(&store, "baseline", "baseline");
+    store.write_record(&stale).unwrap();
+    let evidence = crate::agent_task_service::CookReproBaseEvidence {
+        schema: "fixture".into(),
+        base_sha: "base".into(),
+        results: Vec::new(),
+    };
+    store
+        .advance_cook_baseline("baseline", |baseline| {
+            baseline.repro_base = Some(evidence.clone());
+        })
+        .unwrap();
+    store
+        .mutate_record("baseline", |record| {
+            record.set_cook_baseline_for_test(None);
+            record.metadata["update"] = json!(true);
+            true
+        })
+        .unwrap();
+    let stored = store.read_record("baseline").unwrap();
+    assert_eq!(stored.metadata["update"], true);
+    assert_eq!(
+        stored.cook_baseline().unwrap().repro_base.as_ref(),
+        Some(&evidence)
+    );
+}
+
+#[test]
+fn retired_plan_and_gate_feedback_baselines_fail_closed() {
+    use crate::agent_task_lifecycle::{
+        reject_retired_gate_feedback_evidence, reject_retired_plan_workspace_evidence,
+    };
+    let plan = |plan_metadata: Value, task_metadata: Value| {
+        let task = serde_json::from_value(json!({
+            "task_id": "task",
+            "executor": {"backend": "fixture"},
+            "instructions": "continue",
+            "metadata": task_metadata,
+        }))
+        .unwrap();
+        let mut plan = crate::agent_task_schedule::AgentTaskPlan::new("plan", vec![task]);
+        plan.metadata = plan_metadata;
+        plan
+    };
+    reject_retired_plan_workspace_evidence(&plan(json!({}), json!({})), "run").unwrap();
+    for error in [
+        reject_retired_plan_workspace_evidence(
+            &plan(json!({"cook_prepared_base_sha": "sha"}), json!({})),
+            "run",
+        ),
+        reject_retired_plan_workspace_evidence(
+            &plan(json!({}), json!({"cook_initial_candidate_baseline": {}})),
+            "run",
+        ),
+        reject_retired_plan_workspace_evidence(
+            &plan(json!({}), json!({"verified_cook_baseline": {}})),
+            "run",
+        ),
+        reject_retired_gate_feedback_evidence(&json!({"gate_feedback_baseline": {}}), "run"),
+    ] {
+        let error = error.unwrap_err();
+        assert!(error.message.contains("retired workspace evidence"));
+        assert!(format!("{error:?}").contains("homeboy agent-task recover run"));
+    }
 }
 
 #[test]

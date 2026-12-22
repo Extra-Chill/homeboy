@@ -479,7 +479,8 @@ pub(crate) struct LocalRunnerJob {
 }
 
 /// Marks a local child worker live in this process until dropped.
-struct LocalChildWorkerLiveness {
+#[must_use]
+pub(crate) struct LocalChildWorkerLiveness {
     workers: Arc<Mutex<HashSet<Uuid>>>,
     job_id: Uuid,
 }
@@ -3244,8 +3245,10 @@ impl JobStore {
     }
 
     /// Bind a re-adopted runner exec job to this daemon's lease, so dead-lease
-    /// recovery of its former daemon leaves it to its new supervisor.
-    pub(crate) fn adopt_runner_exec_job(&self, job_id: Uuid) -> Result<()> {
+    /// recovery of its former daemon leaves it to its new supervisor. That
+    /// supervisor holds the returned liveness for its whole life, so a child
+    /// that exits is not taken for one nobody will harvest (#21039).
+    pub(crate) fn adopt_runner_exec_job(&self, job_id: Uuid) -> Result<LocalChildWorkerLiveness> {
         let lease_id = self.daemon_lease_id.clone().ok_or_else(|| {
             Error::internal_unexpected("re-adopting a runner exec job requires a daemon lease")
         })?;
@@ -3261,7 +3264,7 @@ impl JobStore {
                 ));
             }
             stored.job.daemon_lease_id = Some(lease_id);
-            Ok(())
+            Ok(LocalChildWorkerLiveness::register(self, job_id))
         })
     }
 

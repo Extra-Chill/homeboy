@@ -93,8 +93,8 @@ fn harvest_candidate_commit_with_bundle(
 ) -> Result<(), HarvestError> {
     // Only Homeboy's harvest may assert a candidate or its continuation baseline.
     outcome.candidate = None;
+    outcome.gate_feedback_baseline = None;
     if let Some(metadata) = outcome.metadata.as_object_mut() {
-        metadata.remove("gate_feedback_baseline");
         metadata.remove("candidate_harvest_shape");
         metadata.remove("candidate_rebased_head_sha");
     }
@@ -118,21 +118,14 @@ fn harvest_candidate_commit_with_bundle(
             ),
         );
     let commit = Some(&commit);
-    let feedback = (running.request.metadata["cook_loop"]["kind"] == "deterministic-gate-feedback")
+    let feedback_candidate = (running.request.metadata["cook_loop"]["kind"]
+        == "deterministic-gate-feedback")
         .then(|| {
-            serde_json::json!({
-                "candidate_commit": running.request.inputs["cook_loop"]["candidate_commit"],
-            })
-        });
-    let feedback_candidate = feedback
-        .as_ref()
-        .map(|baseline| {
-            serde_json::from_value::<crate::agent_task::AgentTaskCandidate>(
-                baseline["candidate_commit"].clone(),
+            crate::agent_task_candidate_tree::cook_loop_candidate(&running.request).ok_or_else(
+                || HarvestError::CandidateTreeMismatch {
+                    message: "gate feedback has no immutable candidate".into(),
+                },
             )
-            .map_err(|_| HarvestError::CandidateTreeMismatch {
-                message: "gate feedback has no immutable candidate".into(),
-            })
         })
         .transpose()?;
     // A derived feedback checkout starts at the previous internal candidate,
@@ -159,7 +152,7 @@ fn harvest_candidate_commit_with_bundle(
                 base,
                 start,
                 run_id,
-                feedback.as_ref().map(|_| base),
+                feedback_candidate.as_ref().map(|_| base),
                 commit,
             ),
             &mut replay_conflict,
@@ -187,7 +180,7 @@ fn harvest_candidate_commit_with_bundle(
         base,
         start,
         run_id,
-        feedback,
+        feedback: feedback_candidate.as_ref(),
         harvested_from_source,
         replay_conflicted: replay_conflict.is_some(),
         bundle,
@@ -215,7 +208,7 @@ struct CandidateEvidence<'a> {
     base: &'a str,
     start: Option<&'a str>,
     run_id: &'a str,
-    feedback: Option<serde_json::Value>,
+    feedback: Option<&'a crate::agent_task::AgentTaskCandidate>,
     harvested_from_source: bool,
     replay_conflicted: bool,
     bundle: bool,
@@ -310,9 +303,7 @@ fn write_candidate_evidence(evidence: CandidateEvidence<'_>) -> Result<(), Harve
         }
     }
     outcome.metadata["source_provenance"] = serde_json::json!(running.source_provenance);
-    if let Some(feedback) = feedback {
-        outcome.metadata["gate_feedback_baseline"] = feedback;
-    }
+    outcome.gate_feedback_baseline = feedback.cloned();
     if harvested_from_source {
         outcome.metadata["candidate_harvest_root"] = serde_json::json!({
             "kind": "source_workspace",
@@ -1030,6 +1021,7 @@ pub(super) fn committed_harvest_preflight_outcome(task_id: String) -> AgentTaskO
         candidate: None,
         provider_readiness_routing: None,
         provider_readiness_exhaustion: None,
+        gate_feedback_baseline: None,
     }
 }
 
@@ -1342,6 +1334,7 @@ mod committed_harvest_tests {
             runtime_tools: Vec::new(),
             metadata: serde_json::json!({ "cook_loop": { "kind": "deterministic-gate-feedback" }}),
             provider_readiness_routing: None,
+            cook_baseline: None,
         }
     }
 
@@ -1859,7 +1852,7 @@ mod committed_harvest_tests {
             let evidence = baseline.capability().verified_baseline_provenance();
             assert_eq!(git(&baseline.path, &["rev-parse", "HEAD^"]), base);
             assert_eq!(git(&baseline.path, &["rev-parse", "HEAD^{tree}"]), tree);
-            assert_ne!(evidence["baseline_commit"], candidate);
+            assert_ne!(evidence.baseline_commit, candidate);
             request.workspace.root = Some(baseline.path.display().to_string());
             // Only serialized evidence crosses the Lab boundary, not capability.
             register_lab_workspace_provenance_provider(Box::new(VerifiedTransport));
@@ -2054,6 +2047,7 @@ mod committed_harvest_tests {
             runtime_tools: Vec::new(),
             metadata: serde_json::Value::Null,
             provider_readiness_routing: None,
+            cook_baseline: None,
         };
         let running = RunningTask {
             task_id: "task-1".to_string(),
@@ -2150,6 +2144,7 @@ mod committed_harvest_tests {
             runtime_tools: Vec::new(),
             metadata: serde_json::Value::Null,
             provider_readiness_routing: None,
+            cook_baseline: None,
         };
 
         let preflight =
@@ -2219,6 +2214,7 @@ mod committed_harvest_tests {
             runtime_tools: Vec::new(),
             metadata: serde_json::Value::Null,
             provider_readiness_routing: None,
+            cook_baseline: None,
         };
 
         let preflight =
@@ -2269,6 +2265,7 @@ mod committed_harvest_tests {
             runtime_tools: Vec::new(),
             metadata: serde_json::Value::Null,
             provider_readiness_routing: None,
+            cook_baseline: None,
         };
         let running = RunningTask {
             task_id: "reaped-task".to_string(),
@@ -2545,18 +2542,10 @@ mod committed_harvest_tests {
                 AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
             );
             assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), base);
-            assert!(!failed.provenance["gate_feedback_baseline"]["current_diff"]
-                .as_str()
-                .unwrap()
-                .is_empty());
+            let feedback = failed.gate_feedback_baseline.clone().unwrap();
+            assert!(!feedback.current_diff.is_empty());
 
-            let mut request = gate_feedback_request(
-                &workspace,
-                failed.provenance["gate_feedback_baseline"]["current_diff"]
-                    .as_str()
-                    .unwrap()
-                    .into(),
-            );
+            let mut request = gate_feedback_request(&workspace, feedback.current_diff);
             request.inputs["cook_loop"]["candidate_commit"] =
                 failed.provenance["candidate_commit"].clone();
             let preflight =

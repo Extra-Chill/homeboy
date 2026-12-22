@@ -2194,7 +2194,7 @@ fn plan_cook_recovery_for_cook(
             .and_then(|()| {
                 for attempt in &recipe.attempts {
                     agent_task_lifecycle::reject_retired_plan_workspace_evidence(
-                        &attempt.plan.metadata,
+                        &attempt.plan,
                         &attempt.run_id,
                     )?;
                 }

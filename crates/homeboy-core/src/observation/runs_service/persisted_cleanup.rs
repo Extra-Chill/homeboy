@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::terminal_file_state::{cook_retains_run, ownership_deadline};
+use super::terminal_file_state::{cook_retains_run, CookRetentionWalk};
 use super::*;
 
 /// Plan (and optionally apply) persisted-artifact cleanup against a freshly
@@ -59,7 +59,7 @@ pub fn cleanup_persisted_artifacts_with_store(
         Some(root) => crate::worktree::run_ids_owning_active_worktrees_in_root(root)?,
         None => Default::default(),
     };
-    let deadline = ownership_deadline(None);
+    let mut walk = CookRetentionWalk::new(None);
     let mut cook_owners = HashMap::new();
     for candidate in &candidates {
         let run_id = &candidate.artifact.run_id;
@@ -72,7 +72,7 @@ pub fn cleanup_persisted_artifacts_with_store(
             let retained = match cook_owners.get(run_id) {
                 Some(retained) => *retained,
                 None => {
-                    let retained = cook_retains_run(store, root, run_id, deadline)?;
+                    let retained = cook_retains_run(store, root, run_id, &mut walk)?;
                     cook_owners.insert(run_id, retained);
                     retained
                 }

@@ -121,7 +121,7 @@ pub(super) fn validate_cook_subjects(
 /// check that can reject a Cook. It covers the argument and gate rules
 /// (including test-gate inference), the repository/component identity, and
 /// the identity of an already materialized destination. Preview, synchronous
-/// submission, the `--detach` submitting process and the detached child all
+/// submission, the detaching submitting process and the detached child all
 /// call this one function before any lifecycle record exists, so a Cook that
 /// passes here cannot fail later on any of these checks. It binds the resolved
 /// repository identity onto `args` and returns the resolved repository.
@@ -788,7 +788,7 @@ pub(super) fn run_preflight_cook_execution(
         }
     });
     if let Some(prepared_base_sha) = &args.prepared_base_sha {
-        initial_plan.metadata["cook_prepared_base_sha"] = Value::String(prepared_base_sha.clone());
+        initial_plan.cook_prepared_base_sha = Some(prepared_base_sha.clone());
     }
     // Empty recipe title delegates to the validated agent form after candidate gates.
     let title = args.title.clone().unwrap_or_default();
@@ -1314,15 +1314,28 @@ pub(super) fn validate_cook_provider_execution_plan(
 ) -> homeboy::core::Result<homeboy::agents::agent_task_schedule::AgentTaskPlan> {
     let mut readiness_cache =
         homeboy::agents::agent_task_provider::ProviderRuntimeReadinessCache::process_local();
+    let preflight = homeboy_core::parsed_command_preflight::captured_result();
+    // Routing persists this Cook as a queued admission that selects its
+    // placement on replay, so the absent placement is a wait, not a rejection.
+    if preflight.as_ref().is_some_and(|preflight| {
+        crate::commands::infra::route::cook_requires_unmaterialized_admission_for_placement(
+            preflight.placement.requested,
+            preflight,
+        )
+    }) {
+        return homeboy::agents::agent_task_provider::admit_deferred_plan_provider_dispatchability(
+            plan,
+            catalog,
+            &mut readiness_cache,
+        );
+    }
     // A Lab-placed Cook proves provider readiness on the runner with the
     // runner's credentials; controller-local credentials must not reject it.
     let selected_plan = homeboy::agents::agent_task_provider::admit_plan_provider_dispatchability(
         &plan,
         &catalog,
         &mut readiness_cache,
-        homeboy_core::parsed_command_preflight::captured_result()
-            .as_ref()
-            .map(|result| &result.placement),
+        preflight.as_ref().map(|result| &result.placement),
     )?;
     Ok(selected_plan)
 }

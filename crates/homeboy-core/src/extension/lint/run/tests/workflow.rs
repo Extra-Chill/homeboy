@@ -817,8 +817,138 @@ esac
     });
 }
 
+/// A repo whose committed `config` breaks the PHPStan stand-in when it says
+/// `broken`, and whose `finding` file names the tool that reports one.
+fn run_lint_against_base(
+    base_config: &str,
+    candidate_config: &str,
+    finding: Option<&str>,
+) -> crate::extension::lint::LintCommandOutput {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let source = tempfile::tempdir().expect("source dir");
+        let git = |args: &[&str]| homeboy_test_support::git::output(source.path(), args);
+        let write = |file: &str, text: &str| {
+            std::fs::write(source.path().join(file), text).expect("fixture file")
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "homeboy@example.com"]);
+        git(&["config", "user.name", "Homeboy Test"]);
+        write("legacy.php", "<?php // base\n");
+        write("config", base_config);
+        write("finding", "");
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        git(&["branch", "baseline"]);
+        write("legacy.php", "<?php // candidate\n");
+        write("config", candidate_config);
+        write("finding", finding.unwrap_or_default());
+        git(&["commit", "-qam", "candidate"]);
+
+        let component = routed_lint_component(
+            home.path(),
+            source.path(),
+            r#"#!/bin/sh
+cd "$HOMEBOY_COMPONENT_PATH"
+printf '[]' > "$HOMEBOY_LINT_FINDINGS_FILE"
+if grep -q broken config; then
+  echo 'homeboy-extension-runner unavailable: unrelated notice' >&2
+  echo "In NeonCachedFileReader.php line 45: Duplicated key 'scanFiles'" >&2
+  printf '[{"tool":"phpcs","status":"passed","finding_count":0},{"tool":"phpstan","status":"error","finding_count":0,"metadata":{"reason":"Duplicated key scanFiles (config: %s/config)"}}]' "$PWD" > "$HOMEBOY_LINT_PRODUCERS_FILE"
+  exit 2
+fi
+tool="$(cat finding)"
+if [ -n "$tool" ]; then
+  printf '[{"tool":"%s","message":"found","fingerprint":"found","file":"legacy.php"}]' "$tool" > "$HOMEBOY_LINT_FINDINGS_FILE"
+  exit 1
+fi
+printf '[{"tool":"phpcs","status":"passed","finding_count":0},{"tool":"phpstan","status":"passed","finding_count":0}]' > "$HOMEBOY_LINT_PRODUCERS_FILE"
+"#,
+        );
+        let mut args = lint_args();
+        args.changed_since = Some("baseline".to_string());
+        args.precomputed_changed_files = Some(vec!["legacy.php".to_string()]);
+        let result =
+            run_main_lint_workflow(&component, source.path(), args, &RunDir::create().unwrap())
+                .expect("workflow result");
+        crate::extension::lint::report::from_main_workflow(result).0
+    })
+}
+
 #[test]
-fn invalid_git_base_measurement_fails_even_with_clean_candidate() {
+fn clean_candidate_passes_and_notes_an_invalid_base() {
+    let output = run_lint_against_base("broken", "ok", None);
+
+    assert_eq!((output.status.as_str(), output.exit_code), ("passed", 0));
+    assert!(output.failure.is_none());
+    let hints = output.hints.unwrap().join("\n");
+    assert!(
+        hints.contains("base's own lint config or tooling is broken"),
+        "{hints}"
+    );
+    // The config path is reported relative to the removed base checkout.
+    assert!(
+        hints.contains("phpstan: Duplicated key scanFiles (config: config)"),
+        "{hints}"
+    );
+}
+
+#[test]
+fn findings_an_invalid_base_cannot_judge_are_baseline_invalid() {
+    let output = run_lint_against_base("broken", "ok", Some("phpstan"));
+
+    assert_eq!((output.status.as_str(), output.exit_code), ("error", 2));
+    let failure = output.failure.unwrap();
+    assert_eq!(
+        serde_json::to_value(&failure.category).unwrap(),
+        "baseline_invalid"
+    );
+    let provenance = output.baseline_provenance.unwrap();
+    assert_eq!(provenance["resolution"], "baseline_invalid");
+    assert_eq!(provenance["compared"], false);
+    for text in [
+        "phpstan: Duplicated key scanFiles (config: config)",
+        "Base output tail:",
+        "In NeonCachedFileReader.php line 45: Duplicated key 'scanFiles'",
+    ] {
+        assert!(failure.summary.contains(text), "{}", failure.summary);
+    }
+}
+
+#[test]
+fn findings_from_a_producer_the_base_did_measure_still_fail_the_candidate() {
+    let output = run_lint_against_base("broken", "ok", Some("phpcs"));
+
+    assert_eq!((output.status.as_str(), output.exit_code), ("failed", 1));
+    assert_eq!(
+        output.failure.unwrap().category,
+        homeboy_extension_contract::PhaseFailureCategory::Findings
+    );
+}
+
+#[test]
+fn candidate_analyzer_failure_is_a_tool_error_with_its_own_cause() {
+    for base in ["ok", "broken"] {
+        let output = run_lint_against_base(base, "broken", None);
+
+        assert_eq!((output.status.as_str(), output.exit_code), ("error", 2));
+        let failure = output.failure.unwrap();
+        assert_eq!(
+            failure.category,
+            homeboy_extension_contract::PhaseFailureCategory::Infrastructure
+        );
+        assert!(
+            failure
+                .summary
+                .contains("phpstan unavailable: Duplicated key scanFiles"),
+            "{}",
+            failure.summary
+        );
+    }
+}
+
+/// A base run that declares no producer measured nothing at all.
+#[test]
+fn wholly_unmeasured_git_base_does_not_fail_a_clean_candidate() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let source = tempfile::tempdir().expect("source dir");
         let run_git = |args: &[&str]| homeboy_test_support::git::output(source.path(), args);
@@ -856,15 +986,20 @@ exit 2
         )
         .expect("workflow result");
 
-        assert_eq!((result.status.as_str(), result.exit_code), ("error", 2));
-        assert!(result.infrastructure_failure);
+        assert_eq!((result.status.as_str(), result.exit_code), ("passed", 0));
+        assert!(!result.infrastructure_failure);
         assert!(result.baseline_comparison.is_none());
-        assert!(
-            !result
-                .baseline_provenance
-                .expect("baseline provenance")
-                .compared
+        let provenance = result.baseline_provenance.expect("baseline provenance");
+        assert!(!provenance.compared);
+        assert_eq!(
+            provenance.resolution,
+            crate::extension::lint::baseline::LintBaselineResolution::BaselineInvalid
         );
+        assert!(provenance
+            .base_failure
+            .expect("base failure")
+            .output_tail
+            .contains("Invalid ESLint measurement"));
     });
 }
 

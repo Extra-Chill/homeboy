@@ -139,7 +139,7 @@ pub fn verify_candidate_ref(
 pub(crate) fn validate_destination(
     repo: &Path,
     candidate: &AgentTaskCandidate,
-    feedback: Option<&serde_json::Value>,
+    feedback: Option<&AgentTaskCandidate>,
 ) -> Result<()> {
     super::validate_candidate_commit(repo, candidate)?;
     let head = run_git_trimmed(repo, &["rev-parse", "HEAD"])?;
@@ -162,14 +162,14 @@ pub(crate) fn validate_destination(
         }
         .into());
     }
-    if let Some(baseline) = feedback {
+    if feedback.is_some() {
         // The previous candidate was never laid onto this destination (or was
         // rolled back): a clean base takes the new full candidate directly.
         if clean_at(repo, &candidate.base_sha)? {
             return Ok(());
         }
         let previous = crate::agent_task_candidate_tree::validate_gate_feedback_candidate_baseline(
-            repo, baseline,
+            repo, feedback,
         )?;
         if previous.base_sha != candidate.base_sha
             || run_git_trimmed(repo, &["write-tree"])? != previous.tree_sha
@@ -207,7 +207,7 @@ pub fn materialize_candidate_tree(repo: &Path, candidate: &AgentTaskCandidate) -
 pub(crate) fn materialize_candidate_tree_with_feedback(
     repo: &Path,
     candidate: &AgentTaskCandidate,
-    feedback: Option<&serde_json::Value>,
+    feedback: Option<&AgentTaskCandidate>,
 ) -> Result<()> {
     let fresh_base = feedback.is_some() && clean_at(repo, &candidate.base_sha)?;
     validate_destination(repo, candidate, feedback)?;
@@ -223,9 +223,7 @@ pub(crate) fn materialize_candidate_tree_with_feedback(
     }
     let previous = feedback
         .filter(|_| !fresh_base)
-        .and_then(|baseline| baseline.pointer("/candidate_commit/candidate_sha"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("HEAD");
+        .map_or("HEAD", |baseline| baseline.candidate_sha.as_str());
     run_git_trimmed(
         repo,
         &["read-tree", "-u", "-m", previous, &candidate.candidate_sha],

@@ -2952,13 +2952,8 @@ fn list_sparse_scope_fills_matching_pages_without_duplicates_or_skips() {
 #[test]
 fn list_sparse_scope_reports_incomplete_search_before_matches_beyond_window() {
     with_isolated_home(|_| {
-        for index in 0..101 {
-            persist_discovery_record(
-                &format!("unrelated-{index:03}"),
-                "fix/unrelated",
-                RunExecutionState::Running,
-            );
-        }
+        persist_discovery_record("unrelated", "fix/other", RunExecutionState::Running);
+        copy_run_rows("unrelated", 100);
         for run_id in ["match-a", "match-b", "match-c"] {
             persist_discovery_record(run_id, "fix/window-match", RunExecutionState::Running);
         }

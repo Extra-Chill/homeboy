@@ -263,6 +263,7 @@ fn deferred_materialization_binds_nested_component_without_replacing_repository_
                 runtime_tools: Vec::new(),
                 metadata: Value::Null,
                 provider_readiness_routing: None,
+                cook_baseline: None,
             }],
         );
         plan.group_key = Some("blocks-engine".to_string());
@@ -896,6 +897,7 @@ fn seed_substantive_candidate_aggregate(
                 candidate,
                 provider_readiness_routing: None,
                 provider_readiness_exhaustion: None,
+                gate_feedback_baseline: None,
             }],
             events: Vec::new(),
             artifact_lineage: Vec::new(),
@@ -3118,6 +3120,7 @@ fn batch_cook_options(
                     runtime_tools: Vec::new(),
                     metadata: Value::Null,
                     provider_readiness_routing: None,
+                    cook_baseline: None,
                 }],
             ),
         },
@@ -3679,8 +3682,7 @@ fn pr_rework_pins_the_preview_merge_base_and_keeps_the_pr_head() {
             options.identity.initial_plan.metadata["cook_issue_resolution"] =
                 serde_json::json!({ "route": "pr_rework", "pr_url": url });
             if let Some(prepared) = prepared {
-                options.identity.initial_plan.metadata["cook_prepared_base_sha"] =
-                    Value::String(prepared.to_string());
+                options.identity.initial_plan.cook_prepared_base_sha = Some(prepared.to_string());
             }
             store
                 .persist_initial_recipe(&options)
@@ -5489,8 +5491,7 @@ fn pending_issue_cook_ensures_native_destination_at_declared_base_pin() {
         options.workspace.to_worktree = "fixture@native-provision".to_string();
         options.identity.initial_plan.tasks[0].workspace.task_url =
             Some("https://example.test/issues/8017".into());
-        options.identity.initial_plan.metadata["cook_prepared_base_sha"] =
-            Value::String(pin.clone());
+        options.identity.initial_plan.cook_prepared_base_sha = Some(pin.clone());
         options.identity.initial_plan.metadata["cook_provision"] = serde_json::json!({
             "action": "lookup_pending",
             "kind": "provider",
@@ -10220,6 +10221,7 @@ fn cook_returns_after_accepted_detached_attempt_without_waiting_for_daemon_compl
                 runtime_tools: Vec::new(),
                 metadata: Value::Null,
                 provider_readiness_routing: None,
+                cook_baseline: None,
             }],
         );
         let result = run_cook(CookContext::new(
@@ -18198,11 +18200,10 @@ fn cook_takes_over_a_nonterminal_destination_after_driver_death() {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(evidence["prior_run_id"], prior_run);
+        assert_eq!(evidence.prior_run_id, prior_run);
         assert_eq!(porcelain(&target), "");
-        assert!(evidence["recovery_command"]
-            .as_str()
-            .unwrap()
+        assert!(evidence
+            .recovery_command
             .contains("cherry-pick --no-commit"));
     });
 }
@@ -18259,30 +18260,32 @@ fn run_cook_preserves_prior_failed_candidate_before_detached_dispatch() {
         let prior = test_lifecycle_store()
             .read_record(&prior_run)
             .expect("prior record");
-        let evidence = &prior.metadata["cook_prior_attempt_candidate_preservation"];
-        assert_eq!(evidence["preserved_by_run_id"], run_id);
+        let evidence = prior
+            .cook_baseline()
+            .and_then(|baseline| baseline.prior_attempt_candidate.as_ref())
+            .expect("preservation evidence");
+        assert_eq!(evidence.preserved_by_run_id, run_id);
         // The destination is clean at its unchanged base.
         assert_eq!(porcelain(&target), "");
         assert_eq!(
             homeboy_test_support::git::output(&target, &["rev-parse", "HEAD"]),
             head_before
         );
-        assert_eq!(evidence["action"], "preserved_and_reset");
-        assert_eq!(evidence["prior_run_id"], prior_run);
-        assert_eq!(evidence["prior_run_state"], "failed");
-        assert_eq!(evidence["changed_path_count"], 2);
+        assert_eq!(evidence.prior_run_id, prior_run);
+        assert_eq!(evidence.prior_run_state, RunExecutionState::Failed);
+        assert_eq!(evidence.changed_path_count, 2);
         assert_eq!(
-            evidence["changed_paths"],
-            serde_json::json!(["tracked.txt", "tests/runtime-smoke.php"])
+            evidence.changed_paths,
+            ["tracked.txt", "tests/runtime-smoke.php"]
         );
 
         // The candidate is reachable from a durable ref and contains both the
         // tracked edit and the untracked file.
-        let reference = evidence["ref"].as_str().expect("ref").to_string();
+        let reference = &evidence.reference;
         assert!(reference.starts_with(&format!("refs/homeboy/preserved-candidates/{prior_run}/")));
         assert_eq!(
-            homeboy_test_support::git::output(&target, &["rev-parse", &reference]),
-            evidence["commit"].as_str().expect("commit")
+            homeboy_test_support::git::output(&target, &["rev-parse", reference]),
+            evidence.commit
         );
         assert_eq!(
             homeboy_test_support::git::output(
@@ -18300,7 +18303,7 @@ fn run_cook_preserves_prior_failed_candidate_before_detached_dispatch() {
         );
 
         // The recorded recovery command restores the prior candidate.
-        let recovery = evidence["recovery_command"].as_str().expect("recovery");
+        let recovery = &evidence.recovery_command;
         let restored = Command::new("sh")
             .args(["-c", recovery])
             .output()
@@ -19216,11 +19219,11 @@ fn cook_test_delta_stops_before_dispatch_when_base_is_not_comparable() {
     for (output, reason) in [
         (
             "echo 'error: could not compile fixture' >&2",
-            "no complete parseable test identities",
+            "no complete parseable test identities; gate output: /",
         ),
         (
             "echo 'FAIL fixture.test.ts > only test'; echo 'Tests 1 failed (1)'",
-            "whole test suite is red",
+            "whole test suite is red; failing tests: fixture.test.ts > only test",
         ),
     ] {
         homeboy_core::test_support::with_isolated_home(|_| {
@@ -19308,6 +19311,10 @@ fn cook_repro_that_fails_on_base_and_passes_on_candidate_is_verified() {
         let record = agent_task_lifecycle::reconcile_status(&options.identity.initial_run_id)
             .expect("the dispatched Cook has a durable run");
         assert_ne!(record.state(), RunExecutionState::Failed);
+        assert!(record
+            .cook_baseline()
+            .and_then(|baseline| baseline.repro_base.as_ref())
+            .is_some_and(|evidence| evidence.reproduces()));
         let evidence = super::super::cook_repro::recorded_repro_base_evidence(
             &test_lifecycle_store(),
             &options.identity.cook_id,
@@ -19896,6 +19903,7 @@ fn diverged_workspace_base_ancestry_preflight_is_deterministic_not_transport_ret
                 runtime_tools: Vec::new(),
                 metadata: Value::Null,
                 provider_readiness_routing: None,
+                cook_baseline: None,
             },
             "workspace_base_ancestry_preflight",
             &diverged,
@@ -19975,8 +19983,7 @@ fn workspace_snapshot_fence_invalidation_is_retryable_without_provider_execution
             serde_json::json!({ "worktree_provision": { "kind": "explicit_cwd" } });
         // A preview-prepared base ahead of the caller's checkout is what
         // projects an isolated attempt snapshot for an explicit workspace.
-        options.identity.initial_plan.metadata["cook_prepared_base_sha"] =
-            serde_json::Value::String(prepared_base);
+        options.identity.initial_plan.cook_prepared_base_sha = Some(prepared_base);
         options.provider_transport.attempt_dispatcher = None;
         let drift = destination.clone();
         crate::agent_task_scheduler::set_snapshot_fence_test_hook(move || {

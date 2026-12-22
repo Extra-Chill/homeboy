@@ -1616,18 +1616,21 @@ fn lab_cook_attempt_attaches_baseline_to_bound_task_not_source_task() {
         "source_run_id": "cook-dirty-baseline",
         "source_task_id": "prior-task",
         "bound_task_id": "task",
+        "baseline_commit": "9876543210987654321098765432109876543210",
+        "parent_snapshot_identity": null,
+        "baseline_admission": null,
         "baseline_tree": "0123456789012345678901234567890123456789",
         "preexisting_candidate": true,
     });
 
-    super::attach_verified_cook_baseline(&mut plan, &baseline);
+    super::attach_verified_cook_baseline(
+        &mut plan,
+        &serde_json::from_value(baseline.clone()).expect("baseline evidence"),
+    );
     let serialized = serde_json::to_string(&plan).expect("serialize run plan");
     let run_plan: serde_json::Value = serde_json::from_str(&serialized).expect("parse run plan");
 
-    assert_eq!(
-        run_plan["tasks"][0]["metadata"]["verified_cook_baseline"],
-        baseline
-    );
+    assert_eq!(run_plan["tasks"][0]["cook_baseline"]["verified"], baseline);
 }
 
 /// A recovered gate-feedback retry must hand the Lab its task-bound derived
@@ -1642,8 +1645,10 @@ fn recovered_retry_carries_its_task_bound_cook_baseline_to_lab() {
                 "executor": { "backend": "fixture" },
                 "instructions": "continue",
                 "workspace": { "root": "/runner/workspace" },
-                "metadata": { "verified_cook_baseline": {
-                    "bound_task_id": bound, "preexisting_candidate": false,
+                "cook_baseline": { "verified": {
+                    "source_run_id": "source", "source_task_id": "cook",
+                    "bound_task_id": bound, "baseline_commit": "commit",
+                    "baseline_tree": "tree", "preexisting_candidate": false,
                 }},
             }))
             .expect("task")],
@@ -1652,7 +1657,7 @@ fn recovered_retry_carries_its_task_bound_cook_baseline_to_lab() {
     let bound = plan("cook-gate-fix-2");
     assert_eq!(
         super::retry_verified_cook_baseline(&bound),
-        bound.tasks[0].metadata.get("verified_cook_baseline")
+        bound.tasks[0].verified_cook_baseline()
     );
     assert_eq!(
         super::retry_verified_cook_baseline(&plan("other-task")),
@@ -2831,8 +2836,10 @@ fn retry_handoff_restores_distinct_cook_candidate_source_after_baseline_cleanup(
                                 "branch": "fix/cook-distinct-source",
                             }
                         }
-                    },
-                    "cook_initial_candidate_baseline": {
+                    }
+                },
+                "cook_baseline": {
+                    "initial_candidate": {
                         "source_root": source.path(),
                         "commit": "fixture-commit",
                         "tree": "fixture-tree",

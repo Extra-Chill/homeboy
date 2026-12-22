@@ -97,5 +97,6 @@ fn candidate_adoption_failure(message: String) -> AgentTaskOutcome {
         candidate: None,
         provider_readiness_routing: None,
         provider_readiness_exhaustion: None,
+        gate_feedback_baseline: None,
     }
 }

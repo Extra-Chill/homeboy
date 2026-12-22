@@ -95,8 +95,13 @@ durable apply, request `--full` when submitting, then retrieve the saved rows
 with `cleanup status <job-id> --full`. Replaying an apply observes a new pass,
 not the original results.
 
-The cursor walks leases oldest first and uses stable resource-path identities,
-so deleting earlier candidates does not shift the next page. Cursorless apply
+Each apply first drops index rows nothing needs any more: the lease is finalized
+and past its default retention window, and its directory, Git worktree
+registration, and recovery artifacts are all gone. This covers the whole index
+whatever the cursor or `--limit`, and `--older-than-days` does not affect it.
+
+The cursor walks leases oldest first and names a place in creation order,
+so deleting earlier candidates or index rows does not shift the next page. Cursorless apply
 (including the daemon's maintenance passes and hourly retention workflow) shares a saved cursor; dry runs do not advance it.
 Follow an explicit continuation until it is absent, then begin a fresh sweep to
 reconsider retained resources and newly registered identities. Each apply
@@ -357,7 +362,7 @@ apply.
 | `shared-cargo-targets` | — (aggregate only) | Shared Cargo target stores | Directories under the resolved shared Cargo target root | `retention.shared_store_days` and byte budget for lifecycle-backed stores; stores without a last-used record must pass the mtime idle floor. Active leases and locks protect stores |
 | `caller-cargo-targets` | — (aggregate only) | Cargo target directories Homeboy did not create, under the OS temp dir, the runtime temp root, controller scratch, and the parent directories of registered component checkouts (at most 4 levels deep), plus the XDG cache dir and `$HOME` (at most 2 levels deep, hidden entries skipped, `.rustc_info.json` required) | Cargo's `CACHEDIR.TAG` signature plus a Cargo layout (`debug/`, `release/`, or `.rustc_info.json`); targets inside a Git worktree (owned by `repo-artifacts`) and Homeboy-managed stores (owned by `shared-cargo-targets`) are never candidates | Fixed 24h idle floor over the newest top-level entry and `.fingerprint` mtime. A running process whose `CARGO_TARGET_DIR` names the target, a held `.cargo-lock`, and a registered caller-owned explicit target all retain. Not part of unattended retention |
 
-Both run categories measure age from when the run finished. Passed runs age out after 7 days; high-volume internal kinds (`cli-invocation`, `cleanup`, `cleanup.artifacts`, `daemon-pass`) still age out after 2 days. Failed, cancelled, and interrupted runs otherwise use the configured window. The shortest matching window wins and never exceeds `retention.terminal_run_days`. `--older-than-days` replaces all age rules without bypassing ownership protections for active worktrees, open Cooks, pending recovery, or unmerged PR candidates.
+Both run categories measure age from when the run finished. Passed runs age out after 7 days; high-volume internal kinds (`cli-invocation`, `cleanup`, `cleanup.artifacts`, `daemon-pass`) still age out after 2 days. Failed, cancelled, and interrupted runs otherwise use the configured window. The shortest matching window wins and never exceeds `retention.terminal_run_days`. `--older-than-days` replaces all age rules without bypassing ownership protections for active worktrees, open Cooks, pending recovery, open PRs, or candidates no PR carries. A run whose PR merged or closed is released, unless it holds a candidate that PR was not shown to carry; a PR whose state GitHub does not confirm keeps its run. Each pass asks GitHub about a PR at most once.
 
 The `persisted-run-artifacts` sweep applies the fixed `P30D` TTL to directories
 under `artifacts/agent-task/executor-evidence`, measured from each run directory's

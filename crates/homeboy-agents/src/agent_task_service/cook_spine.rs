@@ -2,7 +2,7 @@
 
 use super::cook::*;
 use super::cook_pre_execution::{cook_stop_reason, refusal_message};
-use crate::agent_task::WorkspaceEvidence;
+use crate::agent_task::{InitialCandidateBaseline, WorkspaceEvidence};
 use homeboy_core::cook_status::GateVerdict;
 
 /// What Cook admission hands the attempt loop: the effective request and
@@ -42,7 +42,7 @@ fn resolve_cook_admission(
     lifecycle_store.require_detached_cook_handoff_fence_open(&options.identity.cook_id)?;
     let run_id = &options.identity.initial_run_id;
     agent_task_lifecycle::reject_retired_plan_workspace_evidence(
-        &options.identity.initial_plan.metadata,
+        &options.identity.initial_plan,
         run_id,
     )?;
     if lifecycle_store.record_exists(run_id)? {
@@ -148,7 +148,7 @@ fn resolve_cook_admission(
     let recipe = recipe_materialization.recipe;
     for attempt in &recipe.attempts {
         agent_task_lifecycle::reject_retired_plan_workspace_evidence(
-            &attempt.plan.metadata,
+            &attempt.plan,
             &attempt.run_id,
         )?;
     }
@@ -186,7 +186,7 @@ fn resolve_cook_admission(
                 // execution evidence, not a task-worktree identity.
                 let continuation_plan = lifecycle_store.read_controller_plan(&attempt.run_id)?;
                 agent_task_lifecycle::reject_retired_plan_workspace_evidence(
-                    &continuation_plan.metadata,
+                    &continuation_plan,
                     &attempt.run_id,
                 )?;
                 rebind_baseline_continuation_workspace(&mut reconstructed, &continuation_plan)?;
@@ -1287,7 +1287,7 @@ pub(super) fn run_cook_spine(
             let record = lifecycle_store.read_record_bounded(&run_id)?;
             agent_task_lifecycle::reject_retired_run_workspace_evidence(&record.metadata, &run_id)?;
         }
-        agent_task_lifecycle::reject_retired_plan_workspace_evidence(&plan.metadata, &run_id)?;
+        agent_task_lifecycle::reject_retired_plan_workspace_evidence(&plan, &run_id)?;
         // A lost controller watch must adopt the existing daemon result, not
         // consume another provider attempt or retain the transport failure.
         agent_task_lifecycle::recover_disconnected_runner_in_store(lifecycle_store, &run_id)?;
@@ -1489,10 +1489,10 @@ pub(super) fn run_cook_spine(
                             }),
                         );
                         task.workspace.root = Some(baseline.path.display().to_string());
-                        task.metadata["cook_initial_candidate_baseline"] = serde_json::json!({
-                            "source_root": options.workspace.source_worktree_path,
-                            "commit": baseline.capability.commit(),
-                            "tree": baseline.capability.tree(),
+                        task.bind_initial_candidate_baseline(InitialCandidateBaseline {
+                            source_root: options.workspace.source_worktree_path.clone(),
+                            commit: baseline.capability.commit().to_string(),
+                            tree: baseline.capability.tree().to_string(),
                         });
                     }
                 }
@@ -2508,10 +2508,10 @@ fn observe_cook_attempt(
                     attempt,
                     max_attempts: attempt_limit,
                     source_run_id: Some(run_id.clone()),
-                    current_diff: gate_feedback_current_diff(&promotion),
+                    current_diff: gate_feedback_current_diff(&promotion)?,
                     review_form: None,
+                    previous_failure_set: Some(Vec::new()),
                     metadata: serde_json::json!({
-                        "previous_failure_set": Value::Null,
                         "intentional_no_change": Value::Null,
                     }),
                 });
@@ -3210,9 +3210,8 @@ fn decide_cook_attempt(
         .last()
         .and_then(|attempt| attempt.feedback.as_ref())
         .and_then(|feedback| feedback.follow_up_request.as_ref())
-        .and_then(|request| request.inputs.pointer("/cook_loop/failure_set"))
-        .cloned()
-        .unwrap_or(Value::Null);
+        .map(crate::agent_task_cook_loop::recorded_failure_set)
+        .unwrap_or_default();
     let feedback_promotion = promotion.clone();
     let loop_options = AgentTaskCookLoopOptions {
         source_request: source_request.clone(),
@@ -3220,12 +3219,12 @@ fn decide_cook_attempt(
         attempt,
         max_attempts: attempt_limit,
         source_run_id: Some(run_id.clone()),
-        current_diff: gate_feedback_current_diff(&promotion),
+        current_diff: gate_feedback_current_diff(&promotion)?,
         // The form is publication evidence. A no-finalize Cook preserves
         // the verified patch for review without entering finalization.
         review_form: review_form.clone(),
+        previous_failure_set: Some(previous_failure_set),
         metadata: serde_json::json!({
-            "previous_failure_set": previous_failure_set,
             "intentional_no_change": intentional_no_change,
             "pending_operator_feedback": crate::agent_task_feedback::has_pending(lifecycle_store, &cook_id),
         }),

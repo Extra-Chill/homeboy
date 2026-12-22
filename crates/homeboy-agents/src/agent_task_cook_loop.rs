@@ -44,6 +44,10 @@ pub struct AgentTaskCookLoopOptions {
     /// withholds publication (#16051); a missing form publishes as a draft.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_form: Option<AiFilledReviewForm>,
+    /// The gate failures the preceding attempt left. Absent when the caller
+    /// did not track them, so the source request's recorded set applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_failure_set: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub metadata: Value,
 }
@@ -1148,16 +1152,11 @@ fn failure_set(failed_gates: &[AgentTaskCookLoopGateFailure]) -> Vec<String> {
         .collect()
 }
 
-fn previous_failure_set(options: &AgentTaskCookLoopOptions) -> Vec<String> {
-    options
-        .metadata
-        .get("previous_failure_set")
-        .or_else(|| {
-            options
-                .source_request
-                .inputs
-                .pointer("/cook_loop/failure_set")
-        })
+/// The gate failures a gate-feedback request was built to fix.
+pub(crate) fn recorded_failure_set(request: &AgentTaskRequest) -> Vec<String> {
+    request
+        .inputs
+        .pointer("/cook_loop/failure_set")
         .and_then(Value::as_array)
         .map(|items| {
             items
@@ -1173,7 +1172,12 @@ fn failure_progression(
     options: &AgentTaskCookLoopOptions,
     failed_gates: &[AgentTaskCookLoopGateFailure],
 ) -> AgentTaskCookLoopFailureProgression {
-    let previous: BTreeSet<_> = previous_failure_set(options).into_iter().collect();
+    let previous: BTreeSet<_> = options
+        .previous_failure_set
+        .clone()
+        .unwrap_or_else(|| recorded_failure_set(&options.source_request))
+        .into_iter()
+        .collect();
     let current: BTreeSet<_> = failure_set(failed_gates).into_iter().collect();
     let limit = |items: BTreeSet<String>| -> Vec<String> {
         items
@@ -1393,6 +1397,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         });
         let request = report.follow_up_request.expect("gate-fix follow-up");
         assert!(
@@ -1493,6 +1498,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         });
         assert_eq!(
             report.metadata["no_change_relative_to_candidate"],
@@ -1526,6 +1532,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         };
         let report = evaluate_cook_loop(options(source_request()));
         let excerpt = &report.failed_gates[0].failure_excerpt;
@@ -1590,6 +1597,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         });
         let request = report.follow_up_request.expect("follow-up request");
         let excerpt = request.inputs["cook_loop"]["failed_gates"][0]["failure_excerpt"]
@@ -1630,6 +1638,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         });
         let request = report.follow_up_request.expect("follow-up request");
         assert!(
@@ -1671,6 +1680,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         });
         let request = report.follow_up_request.expect("follow-up request");
         for needle in [
@@ -1712,6 +1722,7 @@ mod tests {
             current_diff: "diff --git a/src/lib.rs b/src/lib.rs".to_string(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         });
 
         assert_eq!(report.status, AgentTaskCookLoopStatus::RetryRequested);
@@ -1807,6 +1818,7 @@ mod tests {
                     current_diff: "candidate patch".to_string(),
                     review_form: None,
                     metadata: Value::Null,
+                    previous_failure_set: None,
                 });
                 if environment {
                     assert_eq!(
@@ -1835,6 +1847,9 @@ mod tests {
     fn supervised_gate_budget_never_dispatches_candidate_or_no_change_repair() {
         use crate::agent_task_gate::*;
         use std::{sync::Arc, time::Duration};
+        // The gate allocates its scratch under the process-wide runtime root;
+        // hold the home lock so a parallel test cannot delete it mid-run.
+        let _home = homeboy_core::test_support::HomeGuard::new();
         let worktree = tempfile::tempdir().expect("worktree");
         for no_progress in [true, false] {
             let supervision = GateSupervision {
@@ -1888,6 +1903,7 @@ mod tests {
                     current_diff: String::new(),
                     review_form: None,
                     metadata: Value::Null,
+                    previous_failure_set: None,
                 });
                 assert_eq!(report.status, AgentTaskCookLoopStatus::GateBudgetExceeded);
                 assert!(report.follow_up_request.is_none());
@@ -1934,6 +1950,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         });
 
         assert_eq!(report.status, AgentTaskCookLoopStatus::RetryRequested);
@@ -1965,6 +1982,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         });
 
         assert_eq!(report.status, AgentTaskCookLoopStatus::RetryRequested);
@@ -1994,6 +2012,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         });
 
         assert_eq!(report.failed_gates.len(), 2);
@@ -2025,6 +2044,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         });
 
         assert_eq!(report.status, AgentTaskCookLoopStatus::RetriesExhausted);
@@ -2047,6 +2067,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         });
 
         assert_eq!(report.status, AgentTaskCookLoopStatus::GreenCompleted);
@@ -2080,6 +2101,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         });
         assert_eq!(
             report.status,
@@ -2103,6 +2125,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         });
 
         assert_eq!(
@@ -2140,6 +2163,7 @@ mod tests {
                     "source_evidence": ["homeboy://evidence/provider-review"],
                 }
             }),
+            previous_failure_set: None,
         });
         assert_eq!(
             intentional.status,
@@ -2181,6 +2205,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         });
         assert_eq!(
             verified.status,
@@ -2205,6 +2230,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         });
         assert_eq!(
             failed.status,
@@ -2230,6 +2256,7 @@ mod tests {
             current_diff: String::new(),
             review_form: Some(incomplete.clone()),
             metadata: Value::Null,
+            previous_failure_set: None,
         };
 
         let verified = evaluate_cook_loop(options(
@@ -2293,6 +2320,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         };
 
         let no_change = evaluate_cook_loop(options(
@@ -2351,6 +2379,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         };
 
         let retry = evaluate_cook_loop(options(1));
@@ -2389,6 +2418,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         });
         assert_eq!(review.status, AgentTaskCookLoopStatus::GreenCompleted);
         assert!(review.follow_up_request.is_none());
@@ -2407,6 +2437,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         });
         assert!(reviewed_candidate
             .follow_up_request
@@ -2432,6 +2463,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         });
 
         assert_eq!(report.status, AgentTaskCookLoopStatus::GreenCompleted);
@@ -2550,7 +2582,7 @@ mod tests {
             }],
             full_evidence_ref: None,
         };
-        let options = |previous_failure_set: Value| AgentTaskCookLoopOptions {
+        let options = |previous_failure_set: &Value| AgentTaskCookLoopOptions {
             source_request: source_request(),
             promotion_report: promotion_report(
                 AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed),
@@ -2561,11 +2593,12 @@ mod tests {
             source_run_id: None,
             current_diff: String::new(),
             review_form: None,
-            metadata: json!({"previous_failure_set": previous_failure_set}),
+            previous_failure_set: serde_json::from_value(previous_failure_set.clone()).unwrap(),
+            metadata: Value::Null,
         };
 
         let regression = failure_progression(
-            &options(regressing["previous_failure_set"].clone()),
+            &options(&regressing["previous_failure_set"]),
             &[failure("policy:existing"), failure("policy:new")],
         );
         assert_eq!(
@@ -2578,7 +2611,7 @@ mod tests {
         );
 
         let improvement = failure_progression(
-            &options(improving["previous_failure_set"].clone()),
+            &options(&improving["previous_failure_set"]),
             &[failure("policy:remaining")],
         );
         assert_eq!(
@@ -2601,7 +2634,8 @@ mod tests {
             source_run_id: Some("run-regression".to_string()),
             current_diff: String::new(),
             review_form: None,
-            metadata: json!({"previous_failure_set": ["gate-previous"]}),
+            previous_failure_set: Some(vec!["gate-previous".to_string()]),
+            metadata: Value::Null,
         });
         let request = report.follow_up_request.expect("regression retries");
         assert_eq!(
@@ -2673,6 +2707,7 @@ mod tests {
             current_diff: String::new(),
             review_form: None,
             metadata: Value::Null,
+            previous_failure_set: None,
         };
 
         let report = evaluate_cook_loop(options(AgentTaskGateRevealPolicy::SummaryOnly));
@@ -2736,6 +2771,7 @@ mod tests {
                 current_diff: String::new(),
                 review_form: Some(valid_review_form()),
                 metadata: json!({ "pending_operator_feedback": pending }),
+                previous_failure_set: None,
             });
             assert_eq!(
                 report.follow_up_request.is_some(),
@@ -2772,6 +2808,7 @@ mod tests {
             current_diff: String::new(),
             review_form: Some(form),
             metadata: Value::Null,
+            previous_failure_set: None,
         });
 
         assert_eq!(
@@ -2814,6 +2851,7 @@ mod tests {
                 current_diff: String::new(),
                 review_form: None,
                 metadata: Value::Null,
+                previous_failure_set: None,
             });
 
             assert_eq!(
@@ -2863,6 +2901,7 @@ mod tests {
             runtime_tools: Vec::new(),
             metadata: Value::Null,
             provider_readiness_routing: None,
+            cook_baseline: None,
         }
     }
 
@@ -2923,6 +2962,7 @@ mod tests {
                 resumable_blocker: None,
                 next_command: None,
             },
+            gate_feedback_baseline: None,
         }
     }
 

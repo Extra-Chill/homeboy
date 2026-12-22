@@ -10,6 +10,7 @@
 use homeboy_core::git::run_git_trimmed;
 use homeboy_core::git::run_git_trimmed_with_env;
 
+use crate::agent_task::VerifiedCookBaseline;
 use crate::agent_task_promotion::AgentTaskPromotionReport;
 use crate::agent_task_scheduler::AgentTaskPlan;
 use homeboy_core::{Error, Result};
@@ -68,22 +69,22 @@ impl DerivedCookBaselineCapability {
 
     /// Evidence derived from the controller-validated capability. It is not
     /// authorization for remote workspace or snapshot verification.
-    pub fn verified_baseline_provenance(&self) -> Value {
-        serde_json::json!({
-            "source_run_id": self.source_run_id,
-            "source_task_id": self.source_task_id,
-            "bound_task_id": self.bound_task_id,
-            "baseline_commit": self.commit,
-            "baseline_tree": self.tree,
-            "parent_snapshot_identity": self.parent_snapshot.as_ref().and_then(|snapshot| {
+    pub fn verified_baseline_provenance(&self) -> VerifiedCookBaseline {
+        VerifiedCookBaseline {
+            source_run_id: self.source_run_id.clone(),
+            source_task_id: self.source_task_id.clone(),
+            bound_task_id: self.bound_task_id.clone(),
+            baseline_commit: self.commit.clone(),
+            baseline_tree: self.tree.clone(),
+            parent_snapshot_identity: self.parent_snapshot.as_ref().and_then(|snapshot| {
                 snapshot
                     .get("workspace_snapshot_identity")
                     .cloned()
                     .or_else(|| snapshot.get("identity").cloned())
             }),
-            "preexisting_candidate": self.preexisting_candidate,
-            "baseline_admission": self.baseline_admission,
-        })
+            preexisting_candidate: self.preexisting_candidate,
+            baseline_admission: self.baseline_admission.clone(),
+        }
     }
 }
 
@@ -165,7 +166,7 @@ pub(crate) fn materialize_initial_candidate_baseline(
     if gate_feedback {
         crate::agent_task_candidate_tree::validate_gate_feedback_candidate_baseline(
             source_root,
-            &plan.tasks[0].inputs["cook_loop"],
+            crate::agent_task_candidate_tree::cook_loop_candidate(&plan.tasks[0]).as_ref(),
         )?;
     }
     let base = run_git_trimmed(source_root, &["rev-parse", "HEAD"])?;

@@ -27,17 +27,12 @@ use homeboy_lifecycle_contract::RunExecutionState;
 use std::path::{Path, PathBuf};
 
 use crate::agent_task_lifecycle;
-use serde_json::Value;
 
-use crate::agent_task_lifecycle::AgentTaskLifecycleStore;
+use crate::agent_task_lifecycle::{AgentTaskLifecycleStore, PriorAttemptCandidate};
 use homeboy_core::{Error, Result};
 
 use super::CookRequest;
 
-pub(crate) const PRIOR_ATTEMPT_CANDIDATE_SCHEMA: &str =
-    "homeboy/cook-prior-attempt-candidate-preservation/v1";
-pub(crate) const PRIOR_ATTEMPT_CANDIDATE_METADATA_KEY: &str =
-    "cook_prior_attempt_candidate_preservation";
 pub(crate) const PRESERVED_CANDIDATE_REF_PREFIX: &str = "refs/homeboy/preserved-candidates";
 const MAX_RECORDED_PATHS: usize = 50;
 
@@ -207,7 +202,7 @@ pub(crate) fn prior_failed_attempt_owner(
 pub(crate) fn preserve_prior_attempt_candidate(
     lifecycle_store: &AgentTaskLifecycleStore,
     options: &CookRequest,
-) -> Result<Option<Value>> {
+) -> Result<Option<PriorAttemptCandidate>> {
     let Some(owner) = prior_failed_attempt_owner(lifecycle_store, options)? else {
         return Ok(None);
     };
@@ -280,41 +275,35 @@ pub(crate) fn preserve_prior_attempt_candidate(
         });
         return Err(error);
     }
-    let truncated = paths.len() > MAX_RECORDED_PATHS;
-    let evidence = serde_json::json!({
-        "schema": PRIOR_ATTEMPT_CANDIDATE_SCHEMA,
-        "action": "preserved_and_reset",
-        "prior_run_id": owner.run_id,
-        "prior_run_state": owner.state,
-        "handle": owner.handle,
-        "workspace": owner.path,
-        "base_head": head,
-        "commit": commit,
-        "tree": tree,
-        "ref": reference,
-        "changed_paths": paths.iter().take(MAX_RECORDED_PATHS).collect::<Vec<_>>(),
-        "changed_path_count": paths.len(),
-        "changed_paths_truncated": truncated,
-        "recovery_command": recovery_command,
-    });
-    // The prior run is terminal, so its record is the durable place an
-    // operator inspecting the failed attempt finds where its candidate went.
-    // The new run carries the same evidence until a detached handoff
-    // re-projects its record; the ref itself is the recovery authority.
-    let mut preserved_by = evidence.clone();
-    preserved_by["preserved_by_run_id"] = Value::String(options.identity.initial_run_id.clone());
-    preserved_by["preserved_by_cook_id"] = Value::String(options.identity.cook_id.clone());
-    lifecycle_store.record_metadata_value(
-        &owner.run_id,
-        PRIOR_ATTEMPT_CANDIDATE_METADATA_KEY,
-        preserved_by,
-    )?;
+    let evidence = PriorAttemptCandidate {
+        prior_run_id: owner.run_id,
+        prior_run_state: owner.state,
+        handle: owner.handle,
+        workspace: owner.path,
+        base_head: head,
+        commit,
+        tree,
+        reference,
+        changed_paths: paths.iter().take(MAX_RECORDED_PATHS).cloned().collect(),
+        changed_path_count: paths.len(),
+        changed_paths_truncated: paths.len() > MAX_RECORDED_PATHS,
+        recovery_command,
+        preserved_by_run_id: options.identity.initial_run_id.clone(),
+        preserved_by_cook_id: options.identity.cook_id.clone(),
+    };
+    // The prior run's record is where an operator inspecting the failed
+    // attempt finds its candidate. The new run carries the same evidence; the
+    // ref itself is the recovery authority.
+    let record = |run_id: &str| {
+        lifecycle_store
+            .advance_cook_baseline(run_id, |baseline| {
+                baseline.prior_attempt_candidate = Some(evidence.clone());
+            })
+            .map(drop)
+    };
+    record(&evidence.prior_run_id)?;
     if lifecycle_store.record_exists(&options.identity.initial_run_id)? {
-        lifecycle_store.record_metadata_value(
-            &options.identity.initial_run_id,
-            PRIOR_ATTEMPT_CANDIDATE_METADATA_KEY,
-            evidence.clone(),
-        )?;
+        record(&options.identity.initial_run_id)?;
     }
     Ok(Some(evidence))
 }

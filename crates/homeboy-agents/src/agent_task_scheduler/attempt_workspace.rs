@@ -1,6 +1,7 @@
-use crate::agent_task::WorkspaceEvidence;
+use crate::agent_task::{VerifiedCookBaseline, WorkspaceEvidence};
 use homeboy_core::git::run_git_trimmed;
 use homeboy_core::git::run_git_trimmed_with_env;
+use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -546,28 +547,19 @@ fn verified_initial_cook_candidate_baseline(
     root: &Path,
     request: &AgentTaskRequest,
 ) -> Result<Option<crate::agent_task::AgentTaskCandidate>, HarvestError> {
-    let Some(baseline) = request.metadata.get("cook_initial_candidate_baseline") else {
+    let Some(baseline) = request.initial_candidate_baseline() else {
         return Ok(None);
     };
-    let commit = baseline
-        .get("commit")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| HarvestError::CandidateTreeMismatch {
-            message: "initial Cook candidate baseline has no commit".to_string(),
-        })?;
-    let expected_tree = baseline
-        .get("tree")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| HarvestError::CandidateTreeMismatch {
-            message: "initial Cook candidate baseline has no tree".to_string(),
-        })?;
-    let source_root = baseline
-        .get("source_root")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| HarvestError::CandidateTreeMismatch {
-            message: "initial Cook candidate baseline has no source workspace".to_string(),
-        })?;
-    if root != Path::new(source_root) {
+    let commit = baseline.commit.as_str();
+    let expected_tree = baseline.tree.as_str();
+    let source_root =
+        baseline
+            .source_root
+            .as_deref()
+            .ok_or_else(|| HarvestError::CandidateTreeMismatch {
+                message: "initial Cook candidate baseline has no source workspace".to_string(),
+            })?;
+    if root != source_root {
         return Err(HarvestError::CandidateTreeMismatch {
             message: "initial Cook candidate retry did not restore its recorded source workspace"
                 .to_string(),
@@ -605,6 +597,21 @@ fn verified_initial_cook_candidate_baseline(
     }))
 }
 
+/// The controller's baseline evidence, as the Lab handoff carries it.
+fn lab_verified_cook_baseline(
+    context: &HarvestExecutionContext,
+) -> Result<Option<VerifiedCookBaseline>, HarvestError> {
+    context
+        .lab_offload
+        .as_ref()
+        .and_then(|metadata| metadata.pointer("/source_provenance/verified_cook_baseline"))
+        .map(VerifiedCookBaseline::deserialize)
+        .transpose()
+        .map_err(|error| HarvestError::CandidateTreeMismatch {
+            message: format!("Lab Cook baseline evidence is invalid: {error}"),
+        })
+}
+
 /// Lab may carry an explicitly authorized initial Cook candidate as a dirty
 /// snapshot. Accept it only when the controller-issued baseline evidence is
 /// also present in the authenticated Lab metadata and reproduces this tree.
@@ -612,16 +619,8 @@ fn verified_preexisting_cook_baseline(
     request: &AgentTaskRequest,
     context: &HarvestExecutionContext,
 ) -> Option<Result<crate::agent_task::AgentTaskCandidate, HarvestError>> {
-    let baseline = request.metadata.get("verified_cook_baseline")?;
-    if baseline
-        .get("preexisting_candidate")
-        .and_then(serde_json::Value::as_bool)
-        != Some(true)
-        || baseline
-            .get("source_task_id")
-            .and_then(serde_json::Value::as_str)
-            != Some(request.task_id.as_str())
-    {
+    let baseline = request.verified_cook_baseline()?;
+    if !baseline.preexisting_candidate || baseline.source_task_id != request.task_id {
         return Some(Err(HarvestError::DirtyWorkspace {
             status: "untrusted Cook baseline contract".to_string(),
         }));
@@ -631,28 +630,21 @@ fn verified_preexisting_cook_baseline(
             status: "Cook baseline contract requires Lab snapshot evidence".to_string(),
         }));
     };
-    let Some(lab_baseline) = context
-        .lab_offload
-        .as_ref()
-        .and_then(|metadata| metadata.pointer("/source_provenance/verified_cook_baseline"))
-    else {
-        return Some(Err(HarvestError::DirtyWorkspace {
-            status: "Cook baseline contract is absent from Lab metadata".to_string(),
-        }));
+    let lab_baseline = match lab_verified_cook_baseline(context) {
+        Ok(Some(baseline)) => baseline,
+        Ok(None) => {
+            return Some(Err(HarvestError::DirtyWorkspace {
+                status: "Cook baseline contract is absent from Lab metadata".to_string(),
+            }))
+        }
+        Err(error) => return Some(Err(error)),
     };
-    if !snapshot.dirty || lab_baseline != baseline {
+    if !snapshot.dirty || lab_baseline != *baseline {
         return Some(Err(HarvestError::DirtyWorkspace {
             status: "Cook baseline contract does not match the dirty Lab snapshot".to_string(),
         }));
     }
-    let Some(expected_tree) = baseline
-        .get("baseline_tree")
-        .and_then(serde_json::Value::as_str)
-    else {
-        return Some(Err(HarvestError::DirtyWorkspace {
-            status: "Cook baseline contract has no baseline tree".to_string(),
-        }));
-    };
+    let expected_tree = &baseline.baseline_tree;
     Some(Err(HarvestError::DirtyWorkspace {
         status: format!(
             "non-recoverable: dirty Lab snapshot has no immutable candidate ({expected_tree}); run a new Cook"
@@ -669,19 +661,11 @@ fn verified_clean_cook_baseline(
     request: &AgentTaskRequest,
     context: &HarvestExecutionContext,
 ) -> Result<Option<crate::agent_task::AgentTaskCandidate>, HarvestError> {
-    if let Some(baseline) = context
-        .lab_offload
-        .as_ref()
-        .and_then(|metadata| metadata.pointer("/source_provenance/verified_cook_baseline"))
-    {
-        if baseline["preexisting_candidate"] != true
-            && baseline["bound_task_id"].as_str() == Some(request.task_id.as_str())
-        {
+    if let Some(baseline) = lab_verified_cook_baseline(context)? {
+        if !baseline.preexisting_candidate && baseline.bound_task_id == request.task_id {
             let head = run_git_trimmed(root, &["rev-parse", "HEAD"])?;
             let tree = run_git_trimmed(root, &["rev-parse", "HEAD^{tree}"])?;
-            if baseline["baseline_commit"].as_str() != Some(head.as_str())
-                || baseline["baseline_tree"].as_str() != Some(tree.as_str())
-            {
+            if baseline.baseline_commit != head || baseline.baseline_tree != tree {
                 return Err(snapshot_harvest_error(
                     root,
                     "Lab derived baseline HEAD/tree does not match its handoff evidence"
@@ -755,27 +739,28 @@ fn verified_gate_feedback_baseline(
             status: status.to_string(),
         });
     }
-    let baseline = serde_json::Value::Object(cook_loop.clone());
-    if let Ok(candidate) = serde_json::from_value::<crate::agent_task::AgentTaskCandidate>(
-        baseline["candidate_commit"].clone(),
-    ) {
-        resolve_gate_feedback_candidate(root, request, &candidate)?;
+    let candidate = crate::agent_task_candidate_tree::cook_loop_candidate(request);
+    if let Some(candidate) = &candidate {
+        resolve_gate_feedback_candidate(root, request, candidate)?;
     }
     // Keep strict immutable validation for promotion; admission can instead
     // freeze the current adopted workspace when a previous candidate drifted.
-    crate::agent_task_candidate_tree::validate_gate_feedback_candidate_baseline(root, &baseline)
-        .or_else(|error| {
-            if baseline
-                .get("candidate_commit")
-                .is_none_or(serde_json::Value::is_null)
-            {
-                return Err(error);
-            }
-            crate::agent_task_candidate_tree::current_workspace_candidate(root)
-        })
-        .map_err(|error| HarvestError::CandidateTreeMismatch {
-            message: error.message,
-        })
+    crate::agent_task_candidate_tree::validate_gate_feedback_candidate_baseline(
+        root,
+        candidate.as_ref(),
+    )
+    .or_else(|error| {
+        if cook_loop
+            .get("candidate_commit")
+            .is_none_or(serde_json::Value::is_null)
+        {
+            return Err(error);
+        }
+        crate::agent_task_candidate_tree::current_workspace_candidate(root)
+    })
+    .map_err(|error| HarvestError::CandidateTreeMismatch {
+        message: error.message,
+    })
 }
 
 fn snapshot_harvest_error(cwd: &Path, message: String) -> HarvestError {

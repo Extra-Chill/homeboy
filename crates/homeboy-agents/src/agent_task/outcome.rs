@@ -105,6 +105,10 @@ pub struct AgentTaskOutcome {
     /// Homeboy-harvested candidate commit; providers cannot assert it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<AgentTaskCandidate>,
+    /// The candidate a gate-feedback attempt continued from. Homeboy's harvest
+    /// records it; providers cannot assert it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_feedback_baseline: Option<AgentTaskCandidate>,
 }
 
 impl Default for AgentTaskOutcome {
@@ -133,6 +137,7 @@ impl Default for AgentTaskOutcome {
             provider_readiness_routing: None,
             provider_readiness_exhaustion: None,
             candidate: None,
+            gate_feedback_baseline: None,
         }
     }
 }

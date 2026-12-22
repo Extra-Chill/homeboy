@@ -1,5 +1,5 @@
 //! #20354: one Cook admission validation. The same input fed to preview, the
-//! `cook --detach` submitting process and the detached child gets one verdict.
+//! submitting process and the detached child gets one verdict.
 
 use super::preview_tests::{cook, declare_preview_fixture_capacity, linked_preview_workspace};
 use super::*;
@@ -21,7 +21,7 @@ fn rejected(error: homeboy::core::Error) -> Verdict {
 
 /// Run the real CLI entry and read its rejection from the `--output` envelope.
 fn cli_verdict(home: &Path, label: &str, mode: Option<&str>, request: &[&str]) -> Verdict {
-    let output = home.join(format!("{label}-{}.json", mode.unwrap_or("child")));
+    let output = home.join(format!("{label}-{}.json", mode.unwrap_or("launch")));
     let mut argv = vec![
         "homeboy",
         "--placement",
@@ -59,7 +59,7 @@ fn lifecycle_record_count() -> usize {
         .len()
 }
 
-/// Judge one request through preview, `--detach` submission and the detached
+/// Judge one request through preview, default submission and the detached
 /// child. A rejection runs every path through the real CLI entry; an admitted
 /// Cook is checked through the admission each path calls, without launching.
 fn verdicts(home: &Path, label: &str, request: &[&str], expect_admitted: bool) -> Vec<Verdict> {
@@ -77,15 +77,10 @@ fn verdicts(home: &Path, label: &str, request: &[&str], expect_admitted: bool) -
         Ok(_) => Verdict::Admitted,
         Err(error) => rejected(error),
     };
-    let mut verdicts = vec![
-        preview,
-        admission(with("--detach")),
-        admission(cook(request)),
-    ];
+    let mut verdicts = vec![preview, admission(cook(request))];
     if !expect_admitted {
         verdicts.extend([
             cli_verdict(home, label, Some("--preview"), request),
-            cli_verdict(home, label, Some("--detach"), request),
             cli_verdict(home, label, None, request),
         ]);
         assert_eq!(lifecycle_record_count(), 0, "{label}: no lifecycle record");
@@ -236,7 +231,7 @@ fn cook_admission_verdict_is_shared_by_preview_detach_and_child() {
                     |verdict| verdict == &Verdict::Admitted,
                 );
 
-                // (e) #20441: no destination input. `--detach` refuses it
+                // (e) #20441: no destination input. launch refuses it
                 // synchronously, naming the argument, instead of returning a
                 // task ID; `--head` supplies the destination.
                 let undestined = [

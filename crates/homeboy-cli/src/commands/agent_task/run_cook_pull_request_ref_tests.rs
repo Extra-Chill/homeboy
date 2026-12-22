@@ -175,7 +175,7 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
                 held_by.display()
             );
             assert_eq!(error.message, expected, "{error:?}");
-            // Admission, which `--detach` runs before returning a task id,
+            // Admission, which a launch runs before returning a task id,
             // refuses the same way.
             let mut admission = parse(extra);
             admission.preview = false;

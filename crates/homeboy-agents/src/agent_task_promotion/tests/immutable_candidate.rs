@@ -319,9 +319,9 @@ fn an_earlier_attempts_candidate_at_head_is_superseded_by_the_retry() {
             options.source_run_id = Some("attempt-2".into());
             if feedback {
                 let mut source: Value = serde_json::from_str(&options.source).unwrap();
-                source["metadata"]["gate_feedback_baseline"] = json!({"candidate_commit": {
+                source["gate_feedback_baseline"] = json!({
                     "base_sha": candidate.base_sha, "candidate_sha": earlier, "tree_sha": earlier_tree,
-                }});
+                });
                 options.source = source.to_string();
             }
             let mut provider = FakePromotionWorkspaceProvider {
@@ -602,9 +602,9 @@ fn gate_feedback_onto_a_clean_base_destination_applies_the_new_candidate() {
         git(repo, &["reset", "--hard", &candidate.base_sha]);
         let mut options = request(repo, Some(candidate.clone()));
         let mut source: Value = serde_json::from_str(&options.source).unwrap();
-        source["metadata"]["gate_feedback_baseline"] = json!({"candidate_commit": {
+        source["gate_feedback_baseline"] = json!({
             "base_sha": candidate.base_sha, "candidate_sha": earlier, "tree_sha": earlier_tree,
-        }});
+        });
         options.source = source.to_string();
         let mut provider = FakePromotionWorkspaceProvider {
             workspace_path: Some(repo.into()),
@@ -718,7 +718,7 @@ fn gate_feedback_applies_after_a_failed_gate_restores_its_workspace() {
                 }),
             );
             let mut source: Value = serde_json::from_str(&retry.source).unwrap();
-            source["metadata"]["gate_feedback_baseline"] = json!({"candidate_commit": candidate});
+            source["gate_feedback_baseline"] = json!(candidate);
             retry.source = source.to_string();
             let result = promote_with_provider_and_checkpoint_in_observation_store(
                 retry,

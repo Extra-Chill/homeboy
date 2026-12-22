@@ -757,6 +757,28 @@ fn scheduler_deadline_stops_an_editing_provider_and_harvests_its_candidate() {
     assert_eq!(String::from_utf8_lossy(&change.stdout), "partial\n");
 }
 
+/// Replace this thread's provider monitor clock until the guard drops.
+fn provider_clock(mut clock: impl FnMut(u64, u64) -> std::time::Duration + 'static) -> impl Drop {
+    use super::super::command_runner::TEST_PROVIDER_ELAPSED;
+    struct ResetClock;
+    impl Drop for ResetClock {
+        fn drop(&mut self) {
+            TEST_PROVIDER_ELAPSED.with(|hook| hook.replace(None));
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    TEST_PROVIDER_ELAPSED.with(|hook| {
+        hook.replace(Some(Box::new(move |progress, current_deadline| {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiting for provider progress; progress={progress}, deadline={current_deadline}"
+            );
+            clock(progress, current_deadline)
+        })))
+    });
+    ResetClock
+}
+
 #[test]
 fn provider_timeout_persists_bounded_redacted_last_activity() {
     const SECRET_ENV: &str = "HOMEBOY_TIMEOUT_TEST_SECRET";
@@ -775,11 +797,17 @@ fn provider_timeout_persists_bounded_redacted_last_activity() {
         script("process.stderr.write('x'.repeat(20000) + process.env.HOMEBOY_TIMEOUT_TEST_SECRET); setInterval(() => {}, 1000);")
     );
     let (mut request, provider) = request("task-timeout-evidence", command);
-    // Include Node startup and the initial write in the budget. A 50 ms
-    // deadline can expire before the child emits anything on a loaded runner.
     request.limits.timeout_ms = Some(3_000);
     request.executor.secret_env = vec![SECRET_ENV.to_string()];
 
+    // Expire the deadline one monitor pass after the first output, however long
+    // Node takes to start. Zero would read as "no progress yet".
+    let mut seen = false;
+    let _clock = provider_clock(move |progress, _| {
+        let expired = seen;
+        seen |= progress > 0;
+        std::time::Duration::from_millis(if expired { 3_600_000 } else { 1 })
+    });
     let outcome = run_provider_command(&request, &provider, Some("run-timeout-evidence"));
 
     let diagnostic = outcome
@@ -1962,27 +1990,15 @@ fn a_provider_still_making_progress_is_extended_past_its_base_timeout() {
     // Advance past the base deadline only after the real output reader has
     // observed progress. Release the provider only after the monitor actually
     // extends that deadline, not after an assumed amount of wall-clock time.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let observed_extension = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let extended = Arc::clone(&observed_extension);
-    super::super::command_runner::TEST_PROVIDER_ELAPSED.with(|hook| {
-        *hook.borrow_mut() = Some(Box::new(move |progress, current_deadline| {
-            assert!(std::time::Instant::now() < deadline,
-                "waiting for provider progress and deadline extension; progress={progress}, deadline={current_deadline}");
-            if current_deadline > 1_000 {
-                extended.store(true, std::sync::atomic::Ordering::SeqCst);
-                std::fs::write(&release, "extended").expect("release provider after extension");
-            }
-            std::time::Duration::from_millis(if progress > 0 { 1_100 } else { 0 })
-        }));
-    });
-    struct ResetClock;
-    impl Drop for ResetClock {
-        fn drop(&mut self) {
-            super::super::command_runner::TEST_PROVIDER_ELAPSED.with(|hook| hook.replace(None));
+    let _clock = provider_clock(move |progress, current_deadline| {
+        if current_deadline > 1_000 {
+            extended.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::fs::write(&release, "extended").expect("release provider after extension");
         }
-    }
-    let _clock = ResetClock;
+        std::time::Duration::from_millis(if progress > 0 { 1_100 } else { 0 })
+    });
     let outcome = run_provider_command_once(&request, &provider);
 
     assert!(

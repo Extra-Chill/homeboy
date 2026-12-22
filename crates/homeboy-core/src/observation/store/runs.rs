@@ -55,6 +55,10 @@ const PENDING_UNMATERIALIZED_COOK_ADMISSION_QUERY: &str = r#"
     )
 "#;
 
+/// The daemon job bound to a runner-exec source: the row's own binding, the
+/// accepted Lab handoff, or the agent-task run's typed runner binding.
+const RUNNER_SOURCE_JOB_ID: &str = "COALESCE(json_extract(metadata_json, '$.runner_job_id'), json_extract(metadata_json, '$.agent_task_run.lab_handoff.runner_job_id'), json_extract(metadata_json, '$.agent_task_run.runner_binding.job_id'))";
+
 const COOK_CONTINUATION_STATE_SQL: &str =
     "json_extract(metadata_json, '$.agent_task_run.cook_continuation.work.state')";
 const ACTIVE_PROMOTION_SQL: &str =
@@ -827,7 +831,7 @@ impl ObservationStore {
         let finished_at = chrono::Utc::now().to_rfc3339();
         let rows = execute_with_retry(&self.connection, "finish pre-handoff runner exec", || {
             self.connection.execute(
-                "UPDATE runs SET finished_at = ?1, status = 'fail', metadata_json = json_set(metadata_json, '$.runner_pre_handoff_failure', json(?2), '$.runner_terminal_projection', json(?3), '$.runner_execution_record', json(?4)) WHERE id = ?5 AND status = 'running' AND json_extract(metadata_json, '$.kind') = 'runner_exec' AND COALESCE(json_extract(metadata_json, '$.runner_job_id'), json_extract(metadata_json, '$.agent_task_run.lab_handoff.runner_job_id'), json_extract(metadata_json, '$.agent_task_run.metadata.runner_job_id')) IS NULL",
+                &format!("UPDATE runs SET finished_at = ?1, status = 'fail', metadata_json = json_set(metadata_json, '$.runner_pre_handoff_failure', json(?2), '$.runner_terminal_projection', json(?3), '$.runner_execution_record', json(?4)) WHERE id = ?5 AND status = 'running' AND json_extract(metadata_json, '$.kind') = 'runner_exec' AND {RUNNER_SOURCE_JOB_ID} IS NULL"),
                 params![finished_at, failure, terminal_projection, execution_record, run_id],
             )
         })?;
@@ -857,7 +861,7 @@ impl ObservationStore {
         })?;
         let rows = execute_with_retry(&self.connection, "claim runner recovery source", || {
             self.connection.execute(
-                "UPDATE runs SET metadata_json = json_set(metadata_json, '$.runner_exec_source_lease', json(?1)) WHERE id = ?2 AND status = 'running' AND COALESCE(json_extract(metadata_json, '$.runner_job_id'), json_extract(metadata_json, '$.agent_task_run.lab_handoff.runner_job_id'), json_extract(metadata_json, '$.agent_task_run.metadata.runner_job_id')) = ?3 AND (json_extract(metadata_json, '$.runner_exec_source_lease.expires_at_ms') IS NULL OR CAST(json_extract(metadata_json, '$.runner_exec_source_lease.expires_at_ms') AS INTEGER) < ?4)",
+                &format!("UPDATE runs SET metadata_json = json_set(metadata_json, '$.runner_exec_source_lease', json(?1)) WHERE id = ?2 AND status = 'running' AND {RUNNER_SOURCE_JOB_ID} = ?3 AND (json_extract(metadata_json, '$.runner_exec_source_lease.expires_at_ms') IS NULL OR CAST(json_extract(metadata_json, '$.runner_exec_source_lease.expires_at_ms') AS INTEGER) < ?4)"),
                 params![claim, run_id, runner_job_id, chrono::Utc::now().timestamp_millis()],
             )
         })?;
@@ -892,7 +896,7 @@ impl ObservationStore {
             "bind and claim runner exec source",
             || {
                 self.connection.execute(
-                "UPDATE runs SET metadata_json = json_set(metadata_json, '$.runner_job_id', ?1, '$.runner_exec_source_lease', json(?2)) WHERE id = ?3 AND status = 'running' AND json_extract(metadata_json, '$.kind') = 'runner_exec' AND (COALESCE(json_extract(metadata_json, '$.runner_job_id'), json_extract(metadata_json, '$.agent_task_run.lab_handoff.runner_job_id'), json_extract(metadata_json, '$.agent_task_run.metadata.runner_job_id')) IS NULL OR COALESCE(json_extract(metadata_json, '$.runner_job_id'), json_extract(metadata_json, '$.agent_task_run.lab_handoff.runner_job_id'), json_extract(metadata_json, '$.agent_task_run.metadata.runner_job_id')) = ?1) AND (json_extract(metadata_json, '$.runner_exec_source_lease.expires_at_ms') IS NULL OR CAST(json_extract(metadata_json, '$.runner_exec_source_lease.expires_at_ms') AS INTEGER) < ?4)",
+                &format!("UPDATE runs SET metadata_json = json_set(metadata_json, '$.runner_job_id', ?1, '$.runner_exec_source_lease', json(?2)) WHERE id = ?3 AND status = 'running' AND json_extract(metadata_json, '$.kind') = 'runner_exec' AND ({RUNNER_SOURCE_JOB_ID} IS NULL OR {RUNNER_SOURCE_JOB_ID} = ?1) AND (json_extract(metadata_json, '$.runner_exec_source_lease.expires_at_ms') IS NULL OR CAST(json_extract(metadata_json, '$.runner_exec_source_lease.expires_at_ms') AS INTEGER) < ?4)"),
                 params![
                     runner_job_id,
                     claim,
@@ -923,7 +927,7 @@ impl ObservationStore {
             "fail claimed runner recovery source",
             || {
                 self.connection.execute(
-                "UPDATE runs SET finished_at = ?1, status = 'fail', metadata_json = ?2 WHERE id = ?3 AND status = 'running' AND COALESCE(json_extract(metadata_json, '$.runner_job_id'), json_extract(metadata_json, '$.agent_task_run.lab_handoff.runner_job_id'), json_extract(metadata_json, '$.agent_task_run.metadata.runner_job_id')) = ?4 AND json_extract(metadata_json, '$.runner_exec_source_lease.source_token') = ?5",
+                &format!("UPDATE runs SET finished_at = ?1, status = 'fail', metadata_json = ?2 WHERE id = ?3 AND status = 'running' AND {RUNNER_SOURCE_JOB_ID} = ?4 AND json_extract(metadata_json, '$.runner_exec_source_lease.source_token') = ?5"),
                 params![finished_at, metadata_json, run_id, runner_job_id, child_token],
             )
             },
@@ -4043,7 +4047,7 @@ mod tests {
                     crate::observation::NewRunRecordBuilder::new("agent-task")
                         .metadata(serde_json::json!({
                             "agent_task_run": {
-                                "metadata": { "runner_job_id": "daemon-job" }
+                                "runner_binding": { "runner_id": "lab", "job_id": "daemon-job" }
                             }
                         }))
                         .build(),

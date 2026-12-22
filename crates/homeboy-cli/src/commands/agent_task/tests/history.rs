@@ -93,17 +93,16 @@ fn history_and_status_find_a_detached_publication_beyond_the_first_storage_page(
         .unwrap();
         // Put an entire page of unrelated runs ahead of the attempt. The root
         // has no task in its placeholder plan and must inherit the task URL.
-        for index in 0..101 {
-            persist_cook_run(
-                &format!("unrelated-{index:03}"),
-                &format!("unrelated-{index:03}"),
-                "https://github.com/Extra-Chill/blocks-engine/issues/1",
-                "2099-11-18T00:00:00Z",
-                RunExecutionState::Succeeded,
-                json!({}),
-                None,
-            );
-        }
+        persist_cook_run(
+            "filler",
+            "filler",
+            "https://github.com/Extra-Chill/blocks-engine/issues/1",
+            "2099-11-18T00:00:00Z",
+            RunExecutionState::Succeeded,
+            json!({}),
+            None,
+        );
+        copy_run_rows("filler", 100);
         let page = history(&["--task-url", issue]);
         assert_eq!(page["count"], 2, "{page}");
         assert_eq!(page["entries"][0]["run_id"], cook);

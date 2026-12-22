@@ -788,7 +788,9 @@ mod tests {
             let _job = EnvVarGuard::set("HOMEBOY_RUNNER_JOB_ID", "runner-job");
             let _run = EnvVarGuard::set("HOMEBOY_RUN_ID", "runner-exec-run");
             let _frame = EnvVarGuard::set("HOMEBOY_DAEMON_STATE_DIR", "/runner/daemon");
-            let _tmp = EnvVarGuard::set("TMPDIR", "/tmp/runner-job.t");
+            // Parallel tests create tempdirs through this process-wide value, so
+            // it must stay a directory that exists.
+            let _tmp = EnvVarGuard::set("TMPDIR", std::env::temp_dir());
             let _config = EnvVarGuard::set("HOMEBOY_COOK_STEP_CONTEXT_FIXTURE", "kept");
             let plan = admitted_cook_environment(Vec::new()).expect("admit environment");
             for name in [

@@ -111,9 +111,8 @@ fn visit_tokens(stream: TokenStream, visit: &mut impl FnMut(&[TokenTree])) {
         }
         if let TokenTree::Group(group) = &tokens[i] {
             visit_tokens(group.stream(), visit);
-        } else if matches!(tokens[i], TokenTree::Ident(_)) {
-            visit(&tokens[i..]);
         }
+        visit(&tokens[i..]);
         i += 1;
     }
 }
@@ -369,6 +368,85 @@ fn metadata_keys_only_shrink() {
         problems.is_empty(),
         "Run metadata key ratchet failed:\n{}",
         problems.join("\n")
+    );
+}
+
+/// Keys read from a serialized run record: `/agent_task_run/metadata/<key>`
+/// pointers, `$.agent_task_run.metadata.<key>` SQL paths, and
+/// `["agent_task_run"]["metadata"]["<key>"]` chains.
+fn serialized_metadata_reads(source: &str) -> BTreeSet<String> {
+    let path = regex::Regex::new(r"\bagent_task_run[./]metadata[./](\w+)").unwrap();
+    let index = |token: Option<&TokenTree>| {
+        let tokens: Vec<_> = group(token, Delimiter::Bracket)?
+            .stream()
+            .into_iter()
+            .collect();
+        string(tokens.first()?)
+    };
+    let mut found = BTreeSet::new();
+    visit_tokens(source.parse().unwrap(), &mut |tokens| {
+        if let Some(text) = string(&tokens[0]) {
+            found.extend(path.captures_iter(&text).map(|key| key[1].to_string()));
+        }
+        if index(tokens.first()).as_deref() == Some("agent_task_run")
+            && index(tokens.get(1)).as_deref() == Some("metadata")
+        {
+            found.extend(index(tokens.get(2)));
+        }
+    });
+    found
+}
+
+/// A key retired from the allowlist must lose its readers in every crate, not
+/// only the two whose record accesses are scanned above (#20995).
+#[test]
+fn serialized_record_readers_use_live_metadata_keys() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut paths = Vec::new();
+    for dir in ["crates", "src"] {
+        source_files(&root.join(dir), &mut paths);
+    }
+    // `runs list --command` also searches this key, which has no literal writer.
+    let mut live = BTreeSet::from(["command"]);
+    live.extend(
+        ALLOWLIST
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| Some(line.split_once(' ')?.1)),
+    );
+    let mut problems = Vec::new();
+    for path in paths {
+        let source = fs::read_to_string(&path).unwrap();
+        // The observation schema is frozen; it keeps indexes on retired keys.
+        if !source.contains("agent_task_run")
+            || path.ends_with("homeboy-core/src/observation/store/schema.rs")
+        {
+            continue;
+        }
+        for key in serialized_metadata_reads(&source) {
+            if !live.contains(key.as_str()) {
+                problems.push(format!("{key:?} in {}", path.display()));
+            }
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "Serialized run record reads of retired metadata keys; read the typed field instead:\n{}",
+        problems.join("\n")
+    );
+}
+
+#[test]
+fn serialized_metadata_reads_sees_each_spelling() {
+    let source = r#"
+        run.metadata_json.pointer("/agent_task_run/metadata/pointer_key/nested");
+        const SQL: &str = "json_extract(metadata_json, '$.agent_task_run.metadata.sql_key')";
+        metadata["agent_task_run"]["metadata"]["index_key"].as_str();
+        metadata["agent_task_run"]["runner_binding"]["job_id"].as_str();
+        #[cfg(test)] mod tests { const P: &str = "/agent_task_run/metadata/test_key"; }"#;
+    assert_eq!(
+        serialized_metadata_reads(source),
+        BTreeSet::from(["index_key", "pointer_key", "sql_key"].map(str::to_string))
     );
 }
 

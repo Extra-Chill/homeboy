@@ -297,6 +297,7 @@ fn purity_plan() -> crate::agent_task_scheduler::AgentTaskPlan {
             runtime_tools: Vec::new(),
             metadata: serde_json::Value::Null,
             provider_readiness_routing: None,
+            cook_baseline: None,
         }],
     )
 }
