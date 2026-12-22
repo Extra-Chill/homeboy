@@ -1919,7 +1919,7 @@ the waived gates as passed or start Homeboy's `cook --verify-ci` watcher; use
 the PR's required checks to verify it before marking the draft ready. Free-text
 evidence cannot waive a code failure or timeout.
 
-For a green candidate whose agent explicitly declares `completion: incomplete`, use `homeboy agent-task recover <attempt> --publish-partial`. This preserves the recorded form, quotes its remaining scope in a draft PR, files a follow-up on the source task's GitHub tracker, and links the PR and both tracker entries. Status and batch summaries report `succeeded_partial`; the source task is referenced rather than closed unless the task explicitly requests closure. `--preflight` validates without publishing or filing issues. Both publication
+For a green candidate whose agent explicitly declares `completion: incomplete`, use `homeboy agent-task recover <attempt> --publish-partial`. This preserves the recorded form, quotes its remaining scope in a draft PR, and comments the PR and that scope on the source GitHub issue. Status and batch summaries report `succeeded_partial`. The source issue tracks what is left, so the PR references it and never closes it, even when the task contains a closing directive. `--preflight` validates without publishing or commenting. Both publication
 routes record their receipts only after the candidate and PR dossier pass
 validation and the body has rendered.
 
