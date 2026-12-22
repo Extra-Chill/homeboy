@@ -98,16 +98,16 @@ homeboy agent-task recover <attempt> --publish-partial
 ```
 
 This keeps the recorded agent form unchanged. The PR is a partial-delivery draft,
-quotes `incomplete_reason`, and links a follow-up issue on the source task's GitHub
-tracker. Both tracker issues receive the publication receipt and backlinks.
+quotes `incomplete_reason`, and links the source GitHub issue. That issue receives
+one comment with the PR and the remaining scope, which the next Cook on it reads.
 Status and batch summaries use the existing `succeeded_partial` contract and
-retain the undelivered remaining scope. The source issue is referenced rather than
-closed unless the task explicitly requests closure.
+retain the undelivered remaining scope. The PR references the source issue and
+never closes it, even when the task contains a closing directive.
 
 The command refuses candidates without passing gates, an incomplete agent form,
 or a GitHub issue source. `--preflight` validates these requirements without
-creating tracker entries or publishing. A durable follow-up receipt and a remote
-marker allow interrupted recovery to reuse the existing follow-up.
+commenting or publishing. A durable receipt and a remote marker keep interrupted
+recovery from commenting twice.
 
 ## Candidate symlink portability
 
