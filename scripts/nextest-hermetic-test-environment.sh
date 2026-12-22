@@ -196,12 +196,42 @@ exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -MIO::Handle -e '
     }
     close $output_writer;
     $output->blocking(0);
+    my $remove_tree = sub {
+        my ($tree) = @_;
+        system("sh", "-c", "rm -rf -- \"\$1\" 2>/dev/null", "sh", $tree);
+        return unless -e $tree;
+        # Fixtures seal some directories read-only, and rm cannot empty those.
+        system("find", $tree, "-type", "d", "!", "-perm", "-u+rwx", "-exec", "chmod", "u+rwx", "{}", ";");
+        system("rm", "-rf", "--", $tree);
+    };
     my $discard_tmpdir = sub {
         return if $ENV{HOMEBOY_TEST_KEEP_TMPDIR};
         my $tmpdir = $ENV{TMPDIR};
         # Only ever remove the directory this script created.
         return unless defined $tmpdir && $tmpdir =~ m{/\.homeboy-test-tmp/run\.[^/]+$};
-        system("rm", "-rf", "--", $tmpdir);
+        $remove_tree->($tmpdir);
+    };
+    # A SIGKILLed run never discards its directory, so later runs remove what it
+    # left. Two days is far past the default one-hour deadline. The marker keeps
+    # this to one scan an hour, since nextest starts a process per test.
+    my $sweep_stale_runs = sub {
+        return if $ENV{HOMEBOY_TEST_KEEP_TMPDIR};
+        return unless ($ENV{TMPDIR} // "") =~ m{^(.*/\.homeboy-test-tmp)/run\.[^/]+$};
+        my $parent = $1;
+        my $marker = "$parent/.last-sweep";
+        my $swept = (stat $marker)[9];
+        return if defined $swept && time - $swept < 3600;
+        open(my $touch, ">", $marker) or return;
+        close $touch;
+        utime undef, undef, $marker;
+        opendir(my $entries, $parent) or return;
+        for my $entry (grep { /^run\.[^\/]+$/ } readdir $entries) {
+            my $path = "$parent/$entry";
+            my ($owner, $modified) = (lstat $path)[4, 9];
+            next unless defined $modified && -d _ && $owner == $>;
+            $remove_tree->($path) if time - $modified > 2 * 86400;
+        }
+        closedir $entries;
     };
     my $process_snapshot = sub {
         open my $ps, "-|", "/bin/ps", "-axo", "pid=,ppid=,lstart=" or return {};
@@ -360,5 +390,6 @@ exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -MIO::Handle -e '
     1 while $output_open && $forward->();
     $cleanup->();
     $discard_tmpdir->();
+    $sweep_stale_runs->();
     exit($exit >> 8);
 ' -- "$@"

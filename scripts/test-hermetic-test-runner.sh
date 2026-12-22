@@ -73,6 +73,25 @@ elapsed=$(( $(date +%s) - started ))
 clean_tmp="$(<"$scratch/clean-tmp")"
 [ ! -e "$clean_tmp" ]
 
+# Sealed fixture directories are removed too, and a run removes what a killed
+# run left behind days ago while leaving a recent one alone.
+test_tmp_parent="${clean_tmp%/*}"
+stale_run="$test_tmp_parent/run.stale-$$"
+recent_run="$test_tmp_parent/run.recent-$$"
+mkdir -p "$stale_run/sealed" "$recent_run"
+touch "$stale_run/sealed/file"
+chmod 555 "$stale_run/sealed"
+touch -t 202001010000 "$stale_run"
+rm -f "$test_tmp_parent/.last-sweep"
+run_bounded sh -c 'printf "%s" "$TMPDIR" > "$1"; mkdir "$TMPDIR/sealed"; touch "$TMPDIR/sealed/file"; chmod 555 "$TMPDIR/sealed"' \
+    sh "$scratch/sealed-tmp" 2>"$scratch/sealed.stderr"
+sealed_tmp="$(cat "$scratch/sealed-tmp")"
+[ -n "$sealed_tmp" ] && [ ! -e "$sealed_tmp" ] || { echo "read-only fixture survived: $sealed_tmp" >&2; exit 1; }
+[ ! -s "$scratch/sealed.stderr" ] || { echo "cleanup was noisy" >&2; cat "$scratch/sealed.stderr" >&2; exit 1; }
+[ ! -e "$stale_run" ] || { echo "stale run survived: $stale_run" >&2; exit 1; }
+[ -d "$recent_run" ] || { echo "recent run was removed" >&2; exit 1; }
+rmdir "$recent_run"
+
 set +e
 HOMEBOY_TEST_TIMEOUT_SECONDS=1 run_bounded sh -c 'printf "%s" "$TMPDIR" > "$1"; trap "" TERM; (trap "" TERM; while :; do sleep 1; done) & pid=$!; printf "%s\t" "$pid" > "$2"; /bin/ps -p "$pid" -o lstart= >> "$2"; while :; do sleep 1; done' sh "$scratch/hung-tmp" "$scratch/descendant-pid" >"$scratch/hung.stdout" 2>"$scratch/hung.stderr"
 status=$?

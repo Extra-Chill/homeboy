@@ -2413,6 +2413,32 @@ mod tests {
         );
     }
 
+    /// Prepared-source fixtures seal directories read-only, which plain `rm -rf`
+    /// cannot empty (#21019).
+    #[cfg(unix)]
+    #[test]
+    fn hermetic_runner_removes_read_only_fixture_directories() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let output = Command::new("sh")
+            .arg(workspace.join("scripts/nextest-hermetic-test-environment.sh"))
+            .args([
+                "sh",
+                "-c",
+                r#"mkdir "$TMPDIR/sealed" && touch "$TMPDIR/sealed/file" &&
+                   chmod 555 "$TMPDIR/sealed" && printf '%s' "$TMPDIR""#,
+            ])
+            .output()
+            .expect("run hermetic test runner");
+        assert!(output.status.success());
+        let tmpdir = String::from_utf8(output.stdout).expect("temp root path");
+        assert!(tmpdir.contains("/.homeboy-test-tmp/run."), "{tmpdir}");
+        assert!(!Path::new(&tmpdir).exists(), "{tmpdir} survived");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    }
+
     #[cfg(unix)]
     #[test]
     fn hermetic_runner_does_not_nest_under_an_outer_invocation_tmpdir() {
