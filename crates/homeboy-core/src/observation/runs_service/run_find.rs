@@ -278,9 +278,9 @@ impl RunFacts {
                 "/run_id",
                 "/plan_id",
                 "/lab_handoff/runner_job_id",
+                "/runner_binding/job_id",
+                "/remote_run_id",
                 "/metadata/cook_id",
-                "/metadata/runner_job_id",
-                "/metadata/remote_run_id",
                 "/metadata/workflow_id",
                 "/metadata/workflow_instance_id",
             ],
@@ -475,7 +475,7 @@ fn placement(run: &RunRecord) -> String {
         meta,
         &[
             "/agent_task_run/lab_handoff/runner_id",
-            "/agent_task_run/metadata/runner_id",
+            "/agent_task_run/runner_binding/runner_id",
             "/lab/runner/id",
             "/lab/runner_id",
             "/runner_id",
@@ -486,12 +486,7 @@ fn placement(run: &RunRecord) -> String {
     if let Some(runner) = runner {
         return format!("runner:{runner}");
     }
-    if !strings(
-        meta,
-        &["/agent_task_run/metadata/remote_run_id", "/remote_run_id"],
-    )
-    .is_empty()
-    {
+    if !strings(meta, &["/agent_task_run/remote_run_id", "/remote_run_id"]).is_empty() {
         return "remote".to_string();
     }
     "local".to_string()
@@ -613,8 +608,9 @@ mod tests {
                         "base_sha": "1111aaaa2222bbbb",
                         "candidate_sha": "6cb73e9d0011",
                     },
+                    "runner_binding": {"runner_id": "homeboy-lab", "job_id": "daemon-job-51c2"},
+                    "remote_run_id": "remote-run-88d4",
                     "metadata": {
-                        "runner_id": "homeboy-lab",
                         "cook_delivery": {"artifacts": {"finalization": {"head": "fix/3674-import"}}},
                         "activity_contexts": [{
                             "task_url": "https://github.com/Automattic/static-site-importer/pull/3674",
@@ -712,6 +708,16 @@ mod tests {
                 ),
                 (
                     "7f3e2a10",
+                    &["agent-task-7f3e2a10-cook"],
+                    Some(RunHandleKind::IdFragment),
+                ),
+                (
+                    "daemon-job-51c2",
+                    &["agent-task-7f3e2a10-cook"],
+                    Some(RunHandleKind::IdFragment),
+                ),
+                (
+                    "remote-run-88d4",
                     &["agent-task-7f3e2a10-cook"],
                     Some(RunHandleKind::IdFragment),
                 ),

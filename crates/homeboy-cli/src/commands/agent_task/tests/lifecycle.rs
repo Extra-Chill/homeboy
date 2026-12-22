@@ -1857,46 +1857,6 @@ fn status_returns_control_plane_run_for_a_cancelled_retry() {
 }
 
 #[test]
-fn status_returns_control_plane_run_when_cook_selection_is_bounded() {
-    with_isolated_home(|_| {
-        let cook_id = "status-scope-degraded-cook";
-        let plan = test_plan();
-        let run_ids = (1..=65)
-            .map(|attempt| format!("status-scope-degraded-{attempt}"))
-            .collect::<Vec<_>>();
-        for (index, run_id) in run_ids.iter().enumerate() {
-            agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("Cook attempt");
-            agent_task_lifecycle::record_cook_attempt_in_store(
-                &test_lifecycle_store(),
-                cook_id,
-                (index + 1) as u32,
-                run_id,
-            )
-            .expect("Cook index attempt");
-        }
-        let retry_run_id = run_ids.last().expect("latest attempt");
-        agent_task_lifecycle::rewrite_record_for_test(retry_run_id, |record| {
-            record.set_state_for_test(RunExecutionState::Cancelled);
-        })
-        .expect("cancel retry");
-
-        let value = status(StatusArgs {
-            run_id: retry_run_id.clone(),
-            exact: true,
-            interval: "5s".to_string(),
-            timeout: "30m".to_string(),
-            ..Default::default()
-        })
-        .expect("canonical status")
-        .0;
-        assert_eq!(value["schema"], "homeboy/control-plane-run/v1");
-        assert_eq!(value["run"], retry_run_id.as_str());
-        assert_eq!(value["state"], "cancelled");
-        assert!(value.get("status_scope").is_none());
-    });
-}
-
-#[test]
 fn status_omits_scope_for_an_ordinary_non_cook_attempt() {
     with_isolated_home(|_| {
         let run_id = "ordinary-status-attempt";
@@ -3391,7 +3351,7 @@ fn recover_detach_returns_before_blocking_gate_and_records_daemon_result() {
                         assert!(!release.exists());
                         assert!(started.exists(), "gate is blocked while recover returns");
                         assert!(report["admission"]["job_id"].is_string());
-                        // #20475: `--detach` carries the `cook --detach` receipt.
+                        // #20475: `--detach` carries the durable run receipt.
                         assert_eq!(report["run_id"], run_id);
                         assert_eq!(
                             report["status_command"],
@@ -7984,8 +7944,8 @@ fn cancel_command_reports_a_deferred_cancellation_without_claiming_the_run_is_ca
         })
         .expect("cancellation request accepted");
 
-        assert_eq!(exit_code, 1);
-        assert_eq!(value["outcome"], "failed");
+        assert_eq!(exit_code, 0);
+        assert_eq!(value["outcome"], "accepted_pending");
         assert_eq!(
             value["result"]["data"]["disposition"],
             "deferred_for_terminal_provider"

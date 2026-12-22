@@ -19215,11 +19215,11 @@ fn cook_test_delta_stops_before_dispatch_when_base_is_not_comparable() {
     for (output, reason) in [
         (
             "echo 'error: could not compile fixture' >&2",
-            "no complete parseable test identities",
+            "no complete parseable test identities; gate output: /",
         ),
         (
             "echo 'FAIL fixture.test.ts > only test'; echo 'Tests 1 failed (1)'",
-            "whole test suite is red",
+            "whole test suite is red; failing tests: fixture.test.ts > only test",
         ),
     ] {
         homeboy_core::test_support::with_isolated_home(|_| {

@@ -10,8 +10,9 @@
 //!
 //! Supervision is by PID plus kernel start identity. A restarted daemon
 //! re-adopts a still-running child from its checkpoint instead of spawning it
-//! again, and cancellation terminates the child's whole process tree. When the
-//! daemon owns a delegated cgroup subtree (`crate::job_cgroup`), the child runs
+//! again, and cancellation terminates the child's whole process tree. The step
+//! ends when its whole process group has ended, not when the wrapper leading
+//! it has; `step_processes` owns that answer. When the daemon owns a delegated cgroup subtree (`crate::job_cgroup`), the child runs
 //! in its own `jobs/<job-id>/` cgroup from its first instruction, and
 //! cancelling, replacing or finishing the step stops that whole cgroup:
 //! `cgroup.kill`, wait until it is empty, then remove it. The
@@ -35,11 +36,12 @@ use crate::daemon::controller_job_driver::{
     self, ControllerJobDriver, ControllerJobExecutionOwner, ControllerJobHandle,
     ControllerJobPublicError,
 };
+use crate::daemon::step_processes::StepProcesses;
 use crate::engine::temp::WorkloadScratch;
 use crate::env_materialization_plan::{EnvMaterializationPlan, EnvSecretRef};
 use crate::error::{Error, Result};
 use crate::job_cgroup::JobCgroup;
-use crate::process::{ProcessIdentityState, ProcessStartIdentity};
+use crate::process::ProcessStartIdentity;
 
 pub const STEP_JOB_TYPE: &str = "step";
 pub const STEP_JOB_VERSION: u32 = 1;
@@ -152,8 +154,7 @@ pub fn runner_wait_reason(runner: &str) -> Option<String> {
         .clone()
         .and_then(|probe| probe(runner).err())
 }
-const SUPERVISE_POLL: Duration = Duration::from_millis(100);
-const CANCEL_STOP_DEADLINE: Duration = Duration::from_secs(15);
+pub(super) const SUPERVISE_POLL: Duration = Duration::from_millis(100);
 
 /// Conditions that must hold before the child is spawned.
 ///
@@ -458,6 +459,15 @@ struct StepJobCheckpoint {
 }
 
 impl StepJobCheckpoint {
+    /// The step's processes, once one was spawned and its identity recorded.
+    fn processes<'a>(&'a self, cgroup: Option<&'a JobCgroup>) -> Option<StepProcesses<'a>> {
+        Some(StepProcesses {
+            child: self.child.as_ref()?,
+            cgroup,
+            scratch: self.scratch_path.as_deref(),
+        })
+    }
+
     fn waiting(request: StepJobRequest) -> Self {
         Self {
             schema: STEP_JOB_CHECKPOINT_SCHEMA.to_string(),
@@ -981,10 +991,8 @@ impl ControllerJobDriver for StepJobDriver {
             return Ok(Some(ControllerJobExecutionOwner::None));
         };
         let checkpoint = StepJobCheckpoint::parse(checkpoint)?;
-        Ok(Some(match (checkpoint.phase, checkpoint.child) {
-            (StepPhase::Running, Some(child)) => {
-                ControllerJobExecutionOwner::supervised(child.pid, child.start_identity)
-            }
+        Ok(Some(match checkpoint.processes(None) {
+            Some(step) if checkpoint.phase == StepPhase::Running => step.execution_owner(),
             _ => ControllerJobExecutionOwner::None,
         }))
     }
@@ -1012,10 +1020,9 @@ impl ControllerJobDriver for StepJobDriver {
         // stops the child it owns. This path covers a recovered checkpoint
         // that names a child no live loop is supervising.
         let checkpoint = StepJobCheckpoint::parse(prepared)?;
-        match (checkpoint.phase, checkpoint.child) {
-            (StepPhase::Running, Some(child)) => {
-                stop_child(&child, adopted_cgroup(&child).as_ref())
-            }
+        let cgroup = checkpoint.child.as_ref().and_then(adopted_cgroup);
+        match checkpoint.processes(cgroup.as_ref()) {
+            Some(step) if checkpoint.phase == StepPhase::Running => step.stop(),
             _ => Ok(()),
         }
     }
@@ -1040,22 +1047,15 @@ fn write_launch_error(path: &std::path::Path, error: &Error) {
 fn run_step(checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Result<Value> {
     let job_id = job.job_id();
     if checkpoint.phase != StepPhase::Waiting {
-        let scratch_to_release = checkpoint.scratch_path.clone();
-        let child = checkpoint.child.clone();
-        let phase = checkpoint.phase;
+        let recorded = checkpoint.clone();
         let result = resume_step(checkpoint, job);
         // An interrupted spawn may have a child we cannot identify. Leave
         // that lease (or one with an unconfirmed stop) to TTL cleanup.
-        if phase != StepPhase::Spawning
-            && child.as_ref().is_none_or(|child| {
-                matches!(
-                    child_state(child),
-                    ProcessIdentityState::Dead | ProcessIdentityState::IdentityMismatch
-                )
-            })
+        if recorded.phase != StepPhase::Spawning
+            && recorded.processes(None).is_none_or(|step| step.ended())
         {
-            if let Some(path) = scratch_to_release {
-                WorkloadScratch::release_owned(&path, &job_id, STEP_SCRATCH_PURPOSE);
+            if let Some(path) = &recorded.scratch_path {
+                WorkloadScratch::release_owned(path, &job_id, STEP_SCRATCH_PURPOSE);
             }
         }
         return result;
@@ -1077,13 +1077,15 @@ fn resume_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
             return Err(error);
         }
         StepPhase::Running => {
-            let child = checkpoint.child.clone().expect("validated running child");
             job.progress(checkpoint.progress())?;
             // Recovery owns this job's named cgroup, not whichever cgroup a
             // reused or migrated PID might currently inhabit.
             let cgroup = JobCgroup::for_job(&job_id).ok().flatten();
             let mut wait = step_child_wait(&checkpoint.request);
-            let result = supervise_adopted(&child, cgroup.as_ref(), job);
+            let step = checkpoint
+                .processes(cgroup.as_ref())
+                .expect("validated running child");
+            let result = supervise_adopted(&step, job);
             wait.complete(result.is_err());
             result?;
             stop_finished_cgroup(&job_id, cgroup.as_ref());
@@ -1298,11 +1300,14 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
     let start_identity = match crate::process::process_start_identity(process.id()) {
         Ok(Some(identity)) => identity,
         other => {
-            let _ = crate::process::terminate_process_tree(
+            let stopped = crate::process::terminate_process_tree(
                 process.id(),
                 crate::process::PROCESS_TREE_SIGTERM_GRACE,
             );
             let _ = process.wait();
+            if stopped.is_err() {
+                scratch.into_lease();
+            }
             return Err(Error::internal_unexpected(format!(
                 "step child start identity is unavailable: {other:?}"
             )));
@@ -1313,56 +1318,62 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
         start_identity,
     };
     checkpoint.phase = StepPhase::Running;
-    checkpoint.child = Some(child.clone());
+    checkpoint.child = Some(child);
+    let launched = checkpoint.clone();
+    let step = launched
+        .processes(cgroup.as_ref())
+        .expect("launched step has a child");
+    let result = supervise_launched(checkpoint, &step, &mut process, job);
+    if !step.ended() {
+        scratch.into_lease();
+    }
+    result
+}
+
+/// Supervise a child this daemon spawned until its step ends. The child is
+/// reaped only then, so its PID keeps naming the step's process group.
+fn supervise_launched(
+    mut checkpoint: StepJobCheckpoint,
+    step: &StepProcesses,
+    process: &mut std::process::Child,
+    job: &ControllerJobHandle,
+) -> Result<Value> {
+    let job_id = job.job_id();
+    let cpu_grant = || step.cgroup.map(JobCgroup::cpu_grant).unwrap_or_default();
     if let Err(mut error) = job.checkpoint(to_value(&checkpoint)?) {
-        let _ = crate::process::terminate_process_tree(
-            child.pid,
-            crate::process::PROCESS_TREE_SIGTERM_GRACE,
-        );
+        let _ = step.stop();
         let _ = process.wait();
-        error.details["step_child"] = to_value(&child)?;
+        error.details["step_child"] = to_value(step.child)?;
         return Err(error);
     }
     let mut progress = checkpoint.progress();
-    progress["cpu_grant"] = json!(cpu_grant);
-    if let Err(error) = job.progress(progress) {
-        scratch.into_lease();
-        return Err(error);
-    }
+    progress["cpu_grant"] = json!(cpu_grant());
+    job.progress(progress)?;
 
     let mut child_wait = step_child_wait(&checkpoint.request);
     loop {
         if super::replacement_stop::cancellation_actionable(job.job()) {
-            record_cgroup_usage(&job_id, cgroup.as_ref());
-            let _ = stop_child(&child, cgroup.as_ref());
+            record_cgroup_usage(&job_id, step.cgroup);
+            let _ = step.stop();
             let _ = process.wait();
             checkpoint.phase = StepPhase::Exited;
             let _ = job.checkpoint(to_value(&checkpoint)?);
             return Ok(checkpoint.result());
         }
-        match process.try_wait() {
-            Ok(Some(status)) => {
-                checkpoint.exit_code = status.code();
-                checkpoint.exit_signal = std::os::unix::process::ExitStatusExt::signal(&status);
-                break;
-            }
-            Ok(None) => std::thread::sleep(SUPERVISE_POLL),
-            Err(error) => {
-                scratch.into_lease();
-                return Err(Error::internal_io(
-                    error.to_string(),
-                    Some("observe step child".to_string()),
-                ));
-            }
+        if step.finished() {
+            break;
         }
+        std::thread::sleep(SUPERVISE_POLL);
     }
+    let status = process.wait().map_err(|error| {
+        Error::internal_io(error.to_string(), Some("observe step child".to_string()))
+    })?;
+    checkpoint.exit_code = status.code();
+    checkpoint.exit_signal = std::os::unix::process::ExitStatusExt::signal(&status);
     child_wait.complete(checkpoint.exit_code != Some(0));
     // Descendants the child left behind end with their step.
-    let cpu_grant = cgroup
-        .as_ref()
-        .map(JobCgroup::cpu_grant)
-        .unwrap_or_default();
-    stop_finished_cgroup(&job_id, cgroup.as_ref());
+    let cpu_grant = cpu_grant();
+    stop_finished_cgroup(&job_id, step.cgroup);
     checkpoint.phase = StepPhase::Exited;
     job.checkpoint(to_value(&checkpoint)?)?;
     let mut progress = checkpoint.progress();
@@ -1834,54 +1845,30 @@ fn resolve_secrets(secret_refs: &[EnvSecretRef]) -> Result<Vec<(String, String)>
 }
 
 /// Supervise a re-adopted child that this daemon did not spawn and cannot reap.
-fn supervise_adopted(
-    child: &StepChild,
-    cgroup: Option<&JobCgroup>,
-    job: &ControllerJobHandle,
-) -> Result<()> {
+fn supervise_adopted(step: &StepProcesses, job: &ControllerJobHandle) -> Result<()> {
     loop {
         if super::replacement_stop::cancellation_actionable(job.job()) {
-            return stop_child(child, cgroup);
+            return step.stop();
         }
-        match child_state(child) {
-            ProcessIdentityState::Dead | ProcessIdentityState::IdentityMismatch => return Ok(()),
-            ProcessIdentityState::Live | ProcessIdentityState::Unverifiable => {
-                std::thread::sleep(SUPERVISE_POLL)
-            }
+        if step.finished() {
+            return Ok(());
         }
+        std::thread::sleep(SUPERVISE_POLL);
     }
-}
-
-fn child_state(child: &StepChild) -> ProcessIdentityState {
-    crate::process::process_identity_state_with_start_identity(
-        child.pid,
-        None,
-        Some(&child.start_identity),
-    )
 }
 
 /// The job cgroup a re-adopted child still runs in, when it is still the
 /// admitted child and this daemon owns a delegated cgroup subtree.
 fn adopted_cgroup(child: &StepChild) -> Option<JobCgroup> {
-    if child_state(child) != ProcessIdentityState::Live {
+    if crate::process::process_identity_state_with_start_identity(
+        child.pid,
+        None,
+        Some(&child.start_identity),
+    ) != crate::process::ProcessIdentityState::Live
+    {
         return None;
     }
     JobCgroup::of_process(child.pid).ok().flatten()
-}
-
-/// Stop the step: with its own cgroup, `cgroup.kill` reaches every member
-/// whatever its session or process group, then the emptied cgroup is removed.
-/// Without one, terminate the child's process tree.
-fn stop_child(child: &StepChild, cgroup: Option<&JobCgroup>) -> Result<()> {
-    match cgroup {
-        Some(cgroup) => cgroup.stop().map_err(|error| {
-            Error::internal_io(
-                error.to_string(),
-                Some(format!("stop step child {} cgroup", child.pid)),
-            )
-        }),
-        None => stop_child_tree(child),
-    }
 }
 
 /// Record the step's exact usage from its cgroup's counters, which go with
@@ -1909,34 +1896,12 @@ fn stop_finished_cgroup(job_id: &str, cgroup: Option<&JobCgroup>) {
     }
 }
 
-/// Terminate the child's process tree when it is still the admitted child,
-/// then wait until it is provably gone.
-fn stop_child_tree(child: &StepChild) -> Result<()> {
-    if child_state(child) == ProcessIdentityState::Live {
-        crate::process::terminate_process_tree(
-            child.pid,
-            crate::process::PROCESS_TREE_SIGTERM_GRACE,
-        )?;
-    }
-    let deadline = Instant::now() + CANCEL_STOP_DEADLINE;
-    loop {
-        match child_state(child) {
-            ProcessIdentityState::Dead | ProcessIdentityState::IdentityMismatch => return Ok(()),
-            _ if Instant::now() >= deadline => {
-                return Err(Error::internal_unexpected(format!(
-                    "step child {} did not stop after cancellation",
-                    child.pid
-                )))
-            }
-            _ => std::thread::sleep(SUPERVISE_POLL),
-        }
-    }
-}
-
 /// The wrapper survives the daemon and publishes the status before it exits.
 /// Pass paths and argv as arguments, never interpolate them into shell source.
 /// The wrapper every step child runs in: it records the child's exit code and
-/// the CPU its process tree used in `dir`'s exit record.
+/// the CPU its process tree used in `dir`'s exit record. A signal to the
+/// wrapper alone must not lose that record, so it outlasts the signal; when
+/// the same signal also ended the child, the wrapper ends by it unrecorded.
 pub fn step_command(request: &StepJobRequest, dir: &Path) -> Command {
     let mut command = Command::new("/bin/sh");
     command
@@ -1944,7 +1909,9 @@ pub fn step_command(request: &StepJobRequest, dir: &Path) -> Command {
         .arg(format!(
             // `times` reports the reaped process tree's CPU at finish; it must
             // run in this shell, not a command-substitution subshell.
-            "record=$1; shift; \"$@\"; code=$?; times > \"$record.cpu\" 2>/dev/null; {{ read _ _; read cu cs; }} < \"$record.cpu\"; /bin/rm -f \"$record.cpu\"; printf '{{\"schema\":\"{STEP_EXIT_SCHEMA}\",\"exit_code\":%s,\"cpu\":\"%s %s\"}}\\n' \"$code\" \"$cu\" \"$cs\" > \"$record.tmp\" && /bin/mv -f \"$record.tmp\" \"$record\"; exit \"$code\""
+            "record=$1; shift; got=; trap 'got=1' HUP; trap 'got=2' INT; trap 'got=15' TERM; \"$@\"; code=$?; \
+             if [ -n \"$got\" ] && [ \"$code\" -eq $((128 + got)) ]; then trap - HUP INT TERM; kill -\"$got\" $$; fi; \
+             times > \"$record.cpu\" 2>/dev/null; {{ read _ _; read cu cs; }} < \"$record.cpu\"; /bin/rm -f \"$record.cpu\"; printf '{{\"schema\":\"{STEP_EXIT_SCHEMA}\",\"exit_code\":%s,\"cpu\":\"%s %s\"}}\\n' \"$code\" \"$cu\" \"$cs\" > \"$record.tmp\" && /bin/mv -f \"$record.tmp\" \"$record\"; exit \"$code\""
         ))
         .arg("sh")
         .arg(dir.join(STEP_EXIT_FILE))
@@ -2925,45 +2892,212 @@ mod tests {
         assert_eq!(shell_times_usec(""), None);
     }
 
+    fn wait_until(what: &str, mut observed: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !observed() {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn recorded_child(harness: &ControllerJobHarness) -> Option<StepChild> {
+        let path = harness.store().persistence_path()?;
+        let (_, _, checkpoint) =
+            crate::api_jobs::JobStore::controller_checkpoint_at_path(&path, harness.job().ok()?.id)
+                .ok()??;
+        StepJobCheckpoint::parse(&checkpoint).ok()?.child
+    }
+
+    fn signal_wrapper(child: &StepChild, signal: libc::c_int) {
+        assert_eq!(
+            unsafe { libc::kill(child.pid as libc::pid_t, signal) },
+            0,
+            "signal the step wrapper"
+        );
+    }
+
     #[test]
     fn cancellation_terminates_the_child_process_tree() {
-        with_isolated_home(|home| {
-            let marker = home.path().join("grandchild.pid");
-            let script = format!("sleep 60 & echo $! > {}; wait", marker.display());
-            let request = request(&script, EnvMaterializationPlan::default());
-            let harness = step_harness(&request, home.path());
-            harness.start_via_controller_boundary().unwrap();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !marker.exists() {
-                assert!(Instant::now() < deadline, "grandchild never started");
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            std::thread::sleep(Duration::from_millis(50));
-            let grandchild: u32 = std::fs::read_to_string(&marker)
-                .unwrap()
-                .trim()
-                .parse()
+        use homeboy_engine_primitives::command::process_is_running;
+        // Cancelling still reaches the tree after its wrapper was killed.
+        for wrapper_killed in [false, true] {
+            with_isolated_home(|home| {
+                assert!(crate::job_cgroup::jobs_dir().is_none());
+                let marker = home.path().join("grandchild.pid");
+                let script = format!(
+                    "sleep 60 & echo $! > {marker}.tmp; mv {marker}.tmp {marker}; wait",
+                    marker = marker.display()
+                );
+                let request = request(&script, EnvMaterializationPlan::default());
+                let harness = step_harness(&request, home.path());
+                harness.start_via_controller_boundary().unwrap();
+                wait_until("the grandchild starts", || marker.exists());
+                wait_until("the child is recorded", || {
+                    recorded_child(&harness).is_some()
+                });
+                let grandchild: u32 = std::fs::read_to_string(&marker)
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                if wrapper_killed {
+                    let child = recorded_child(&harness).unwrap();
+                    signal_wrapper(&child, libc::SIGKILL);
+                    wait_until("the wrapper is dead", || !process_is_running(child.pid));
+                }
+                assert!(process_is_running(grandchild));
+                crate::daemon::cancel_controller_job(
+                    harness.job().unwrap().id,
+                    "test cancellation",
+                    harness.store(),
+                )
                 .unwrap();
-            assert!(homeboy_engine_primitives::command::process_is_running(
-                grandchild
-            ));
-            crate::daemon::cancel_controller_job(
-                harness.job().unwrap().id,
-                "test cancellation",
-                harness.store(),
+                let job = harness.wait_until_terminal().unwrap();
+                assert_eq!(job.status, crate::api_jobs::JobStatus::Cancelled);
+                wait_until("the grandchild is stopped", || {
+                    !process_is_running(grandchild)
+                });
+            });
+        }
+    }
+
+    /// #21003: without a cgroup, a signal that reaches only the wrapper ends
+    /// neither the job nor its scratch while the step's command runs, whether
+    /// this daemon launched the step or re-adopted it. The wrapper outlasts
+    /// SIGTERM and records the real exit code; SIGKILL loses only the code.
+    #[test]
+    fn a_signalled_wrapper_does_not_end_its_running_step() {
+        for (adopted, signal) in [
+            (false, libc::SIGTERM),
+            (false, libc::SIGKILL),
+            (true, libc::SIGTERM),
+            (true, libc::SIGKILL),
+        ] {
+            // macOS hides the environment of its system binaries, which is
+            // what ties this script to its step once a successor adopts it.
+            if adopted && signal == libc::SIGKILL && !cfg!(target_os = "linux") {
+                continue;
+            }
+            with_isolated_home(|home| signalled_wrapper_case(home.path(), adopted, signal));
+        }
+    }
+
+    fn signalled_wrapper_case(home: &Path, adopted: bool, signal: libc::c_int) {
+        let case = format!("adopted: {adopted}, signal: {signal}");
+        assert!(
+            crate::job_cgroup::jobs_dir().is_none(),
+            "this covers hosts without job cgroups"
+        );
+        let started = home.join("started");
+        let release = home.join("release");
+        let finished = home.join("finished");
+        let script = format!(
+            "printf %s \"$TMPDIR\" > {started}.tmp; mv {started}.tmp {started}; \
+             while [ ! -e {release} ]; do sleep 0.05; done; \
+             [ -d \"$TMPDIR\" ] && echo scratch-kept > {finished}; exit 7",
+            started = started.display(),
+            release = release.display(),
+            finished = finished.display(),
+        );
+        let request = request(&script, EnvMaterializationPlan::default());
+        let mut reaper = None;
+        let harness = if adopted {
+            register_step_job_driver();
+            let path = home.join("adopted-step-jobs.sqlite");
+            let harness = ControllerJobHarness::durable(
+                Arc::new(StepJobDriver),
+                to_value(&request).unwrap(),
+                &path,
+                "original-lease",
             )
             .unwrap();
-            let job = harness.wait_until_terminal().unwrap();
-            assert_eq!(job.status, crate::api_jobs::JobStatus::Cancelled);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while homeboy_engine_primitives::command::process_is_running(grandchild) {
-                assert!(
-                    Instant::now() < deadline,
-                    "grandchild survived cancellation"
-                );
-                std::thread::sleep(Duration::from_millis(20));
+            let job_id = harness.handle().job_id();
+            let dir = step_job_dir(&job_id).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            let scratch = WorkloadScratch::allocate(&job_id, STEP_SCRATCH_PURPOSE).unwrap();
+            let mut command = step_command(&request, &dir);
+            command.envs(scratch.child_env_vars());
+            crate::process::detach_from_caller_session(&mut command);
+            let mut process = command.spawn().unwrap();
+            let child = StepChild {
+                pid: process.id(),
+                start_identity: crate::process::process_start_identity(process.id())
+                    .unwrap()
+                    .unwrap(),
+            };
+            let mut checkpoint = StepJobCheckpoint::waiting(request);
+            checkpoint.phase = StepPhase::Running;
+            checkpoint.child = Some(child.clone());
+            checkpoint.scratch_path = Some(scratch.into_lease());
+            harness
+                .handle()
+                .checkpoint(to_value(&checkpoint).unwrap())
+                .unwrap();
+            // The wrapper is signalled, and reaped, while no daemon watches.
+            wait_until("the command starts", || started.exists());
+            signal_wrapper(&child, signal);
+            let waiter = std::thread::spawn(move || process.wait());
+            if signal == libc::SIGKILL {
+                waiter.join().unwrap().unwrap();
+            } else {
+                reaper = Some(waiter);
             }
-        });
+            let owner = StepJobDriver
+                .execution_owner(&Value::Null, Some(&to_value(&checkpoint).unwrap()))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                owner.inspect(),
+                crate::process::ProcessIdentityState::Live,
+                "{case}"
+            );
+            let restarted = harness.reopen(&path, "replacement-lease").unwrap();
+            restarted.recover_after_restart();
+            restarted
+        } else {
+            let harness = step_harness(&request, home);
+            harness.start_via_controller_boundary().unwrap();
+            wait_until("the command starts", || started.exists());
+            wait_until("the child is recorded", || {
+                recorded_child(&harness).is_some()
+            });
+            signal_wrapper(&recorded_child(&harness).unwrap(), signal);
+            harness
+        };
+
+        // Several supervision polls observe the signalled wrapper.
+        let scratch = PathBuf::from(std::fs::read_to_string(&started).unwrap());
+        let watched = Instant::now();
+        while watched.elapsed() < SUPERVISE_POLL * 6 {
+            let status = harness.job().unwrap().status;
+            assert!(!status.is_terminal(), "{case}: job ended as {status:?}");
+            assert!(scratch.is_dir(), "{case}: scratch was released");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        std::fs::write(&release, "").unwrap();
+        let job = harness.wait_until_terminal().unwrap();
+        if let Some(reaper) = reaper {
+            reaper.join().unwrap().unwrap();
+        }
+        assert_eq!(job.status, crate::api_jobs::JobStatus::Failed, "{case}");
+        assert!(
+            finished.exists(),
+            "{case}: the job ended before its command"
+        );
+        assert!(!scratch.exists(), "{case}: scratch outlived the step");
+        let error = harness.store().pending_step_terminal_deliveries().unwrap()[0]
+            .error
+            .clone()
+            .expect("step error");
+        if signal == libc::SIGTERM {
+            assert_eq!(error["data"]["exit_code"], 7, "{case}: {error}");
+        } else {
+            assert_eq!(
+                error["data"]["step_outcome"], STEP_OUTCOME_SIGNALED,
+                "{case}: {error}"
+            );
+        }
     }
 
     /// #20228: a daemon stopping for replacement never signals a step's tree,

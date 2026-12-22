@@ -4,6 +4,45 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.563.1] - 2026-12-22
+
+### Fixed
+- keep a re-adopted job's result when its child exits
+- release terminal runs whose pull request merged or closed
+
+## [0.563.0] - 2026-12-22
+
+### Added
+- validate launches and return the run ID before admission
+
+### Fixed
+- let CI finish before updating a head that is behind its base
+- stop pre-upgrade processes from restarting the upgraded daemon
+
+## [0.562.3] - 2026-12-22
+
+### Fixed
+- read runner job and remote run IDs from their typed run fields
+- drop converged controller-scratch rows from the index
+- report an accepted cancel that is still settling
+- fail when an analyzer cannot start and show why
+- keep a step alive until its process group ends
+- read failing tests past error: lines printed by passing tests
+
+## [0.562.2] - 2026-12-22
+
+### Changed
+- Cook workspace binding as typed fields
+- count replacement blockers from run states without loading results
+- fold placement and admission leftovers into typed fields
+- delete retired compatibility paths and the tests that guard them
+
+### Fixed
+- keep a partial delivery's remaining scope on its source issue
+- say Closes when the agent completed the task, even without a repro
+- recover active jobs of a dead daemon scope on a shared store
+- honor ordered .buildignore includes in packages
+
 ## [0.562.1] - 2026-12-22
 
 ### Changed

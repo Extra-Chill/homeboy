@@ -1418,6 +1418,67 @@ fn runner_exec_source_claim_diagnostic_distinguishes_missing_and_owned_sources()
     });
 }
 
+/// Every reader of the runner binding outside homeboy-agents resolves the
+/// record exactly as homeboy-agents serializes it (#20995).
+#[test]
+fn serialized_run_record_resolves_its_runner_job_and_remote_run() {
+    crate::test_support::with_isolated_home(|_| {
+        let mut record = homeboy_agents::agent_task_lifecycle::record_lab_offload_phase(
+            "typed-source",
+            "lab",
+            "dispatching",
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("persist run without an accepted handoff");
+        record.set_runner_binding_for_test(Some("lab"), Some("daemon-job"));
+        // The remote run id has no public setter, so round-trip it through the
+        // record type: a renamed field would be dropped here.
+        let mut serialized = serde_json::to_value(&record).expect("serialize record");
+        serialized["remote_run_id"] = json!("remote-run");
+        let record: homeboy_agents::agent_task_lifecycle::AgentTaskRunRecord =
+            serde_json::from_value(serialized).expect("typed record");
+        assert_eq!(record.runner_job_id(), Some("daemon-job"));
+        assert_eq!(record.remote_run_id(), Some("remote-run"));
+
+        let store = ObservationStore::open_initialized().expect("store");
+        let source = "typed-source-row";
+        store
+            .start_run_with_id(
+                homeboy_core::observation::NewRunRecordBuilder::new("agent-task")
+                    .metadata(json!({ "agent_task_run": record }))
+                    .build(),
+                source.to_string(),
+            )
+            .expect("running source row");
+
+        for query in ["daemon-job", "remote-run"] {
+            let report = homeboy_core::observation::runs_service::find_runs(&store, query, 5)
+                .expect("find runs");
+            assert!(
+                report.runs.iter().any(|run| run.id == source),
+                "query {query}"
+            );
+        }
+
+        assert!(store
+            .claim_running_runner_exec_recovery_source(source, "owner", "token", "daemon-job")
+            .expect("claim bound source"));
+        let owned =
+            runner_exec_source_claim_error(&store, source, "daemon-job").expect("owned diagnostic");
+        assert!(owned
+            .message
+            .contains("already owned by an active lifecycle"));
+        let unbound =
+            runner_exec_source_claim_error(&store, source, "other-job").expect("job diagnostic");
+        assert!(unbound
+            .message
+            .contains("not bound to the accepted daemon job"));
+    });
+}
+
 #[test]
 fn foreground_portable_cook_and_retry_bind_the_daemon_job_before_terminal_projection() {
     for run_id in [

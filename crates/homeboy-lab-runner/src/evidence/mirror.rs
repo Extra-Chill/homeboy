@@ -10,7 +10,8 @@ use crate::agent_task_lifecycle_event::{
     agent_task_run_plan_lifecycle_event_from_value,
 };
 use homeboy_core::api_jobs::{
-    Job, JobArtifactMetadata, JobEvent, JobStatus, RunnerJobLiveOutput, RunnerJobLogSnapshot,
+    Job, JobArtifactMetadata, JobEvent, JobEventKind, JobStatus, RunnerJobLiveOutput,
+    RunnerJobLogSnapshot,
 };
 use homeboy_core::error::{Error, ErrorCode, Result};
 use homeboy_core::execution_contract::encode_uri_component;
@@ -390,7 +391,7 @@ pub(crate) fn mirror_daemon_evidence(
     request: MirrorEvidenceRequest<'_>,
     roots: &homeboy_core::paths::PathRoots,
 ) -> Result<Option<MirroredDaemonEvidence>> {
-    validate_terminal_result(request.job, request.result, "direct-daemon")?;
+    validate_terminal_result(request.job, request.events, request.result, "direct-daemon")?;
     let store = ObservationStore::open_initialized_in_roots(roots)?;
     let local_job_run = mirror_job_run_request(&store, request)?;
     let result = (|| {
@@ -1233,16 +1234,27 @@ pub(super) fn mirror_job_run(
     )
 }
 
-fn validate_terminal_result(job: &Job, result: &Value, transport: &str) -> Result<()> {
+fn validate_terminal_result(
+    job: &Job,
+    events: &[JobEvent],
+    result: &Value,
+    transport: &str,
+) -> Result<()> {
     if !job.status.is_terminal() {
         return Ok(());
     }
     // A job the daemon settled without a result (for example after a dead
-    // daemon lease) carries its cause on the job, not in the payload (#18109).
+    // daemon lease) carries its cause on the job or in its last error event,
+    // not in the payload (#18109, #21039).
     if result.as_object().is_some_and(|result| result.is_empty()) {
-        if let Some(reason) = job.stale_reason.as_deref() {
-            // The daemon that owned the job went away; the caller's input was
-            // fine and the job may be resubmitted to its successor.
+        let recorded_failure = || {
+            events
+                .iter()
+                .rev()
+                .find(|event| job.status == JobStatus::Failed && event.kind == JobEventKind::Error)
+                .and_then(|event| event.message.as_deref())
+        };
+        if let Some(reason) = job.stale_reason.as_deref().or_else(recorded_failure) {
             let mut error = Error::new(
                 homeboy_core::error::ErrorCode::RunnerJobLost,
                 format!(
@@ -1250,9 +1262,12 @@ fn validate_terminal_result(job: &Job, result: &Value, transport: &str) -> Resul
                     job.id,
                     job.status.as_str(),
                 ),
-                serde_json::json!({ "job_id": job.id, "stale_reason": reason }),
+                serde_json::json!({ "job_id": job.id, "stale_reason": job.stale_reason }),
             );
-            error.retryable = Some(true);
+            // A stale job lost its daemon; the caller's input was fine and the
+            // job may be resubmitted to the successor. Any other recorded
+            // failure may be the job's own, so it is not replayed.
+            error.retryable = Some(job.stale_reason.is_some());
             return Err(error);
         }
     }
@@ -1309,7 +1324,7 @@ mod terminal_result_tests {
             "retryable": true,
             "status": "failed"
         });
-        let error = validate_terminal_result(&job, &payload, "direct-daemon").unwrap_err();
+        let error = validate_terminal_result(&job, &[], &payload, "direct-daemon").unwrap_err();
         assert_eq!(error.retryable, Some(true));
         assert!(error.message.contains("failed before spawn"));
         assert!(error.message.contains("local_child_reservation_expired"));
@@ -1317,19 +1332,37 @@ mod terminal_result_tests {
 
         payload["retryable"] = json!(false);
         assert_eq!(
-            validate_terminal_result(&job, &payload, "direct-daemon")
+            validate_terminal_result(&job, &[], &payload, "direct-daemon")
                 .unwrap_err()
                 .retryable,
             Some(false)
         );
         let malformed =
-            validate_terminal_result(&job, &json!({"status": "failed"}), "direct-daemon")
+            validate_terminal_result(&job, &[], &json!({"status": "failed"}), "direct-daemon")
                 .unwrap_err();
         assert!(malformed.message.contains("malformed terminal result"));
         assert_ne!(malformed.retryable, Some(true));
-        assert!(validate_terminal_result(&job, &json!({"exit_code": 1}), "direct-daemon").is_ok());
+        assert!(
+            validate_terminal_result(&job, &[], &json!({"exit_code": 1}), "direct-daemon").is_ok()
+        );
+        let cause = "local child exited without a worker to collect its result";
+        let events: Vec<JobEvent> = serde_json::from_value(json!([
+            {"sequence": 1, "job_id": job.id, "kind": "error", "timestamp_ms": 0, "message": cause},
+            {"sequence": 2, "job_id": job.id, "kind": "stdout", "timestamp_ms": 0, "message": "late"},
+        ]))
+        .expect("event fixtures");
+        let failed =
+            validate_terminal_result(&job, &events, &json!({}), "direct-daemon").unwrap_err();
+        assert!(failed.message.contains(cause), "{}", failed.message);
+        assert!(!failed.message.contains("malformed"));
+        assert_eq!(failed.code.as_str(), "runner.job_lost");
+        assert_eq!(failed.retryable, Some(false));
+        let malformed =
+            validate_terminal_result(&job, &events, &json!({"status": "failed"}), "direct-daemon")
+                .unwrap_err();
+        assert!(malformed.message.contains("malformed terminal result"));
         job.stale_reason = Some("daemon lease owner process was not running".into());
-        let settled = validate_terminal_result(&job, &json!({}), "direct-daemon").unwrap_err();
+        let settled = validate_terminal_result(&job, &[], &json!({}), "direct-daemon").unwrap_err();
         assert!(settled
             .message
             .contains("daemon lease owner process was not running"));
@@ -1337,7 +1370,7 @@ mod terminal_result_tests {
         assert_eq!(settled.code.as_str(), "runner.job_lost");
         assert_eq!(settled.retryable, Some(true));
         job.status = JobStatus::Queued;
-        assert!(validate_terminal_result(&job, &json!({}), "direct-daemon").is_ok());
+        assert!(validate_terminal_result(&job, &[], &json!({}), "direct-daemon").is_ok());
     }
 }
 

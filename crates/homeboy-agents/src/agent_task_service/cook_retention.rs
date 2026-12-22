@@ -7,15 +7,17 @@ use std::path::Path;
 use std::time::Instant;
 
 use homeboy_core::observation::runs_service::{
-    register_cook_retention_provider, CookRetentionProvider,
+    register_cook_retention_provider, CookRetentionProvider, CookRetentionWalk,
 };
 use homeboy_core::observation::RunRecord;
 use homeboy_core::Result;
 use homeboy_lifecycle_contract::RunExecutionState;
 
+use super::cook_delivery_artifacts::{recorded_finalization_receipt, recorded_promotion_history};
 use super::cook_recipe::{observe_continuation_state, CookContinuationState, CookRecipeStore};
 use super::CookDelivery;
-use crate::agent_task_lifecycle::{snapshot_from_run, AgentTaskLifecycleStore};
+use crate::agent_task::AgentTaskCandidate;
+use crate::agent_task_lifecycle::{snapshot_from_run, AgentTaskLifecycleStore, AgentTaskRunRecord};
 
 /// Whether the Cook stored as `cook_id` has settled: its recipe is readable,
 /// every attempt it declares is gone from the store, it owns no live run or
@@ -47,7 +49,7 @@ impl CookRetentionProvider for CookSettlementVerdict {
         cook_settled_in_store(&lifecycle_in_root(data_root), cook_id)
     }
 
-    fn retains_run(&self, data_root: &Path, run: &RunRecord, deadline: Instant) -> bool {
+    fn retains_run(&self, data_root: &Path, run: &RunRecord, walk: &mut CookRetentionWalk) -> bool {
         if run.metadata_json.get("agent_task_run").is_none() {
             return false;
         }
@@ -55,12 +57,7 @@ impl CookRetentionProvider for CookSettlementVerdict {
             return true;
         };
         let state = record.state();
-        if !state.is_terminal()
-            || matches!(
-                state,
-                RunExecutionState::CandidateRecoverable | RunExecutionState::Unknown
-            )
-        {
+        if !state.is_terminal() || state == RunExecutionState::Unknown {
             return true;
         }
         if let Some(cook_id) = record.metadata.get("cook_id").and_then(|id| id.as_str()) {
@@ -77,9 +74,14 @@ impl CookRetentionProvider for CookSettlementVerdict {
                 return true;
             }
         }
-        CookDelivery::from_run_metadata(&record.metadata)
-            .and_then(|delivery| delivery.pr_url().map(str::to_owned))
-            .is_some_and(|pr| !publication_settled(&pr, deadline))
+        let delivery = CookDelivery::from_run_metadata(&record.metadata);
+        let Some((delivery, pr)) = delivery
+            .as_ref()
+            .and_then(|delivery| Some((delivery, delivery.pr_url()?)))
+        else {
+            return state == RunExecutionState::CandidateRecoverable;
+        };
+        !publication_carries_candidate(&record, delivery) || !publication_settled(pr, walk)
     }
 }
 
@@ -91,27 +93,239 @@ fn lifecycle_in_root(data_root: &Path) -> AgentTaskLifecycleStore {
         .unwrap_or_else(|| AgentTaskLifecycleStore::from_data_root(data_root.to_path_buf()))
 }
 
-fn publication_settled(pr: &str, deadline: Instant) -> bool {
-    if Instant::now() >= deadline {
+/// Whether the run's pull request carries every candidate the run holds, so
+/// its commits stay recoverable from the pull request. Anything unproven
+/// answers no.
+fn publication_carries_candidate(record: &AgentTaskRunRecord, delivery: &CookDelivery) -> bool {
+    let Ok(history) = recorded_promotion_history(&record.metadata) else {
+        return false;
+    };
+    let promoted: Vec<AgentTaskCandidate> = history
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|promotion| serde_json::from_value(promotion["candidate"].clone()).ok())
+        .chain(
+            delivery
+                .candidate
+                .as_ref()
+                .and_then(|candidate| candidate.candidate.clone()),
+        )
+        .collect();
+    let harvested = record
+        .candidate
+        .as_ref()
+        .filter(|_| record.has_harvested_candidate());
+    let Some(latest) = promoted.last().or(harvested) else {
+        // Without a recorded candidate only a recoverable run claims to hold one.
+        return record.state() != RunExecutionState::CandidateRecoverable;
+    };
+    let was_promoted = |sha: &str| {
+        promoted
+            .iter()
+            .any(|candidate| candidate.candidate_sha == sha)
+    };
+    let receipt = recorded_finalization_receipt(&record.metadata);
+    let published_tree = receipt
+        .and_then(|receipt| receipt.pointer("/publication_proof/binding/candidate_tree"))
+        .and_then(|tree| tree.as_str());
+    let is_published = |candidate: &AgentTaskCandidate| {
+        !candidate.tree_sha.is_empty() && published_tree == Some(candidate.tree_sha.as_str())
+    };
+    // A candidate harvested or adopted after the publication and never promoted.
+    if harvested.is_some_and(|candidate| {
+        !was_promoted(&candidate.candidate_sha) && !is_published(candidate)
+    }) || record
+        .candidate_adoption
+        .as_ref()
+        .is_some_and(|adoption| !was_promoted(&adoption.candidate_sha))
+    {
         return false;
     }
-    // Only a confirmed merge releases an unmerged candidate's evidence.
-    // On an unavailable or unknown GitHub response, keep the run.
-    super::cook_recovery::published_feedback_pr_url(pr)
-        .and_then(|pr| {
-            homeboy_core::git::GhClient::for_url(pr)?.output_noninteractive_until(
-                &["pr", "view", pr, "--json", "state"],
-                deadline,
-                16 * 1024,
-            )
-        })
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
-        .is_some_and(|value| value["state"].as_str() == Some("MERGED"))
+    // Publication onto a moved target rewrites the tree. The receipt then
+    // still belongs to the candidate when the run only ever promoted one.
+    is_published(latest)
+        || (delivery.published()
+            && !promoted.is_empty()
+            && receipt.is_some_and(|receipt| receipt["manual_finalization"] != true)
+            && promoted
+                .iter()
+                .all(|candidate| candidate.tree_sha == latest.tree_sha))
+}
+
+/// Whether the pull request is merged or closed; GitHub keeps the commits of
+/// both under `refs/pull/<n>/head`. An unavailable or unknown answer is not
+/// settled. Each pull request is asked about once per walk.
+fn publication_settled(pr: &str, walk: &mut CookRetentionWalk) -> bool {
+    let Ok(pr) = super::cook_recovery::published_feedback_pr_url(pr) else {
+        return false;
+    };
+    if let Some(settled) = walk.settled_publications.get(pr) {
+        return *settled;
+    }
+    let settled = Instant::now() < walk.deadline
+        && homeboy_core::git::GhClient::for_url(pr)
+            .and_then(|client| {
+                client.output_noninteractive_until(
+                    &["pr", "view", pr, "--json", "state"],
+                    walk.deadline,
+                    16 * 1024,
+                )
+            })
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
+            .is_some_and(|value| matches!(value["state"].as_str(), Some("MERGED" | "CLOSED")));
+    walk.settled_publications.insert(pr.to_string(), settled);
+    settled
 }
 
 /// Register the Cook settlement verdict with terminal-run retention.
 pub fn register_cook_retention() {
     register_cook_retention_provider(Box::new(CookSettlementVerdict));
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use homeboy_core::observation::runs_service::{
+        retain_terminal_runs, TerminalRunRetentionOptions,
+    };
+    use homeboy_core::observation::TerminalRunAgePolicy;
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::agent_task_scheduler::AgentTaskPlan;
+
+    fn candidate(name: &str) -> Value {
+        json!({
+            "base_sha": "base",
+            "candidate_sha": format!("{name}-commit"),
+            "tree_sha": format!("{name}-tree"),
+        })
+    }
+
+    /// Artifacts of a run that promoted `promoted` in order and published
+    /// `published_tree` to `pr`.
+    fn delivery(promoted: &[&str], pr: Option<&str>, published_tree: &str) -> Value {
+        let promotions: Vec<_> = promoted
+            .iter()
+            .map(|name| json!({"status": "applied", "candidate": candidate(name)}))
+            .collect();
+        json!({
+            "promotion": promotions.last(),
+            "promotions": promotions,
+            "finalization": pr.map(|pr| json!({
+                "status": "review_ready",
+                "pr_url": pr,
+                "publication_proof": {"binding": {
+                    "candidate_sha": "published-commit",
+                    "candidate_tree": published_tree,
+                }},
+            })),
+        })
+    }
+
+    #[test]
+    fn settled_pull_requests_release_the_runs_whose_candidate_they_carry() {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let bin = home.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let log = home.path().join("gh.log");
+            let _path = homeboy_core::test_support::EnvVarGuard::set(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            );
+            homeboy_test_support::write_executable(
+                &bin.join("gh"),
+                &format!(
+                    "#!/bin/sh\necho \"$3\" >> '{}'\ncase \"$3\" in\n*/1) echo '{{\"state\":\"MERGED\"}}';;\n*/2) echo '{{\"state\":\"CLOSED\"}}';;\n*/3) echo '{{\"state\":\"OPEN\"}}';;\n*) exit 1;;\nesac\n",
+                    log.display()
+                ),
+                0o755,
+            )
+            .unwrap();
+            register_cook_retention();
+            let store = AgentTaskLifecycleStore::from_environment().unwrap();
+            let mut kept = BTreeSet::new();
+            let mut released = BTreeSet::new();
+            let mut seed = |id: String, state, metadata: Value, harvested: &str, keep: bool| {
+                store
+                    .submit_plan_with_runtime_admission(
+                        &AgentTaskPlan::new("retention", Vec::new()),
+                        &id,
+                        |_| Ok(json!({})),
+                    )
+                    .unwrap();
+                store
+                    .mutate_record(&id, |record| {
+                        record.set_state_for_test(state);
+                        record.candidate = serde_json::from_value(candidate(harvested)).ok();
+                        record.metadata["cook_delivery"] = metadata["cook_delivery"].clone();
+                        true
+                    })
+                    .unwrap();
+                if keep { &mut kept } else { &mut released }.insert(id);
+            };
+            let metadata = super::super::cook_delivery_metadata_for_test;
+            let pr = |number: u8| format!("https://github.com/example/fixture/pull/{number}");
+            let recoverable = RunExecutionState::CandidateRecoverable;
+
+            for state in [
+                RunExecutionState::Succeeded,
+                RunExecutionState::Failed,
+                recoverable,
+            ] {
+                for (name, number, keep) in [
+                    ("merged", Some(1), false),
+                    ("closed", Some(2), false),
+                    ("open", Some(3), true),
+                    ("unavailable", Some(4), true),
+                    ("none", None, state == recoverable),
+                ] {
+                    seed(
+                        format!("{state:?}-{name}"),
+                        state,
+                        metadata(delivery(&["a"], number.map(pr).as_deref(), "a-tree")),
+                        "a",
+                        keep,
+                    );
+                }
+            }
+            // Publication onto a moved target changes the published tree.
+            let merged = pr(1);
+            let replayed = metadata(delivery(&["a"], Some(&merged), "replayed-tree"));
+            seed("replayed".into(), recoverable, replayed.clone(), "a", false);
+            // The pull request carries `a`; the run went on to promote or
+            // harvest `b`.
+            let newer = metadata(delivery(&["a", "b"], Some(&merged), "a-tree"));
+            seed("newer-promoted".into(), recoverable, newer, "a", true);
+            seed("newer-harvested".into(), recoverable, replayed, "b", true);
+
+            retain_terminal_runs(
+                TerminalRunRetentionOptions {
+                    apply: true,
+                    age_policy: TerminalRunAgePolicy::resolve(30, Some(0)),
+                    limit: 100,
+                    cursor: None,
+                    deadline: None,
+                },
+                |_| {},
+            )
+            .unwrap();
+
+            for (ids, exists) in [(&kept, true), (&released, false)] {
+                for id in ids {
+                    assert_eq!(store.record_exists(id).unwrap(), exists, "{id}");
+                }
+            }
+            let mut asked: Vec<_> = std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            asked.sort();
+            assert_eq!(asked, [pr(1), pr(2), pr(3), pr(4)], "one call per PR");
+        });
+    }
 }

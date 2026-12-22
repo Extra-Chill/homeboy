@@ -4524,20 +4524,17 @@ fn active_discovery_finds_records_beyond_a_thousand_terminal_rows() {
 }
 
 #[test]
-fn discovery_998_record_history_and_active_pages_do_not_repeat_or_lose_records() {
+fn discovery_history_and_active_pages_do_not_repeat_or_lose_records() {
     with_isolated_home(|_| {
         // Discovery reads observation snapshots, not admission artifacts.
-        // Build one real queued snapshot, then vary only its durable identity:
-        // 998 full submissions repeatedly initialize stores, write plans and
-        // prepare admission events without exercising any pagination behavior.
+        // Build one real queued snapshot, then vary only its durable identity,
+        // for one record more than a 100-row storage page holds.
         agent_task_lifecycle::seed_queued_run_for_tests(&discovery_plan(), Some("run-page-0000"))
             .expect("seed queued snapshot");
         let observation = homeboy_core::observation::ObservationStore::open_initialized().unwrap();
-        // One fixture transaction avoids 997 independent durable commits;
-        // the read contract under test is the same committed SQLite snapshot.
         let mut connection = rusqlite::Connection::open(observation.database_path()).unwrap();
         let transaction = connection.transaction().unwrap();
-        for index in 1..998 {
+        for index in 1..101 {
             let id = format!("run-page-{index:04}");
             transaction.execute(
                 "INSERT INTO runs (id, kind, component_id, started_at, finished_at, status, command, cwd, homeboy_version, git_sha, rig_id, metadata_json)
@@ -4549,67 +4546,38 @@ fn discovery_998_record_history_and_active_pages_do_not_repeat_or_lose_records()
         }
         transaction.commit().expect("commit discovery fixture");
 
-        let first = discover_runs_with_options(
-            AgentTaskDiscoveryFilter::All,
-            AgentTaskDiscoveryOptions {
-                limit: Some(20),
-                state: Some("queued".to_string()),
+        let page = |filter, state: Option<&str>, limit, cursor| {
+            let options = AgentTaskDiscoveryOptions {
+                limit,
+                cursor,
+                state: state.map(str::to_string),
                 ..Default::default()
-            },
-        )
-        .expect("first page");
-        let second = discover_runs_with_options(
-            AgentTaskDiscoveryFilter::All,
-            AgentTaskDiscoveryOptions {
-                limit: Some(20),
-                cursor: first.next_cursor.expect("continuation"),
-                state: Some("queued".to_string()),
-                ..Default::default()
-            },
-        )
-        .expect("second page");
-        let exhaustive = discover_runs_with_options(
-            AgentTaskDiscoveryFilter::All,
-            AgentTaskDiscoveryOptions {
-                state: Some("queued".to_string()),
-                ..Default::default()
-            },
-        )
-        .expect("full history");
-        let active_first = discover_runs_with_options(
-            AgentTaskDiscoveryFilter::Active,
-            AgentTaskDiscoveryOptions {
-                limit: Some(20),
-                ..Default::default()
-            },
-        )
-        .expect("first active page");
-        let active_second = discover_runs_with_options(
-            AgentTaskDiscoveryFilter::Active,
-            AgentTaskDiscoveryOptions {
-                limit: Some(20),
-                cursor: active_first.next_cursor.expect("active continuation"),
-                ..Default::default()
-            },
-        )
-        .expect("second active page");
+            };
+            discover_runs_with_options(filter, options).expect("discovery page")
+        };
+        use AgentTaskDiscoveryFilter::{Active, All};
+        let first = page(All, Some("queued"), Some(20), 0);
+        let second = page(All, Some("queued"), Some(20), first.next_cursor.unwrap());
+        let exhaustive = page(All, Some("queued"), None, 0);
+        let active_first = page(Active, None, Some(20), 0);
+        let active_second = page(Active, None, Some(20), active_first.next_cursor.unwrap());
 
-        assert_eq!(first.total, 998);
+        assert_eq!(first.total, 101);
         assert_eq!(first.count, 20);
         assert_eq!(first.limit, Some(20));
         assert_eq!(first.next_cursor, Some(20));
         assert!(first.truncated);
-        assert_eq!(second.total, 998);
+        assert_eq!(second.total, 101);
         assert_eq!(second.count, 20);
         assert_ne!(first.runs[0].run_id, second.runs[0].run_id);
-        assert_eq!(exhaustive.count, 998);
+        assert_eq!(exhaustive.count, 101);
         assert!(!exhaustive.truncated);
         assert_eq!(exhaustive.next_cursor, None);
-        assert_eq!(active_first.total, 998);
+        assert_eq!(active_first.total, 101);
         assert_eq!(active_first.next_cursor, Some(20));
         assert_eq!(active_second.count, 20);
         assert_ne!(active_first.runs[0].run_id, active_second.runs[0].run_id);
-        let expected = (0..998)
+        let expected = (0..101)
             .map(|index| format!("run-page-{index:04}"))
             .collect::<std::collections::BTreeSet<_>>();
         let observed = exhaustive

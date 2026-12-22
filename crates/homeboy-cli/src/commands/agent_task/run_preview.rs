@@ -197,12 +197,12 @@ pub(crate) fn preview_cook(
         )?);
     record_preview_phase(&mut progress, "gate_executable_preflight");
     if !defer_lab_gates {
-        preview_gate_executable_preflight(&args, &placement)?;
-    }
-    if !defer_lab_gates && args.self_review.self_review.is_some() {
-        record_preview_phase(&mut progress, "self_review_preflight");
-        with_preview_heartbeat(&mut progress, "self_review_preflight", || {
-            preview_self_review_preflight(&args, &placement)
+        // Probe gate readiness without hydrating dependencies or running gates.
+        with_preview_heartbeat(&mut progress, "gate_executable_preflight", || {
+            let (mut gates, workspace) = cook_preflight_gates(&args)?;
+            apply_preview_gate_runner(&mut gates, &placement);
+            disable_preview_gate_hydration(&mut gates);
+            gates.preflight(&workspace)
         })?;
     }
     record_preview_phase(&mut progress, "provider_preflight");
@@ -285,10 +285,12 @@ pub(crate) fn preview_cook(
         missing_gate_warning.as_deref(),
     );
     resolved["base_preparation"] = provision["base_preparation"].clone();
-    resolved["dependency_setup"] =
-        with_preview_heartbeat(&mut progress, "dependency_setup", || {
-            preview_dependency_setup(&args, &provision, &resolved["placement"])
-        })?;
+    if args.preview {
+        resolved["dependency_setup"] =
+            with_preview_heartbeat(&mut progress, "dependency_setup", || {
+                preview_dependency_setup(&args, &provision, &resolved["placement"])
+            })?;
+    }
     resolved["workspace"] = provision;
     if defer_lab_gates {
         resolved["gates"]["preflight"] =
@@ -433,25 +435,10 @@ fn cook_requested_gates(
     gates
 }
 
-/// Preview resolves the executables gates invoke exactly as submission does,
-/// without running them (#20236).
-fn preview_gate_executable_preflight(
-    args: &AgentTaskCookArgs,
-    placement: &Value,
-) -> homeboy::core::Result<()> {
-    let (mut gates, workspace) = cook_preflight_gates(args)?;
-    apply_preview_gate_runner(&mut gates, placement);
-    gates.preflight_executables(&workspace)
-}
-
-/// Preview defers executing gate probes, except for the self-review reviewer (#19613).
-fn preview_self_review_preflight(
-    args: &AgentTaskCookArgs,
-    placement: &Value,
-) -> homeboy::core::Result<()> {
-    let (mut gates, workspace) = cook_preflight_gates(args)?;
-    apply_preview_gate_runner(&mut gates, placement);
-    gates.preflight_self_review(&workspace)
+fn disable_preview_gate_hydration(gates: &mut homeboy::agents::agent_task_gate::VerifyGateOptions) {
+    gates.hydrate_dependencies = false;
+    gates.gate_environment.hydrate_dependencies = false;
+    gates.gate_environment.hydrate_rust_cache = false;
 }
 
 fn apply_preview_gate_runner(
@@ -1517,9 +1504,15 @@ pub(super) fn apply_resolved_placement(policy: &mut Value) {
         return;
     };
     let directive = result.placement;
-    let selected = match directive.selected {
-        homeboy_lab_contract::EffectiveExecutionPlacement::Local => "local",
-        homeboy_lab_contract::EffectiveExecutionPlacement::Lab => "lab",
+    // An explicit Lab Cook never runs on the controller: with no ready runner
+    // it queues for one, so its gates and credentials stay runner-owned.
+    let selected = if directive.requested == homeboy_lab_contract::Placement::Lab {
+        "lab"
+    } else {
+        match directive.selected {
+            homeboy_lab_contract::EffectiveExecutionPlacement::Local => "local",
+            homeboy_lab_contract::EffectiveExecutionPlacement::Lab => "lab",
+        }
     };
     policy["selected"] = serde_json::json!(selected);
     if let Some(runner) = directive.runner.as_ref() {

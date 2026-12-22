@@ -674,6 +674,33 @@ fn wait_for_installer_pid(path: &Path, deadline: Instant) -> u32 {
     }
 }
 
+/// Whether `pid` can still run its own code. Linux closes an exiting process's
+/// descriptors, releasing the admission fence, before it marks the process a
+/// zombie. In between it still reports as running but never returns to user
+/// code, so `PF_EXITING` tells it apart from an installer the fence missed.
+#[cfg(unix)]
+fn can_execute_installer_code(pid: u32) -> bool {
+    if !homeboy_engine_primitives::command::process_is_running(pid) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        const PF_EXITING: u32 = 0x4;
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return homeboy_engine_primitives::command::process_is_running(pid);
+        };
+        // `flags` is field 9: the seventh field after the parenthesized name.
+        let flags = stat
+            .rsplit_once(')')
+            .and_then(|(_, fields)| fields.split_whitespace().nth(6))
+            .and_then(|flags| flags.parse::<u32>().ok())
+            .expect("process flags");
+        flags & PF_EXITING == 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    true
+}
+
 #[cfg(unix)]
 #[test]
 fn controller_death_cannot_leave_an_installer_to_mutate_after_successor_handoff() {
@@ -715,7 +742,7 @@ fn controller_death_cannot_leave_an_installer_to_mutate_after_successor_handoff(
         )
         .expect("successor acquires only after installer cleanup");
         assert!(
-            !homeboy_engine_primitives::command::process_is_running(installer_pid),
+            !can_execute_installer_code(installer_pid),
             "successor acquired while the old installer remained runnable"
         );
         std::fs::write(&target, b"successor").expect("successor mutation");

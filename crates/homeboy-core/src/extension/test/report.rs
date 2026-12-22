@@ -205,7 +205,7 @@ fn test_phase_failure(
     PhaseFailure {
         phase: VerificationPhase::Test,
         summary: match category {
-            PhaseFailureCategory::Infrastructure => {
+            PhaseFailureCategory::Infrastructure | PhaseFailureCategory::BaselineInvalid => {
                 if counts.map(|counts| counts.total == 0).unwrap_or(false) {
                     "test runner reported zero executed tests".to_string()
                 } else if counts.map(|counts| counts.failed == 0).unwrap_or(false) {

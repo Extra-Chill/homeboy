@@ -365,11 +365,20 @@ pub fn run_main_lint_workflow(
         )?
     };
 
-    let invalid_baseline = baseline_exit_override == Some(2);
+    // Without a base, findings cannot be told apart from inherited ones. A
+    // candidate with no findings needs no comparison, and one whose own
+    // analyzer failed keeps that failure as its verdict.
+    let invalid_baseline = has_findings
+        && !hard_error
+        && baseline_provenance.resolution == lint_baseline::LintBaselineResolution::BaselineInvalid;
     let infrastructure_failure = infrastructure_failure || invalid_baseline;
     let exit_code = effective_lint_exit_code(
         lint_exit_code,
-        baseline_exit_override,
+        if invalid_baseline {
+            Some(2)
+        } else {
+            baseline_exit_override
+        },
         hard_error || invalid_baseline,
         lint_findings.is_empty(),
     );
@@ -383,6 +392,15 @@ pub fn run_main_lint_workflow(
     .to_string();
     finish_scoped_lint_run_dirs(&child_run_dirs, exit_code == 0);
     let lint_clean = lint_findings.is_empty() && exit_code == 0;
+
+    if let Some(failure) = &baseline_provenance.base_failure {
+        let outcome = match (baseline_provenance.compared, has_findings) {
+            (true, _) => "Compared with a partly measured base",
+            (false, true) => "Findings could not be compared with the base",
+            (false, false) => "The candidate is clean; the base was not compared",
+        };
+        hints.push(format!("{outcome}: {}", failure.message()));
+    }
 
     // Hint assembly — point to the auto-fix CTA for autofixable findings.
     //
@@ -874,6 +892,8 @@ pub(super) fn process_changed_since_baseline(
     }
 
     let baseline_component_path = checkout.join(component_suffix);
+    let mut base_failures = Vec::new();
+    // `None` when a base run measured nothing.
     let baseline_result = (|| -> homeboy_core::Result<Option<Vec<HomeboyFinding>>> {
         let groups = crate::extension::renamed_baseline::source_groups(
             &repo_root,
@@ -915,12 +935,8 @@ pub(super) fn process_changed_since_baseline(
                 source_args,
                 &source_run_dir,
             )?;
+            base_failures.extend(base_failure(&result, &owner_path, &checkout));
             if !usable_base_measurement(&result) {
-                eprintln!(
-                    "[lint] Invalid changed-since baseline measurement for {} (exit {})",
-                    owner_path.display(),
-                    result.exit_code
-                );
                 return Ok(None);
             }
             inherited.extend(crate::extension::renamed_baseline::rewrite(
@@ -969,12 +985,8 @@ pub(super) fn process_changed_since_baseline(
             baseline_args,
             &baseline_run_dir,
         )?;
+        base_failures.extend(base_failure(&result, &baseline_component_path, &checkout));
         if !usable_base_measurement(&result) {
-            eprintln!(
-                "[lint] Invalid changed-since baseline measurement for {} (exit {})",
-                baseline_component_path.display(),
-                result.exit_code
-            );
             return Ok(None);
         }
         inherited.extend(result.findings.unwrap_or_default());
@@ -997,14 +1009,22 @@ pub(super) fn process_changed_since_baseline(
             );
         }
     }
-    let Some(baseline_findings) = baseline_result? else {
-        return Ok((None, Some(2), provenance.clone()));
-    };
+    let baseline_findings = baseline_result?;
 
     let mut provenance = provenance.clone();
-    provenance.compared = true;
-    provenance.resolution = lint_baseline::LintBaselineResolution::GitBase;
     provenance.base_ref = Some(base_ref);
+    // The last failure is the one that ended an unusable measurement.
+    provenance.base_failure = base_failures.pop();
+    if let Some(failure) = &provenance.base_failure {
+        eprintln!(
+            "[lint] Invalid changed-since baseline measurement: {}",
+            failure.message()
+        );
+    }
+    let Some(baseline_findings) = baseline_findings else {
+        provenance.resolution = lint_baseline::LintBaselineResolution::BaselineInvalid;
+        return Ok((None, None, provenance));
+    };
     // Findings recorded in the component's stored baseline are pre-existing
     // debt regardless of the changed-file scope this run used. The stored
     // baseline key incorporates that scope, so it is consulted by fingerprint
@@ -1013,6 +1033,31 @@ pub(super) fn process_changed_since_baseline(
         lint_baseline::compare_against_findings(lint_findings, &baseline_findings),
         &lint_baseline::stored_known_fingerprints(source_path),
     );
+    // Findings that only look new because their producer did not run on the
+    // base are not evidence against the candidate.
+    let unmeasured_on_base = |fingerprint: &str| {
+        lint_findings
+            .iter()
+            .find(|finding| lint_baseline::finding_fingerprint(finding) == fingerprint)
+            .is_some_and(|finding| {
+                provenance
+                    .base_failure
+                    .iter()
+                    .chain(&base_failures)
+                    .any(|failure| failure.tools.contains(&finding.tool))
+            })
+    };
+    if comparison.drift_increased
+        && comparison
+            .new_items
+            .iter()
+            .all(|item| unmeasured_on_base(&item.fingerprint))
+    {
+        provenance.resolution = lint_baseline::LintBaselineResolution::BaselineInvalid;
+        return Ok((None, None, provenance));
+    }
+    provenance.compared = true;
+    provenance.resolution = lint_baseline::LintBaselineResolution::GitBase;
     let exit_override = Some(if comparison.drift_increased { 1 } else { 0 });
     Ok((Some(comparison), exit_override, provenance))
 }
@@ -1020,12 +1065,73 @@ pub(super) fn process_changed_since_baseline(
 /// A base measurement is usable when at least one producer ran: findings from
 /// producers that measured the base still separate pre-existing findings from
 /// new ones, even when another producer could not run there.
+///
+/// A producer that passed measured the base even though the run as a whole
+/// exited on another producer's failure.
 fn usable_base_measurement(result: &LintRunWorkflowResult) -> bool {
-    !result.harness_error
-        && result
-            .producer_summaries
-            .iter()
-            .any(|producer| !producer_unavailable(producer))
+    result.producer_summaries.iter().any(|producer| {
+        producer.status == "passed" || (!result.harness_error && !producer_unavailable(producer))
+    })
+}
+
+/// Describe the producers that did not run on the base, or `None` when all did.
+fn base_failure(
+    result: &LintRunWorkflowResult,
+    component_path: &Path,
+    checkout: &Path,
+) -> Option<lint_baseline::LintBaseFailure> {
+    const TAIL_LINES: usize = 20;
+    let unavailable: Vec<_> = result
+        .producer_summaries
+        .iter()
+        .filter(|producer| producer_unavailable(producer))
+        .collect();
+    if unavailable.is_empty() && usable_base_measurement(result) {
+        return None;
+    }
+    let checkout_prefix = format!("{}/", checkout.display());
+    let in_base = |text: &str| text.replace(&checkout_prefix, "");
+    let mut causes: Vec<_> = unavailable
+        .iter()
+        .map(|producer| {
+            let reason = producer
+                .metadata
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("no reason reported");
+            format!("{}: {}", producer.tool, in_base(reason))
+        })
+        .collect();
+    if causes.is_empty() {
+        causes.push("no lint producer reported a measurement".to_string());
+    }
+    let component_path = match component_path.strip_prefix(checkout) {
+        Ok(path) if !path.as_os_str().is_empty() => path.display().to_string(),
+        _ => "the repository root".to_string(),
+    };
+    let output_tail = unavailable
+        .iter()
+        .find_map(|producer| producer.metadata.get("failure"))
+        .map(|failure| {
+            ["stdout_tail", "stderr_tail"]
+                .into_iter()
+                .filter_map(|stream| failure[stream].as_str())
+                .flat_map(|text| {
+                    let lines: Vec<_> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+                    lines[lines.len().saturating_sub(TAIL_LINES)..].to_vec()
+                })
+                .map(in_base)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    Some(lint_baseline::LintBaseFailure {
+        component_path,
+        exit_code: result.exit_code,
+        tools: unavailable.iter().map(|p| p.tool.clone()).collect(),
+        causes,
+        output_tail,
+    })
 }
 
 fn prepare_comparison_dependencies(

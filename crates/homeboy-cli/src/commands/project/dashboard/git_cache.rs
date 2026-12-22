@@ -201,12 +201,11 @@ pub(super) fn component_cache_key(component: &component::Component) -> String {
 /// fetch is best-effort — a timeout or missing remote falls back to local tag
 /// data, exactly like the previous unbounded best-effort fetch.
 const STATUS_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-const STATUS_LOCAL_GIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn local_probe_timeout(timer: &StatusBudget) -> Option<Duration> {
     timer
         .remaining()
-        .map(|remaining| remaining.min(STATUS_LOCAL_GIT_TIMEOUT))
+        .map(|remaining| remaining.min(timer.local_git_timeout))
 }
 
 fn fetch_origin_tags(path: &str, timer: &StatusBudget) {

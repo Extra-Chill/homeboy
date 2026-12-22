@@ -501,8 +501,9 @@ pub fn process_group_is_running(pgid: u32) -> std::result::Result<bool, String> 
 
     #[cfg(unix)]
     {
-        if let Some(live) = process_group_live_member_count(pgid) {
-            return Ok(live > 0);
+        #[cfg(target_os = "linux")]
+        if let Ok(live) = process_group_live_members(pgid) {
+            return Ok(!live.is_empty());
         }
         Ok(unsafe { libc::kill(-(pgid as libc::pid_t), 0) == 0 })
     }
@@ -1659,6 +1660,8 @@ pub fn wait_with_bounded_output_until_cancelled_with_stdout_observer_owned(
     let stderr_handle = stderr
         .map(|stream| thread::spawn(move || capture_command_tail(stream, byte_limit, |_| {})));
 
+    // Short Git commands are often chained: poll quickly at first, then settle.
+    let mut poll = Duration::from_millis(2);
     let status = loop {
         if let Some(outcome) = owner.try_wait_outcome()? {
             break outcome.into_root_status()?;
@@ -1666,7 +1669,8 @@ pub fn wait_with_bounded_output_until_cancelled_with_stdout_observer_owned(
         if is_cancelled() {
             break owner.drain_and_reap()?.into_root_status()?;
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(poll);
+        poll = (poll * 2).min(Duration::from_millis(100));
     };
     let stdout = join_capture(stdout_handle)?;
     let stderr = join_capture(stderr_handle)?;
@@ -3343,19 +3347,15 @@ fn signal_pids(pids: &[u32], signal: libc::c_int) {
     }
 }
 
-/// Count non-zombie members of `root_pid`'s process group, or `None` where
-/// process state cannot be read.
-#[cfg(all(unix, target_os = "linux"))]
-fn process_group_live_member_count(root_pid: u32) -> Option<usize> {
-    let mut live = 0usize;
-    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+/// The non-zombie members of process group `pgid`.
+#[cfg(target_os = "linux")]
+pub fn process_group_live_members(pgid: u32) -> io::Result<Vec<u32>> {
+    let mut live = Vec::new();
+    for entry in std::fs::read_dir("/proc")?.flatten() {
         let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
+        let Some(pid) = file_name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
             continue;
         };
-        if name.parse::<u32>().is_err() {
-            continue;
-        }
         let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
             // A process that exits mid-scan is not a live member.
             continue;
@@ -3367,28 +3367,41 @@ fn process_group_live_member_count(root_pid: u32) -> Option<usize> {
             continue;
         };
         let mut fields = rest.split_whitespace();
-        let Some(state) = fields.next() else {
-            continue;
-        };
-        let Some(_ppid) = fields.next() else {
-            continue;
-        };
-        let Some(pgrp) = fields.next().and_then(|field| field.parse::<u32>().ok()) else {
-            continue;
-        };
-        if pgrp != root_pid {
-            continue;
-        }
-        if state != "Z" {
-            live += 1;
+        let state = fields.next();
+        let group = fields.nth(1).and_then(|field| field.parse::<u32>().ok());
+        if group == Some(pgid) && state != Some("Z") {
+            live.push(pid);
         }
     }
-    Some(live)
+    Ok(live)
 }
 
+/// The non-zombie members of process group `pgid`.
 #[cfg(all(unix, not(target_os = "linux")))]
-fn process_group_live_member_count(_root_pid: u32) -> Option<usize> {
-    None
+pub fn process_group_live_members(pgid: u32) -> io::Result<Vec<u32>> {
+    let output = Command::new("ps")
+        .args(["-axo", "pid=,pgid=,stat="])
+        .env("LC_ALL", "C")
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse::<u32>().ok()?;
+            let group = fields.next()?.parse::<u32>().ok()?;
+            (group == pgid && !fields.next()?.starts_with('Z')).then_some(pid)
+        })
+        .collect())
+}
+
+#[cfg(not(unix))]
+pub fn process_group_live_members(_pgid: u32) -> io::Result<Vec<u32>> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 /// Reap any of our own already-exited children that belong to `root_pid`'s
@@ -3578,13 +3591,13 @@ mod process_group_liveness_tests {
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let live = process_group_live_member_count(pid).expect("read process state");
-            if live == 0 {
+            let live = process_group_live_members(pid).expect("read process state");
+            if live.is_empty() {
                 break;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "child never exited; group still reports {live} live member(s)"
+                "child never exited; group still reports live members {live:?}"
             );
             thread::sleep(Duration::from_millis(10));
         }

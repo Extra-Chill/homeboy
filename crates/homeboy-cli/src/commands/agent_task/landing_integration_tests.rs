@@ -154,6 +154,12 @@ case "$1 $2" in
       state=MERGED
     elif [ "$n" = 1 ] && [ -f closed ]; then
       state=CLOSED
+    elif [ "$n" = 1 ] && [ -f red ] && [ "$head" = pub-1 ]; then
+      check=FAILURE
+    elif [ "$n" = 1 ] && [ -f busy ] && [ "$base" -lt 4 ]; then
+      # The base moves again on every look at a pending head.
+      echo 0 >> merges
+      check=PENDING
     elif [ "$n" = 1 ] && [ ! -f seen-1 ]; then
       touch seen-1
       check=PENDING
@@ -232,7 +238,7 @@ esac
 
 #[cfg(unix)]
 #[test]
-fn ordered_ship_refreshes_later_green_children_after_each_merge() {
+fn ordered_ship_refreshes_each_green_child_only_on_its_turn() {
     let (result, code, actions) = run_ordered_ship(false, false);
     assert_eq!(code, 0, "{result}");
     assert_eq!(
@@ -240,7 +246,6 @@ fn ordered_ship_refreshes_later_green_children_after_each_merge() {
         [
             "merge 1",
             "update 2 base-1",
-            "update 3 base-1",
             "merge 2",
             "update 3 base-2",
             "merge 3"
@@ -276,14 +281,60 @@ fn ordered_ship_stops_on_a_block_unless_skipping_is_explicit() {
 
 #[cfg(unix)]
 #[test]
-fn unordered_ship_updates_a_stale_head_before_merging() {
-    // The base moved after publication; CLEAN and green checks are stale.
-    let (result, code, actions) = run_ship(&[], &[], 1, 1);
-    assert_eq!(code, 0, "{result}");
-    assert_eq!(actions, ["update 1 base-1", "merge 1"]);
-    let events = result["children"][0]["events"].as_array().unwrap();
-    let merge = events.iter().find(|e| e["action"] == "merge").unwrap();
-    assert_eq!(merge["detail"]["sha"], "update-1-1");
+fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
+    // The base moved after publication; CLEAN is stale. Each base in `actions`
+    // is the tip when the update was requested, so an early one would show.
+    // The fake forge's protection is unreadable, so a green head must update.
+    let green = "base protection requires up-to-date branches";
+    let failed = "a check failed and the head is behind its base";
+    let rows: [(&str, &[&str], &[&str], usize, &[&str], &str); 4] = [
+        (
+            "pending while the base moves",
+            &[],
+            &["busy"],
+            1,
+            &["update 1 base-4", "merge 1"],
+            green,
+        ),
+        (
+            "green, not its turn",
+            &["--ordered"],
+            &[],
+            2,
+            &["update 1 base-1", "merge 1", "update 2 base-2", "merge 2"],
+            green,
+        ),
+        (
+            "green, its turn",
+            &[],
+            &[],
+            1,
+            &["update 1 base-1", "merge 1"],
+            green,
+        ),
+        (
+            "failed",
+            &[],
+            &["red"],
+            1,
+            &["update 1 base-1", "merge 1"],
+            failed,
+        ),
+    ];
+    for (row, flags, files, children, expected, reason) in rows {
+        let (result, code, actions) = run_ship(flags, files, 1, children);
+        assert_eq!(code, 0, "{row}: {result}");
+        assert_eq!(actions, expected, "{row}");
+        let events = result["children"][0]["events"].as_array().unwrap();
+        let update = events.iter().position(|e| e["action"] == "update").unwrap();
+        assert_eq!(events[update]["detail"]["reason"], reason, "{row}");
+        if files != ["red"] {
+            assert!(update > 0, "{row}: pending checks are observed first");
+        }
+        for wait in &events[..update] {
+            assert_eq!(wait["detail"]["reason"], "checks pending: test", "{row}");
+        }
+    }
 
     // Without an update budget the stale head is blocked, never merged.
     let (result, code, actions) = run_ship(&["--max-updates", "0"], &[], 1, 1);

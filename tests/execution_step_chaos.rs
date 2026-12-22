@@ -53,6 +53,8 @@ impl Drop for Teardown<'_> {
 fn command(context: &HermeticTestContext) -> Command {
     let mut command = context.command(TestBinary::HomeboyFixture);
     command.env("HOMEBOY_TEST_SUBPROCESS_BUDGET_SECS", "15");
+    // Unit tests assert the 15s production backoff.
+    command.env("HOMEBOY_TEST_EXECUTION_RECOVERY_BACKOFF_SECS", "1");
     // Admission freezes every ambient HOMEBOY_* variable into the step
     // environment. Keep the operator's (e.g. a session notifier) out of it.
     let explicit: Vec<_> = command
