@@ -824,16 +824,16 @@ fn cook_dispatch_stages_runner_identity_without_starting_handoff_lease() {
             "planned"
         );
         assert_eq!(
-            record.metadata["pre_execution_failure"]["phase"],
+            record.runner_phase().failure()["phase"],
             "lab_handoff_preacceptance"
         );
-        assert_eq!(record.metadata["pre_execution_failure"]["retryable"], true);
+        assert_eq!(record.runner_phase().failure()["retryable"], true);
         assert_eq!(
-            record.metadata["pre_execution_failure"]["failure_classification"],
+            record.runner_phase().failure()["failure_classification"],
             "transient"
         );
         assert_eq!(
-            record.metadata["pre_execution_failure"]["provider_executions_consumed"],
+            record.runner_phase().failure()["provider_executions_consumed"],
             0
         );
         assert!(
@@ -2236,7 +2236,10 @@ fn detached_retry_materializes_failed_plan_and_persists_bounded_preacceptance_fa
         // `lab_handoff` is deliberately not written here: since #10855 restored
         // the Lab submission boundary, a pending handoff is only claimed by the
         // submission request itself, so staging cannot pre-announce one.
-        assert_eq!(replacement.metadata["kind"], "lab_offload_controller_proxy");
+        assert_eq!(
+            replacement.runner_phase().kind,
+            Some(homeboy::agents::agent_task_lifecycle::LabRecordKind::LabOffloadControllerProxy)
+        );
         assert_eq!(replacement.runner_id().unwrap_or_default(), "homeboy-lab");
         assert!(
             replacement.lab_handoff().is_none(),
@@ -2260,7 +2263,7 @@ fn detached_retry_materializes_failed_plan_and_persists_bounded_preacceptance_fa
             homeboy_lifecycle_contract::RunExecutionState::Failed
         );
         assert_eq!(
-            replacement.metadata["pre_execution_failure"]["phase"],
+            replacement.runner_phase().failure()["phase"],
             "detached_lab_handoff_preacceptance"
         );
     });
@@ -4617,7 +4620,7 @@ fn controller_owned_agent_task_attempt_waits_for_lab_runner_eligibility() {
         assert_eq!(offers, 2, "the same attempt is re-offered after the wait");
         let waiting = waiting_record.expect("record observed while waiting");
         assert!(!waiting.state().is_terminal(), "the attempt stays pending");
-        assert!(waiting.metadata["pre_execution_failure"].is_null());
+        assert!(waiting.runner_phase().failure().is_null());
         assert_eq!(
             waiting
                 .admission_wait()

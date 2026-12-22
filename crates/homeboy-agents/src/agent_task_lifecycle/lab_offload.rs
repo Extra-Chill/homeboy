@@ -219,7 +219,7 @@ pub(crate) fn record_lab_offload_phase_with_submission_in_store(
     let record = match lifecycle_store.read_record(&sanitize_run_id(input.requested_run_id)) {
         Ok(record) if record.state().is_terminal() => return Ok(record),
         Ok(record)
-            if record.metadata["kind"] == "lab_offload_controller_proxy"
+            if super::is_transport_proxy(&record)
                 && record.runner_id() == Some(input.runner_id)
                 && record.runner_job_id().is_none()
                 && record.lab_handoff_validation_error().is_none()
@@ -241,7 +241,7 @@ pub(crate) fn record_lab_offload_phase_with_submission_in_store(
     let updated = lifecycle_store.advance_when(
         &record.run_id,
         AgentTaskAdvance::BindRunnerExecution,
-        |record, _| {
+        |record, write| {
             if record.state().is_terminal() {
                 return false;
             }
@@ -250,14 +250,14 @@ pub(crate) fn record_lab_offload_phase_with_submission_in_store(
             if let Some(workspace) = input.remote_workspace {
                 record.set_remote_workspace(workspace);
             }
-            let metadata = record.ensure_metadata_object();
-            record_lab_offload_phase_metadata(
+            enter_lab_offload_phase(
                 lifecycle_store,
                 &record_id,
-                metadata,
+                record.runner_phase_mut(write),
                 input.phase,
                 &phase_started_at,
             );
+            let metadata = record.ensure_metadata_object();
             metadata.insert("provider_state".to_string(), json!("pending"));
             if let Some(source_checkout) = input.source_checkout {
                 metadata.insert("source_checkout".to_string(), source_checkout.clone());
@@ -308,11 +308,6 @@ pub fn record_local_lab_identity_fallback(
     ] {
         metadata.remove(key);
     }
-    metadata.insert("phase".to_string(), json!("local_fallback"));
-    metadata.insert(
-        "phase_activity".to_string(),
-        json!("Lab identity drift returned the attempt to controller-local execution"),
-    );
     metadata.insert("provider_state".to_string(), json!("pending"));
     metadata.insert(
         "lab_identity_fallback".to_string(),
@@ -332,6 +327,10 @@ pub fn record_local_lab_identity_fallback(
         |record, write| {
             record.set_lab_handoff(write, None);
             record.set_runner_binding(write, None, None);
+            record.runner_phase_mut(write).enter(
+                "local_fallback",
+                "Lab identity drift returned the attempt to controller-local execution",
+            );
             record.clear_runner_transport();
             record.release_run_owner(write, RunOwnerRole::LabAdmission);
             Ok(())
@@ -356,17 +355,17 @@ pub fn record_lab_offload_phase_executions_in_store(
         .into_iter()
         .filter(|id| !id.trim().is_empty())
         .collect();
-    annotate_live_record(lifecycle_store, &run_id, |record| {
+    advance_live_runner_phase(lifecycle_store, &run_id, |record, write| {
         record.updated_at = Some(now_timestamp());
         let phase_started_at = record.updated_at.clone().unwrap_or_else(now_timestamp);
-        let metadata = record.ensure_metadata_object();
-        record_lab_offload_phase_metadata(
+        enter_lab_offload_phase(
             lifecycle_store,
             &run_id,
-            metadata,
+            record.runner_phase_mut(write),
             phase,
             &phase_started_at,
         );
+        let metadata = record.ensure_metadata_object();
         metadata.insert(
             "materialization_execution_ids".to_string(),
             json!(execution_ids),
@@ -389,27 +388,31 @@ pub fn record_lab_staging_controller_job_in_store(
     runner_id: &str,
     controller_job_id: &str,
 ) -> Result<AgentTaskRunRecord> {
-    annotate_live_record(lifecycle_store, &sanitize_run_id(run_id), |record| {
-        record.updated_at = Some(now_timestamp());
-        let started_at = record.updated_at.clone().unwrap_or_else(now_timestamp);
-        let metadata = record.ensure_metadata_object();
-        record_lab_offload_phase_metadata(
-            lifecycle_store,
-            &sanitize_run_id(run_id),
-            metadata,
-            "materializing",
-            &started_at,
-        );
-        metadata.insert(
-            "lab_staging_controller_job_id".to_string(),
-            json!(controller_job_id),
-        );
-        metadata.insert(
-            "lab_staging_controller_runner_id".to_string(),
-            json!(runner_id),
-        );
-        metadata.insert("materialization_owner".to_string(), json!("controller_job"));
-    })
+    advance_live_runner_phase(
+        lifecycle_store,
+        &sanitize_run_id(run_id),
+        |record, write| {
+            record.updated_at = Some(now_timestamp());
+            let started_at = record.updated_at.clone().unwrap_or_else(now_timestamp);
+            enter_lab_offload_phase(
+                lifecycle_store,
+                &sanitize_run_id(run_id),
+                record.runner_phase_mut(write),
+                "materializing",
+                &started_at,
+            );
+            let metadata = record.ensure_metadata_object();
+            metadata.insert(
+                "lab_staging_controller_job_id".to_string(),
+                json!(controller_job_id),
+            );
+            metadata.insert(
+                "lab_staging_controller_runner_id".to_string(),
+                json!(runner_id),
+            );
+            metadata.insert("materialization_owner".to_string(), json!("controller_job"));
+        },
+    )
 }
 
 /// The whole point of this write is that an operator can find the run holding a
@@ -530,43 +533,39 @@ pub fn record_lab_staging_json_error(
     Ok(())
 }
 
-/// Apply a Lab offload progress annotation to the record read under the
-/// config lock, unless the run is already terminal. Returns the stored record
-/// either way; anything committed concurrently is kept (#15718).
-fn annotate_live_record(
+/// Project Lab offload progress onto the record read under the config lock,
+/// unless the run is already terminal. Returns the stored record either way;
+/// anything committed concurrently is kept (#15718).
+fn advance_live_runner_phase(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
-    annotate: impl FnOnce(&mut AgentTaskRunRecord),
+    project: impl FnOnce(&mut AgentTaskRunRecord, &SealedWrite),
 ) -> Result<AgentTaskRunRecord> {
-    let annotated = lifecycle_store.mutate_record(run_id, |record| {
+    let advanced = lifecycle_store.advance_runner_phase(run_id, |record, write| {
         if record.state().is_terminal() {
             return false;
         }
-        annotate(record);
+        project(record, write);
         true
     })?;
-    match annotated {
+    match advanced {
         Some(record) => Ok(record),
         None => lifecycle_store.read_record(run_id),
     }
 }
 
-fn record_lab_offload_phase_metadata(
+/// Enter a Lab setup phase, timing the one it leaves.
+fn enter_lab_offload_phase(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
-    metadata: &mut serde_json::Map<String, Value>,
+    projection: &mut RunnerPhase,
     phase: &str,
     started_at: &str,
 ) {
-    let previous_phase = metadata
-        .get("phase")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    if previous_phase.as_deref() != Some(phase) {
-        if let (Some(previous_phase), Some(start)) = (
-            previous_phase,
-            metadata.get("phase_started_at").and_then(Value::as_str),
-        ) {
+    if projection.phase.as_deref() != Some(phase) {
+        if let (Some(previous_phase), Some(start)) =
+            (&projection.phase, &projection.phase_started_at)
+        {
             let result = lifecycle_store
                 .open_observation_initialized()
                 .and_then(|store| {
@@ -581,13 +580,9 @@ fn record_lab_offload_phase_metadata(
                 homeboy_core::log_status!("observe", "phase timing persistence failed: {}", error);
             }
         }
-        metadata.insert("phase_started_at".to_string(), json!(started_at));
+        projection.phase_started_at = Some(started_at.to_owned());
     }
-    metadata.insert("phase".to_string(), json!(phase));
-    metadata.insert(
-        "phase_activity".to_string(),
-        json!(format!("Homeboy {phase}")),
-    );
+    projection.enter(phase, &format!("Homeboy {phase}"));
 }
 
 pub fn record_detached_lab_run(input: DetachedLabRunRecord<'_>) -> Result<AgentTaskRunRecord> {
@@ -777,20 +772,6 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
         )
     });
     let metadata = record.ensure_metadata_object();
-    metadata.insert("kind".to_string(), json!("lab_offload_detached_handoff"));
-    record_lab_offload_phase_metadata(
-        lifecycle_store,
-        &run_id,
-        metadata,
-        "awaiting_runner_result",
-        &accepted_at,
-    );
-    // Handoff ends controller staging; runner execution has its own owner.
-    metadata.remove("phase_started_at");
-    metadata.insert(
-        "phase_activity".to_string(),
-        json!("controller handoff complete; awaiting authoritative runner daemon result"),
-    );
     metadata.insert("provider_state".to_string(), json!("active"));
     metadata.insert("remote_command".to_string(), json!(input.remote_command));
     record_pending_dispatch_acceptance_receipt(
@@ -800,16 +781,31 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
         input.runner_job_id,
         &accepted_at,
     )?;
-    metadata.insert(METADATA_KEY_RETRYABLE.to_string(), json!(true));
     // Fenced at the revision the acceptance was validated against: a write
     // committed since (a cancellation request, progress, a competing
     // acceptance) fails this commit instead of being overwritten (#15718).
-    let accepted = pending_handoff.accepted(input.runner_job_id, accepted_at);
+    let accepted = pending_handoff.accepted(input.runner_job_id, accepted_at.clone());
     lifecycle_store.advance_record(
         &mut record,
         AgentTaskAdvance::BindLabHandoff,
         |record, write| {
             record.set_lab_handoff(write, Some(accepted));
+            let phase = record.runner_phase_mut(write);
+            phase.kind = Some(LabRecordKind::LabOffloadDetachedHandoff);
+            phase.retryable = Some(true);
+            enter_lab_offload_phase(
+                lifecycle_store,
+                &run_id,
+                phase,
+                "awaiting_runner_result",
+                &accepted_at,
+            );
+            // Handoff ends controller staging; runner execution has its own owner.
+            phase.phase_started_at = None;
+            phase.phase_activity = Some(
+                "controller handoff complete; awaiting authoritative runner daemon result"
+                    .to_owned(),
+            );
             record.set_runner_binding(write, None, None);
             record.clear_runner_transport();
             record.set_remote_workspace(input.remote_workspace);
@@ -970,8 +966,10 @@ fn record_lab_offload_proxy_in_store(
             stored.set_remote_workspace(remote_workspace);
         }
         stored.runner_observation_mut().execution = Some(homeboy_core::runner_execution_envelope::RunnerExecutionRecord::planned(&run_id, runner_id, "daemon"));
+        let phase = stored.runner_phase_mut(write);
+        phase.kind = Some(LabRecordKind::LabOffloadControllerProxy);
+        phase.retryable = Some(true);
         let metadata = stored.ensure_metadata_object();
-        metadata.insert("kind".to_string(), json!("lab_offload_controller_proxy"));
         if !durable_plan
             .map(|plan| plan.services.is_empty())
             .unwrap_or(true)
@@ -989,7 +987,6 @@ fn record_lab_offload_proxy_in_store(
         if !remote_command.is_empty() {
             metadata.insert("remote_command".to_string(), json!(remote_command));
         }
-        metadata.insert(METADATA_KEY_RETRYABLE.to_string(), json!(true));
         stored.updated_at = Some(now_timestamp());
         true
     })?;
@@ -1100,15 +1097,14 @@ fn fail_missing_lab_attempt_plan_in_store(
 ) -> Result<()> {
     record.updated_at = Some(now_timestamp());
     settle_run(record, RunExecutionState::Failed, ControlPlaneState::Failed);
-    let metadata = record.ensure_metadata_object();
-    metadata.insert(
-        "pre_execution_failure".to_string(),
-        json!({
+    lifecycle_store.prepare_transition(record, |record, write| {
+        let phase = record.runner_phase_mut(write);
+        phase.pre_execution_failure = Some(json!({
             "phase": "lab_attempt_plan_recovery",
             "error": error.message,
-        }),
-    );
-    metadata.insert(METADATA_KEY_RETRYABLE.to_string(), json!(true));
+        }));
+        phase.retryable = Some(true);
+    });
     // A terminal winner committed since the record was read is kept.
     *record = match lifecycle_store.commit_terminal_record(record)? {
         super::terminal_transition::TerminalRecordCommit::Committed(committed)

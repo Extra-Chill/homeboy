@@ -62,13 +62,12 @@ pub const AGENT_TASK_RECORD_HEALTH_SCHEMA: &str = "homeboy/agent-task-record-hea
 pub const AGENT_TASK_LAB_RUNTIME_RECOVERY_SCHEMA: &str =
     "homeboy/agent-task-lab-runtime-recovery/v1";
 
-// Untyped run-record metadata keys for the controller's staleness / runner
-// liveness projection. Centralized so every read and write goes through one
+// Untyped run-record metadata keys for the controller's staleness projection.
+// Centralized so every read and write goes through one
 // name — a typo in any scattered string literal would otherwise silently break
 // staleness detection. (Step toward migrating these flags onto the typed
 // lifecycle state; for now this removes the string-drift hazard without
 // changing the on-disk format.)
-pub(crate) const METADATA_KEY_RETRYABLE: &str = "retryable";
 pub(crate) const METADATA_KEY_RECLAIMED_STALE_RUNNING: &str = "reclaimed_stale_running";
 pub(crate) const METADATA_KEY_CANCELLED_STALE_RUNNING: &str = "cancelled_stale_running";
 #[cfg(test)]
@@ -322,8 +321,8 @@ pub struct AgentTaskRunRecord {
     #[serde(default)]
     pub lifecycle: RunLifecycleRecord,
     /// The controller's Lab handoff. It, the execution custody, detached
-    /// admission, run owners, Cook continuation, placement decision and Lab
-    /// preacceptance change only inside a typed transition, the one place
+    /// admission, run owners, Cook continuation, placement decision, Lab
+    /// preacceptance and runner phase change only inside a typed transition, the one place
     /// holding the [`SealedWrite`] their setters require.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lab_handoff: Option<AgentTaskLabHandoff>,
@@ -332,6 +331,9 @@ pub struct AgentTaskRunRecord {
     runner_binding: Option<Box<RunnerBinding>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     runner_observation: Option<Box<RunnerObservation>>,
+    /// Controller and runner phase, failure and recovery evidence.
+    #[serde(default, skip_serializing_if = "super::runner_phase::is_unset")]
+    runner_phase: Option<Box<super::RunnerPhase>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remote_workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -913,6 +915,7 @@ impl AgentTaskRunRecord {
             lifecycle: RunLifecycleRecord::with_execution_state(RunExecutionState::Queued),
             lab_handoff: None,
             runner_binding: None,
+            runner_phase: None,
             runner_observation: None,
             remote_workspace: None,
             remote_run_id: None,
@@ -1041,9 +1044,8 @@ impl AgentTaskRunRecord {
             } else {
                 CookTerminalOutcome::Infrastructure {
                     error_code: self
-                        .metadata
-                        .pointer("/pre_execution_failure/error_code")
-                        .and_then(Value::as_str)
+                        .runner_phase()
+                        .failure_code()
                         .map(str::to_string)
                         .or_else(|| {
                             delivery
@@ -1202,21 +1204,55 @@ impl AgentTaskRunRecord {
     /// A controller cannot infer progress from a runner connection that is no
     /// longer available. Record the disconnect as evidence, keeping the last
     /// confirmed heartbeat; staleness is derived from it on read.
-    pub(crate) fn annotate_runner_disconnected(&mut self) {
+    pub(crate) fn annotate_runner_disconnected(&mut self, write: &SealedWrite) {
         if self.lifecycle.execution.state != RunExecutionState::Running || !self.is_runner_backed()
         {
             return;
         }
         self.runner_observation_mut().disconnected = true;
-        self.ensure_metadata_object()
-            .insert(METADATA_KEY_RETRYABLE.to_string(), json!(true));
+        self.runner_phase_mut(write).retryable = Some(true);
     }
 
     /// A reachable runner job is authoritative liveness evidence. Clear only
     /// the controller's disconnect evidence, not unrelated metadata.
-    pub(crate) fn record_runner_reachable(&mut self) {
+    pub(crate) fn record_runner_reachable(&mut self, write: &SealedWrite) {
         self.runner_observation_mut().disconnected = false;
-        self.ensure_metadata_object().remove(METADATA_KEY_RETRYABLE);
+        self.runner_phase_mut(write).retryable = None;
+    }
+
+    pub fn runner_phase(&self) -> &super::RunnerPhase {
+        static EMPTY: std::sync::OnceLock<super::RunnerPhase> = std::sync::OnceLock::new();
+        self.runner_phase
+            .as_deref()
+            .unwrap_or_else(|| EMPTY.get_or_init(Default::default))
+    }
+
+    /// The runner's resource-guard stop, wherever the run recorded it.
+    pub(crate) fn resource_guard_stop(&self) -> Option<homeboy_runner_contract::ResourceGuardStop> {
+        self.runner_phase()
+            .resource_guard_stop()
+            .or_else(|| homeboy_runner_contract::find_resource_guard_stop(&self.metadata))
+    }
+
+    pub(crate) fn runner_phase_mut(&mut self, _: &SealedWrite) -> &mut super::RunnerPhase {
+        self.runner_phase.get_or_insert_with(Box::default)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn runner_phase_for_test(&mut self) -> &mut super::RunnerPhase {
+        self.runner_phase_mut(&SealedWrite::for_test())
+    }
+
+    /// Drop the recorded pre-execution failure once later evidence replaces it.
+    pub(crate) fn retire_pre_execution_failure(&mut self, write: &SealedWrite) -> Option<Value> {
+        let failure = self.runner_phase_mut(write).pre_execution_failure.take();
+        crate::agent_task_service::CookOutcome::retire_pre_execution_failure(&mut self.metadata);
+        failure
+    }
+
+    /// Whether the controller is materializing the run's source checkout.
+    pub(crate) fn is_materializing_source(&self) -> bool {
+        self.runner_phase().phase.as_deref() == Some("source_materialization")
     }
 
     pub(crate) fn owner_process_is_running(&self) -> bool {
@@ -2112,7 +2148,7 @@ impl AgentTaskRunRecord {
     pub(crate) fn is_controller_pre_provider_phase(&self) -> bool {
         self.runner_job_id().is_none()
             && self.provider_handles.is_empty()
-            && (self.metadata["phase"] == "source_materialization"
+            && (self.is_materializing_source()
                 || self
                     .metadata
                     .pointer("/cook_progress/phase")
@@ -2127,7 +2163,7 @@ impl AgentTaskRunRecord {
         if !self.is_controller_pre_provider_phase() {
             return false;
         }
-        if self.metadata["phase"] == "source_materialization" {
+        if self.is_materializing_source() {
             return self.has_fresh_update();
         }
         // Once a Lab target is selected, progress heartbeats may advance

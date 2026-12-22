@@ -93,9 +93,11 @@ pub fn recover_transport_proxy_in_store(
         p.runner_job_log_snapshot(&runner_id, &runner_job_id)
     });
     if let Ok(snapshot) = &snapshot {
-        let metadata = record.ensure_metadata_object();
-        metadata.insert(METADATA_KEY_RETRYABLE.into(), json!(true));
-        metadata.insert("transport_recovery".into(), json!("required"));
+        lifecycle_store.prepare_transition(&mut record, |record, write| {
+            let phase = record.runner_phase_mut(write);
+            phase.retryable = Some(true);
+            phase.transport_recovery_required = true;
+        });
         reconcile_runner_job_snapshot_in_store(lifecycle_store, &mut record, snapshot)?;
     }
     record = annotate_transport_recovery(
@@ -124,7 +126,7 @@ fn annotate_transport_recovery(
     disconnected: bool,
 ) -> Result<AgentTaskRunRecord> {
     let mut conflict = None;
-    let committed = store.mutate_record(&observed.run_id, |stored| {
+    let committed = store.advance_runner_phase(&observed.run_id, |stored, write| {
         if stored.lab_handoff() != observed.lab_handoff()
             || (stored.state().is_terminal() && !observed.state().is_terminal())
         {
@@ -137,16 +139,13 @@ fn annotate_transport_recovery(
             });
             return RecordMutation::Skip;
         }
-        let metadata = stored.ensure_metadata_object();
-        if disconnected
-            || job_id.is_none()
-            || observed.metadata.get(METADATA_KEY_RETRYABLE) == Some(&json!(true))
-        {
-            metadata.insert(METADATA_KEY_RETRYABLE.into(), json!(true));
+        let phase = stored.runner_phase_mut(write);
+        if disconnected || job_id.is_none() || observed.runner_phase().is_retryable() {
+            phase.retryable = Some(true);
         }
-        metadata.insert("transport_recovery".into(), json!("required"));
+        phase.transport_recovery_required = true;
         if disconnected {
-            stored.annotate_runner_disconnected();
+            stored.annotate_runner_disconnected(write);
         }
         RecordMutation::RenewWorkspace
     })?;
@@ -193,10 +192,7 @@ pub fn recover_terminal_transport_proxy_evidence(run_id: &str) -> Result<bool> {
 pub fn disconnected_runner_recovery_available(record: &AgentTaskRunRecord) -> bool {
     record.state() == RunExecutionState::Failed
         && matches!(
-            record
-                .metadata
-                .pointer("/pre_execution_failure/error_code")
-                .and_then(Value::as_str),
+            record.runner_phase().failure_code(),
             Some("runner.controller_disconnected" | "runner.job_lost")
         )
         // A removed runner cannot return an existing result. Recovery must
@@ -402,10 +398,11 @@ pub(crate) fn bind_pending_lab_handoff_snapshot_in_store(
     Ok(())
 }
 
+/// A planned runner execution without a recorded kind is runner-owned too, so
+/// a record that does not name its kind never falls through to local dispatch.
 pub(crate) fn is_transport_proxy(record: &AgentTaskRunRecord) -> bool {
-    record
-        .metadata
-        .get("kind")
-        .and_then(Value::as_str)
-        .is_some_and(|kind| kind.ends_with("_controller_proxy"))
+    match record.runner_phase().kind {
+        Some(kind) => kind == LabRecordKind::LabOffloadControllerProxy,
+        None => record.runner_execution_status() == Some("planned"),
+    }
 }

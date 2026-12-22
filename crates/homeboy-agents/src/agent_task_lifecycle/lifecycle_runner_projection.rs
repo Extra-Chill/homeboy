@@ -149,18 +149,17 @@ pub(crate) fn project_terminal_runner_record(
     }
     let job_id = job_id.to_string();
     if lost_observation_write(record) {
-        record
-            .ensure_metadata_object()
-            .remove("pre_execution_failure");
-        crate::agent_task_service::CookOutcome::retire_pre_execution_failure(&mut record.metadata);
+        lifecycle_store.prepare_transition(record, |record, write| {
+            record.retire_pre_execution_failure(write)
+        });
     }
     let aggregate = projected_runner_aggregate(record, &aggregate);
     record.verify_lab_placement_outcome()?;
-    record.ensure_metadata_object().insert(
-        "terminal_transport_recovery".to_string(),
-        json!({"source": "durable_runner_run_record", "run_id": source.id, "runner_job_id": job_id, "state": remote.state(),
-            "source_finished_at": source.finished_at, "execution_context": remote.metadata["runner_execution_context"]}),
-    );
+    let recovery = json!({"source": "durable_runner_run_record", "run_id": source.id, "runner_job_id": job_id, "state": remote.state(),
+        "source_finished_at": source.finished_at, "execution_context": remote.metadata["runner_execution_context"]});
+    lifecycle_store.prepare_transition(record, |record, write| {
+        record.runner_phase_mut(write).terminal_transport_recovery = Some(recovery);
+    });
     if persist {
         apply_aggregate_transition_in_store(
             lifecycle_store,
@@ -179,8 +178,8 @@ pub(crate) fn project_terminal_runner_record(
 /// Whether the controller recorded losing an observation-store write for this
 /// run, either as a pre-execution failure or as a post-handoff follow-up.
 pub(crate) fn recorded_store_contention(record: &AgentTaskRunRecord) -> bool {
-    record.metadata.get("transport_follow_up_failure").is_some()
-        || record.metadata["pre_execution_failure"]["message"]
+    record.runner_phase().transport_follow_up_failure.is_some()
+        || record.runner_phase().failure()["message"]
             .as_str()
             .is_some_and(crate::agent_task_service::is_store_contention_message)
 }
@@ -189,7 +188,7 @@ pub(crate) fn recorded_store_contention(record: &AgentTaskRunRecord) -> bool {
 pub(crate) fn lost_observation_write(record: &AgentTaskRunRecord) -> bool {
     record.state() == RunExecutionState::Failed
         && CookRunState::accepted_lab_handoff(record)
-        && record.metadata["pre_execution_failure"]["message"]
+        && record.runner_phase().failure()["message"]
             .as_str()
             .is_some_and(crate::agent_task_service::is_store_contention_message)
 }
@@ -308,7 +307,9 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
     import_runner_phase_spans(lifecycle_store, record, snapshot);
     let mut reconciled = record.clone();
     project_lab_host_telemetry(&mut reconciled, snapshot);
-    reconciled.record_runner_reachable();
+    lifecycle_store.prepare_transition(&mut reconciled, |record, write| {
+        record.record_runner_reachable(write)
+    });
     // Typed terminal evidence is authoritative even when a daemon restart left
     // the denormalized job row queued/running. Consume it before that stale row
     // can refresh the controller heartbeat and resurrect the Cook.
@@ -332,7 +333,9 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
         return Ok(());
     }
     if verified_pre_provider_cancellation(&reconciled, snapshot) {
-        project_terminal_runner_job_snapshot(&mut reconciled, snapshot);
+        lifecycle_store.prepare_transition(&mut reconciled, |record, write| {
+            project_terminal_runner_job_snapshot(record, write, snapshot)
+        });
         let cancellation = runner_cancellation(&reconciled, true);
         // `reconciled` is the caller's snapshot. Commit it only at the revision
         // it was read at: a terminal outcome another writer committed since
@@ -344,9 +347,9 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
         };
         return Ok(());
     }
-    let annotate = |reconciled: &mut AgentTaskRunRecord| {
+    let annotate = |reconciled: &mut AgentTaskRunRecord, write: &SealedWrite| {
         project_lab_host_telemetry(reconciled, snapshot);
-        reconciled.record_runner_reachable();
+        reconciled.record_runner_reachable(write);
         match snapshot.job.status {
             homeboy_core::api_jobs::JobStatus::Queued
             | homeboy_core::api_jobs::JobStatus::Running => {
@@ -365,8 +368,7 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
                         .filter(|phase| *phase != "heartbeat")
                 });
                 if let Some(phase) = phase {
-                    metadata.insert("phase".to_string(), json!(phase));
-                    metadata.insert("phase_activity".to_string(), json!(phase));
+                    reconciled.runner_phase_mut(write).enter(phase, phase);
                 } else if queued || !had_provider_activity {
                     let (phase, activity) = if queued {
                         (
@@ -376,8 +378,7 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
                     } else {
                         ("executing", "provider/executor process is active")
                     };
-                    metadata.insert("phase".to_string(), json!(phase));
-                    metadata.insert("phase_activity".to_string(), json!(activity));
+                    reconciled.runner_phase_mut(write).enter(phase, activity);
                 }
                 if let Some(activity) = snapshot
                     .events
@@ -432,21 +433,29 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
             homeboy_core::api_jobs::JobStatus::Succeeded
             | homeboy_core::api_jobs::JobStatus::Failed
             | homeboy_core::api_jobs::JobStatus::Cancelled => {
-                record_pending_runner_synchronization(reconciled, snapshot);
+                record_pending_runner_synchronization(reconciled, write, snapshot);
             }
         }
     };
     if started {
-        annotate(&mut reconciled);
-        lifecycle_store.advance_record(&mut reconciled, AgentTaskAdvance::Start, |_, _| Ok(()))?;
+        lifecycle_store.advance_record(
+            &mut reconciled,
+            AgentTaskAdvance::Start,
+            |record, write| {
+                annotate(record, write);
+                Ok(())
+            },
+        )?;
         *record = reconciled;
-    } else if let Some(committed) = lifecycle_store.mutate_record(&record.run_id, |stored| {
-        if stored.state() != record.state() || stored.lab_handoff() != record.lab_handoff() {
-            return RecordMutation::Skip;
-        }
-        annotate(stored);
-        RecordMutation::RenewWorkspace
-    })? {
+    } else if let Some(committed) =
+        lifecycle_store.advance_runner_phase(&record.run_id, |stored, write| {
+            if stored.state() != record.state() || stored.lab_handoff() != record.lab_handoff() {
+                return RecordMutation::Skip;
+            }
+            annotate(stored, write);
+            RecordMutation::RenewWorkspace
+        })?
+    {
         *record = committed;
     }
     Ok(())
@@ -554,7 +563,9 @@ pub fn project_terminal_runner_result_in_store(
     if record.state().is_terminal() {
         return Ok(false);
     }
-    project_terminal_runner_job_snapshot(&mut record, snapshot);
+    lifecycle_store.prepare_transition(&mut record, |record, write| {
+        project_terminal_runner_job_snapshot(record, write, snapshot)
+    });
     // The terminal check above read `record` before the bind and validation;
     // a writer that terminalized the run since keeps its outcome (#15718).
     let commit = if record.state() == RunExecutionState::Cancelled {
@@ -628,12 +639,13 @@ pub(crate) fn replay_runner_result_in_store(
             }
             let parse_error = match terminal_runner_lifecycle_event(&record, &snapshot.events) {
                 Ok(Some(event)) => {
-                    let metadata = record.ensure_metadata_object();
-                    metadata.remove("runner_result_projection");
-                    metadata.insert(
-                        "terminal_transport_recovery".to_string(),
-                        json!(DAEMON_RUNNER_RESULT_REPLAY),
-                    );
+                    record
+                        .ensure_metadata_object()
+                        .remove("runner_result_projection");
+                    store.prepare_transition(&mut record, |record, write| {
+                        record.runner_phase_mut(write).terminal_transport_recovery =
+                            Some(json!(DAEMON_RUNNER_RESULT_REPLAY));
+                    });
                     project_terminal_runner_lifecycle_event_in_store(
                         store,
                         &mut record,
@@ -701,21 +713,19 @@ pub(crate) fn replay_runner_result_in_store(
 
 fn record_pending_runner_synchronization(
     record: &mut AgentTaskRunRecord,
+    write: &SealedWrite,
     snapshot: &homeboy_core::api_jobs::RunnerJobLogSnapshot,
 ) {
     record.observe_runner_job_events(&snapshot.events);
     record.runner_observation_mut().status = Some(snapshot.job.status);
     record.runner_observation_mut().synchronization = Some(RunnerSynchronization::Pending);
-    let metadata = record.ensure_metadata_object();
-    metadata.insert(
-        "phase".to_string(),
-        json!("awaiting_runner_synchronization"),
+    record.runner_phase_mut(write).enter(
+        "awaiting_runner_synchronization",
+        "runner job is terminal; awaiting its authoritative agent-task aggregate",
     );
-    metadata.insert(
-        "phase_activity".to_string(),
-        json!("runner job is terminal; awaiting its authoritative agent-task aggregate"),
-    );
-    metadata.insert("provider_state".to_string(), json!("synchronizing"));
+    record
+        .ensure_metadata_object()
+        .insert("provider_state".to_string(), json!("synchronizing"));
 }
 
 /// A cancelled daemon job has no inner aggregate when it was cancelled before
@@ -766,6 +776,7 @@ fn verified_pre_provider_cancellation(
 
 fn project_terminal_runner_job_snapshot(
     record: &mut AgentTaskRunRecord,
+    write: &SealedWrite,
     snapshot: &homeboy_core::api_jobs::RunnerJobLogSnapshot,
 ) {
     // Only the explicit foreground runner-exec path reaches this helper.
@@ -810,17 +821,11 @@ fn project_terminal_runner_job_snapshot(
     }
     // The terminal phase and provider state are `record.state()`; drop the
     // in-flight values rather than restating it.
-    metadata.remove("phase");
     metadata.remove("provider_state");
-    metadata.insert(
-        "phase_activity".to_string(),
-        json!("authoritative runner daemon result projected"),
-    );
-
-    metadata.insert(
-        METADATA_KEY_RETRYABLE.to_string(),
-        json!(run_state != RunExecutionState::Succeeded),
-    );
+    let phase = record.runner_phase_mut(write);
+    phase.phase = None;
+    phase.phase_activity = Some("authoritative runner daemon result projected".to_owned());
+    phase.retryable = Some(run_state != RunExecutionState::Succeeded);
 }
 
 fn runner_cancellation(record: &AgentTaskRunRecord, pre_provider: bool) -> RunCancellation {
@@ -903,11 +908,14 @@ fn project_terminal_runner_lifecycle_event_in_store(
     let projection_plan = aggregate_projection_plan_from_outcomes(&aggregate);
     record.verify_lab_placement_outcome()?;
     if disconnected_runner_recovery_available(record) {
-        let metadata = record.ensure_metadata_object();
-        if let Some(failure) = metadata.remove("pre_execution_failure") {
-            metadata.insert("recovered_controller_disconnect".to_string(), failure);
+        let failure = lifecycle_store.prepare_transition(record, |record, write| {
+            record.retire_pre_execution_failure(write)
+        });
+        if let Some(failure) = failure {
+            record
+                .ensure_metadata_object()
+                .insert("recovered_controller_disconnect".to_string(), failure);
         }
-        crate::agent_task_service::CookOutcome::retire_pre_execution_failure(&mut record.metadata);
     }
     // The aggregate is the task result. A successful enclosing daemon job only
     // proves transport completion, not task success.
@@ -972,10 +980,10 @@ pub(crate) fn project_persisted_terminal_runner_events_in_store(
         let projection_plan = aggregate_projection_plan_from_outcomes(&aggregate);
         record.verify_lab_placement_outcome()?;
         record.compact_runner_job_result();
-        record.ensure_metadata_object().insert(
-            "terminal_transport_recovery".to_string(),
-            json!("persisted_runner_job_events"),
-        );
+        lifecycle_store.prepare_transition(record, |record, write| {
+            record.runner_phase_mut(write).terminal_transport_recovery =
+                Some(json!("persisted_runner_job_events"));
+        });
         apply_aggregate_transition_in_store(
             lifecycle_store,
             AgentTaskAggregateTransition {
@@ -1075,13 +1083,15 @@ fn project_terminal_runner_pre_provider_failure_in_store(
     )?;
     let sequence = event.sequence;
     if !failed.state().is_terminal() {
-        if let Some(committed) = lifecycle_store.mutate_record(&failed.run_id, |stored| {
-            if stored.state().is_terminal() || stored.lab_handoff() != failed.lab_handoff() {
-                return RecordMutation::Skip;
-            }
-            annotate_runner_pre_provider_failure(stored, terminal, observed, sequence);
-            RecordMutation::RenewWorkspace
-        })? {
+        if let Some(committed) =
+            lifecycle_store.advance_runner_phase(&failed.run_id, |stored, write| {
+                if stored.state().is_terminal() || stored.lab_handoff() != failed.lab_handoff() {
+                    return RecordMutation::Skip;
+                }
+                annotate_runner_pre_provider_failure(stored, write, terminal, observed, sequence);
+                RecordMutation::RenewWorkspace
+            })?
+        {
             *record = committed;
         }
         return Ok(true);
@@ -1090,16 +1100,12 @@ fn project_terminal_runner_pre_provider_failure_in_store(
     // onto the stored record at its own revision, and only while it still
     // carries this pre-provider failure, so a write that landed in between is
     // neither lost nor overwritten by a stale copy (#15718).
-    let projected = lifecycle_store.transition_when(&failed.run_id, |current, _| {
+    let projected = lifecycle_store.transition_when(&failed.run_id, |current, write| {
         let still_this_failure = current.state() == failed.state()
-            && current
-                .metadata
-                .pointer("/pre_execution_failure/phase")
-                .and_then(Value::as_str)
-                == Some(RUNNER_PRE_PROVIDER_FAILURE_PHASE);
+            && current.runner_phase().failure()["phase"] == RUNNER_PRE_PROVIDER_FAILURE_PHASE;
         still_this_failure.then(|| {
             let mut next = current.clone();
-            annotate_runner_pre_provider_failure(&mut next, terminal, observed, sequence);
+            annotate_runner_pre_provider_failure(&mut next, write, terminal, observed, sequence);
             AgentTaskTransition::CommitRecord {
                 prepared: Box::new(next),
             }
@@ -1116,6 +1122,7 @@ fn project_terminal_runner_pre_provider_failure_in_store(
 /// failure was committed on. A non-terminal record kept its provider candidate.
 fn annotate_runner_pre_provider_failure(
     record: &mut AgentTaskRunRecord,
+    write: &SealedWrite,
     terminal: &RunnerJobTerminal,
     observed: &[homeboy_core::api_jobs::JobEvent],
     event_sequence: u64,
@@ -1137,31 +1144,22 @@ fn annotate_runner_pre_provider_failure(
             error_sequence: event_sequence,
         }
     });
-    let metadata = record.ensure_metadata_object();
     if !terminalized {
         return;
     }
-    metadata.insert(
-        "phase".to_string(),
-        json!(RUNNER_PRE_PROVIDER_FAILURE_PHASE),
+    record
+        .ensure_metadata_object()
+        .insert("provider_state".to_string(), json!("failed"));
+    let phase = record.runner_phase_mut(write);
+    phase.enter(
+        RUNNER_PRE_PROVIDER_FAILURE_PHASE,
+        "runner job failed before provider execution",
     );
-    metadata.insert(
-        "phase_activity".to_string(),
-        json!("runner job failed before provider execution"),
-    );
-    metadata.insert("provider_state".to_string(), json!("failed"));
-    metadata.insert(
-        "terminal_transport_recovery".to_string(),
-        json!("persisted_runner_job_error"),
-    );
-    metadata.insert(
-        "managed_recovery".to_string(),
-        json!({
-            "action": "agent_task_retry",
-            "command": format!("homeboy agent-task retry {run_id} --run"),
-            "reason": RUNNER_PRE_PROVIDER_FAILURE_PHASE,
-        }),
-    );
+    phase.terminal_transport_recovery = Some(json!("persisted_runner_job_error"));
+    phase.managed_recovery = Some(ManagedRecovery::retry(
+        &run_id,
+        RUNNER_PRE_PROVIDER_FAILURE_PHASE,
+    ));
 }
 
 /// Compare the transport snapshots and stored references by content identity,

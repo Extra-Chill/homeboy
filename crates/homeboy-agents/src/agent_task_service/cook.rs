@@ -1255,11 +1255,9 @@ pub fn compile_cook_attempt_static_with_catalog_and_readiness_cache(
 
 pub(crate) fn apply_resource_guard_stop(
     report: &mut AgentTaskRunResult<AgentTaskCookReport>,
-    metadata: &Value,
-    run_id: &str,
-    runner_id: Option<&str>,
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) {
-    let Some(stop) = homeboy_runner_contract::find_resource_guard_stop(metadata) else {
+    let Some(stop) = record.resource_guard_stop() else {
         return;
     };
     let violation = &stop.violation;
@@ -1277,12 +1275,12 @@ pub(crate) fn apply_resource_guard_stop(
     report.value.stop_reason = Some(violation.operator_message());
     report.value.primary_failure = Some(AgentTaskCookPrimaryFailure {
         schema: "homeboy/agent-task-cook-primary-failure/v1",
-        provider_id: runner_id.unwrap_or("runner").to_string(),
+        provider_id: record.runner_id().unwrap_or("runner").to_string(),
         operation: violation.blocker_code(),
         phase: "resource_guard".to_string(),
         exit_code: stop.exit_code.unwrap_or(1),
         stderr_excerpt: violation.observed_summary(),
-        evidence_ref: format!("homeboy://agent-task/run/{run_id}/logs"),
+        evidence_ref: format!("homeboy://agent-task/run/{}/logs", record.run_id),
         next_action: remedy.clone(),
         diagnostic: Some(diagnostic.clone()),
     });

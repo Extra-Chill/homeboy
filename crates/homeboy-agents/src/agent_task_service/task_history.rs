@@ -749,9 +749,10 @@ fn history_entry(record: AgentTaskRunRecord, task_url: Option<String>) -> AgentT
         .as_ref()
         .and_then(|delivery| Some(delivery.blocker.as_ref()?.message.clone()))
         .or_else(|| {
-            ["cook_controller_failure", "pre_execution_failure"]
-                .iter()
-                .find_map(|key| record.metadata.pointer(&format!("/{key}/message")))
+            record
+                .metadata
+                .pointer("/cook_controller_failure/message")
+                .or_else(|| record.runner_phase().failure().get("message"))
                 .and_then(Value::as_str)
                 .map(str::to_string)
         });

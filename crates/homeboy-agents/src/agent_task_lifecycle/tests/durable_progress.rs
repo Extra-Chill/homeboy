@@ -181,9 +181,9 @@ fn pre_provider_event_collision_is_retryable_not_invalid_input() {
     let record =
         record_pre_execution_failure_in_store(&store, run_id, &plan, "lab_handoff", &error)
             .unwrap();
-    assert_eq!(record.metadata["pre_execution_failure"]["retryable"], true);
+    assert_eq!(record.runner_phase().failure()["retryable"], true);
     assert_eq!(
-        record.metadata["pre_execution_failure"]["provider_executions_consumed"],
+        record.runner_phase().failure()["provider_executions_consumed"],
         0
     );
     assert!(crate::agent_task_service::retryable_pre_execution_failure(
@@ -609,14 +609,14 @@ fn live_runner_snapshot_projects_logs_and_appends_progress_once() {
     snapshot.events[0].sequence = 2;
     snapshot.events[0].data = Some(json!({"phase": "heartbeat"}));
     reconcile_runner_job_snapshot_in_store(&lifecycle_store, &mut record, &snapshot).unwrap();
-    assert_eq!(record.metadata["phase"], "implementing");
+    assert_eq!(record.runner_phase().phase.as_deref(), Some("implementing"));
     assert_eq!(
         record.provider_activity.as_ref().unwrap().files_changed,
         Some(2)
     );
 
     let before = durable_events(&lifecycle_store, &record.run_id).len();
-    record.metadata["phase"] = json!("awaiting_runner_synchronization");
+    record.runner_phase_for_test().phase = Some("awaiting_runner_synchronization".into());
     record.provider_handles.clear();
     record.tasks.clear();
     lifecycle_store
@@ -668,8 +668,8 @@ fn oversize_pre_execution_failure_preserves_cause_and_terminal_record() {
         .expect("original failure must terminalize, not fail event validation");
         let record = store.read_record(&run_id).expect("durable record");
         assert_eq!(record.state(), RunExecutionState::Failed);
-        assert_eq!(record.metadata["pre_execution_failure"]["message"], message);
-        assert_eq!(record.metadata["pre_execution_failure"]["details"], details);
+        assert_eq!(record.runner_phase().failure()["message"], message);
+        assert_eq!(record.runner_phase().failure()["details"], details);
         let aggregate = store.read_aggregate(&run_id).expect("aggregate");
         let full_message = aggregate.events[0]
             .message

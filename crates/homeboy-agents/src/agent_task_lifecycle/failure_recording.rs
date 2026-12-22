@@ -297,7 +297,6 @@ fn record_interrupted_local_owner_locked(
         json!("interrupted_owner"),
     );
     metadata.insert("terminal_phase".to_string(), json!("interrupted_owner"));
-    metadata.insert(METADATA_KEY_RETRYABLE.to_string(), json!(true));
     metadata.insert(
         "interrupted_owner".to_string(),
         json!({
@@ -327,6 +326,9 @@ fn record_interrupted_local_owner_locked(
             stop_reason: None,
         }),
     );
+    lifecycle_store.prepare_transition(&mut record, |record, write| {
+        record.runner_phase_mut(write).retryable = Some(true);
+    });
     // Decided under the lifecycle lock from the record read at `record.revision`;
     // the compare-and-swap refuses it if a writer outside the lock moved the
     // run since (#15718).
@@ -655,40 +657,43 @@ fn record_pre_execution_failure_locked(
     }
     let runner_id = failed_record.runner_id().map(str::to_string);
     let circuit = lab_pre_execution_circuit(&failed_record, plan, phase, error);
-    let metadata = failed_record.ensure_metadata_object();
-    if retryable {
-        metadata.insert("retryable".to_string(), json!(true));
-    }
-    metadata.insert(
-        "pre_execution_failure".to_string(),
-        json!({
-            "phase": phase,
-            "error_code": error_code,
-            "failure_classification": failure_classification,
-            "retryable": retryable,
-            "failure_code": error.details.get("field").cloned().unwrap_or_else(|| json!(error_code)),
-            "message": error.message,
-            "details": error.details.clone(),
-            "hints": error.hints.iter().map(|hint| hint.message.as_str()).collect::<Vec<_>>(),
-            "provider_executions_consumed": 0,
-            "candidate_adoption_recovery": candidate_adoption_recovery,
-            "controller_identity": homeboy_core::build_identity::current().display,
-            "runner_id": runner_id,
-            "task_linkage": plan.tasks.iter().map(|task| json!({
-                "task_id": task.task_id,
-                "workspace": task.workspace,
-                "source_refs": task.source_refs,
-            })).collect::<Vec<_>>(),
-        }),
-    );
+    let failure = json!({
+        "phase": phase,
+        "error_code": error_code,
+        "failure_classification": failure_classification,
+        "retryable": retryable,
+        "failure_code": error.details.get("field").cloned().unwrap_or_else(|| json!(error_code)),
+        "message": error.message,
+        "details": error.details.clone(),
+        "hints": error.hints.iter().map(|hint| hint.message.as_str()).collect::<Vec<_>>(),
+        "provider_executions_consumed": 0,
+        "candidate_adoption_recovery": candidate_adoption_recovery,
+        "controller_identity": homeboy_core::build_identity::current().display,
+        "runner_id": runner_id,
+        "task_linkage": plan.tasks.iter().map(|task| json!({
+            "task_id": task.task_id,
+            "workspace": task.workspace,
+            "source_refs": task.source_refs,
+        })).collect::<Vec<_>>(),
+    });
     if let Some(circuit) = circuit {
-        metadata.insert("lab_pre_execution_circuit".to_string(), circuit);
+        failed_record
+            .ensure_metadata_object()
+            .insert("lab_pre_execution_circuit".to_string(), circuit);
     }
     if !failed_record.has_cook_agent_progress() {
         crate::agent_task_service::CookOutcome::record_pre_execution_failure(
             &mut failed_record.metadata,
+            &failure,
         );
     }
+    lifecycle_store.prepare_transition(&mut failed_record, |record, write| {
+        let phase = record.runner_phase_mut(write);
+        if retryable {
+            phase.retryable = Some(true);
+        }
+        phase.pre_execution_failure = Some(failure);
+    });
     // Compare-and-swap at the revision this locked decision was read at (#15718).
     let failed_record = lifecycle_store.transition(
         &failed_record.run_id,
@@ -779,7 +784,7 @@ fn lab_pre_execution_circuit_from_failure(
     record: &AgentTaskRunRecord,
     plan: &AgentTaskPlan,
 ) -> Option<Value> {
-    let failure = record.metadata.get("pre_execution_failure")?;
+    let failure = record.runner_phase().pre_execution_failure.as_ref()?;
     let phase = failure.get("phase")?.as_str()?;
     if !is_circuit_breaking_lab_failure(
         phase,
@@ -848,32 +853,31 @@ fn record_transport_follow_up_failure_in_store(
     phase: &str,
     error: &Error,
 ) -> Result<AgentTaskRunRecord> {
-    let annotate = |record: &mut AgentTaskRunRecord| {
-        let metadata = record.ensure_metadata_object();
-        metadata.insert(
-            "transport_follow_up_failure".to_string(),
-            json!({
-                "schema": super::CANDIDATE_ADOPTION_RECOVERY_SCHEMA,
-                "phase": phase,
-                "reason": "post_provider_transport_failure",
-                "failure_classification": pre_execution_failure_classification(error),
-                "error_code": error.code.as_str(),
-                "message": error.message,
-                "details": error.details.clone(),
-                "hints": error.hints.iter().map(|hint| hint.message.as_str()).collect::<Vec<_>>(),
-                "retryable": true,
-                "candidate_preserved": true,
-                "recorded_at": now_timestamp(),
-            }),
-        );
+    let annotate = |record: &mut AgentTaskRunRecord, write: &SealedWrite| {
+        let runner_phase = record.runner_phase_mut(write);
+        runner_phase.transport_follow_up_failure = Some(json!({
+            "schema": super::CANDIDATE_ADOPTION_RECOVERY_SCHEMA,
+            "phase": phase,
+            "reason": "post_provider_transport_failure",
+            "failure_classification": pre_execution_failure_classification(error),
+            "error_code": error.code.as_str(),
+            "message": error.message,
+            "details": error.details.clone(),
+            "hints": error.hints.iter().map(|hint| hint.message.as_str()).collect::<Vec<_>>(),
+            "retryable": true,
+            "candidate_preserved": true,
+            "recorded_at": now_timestamp(),
+        }));
+        runner_phase.retryable = Some(true);
         // Preserve the candidate/workspace: a run with recorded provider progress
         // must not be reaped as a clean success when its follow-up failed.
-        metadata.insert("candidate_preserved".to_string(), json!(true));
-        metadata.insert(METADATA_KEY_RETRYABLE.to_string(), json!(true));
+        record
+            .ensure_metadata_object()
+            .insert("candidate_preserved".to_string(), json!(true));
         true
     };
     if record.state() == RunExecutionState::Failed && record.has_harvested_candidate() {
-        annotate(&mut record);
+        lifecycle_store.prepare_transition(&mut record, annotate);
         set_run_state(&mut record, RunExecutionState::CandidateRecoverable);
         record.updated_at = Some(now_timestamp());
         lifecycle_store
@@ -887,7 +891,7 @@ fn record_transport_follow_up_failure_in_store(
             .map_err(Into::into)
     } else {
         Ok(lifecycle_store
-            .mutate_record(&record.run_id, annotate)?
+            .advance_runner_phase(&record.run_id, annotate)?
             .expect("transport failure annotation"))
     }
 }
@@ -979,8 +983,9 @@ pub(crate) fn render_pre_execution_failure_evidence(
     aggregate: &mut AgentTaskAggregate,
 ) {
     let Some(status) = record
-        .metadata
-        .pointer("/pre_execution_failure/details/runner_status")
+        .runner_phase()
+        .failure()
+        .pointer("/details/runner_status")
     else {
         return;
     };
@@ -1330,17 +1335,14 @@ pub fn record_remote_dispatch_failure(
             (record, remote_run_id, remote_plan_path, false)
         };
 
-    let annotate = |record: &mut AgentTaskRunRecord| {
+    let annotate = |record: &mut AgentTaskRunRecord, write: &SealedWrite| {
         let provider_run_ids: Vec<String> = record
             .provider_handles
             .iter()
             .map(|handle| handle.provider_run_id.clone())
             .collect();
+        record.runner_phase_mut(write).kind = Some(LabRecordKind::LabOffloadRemoteDispatchFailure);
         let metadata = record.ensure_metadata_object();
-        metadata.insert(
-            "kind".to_string(),
-            json!("lab_offload_remote_dispatch_failure"),
-        );
         metadata.insert("local_command".to_string(), json!(failure.local_command));
         metadata.insert("remote_command".to_string(), json!(failure.remote_command));
         metadata.insert("exit_code".to_string(), json!(failure.exit_code));
@@ -1350,7 +1352,7 @@ pub fn record_remote_dispatch_failure(
         metadata.insert("provider_run_ids".to_string(), json!(provider_run_ids));
         true
     };
-    annotate(&mut record);
+    lifecycle_store.prepare_transition(&mut record, annotate);
     record.set_remote_workspace(failure.remote_workspace);
     record.set_remote_run_id(&remote_run_id);
 
@@ -1398,7 +1400,7 @@ pub fn record_remote_dispatch_failure(
                     );
                     stored.set_remote_workspace(failure.remote_workspace);
                     stored.set_remote_run_id(&remote_run_id);
-                    annotate(stored);
+                    annotate(stored, write);
                     true
                 },
             )?

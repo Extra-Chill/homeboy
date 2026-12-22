@@ -2404,7 +2404,7 @@ fn observe_cook_attempt(
             }),
         )));
     }
-    let failure = &record.metadata["pre_execution_failure"];
+    let failure = record.runner_phase().failure();
     let failure_code =
         homeboy_core::ErrorCode::from_str(failure["error_code"].as_str().unwrap_or_default());
     let terminal_dispatch_failure = if lab_admission_wait_exhausted(&failure["details"]) {
@@ -2569,8 +2569,7 @@ fn observe_cook_attempt(
                 )));
             }
             let phase = pre_artifact_interruption_phase(&record);
-            if let Some(stop) = homeboy_runner_contract::find_resource_guard_stop(&record.metadata)
-            {
+            if let Some(stop) = record.resource_guard_stop() {
                 // The runner stopped the job at its resource guard: the
                 // same attempt would hit it again, so it is never a
                 // transport retry (#18418).
@@ -2593,12 +2592,7 @@ fn observe_cook_attempt(
                         ),
                         1,
                     );
-                apply_resource_guard_stop(
-                    &mut report,
-                    &record.metadata,
-                    &record.run_id,
-                    record.runner_id(),
-                );
+                apply_resource_guard_stop(&mut report, &record);
                 return Ok(CookAttemptObservation::Settled(ControlFlow::Break(report)));
             }
             if phase == PreArtifactInterruptionPhase::RunnerResultNotProjected {
@@ -2844,8 +2838,11 @@ fn decide_cook_attempt(
         return Ok(ControlFlow::Break(report));
     }
     let rooted_promotion_continuation = verification_pending_continuation;
-    let replayed_runner_result = record.metadata["terminal_transport_recovery"]
-        == agent_task_lifecycle::DAEMON_RUNNER_RESULT_REPLAY;
+    let replayed_runner_result = record
+        .runner_phase()
+        .terminal_transport_recovery
+        .as_ref()
+        .is_some_and(|recovery| *recovery == agent_task_lifecycle::DAEMON_RUNNER_RESULT_REPLAY);
     if aggregate.outcomes.iter().any(|outcome| {
         outcome.status == crate::agent_task::AgentTaskOutcomeStatus::Failed
             && outcome.diagnostics.iter().any(|diagnostic| {
@@ -2862,9 +2859,9 @@ fn decide_cook_attempt(
         .with_retryable(true);
         let transitioned =
             lifecycle_store.record_workspace_snapshot_fence_invalidation(&run_id, &plan, &error)?;
-        if transitioned.metadata["pre_execution_failure"]["phase"]
+        if transitioned.runner_phase().failure()["phase"]
             == Value::String("workspace_snapshot_fence".to_string())
-            && transitioned.metadata["pre_execution_failure"]["retryable"] == Value::Bool(true)
+            && transitioned.runner_phase().failure()["retryable"] == Value::Bool(true)
             && transitioned.provider_executions_consumed() == 0
         {
             let failure = pre_execution_failure_details(Some(&transitioned), &error);
@@ -3086,12 +3083,7 @@ fn decide_cook_attempt(
                 }
             }
         }
-        apply_resource_guard_stop(
-            &mut report,
-            &record.metadata,
-            &record.run_id,
-            record.runner_id(),
-        );
+        apply_resource_guard_stop(&mut report, &record);
         if let Some(failure) = aggregate.outcomes.iter().find_map(|outcome| {
             outcome.diagnostics.iter().find_map(|diagnostic| {
                 let code = diagnostic.data.get("failure_code")?.as_str()?;

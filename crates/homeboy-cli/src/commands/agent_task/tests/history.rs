@@ -31,7 +31,11 @@ fn persist_cook_run(
         record.lifecycle.execution.finished_at = Some(admitted_at.replace("T00", "T01"));
         record.metadata["cook_id"] = json!(cook_id);
         for (key, value) in facts.as_object().into_iter().flatten() {
-            record.metadata[key] = value.clone();
+            if key == "pre_execution_failure" {
+                record.runner_phase_for_test().pre_execution_failure = Some(value.clone());
+            } else {
+                record.metadata[key] = value.clone();
+            }
         }
         record.candidate = candidate_sha.map(|sha| AgentTaskCandidate {
             excluded_dependency_paths: 0,

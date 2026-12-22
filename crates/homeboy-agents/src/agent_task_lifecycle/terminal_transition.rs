@@ -130,6 +130,9 @@ pub enum AgentTaskAdvance {
     RecordDaemonOwner,
     /// Bind runner-local execution without changing the run state.
     BindRunnerExecution,
+    /// Project the phase, failure or recovery evidence of the run's runner
+    /// without changing run state.
+    RunnerPhase,
     /// Record delivery evidence without changing run state.
     CookDelivery,
     /// Record `recover`'s takeover from an owner that only waited for
@@ -162,6 +165,7 @@ impl AgentTaskAdvance {
             Self::CandidateAdoption => "candidate_adoption",
             Self::BindRunnerExecution => "bind_runner_execution",
             Self::RecordDaemonOwner => "record_daemon_owner",
+            Self::RunnerPhase => "runner_phase",
             Self::CookDelivery => "cook_delivery",
             Self::AdmissionWaitTakeover => "admission_wait_takeover",
             Self::GateReplacement => "gate_replacement",
@@ -333,6 +337,7 @@ impl AgentTaskAdvance {
             | Self::ReplacementGate
             | Self::CandidateAdoption
             | Self::RecordDaemonOwner
+            | Self::RunnerPhase
             | Self::CookDelivery
             | Self::AdmissionWaitTakeover
             | Self::GateReplacement => {

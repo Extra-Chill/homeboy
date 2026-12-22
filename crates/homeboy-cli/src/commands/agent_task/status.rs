@@ -596,7 +596,9 @@ fn attach_live_cook_observation(value: &mut Value, record: &AgentTaskRunRecord) 
 }
 
 fn attach_provider_activity(value: &mut Value, record: &AgentTaskRunRecord) {
-    if record.state().is_terminal() || record.metadata["phase"] == "provider_done" {
+    if record.state().is_terminal()
+        || record.runner_phase().phase.as_deref() == Some("provider_done")
+    {
         return;
     }
     let Some(mut activity) = record.provider_activity.as_deref().cloned() else {
@@ -1170,7 +1172,7 @@ fn lab_transport_receipt_from_details(details: &Value) -> Option<LabTransportAtt
 }
 
 fn lab_transport_receipt(record: &AgentTaskRunRecord) -> Option<LabTransportAttemptReceipt> {
-    lab_transport_receipt_from_details(record.metadata.pointer("/pre_execution_failure/details")?)
+    lab_transport_receipt_from_details(record.runner_phase().failure().get("details")?)
 }
 
 fn lab_transport_failure_projection(record: &AgentTaskRunRecord, _run_id: &str) -> Option<Value> {
@@ -1210,11 +1212,13 @@ fn lab_transport_repair_action_for_receipt(
 /// record carries one.
 fn lab_snapshot_recovery(record: &AgentTaskRunRecord) -> Option<&Value> {
     let recovery = record
-        .metadata
-        .pointer("/pre_execution_failure/details/recovery")?;
+        .runner_phase()
+        .failure()
+        .pointer("/details/recovery")?;
     let snapshot_construction = record
-        .metadata
-        .pointer("/pre_execution_failure/details/classification")?
+        .runner_phase()
+        .failure()
+        .pointer("/details/classification")?
         .as_str()
         == Some("snapshot_construction");
     let lifecycle_marker = matches!(

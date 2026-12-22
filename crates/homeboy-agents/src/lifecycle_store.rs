@@ -44,12 +44,14 @@ impl Drop for LifecycleLockGuard {
 
 /// Write access to a run record's sealed fields: its Lab handoff, execution
 /// custody, detached handoff, cancellation, run owners, Cook continuation,
-/// placement decision with its evidence, admission wait and Lab
-/// preacceptance (#19768). Only this store mints one, and
+/// placement decision with its evidence, admission wait, Lab preacceptance
+/// and runner phase (#19768). Only this store mints one, and
 /// only for the closures of typed transitions
 /// ([`AgentTaskLifecycleStore::transition_when`],
 /// [`AgentTaskLifecycleStore::advance_record`],
-/// [`AgentTaskLifecycleStore::advance_cook_continuation`]), so a
+/// [`AgentTaskLifecycleStore::advance_cook_continuation`],
+/// [`AgentTaskLifecycleStore::advance_runner_phase`]) and the records
+/// prepared for one ([`AgentTaskLifecycleStore::prepare_transition`]), so a
 /// `mutate_record` caller cannot change those fields.
 pub(crate) struct SealedWrite(());
 
@@ -1370,6 +1372,60 @@ impl AgentTaskLifecycleStore {
         .map(|_| ())
     }
 
+    /// Prepare sealed state on a caller-held record that a typed transition
+    /// then commits. Untyped annotations never take a caller's record, so what
+    /// this prepares can reach the store no other way.
+    pub(crate) fn prepare_transition<T>(
+        &self,
+        record: &mut AgentTaskRunRecord,
+        prepare: impl FnOnce(&mut AgentTaskRunRecord, &SealedWrite) -> T,
+    ) -> T {
+        prepare(record, &SealedWrite(()))
+    }
+
+    /// Project the runner phase, with any annotation beside it, onto the
+    /// current run as [`AgentTaskAdvance::RunnerPhase`]. `project` answers as
+    /// for [`Self::mutate_record`]: no write, a write, or a write that also
+    /// renews a live workspace lease.
+    pub(crate) fn advance_runner_phase<M: Into<RecordMutation>>(
+        &self,
+        run_id: &str,
+        project: impl FnOnce(&mut AgentTaskRunRecord, &SealedWrite) -> M,
+    ) -> Result<Option<AgentTaskRunRecord>> {
+        let nested = self.lock_is_held();
+        let committed = self.with_store_lock(|| {
+            let stored = self.read_record(run_id)?;
+            let mut prepared = Box::new(stored.clone());
+            match project(&mut prepared, &SealedWrite(())).into() {
+                RecordMutation::Skip => return Ok(None),
+                RecordMutation::Write => {}
+                RecordMutation::RenewWorkspace => {
+                    super::workspace_claims::renew_record_workspace_owner_in_store(
+                        &homeboy_core::workspace_claim::WorkspaceClaimStore::in_data_root(
+                            &self.data_root(),
+                        ),
+                        &mut prepared,
+                    )?;
+                }
+            }
+            let revision = stored.revision;
+            self.apply_transition_locked(
+                stored,
+                revision,
+                AgentTaskTransition::Advance {
+                    kind: AgentTaskAdvance::RunnerPhase,
+                    prepared,
+                },
+            )?
+            .map(|committed| Some(committed.with_read_base()))
+            .map_err(|conflict| AgentTaskTransitionError::Conflict(conflict).into())
+        })?;
+        if !nested && committed.is_some() {
+            self.project_terminal_record_after_unlock(run_id)?;
+        }
+        Ok(committed)
+    }
+
     /// Persist the Cook's Lab preacceptance receipt for one attempt.
     pub(crate) fn record_lab_preacceptance(
         &self,
@@ -1750,6 +1806,7 @@ impl AgentTaskLifecycleStore {
             let guard = RecordWriteGuard::annotation(&record);
             let workspace = record.cook_workspace_binding().cloned();
             let cancellation = record.cancellation().cloned();
+            let runner_phase = record.runner_phase().clone();
             let mutation = mutate(&mut record).into();
             if !matches!(mutation, RecordMutation::Skip)
                 && record.cancellation() != cancellation.as_ref()
@@ -1760,6 +1817,15 @@ impl AgentTaskLifecycleStore {
                     record.state(),
                     "annotate",
                     "only a typed transition can change cancellation",
+                ));
+            }
+            if !matches!(mutation, RecordMutation::Skip) && *record.runner_phase() != runner_phase {
+                return Err(super::terminal_transition::illegal_state_transition(
+                    run_id,
+                    guard.from,
+                    record.state(),
+                    "annotate",
+                    "only a typed transition can change the runner phase",
                 ));
             }
             match mutation {
@@ -3406,10 +3472,9 @@ fn plan_id_component(record: &AgentTaskRunRecord) -> Option<String> {
     })
     .or_else(|| {
         record
-            .metadata
-            .get("kind")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
+            .runner_phase()
+            .kind
+            .map(|kind| kind.as_str().to_string())
     })
 }
 

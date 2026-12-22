@@ -5200,12 +5200,7 @@ pub(crate) fn cook_report(
     if report.exit_code != 0 {
         if let Some(run_id) = report.value.latest_run_id.clone() {
             if let Ok(record) = lifecycle_store.read_record(&run_id) {
-                super::cook::apply_resource_guard_stop(
-                    &mut report,
-                    &record.metadata,
-                    &record.run_id,
-                    record.runner_id(),
-                );
+                super::cook::apply_resource_guard_stop(&mut report, &record);
             }
         }
     }
@@ -5577,10 +5572,11 @@ pub(crate) fn cook_failure_context_with_probe_policy(
         .as_ref()
         .filter(|record| record.has_cook_agent_progress())
         .and_then(|record| {
-            record
-                .metadata
-                .get("transport_follow_up_failure")
-                .or_else(|| record.metadata.get("pre_execution_failure"))
+            let phase = record.runner_phase();
+            phase
+                .transport_follow_up_failure
+                .as_ref()
+                .or(phase.pre_execution_failure.as_ref())
         });
     let controller_diagnostic = record
         .as_ref()
@@ -5589,7 +5585,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
         .cloned();
     let live_reserve_failure = record
         .as_ref()
-        .and_then(|record| record.metadata.get("pre_execution_failure"))
+        .and_then(|record| record.runner_phase().pre_execution_failure.as_ref())
         .and_then(|failure| {
             if live_probes {
                 reprobe_capacity_reserve_failure(failure)
@@ -5598,7 +5594,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
             }
         });
     let pre_execution_diagnostic = record.as_ref().and_then(|record| {
-        let failure = record.metadata.get("pre_execution_failure")?;
+        let failure = record.runner_phase().pre_execution_failure.as_ref()?;
         let details = failure.get("details")?;
         if failure.get("error_code").and_then(Value::as_str) == Some("resource.capacity_reserve") {
             return live_reserve_failure.as_ref().map(|failure| {
@@ -5663,7 +5659,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
         (
             record
                 .as_ref()
-                .and_then(|record| record.metadata["phase"].as_str())
+                .and_then(|record| record.runner_phase().phase.as_deref())
                 .unwrap_or("controller_job")
                 .to_string(),
             ORPHANED_CONTROLLER_JOB_CODE.to_string(),
@@ -5749,8 +5745,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
         (
             record
                 .as_ref()
-                .and_then(|record| record.metadata.pointer("/pre_execution_failure/phase"))
-                .and_then(Value::as_str)
+                .and_then(|record| record.runner_phase().failure()["phase"].as_str())
                 .unwrap_or("pre_execution")
                 .to_string(),
             diagnostic["code"]
@@ -6298,13 +6293,13 @@ fn dirty_candidate_adoption_recovery_actions(
         .tasks
         .first()?;
     if record.provider_executions_consumed() != 0
-        || record.metadata["pre_execution_failure"]["details"]["dirty_candidate_adoption"]["reason"]
+        || record.runner_phase().failure()["details"]["dirty_candidate_adoption"]["reason"]
             != "first_provider_admission"
     {
         return None;
     }
     agent_task_lifecycle::candidate_adoption_recovery_outcome(record, task)?;
-    let workspace = record.metadata["pre_execution_failure"]["details"]["dirty_candidate_adoption"]
+    let workspace = record.runner_phase().failure()["details"]["dirty_candidate_adoption"]
         ["workspace"]
         .as_str()?;
     let options = super::cook_recipe::reconstruct_options_without_dispatcher(recipe).ok()?;
@@ -7257,18 +7252,14 @@ mod pre_provider_cause_tests {
 fn lab_handoff_runtime_recovery(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Option<agent_task_lifecycle::AgentTaskLabRuntimeRecovery> {
-    if record
-        .metadata
-        .pointer("/pre_execution_failure/phase")?
-        .as_str()
-        != Some("lab_staging_controller")
-    {
+    if record.runner_phase().failure()["phase"].as_str() != Some("lab_staging_controller") {
         return None;
     }
     let recovery: agent_task_lifecycle::AgentTaskLabRuntimeRecovery = serde_json::from_value(
         record
-            .metadata
-            .pointer("/pre_execution_failure/details/lab_handoff_runtime_recovery")?
+            .runner_phase()
+            .failure()
+            .pointer("/details/lab_handoff_runtime_recovery")?
             .clone(),
     )
     .ok()?;

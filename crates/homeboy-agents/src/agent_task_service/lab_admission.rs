@@ -525,7 +525,7 @@ pub(crate) fn queued_admission_in_store(
                         .and_then(|wait| wait.blocker.as_deref())
                         .map(Value::from)
                         .as_ref()
-                        .or_else(|| record.metadata.get("pre_execution_failure"))
+                        .or_else(|| record.runner_phase().pre_execution_failure.as_ref())
                         .or_else(|| record.metadata.get("runner_availability")),
                 })
             })

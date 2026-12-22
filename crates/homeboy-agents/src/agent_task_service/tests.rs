@@ -70,11 +70,11 @@ fn admitted_missing_argument_blocker_retains_details() {
     with_isolated_home(|_| {
         prepare_empty_admission("missing-args");
         let mut record = test_lifecycle_store().read_record("missing-args").unwrap();
-        record.metadata["pre_execution_failure"] = serde_json::json!({
+        record.runner_phase_for_test().pre_execution_failure = Some(serde_json::json!({
             "error_code": "validation.missing_argument",
             "message": "Missing required argument",
             "details": {"args": ["prompt", "component"]}
-        });
+        }));
         let run = crate::orchestration::project_record(&record, None, None).unwrap();
         let blocker = serde_json::to_value(run.blocker.unwrap()).unwrap();
         assert_eq!(
@@ -1008,6 +1008,28 @@ fn live_claimed_cook_admission_is_not_requeued() {
             store.read_record(subject).unwrap().state(),
             RunExecutionState::Running
         );
+    });
+}
+
+/// A process spawned by another thread briefly holds a copy of the subject
+/// lock's descriptor. Once the step released the lock, that copy must not make
+/// its terminal delivery look owned, which would drop the requeue.
+#[test]
+fn released_subject_lock_is_free_while_an_inherited_descriptor_is_open() {
+    with_isolated_home(|home| {
+        let store = test_lifecycle_store();
+        let subject = "inherited-subject-lock";
+        record_queued_admission(&store, home.path(), subject);
+        let lock = try_execution_subject_lock_in_store(&store, subject)
+            .unwrap()
+            .unwrap();
+        // A duplicate shares the open file description, as a forked copy does.
+        let _inherited = lock.0.try_clone().unwrap();
+        drop(lock);
+
+        let (receipt, _) = unobserved_readiness_admission_tick(&store, subject);
+
+        assert_eq!(receipt["disposition"], "runner_wait");
     });
 }
 
@@ -2081,7 +2103,7 @@ fn lab_runner_handoff_materializes_the_run_before_preparation_failure() {
         assert!(!log.events.is_empty());
         assert_eq!(recovery.exit_code, 1);
         assert_eq!(
-            record.metadata["pre_execution_failure"]["phase"],
+            record.runner_phase().failure()["phase"],
             "prepare_plan_for_execution"
         );
         assert!(agent_task_lifecycle::load_plan(&record.run_id).is_ok());
@@ -2120,7 +2142,7 @@ fn runner_exec_materializes_the_run_before_incomplete_harvest_transport_failure(
         assert!(error.message.contains("incomplete Lab snapshot transport"));
         assert_eq!(record.state(), RunExecutionState::Failed);
         assert_eq!(
-            record.metadata["pre_execution_failure"]["phase"],
+            record.runner_phase().failure()["phase"],
             "validate_harvest_transport"
         );
     });
@@ -2281,7 +2303,7 @@ fn submitted_run_admission_denial_never_enters_running_or_spends_budget() {
         assert_eq!(record.state(), RunExecutionState::Failed);
         assert_ne!(record.lifecycle.execution.state, RunExecutionState::Running);
         assert_eq!(
-            record.metadata["pre_execution_failure"]["phase"],
+            record.runner_phase().failure()["phase"],
             "admit_plan_provider_dispatchability"
         );
         assert!(record
