@@ -115,6 +115,87 @@ impl JobStore {
         })
     }
 
+    /// Other daemon scopes with active jobs in the shared ledger.
+    pub(crate) fn foreign_active_scopes(&self) -> Vec<DaemonScope> {
+        let inner = self.inner.lock().expect("job store mutex poisoned");
+        let mut scopes = inner
+            .jobs
+            .values()
+            .filter(|stored| !stored.job.status.is_terminal() && !self.owns(stored))
+            .filter_map(|stored| stored.daemon_scope.clone())
+            .collect::<Vec<_>>();
+        scopes.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        scopes.dedup();
+        scopes
+    }
+
+    /// Move every active job of `from`, with its pending terminal custody, into
+    /// this store's scope. The jobs keep their dead lease, so this daemon's
+    /// dead-generation recovery selects them next.
+    ///
+    /// The caller holds `from`'s daemon owner lock for the whole call and has
+    /// proven that no daemon serves that scope.
+    pub(crate) fn adopt_scope_jobs(&self, from: &DaemonScope) -> Result<Vec<Uuid>> {
+        let Some(scope) = self.daemon_scope.as_ref() else {
+            return Ok(Vec::new());
+        };
+        self.durable_transaction(|inner| {
+            let mut adopted = inner
+                .jobs
+                .values()
+                .filter(|stored| {
+                    !stored.job.status.is_terminal() && stored.daemon_scope.as_ref() == Some(from)
+                })
+                .map(|stored| stored.job.id)
+                .collect::<Vec<_>>();
+            adopted.sort();
+            if adopted.is_empty() {
+                return Ok(adopted);
+            }
+            // Custody moves first: if the job commit fails, the jobs still
+            // name `from` and the next pass repeats both.
+            if let Some(persistence) = &self.persistence {
+                let guard = persistence.connection()?;
+                let connection = guard.as_ref().expect("initialized store connection");
+                for table in ["controller_completions", "step_terminal_deliveries"] {
+                    connection
+                        .execute(
+                            &format!(
+                                "UPDATE {table} SET payload = json_set(payload, '$.daemon_scope', ?1)
+                                 WHERE (CASE WHEN json_valid(payload) THEN json_extract(payload, '$.daemon_scope') END) = ?2"
+                            ),
+                            [scope.as_str(), from.as_str()],
+                        )
+                        .map_err(|error| {
+                            Error::internal_io(
+                                error.to_string(),
+                                Some(format!("adopt daemon scope custody in {table}")),
+                            )
+                        })?;
+                }
+            }
+            for job_id in &adopted {
+                let stored = inner.jobs.get_mut(job_id).expect("selected job exists");
+                stored.daemon_scope = Some(scope.clone());
+                let data = serde_json::json!({
+                    "reason": "daemon_scope_adopted_after_owner_death",
+                    "status": stored.job.status,
+                    "from_scope": from,
+                    "daemon_lease_id": stored.job.daemon_lease_id,
+                });
+                Self::append_event_already_locked(
+                    self,
+                    inner,
+                    *job_id,
+                    JobEventKind::Status,
+                    Some("job adopted from a daemon scope whose daemon is gone".to_string()),
+                    Some(data),
+                )?;
+            }
+            Ok(adopted)
+        })
+    }
+
     /// Overlap requires a controller this store can advance, not merely a
     /// nonterminal row in the shared ledger. Unowned work requires repair.
     pub(crate) fn controller_instance_activity(&self, instance: &str) -> Result<Option<bool>> {
@@ -307,8 +388,11 @@ impl JobStore {
     /// workload is gone. Each job must be active, in this store's scope, owned
     /// by a dead generation (any lease other than `live_lease_id`, which the
     /// caller proves by holding or probing the owner lock), and have no recorded
-    /// child identity that could contradict the attestation. Any failed check
-    /// refuses the whole set; the attestation is persisted on every job.
+    /// execution identity that could contradict the attestation: one that is
+    /// live or cannot be verified. A driver-owned job with no external process
+    /// ran inside its daemon, so the dead generation is itself the proof. Any
+    /// failed check refuses the whole set; the attestation is persisted on
+    /// every job.
     pub fn attest_dead_generation_jobs_absent(
         &self,
         live_lease_id: Option<&str>,
@@ -350,14 +434,23 @@ impl JobStore {
                 {
                     return refuse("belongs to the live daemon generation".to_string());
                 }
-                if stored_job_execution_liveness(&stored, &local_child_liveness)
-                    .state
-                    .is_some()
-                {
-                    return refuse(
-                        "has a recorded child identity; daemon startup recovery proves its state"
-                            .to_string(),
+                let execution = stored_job_execution_liveness(&stored, &local_child_liveness);
+                let unproven = match execution.state {
+                    None
+                    | Some(LocalChildLiveness::Dead | LocalChildLiveness::IdentityMismatch) => None,
+                    Some(LocalChildLiveness::Live) => Some("live".to_string()),
+                    Some(LocalChildLiveness::Unsupported(evidence)) => {
+                        Some(format!("unverifiable ({evidence})"))
+                    }
+                };
+                if let Some(state) = unproven {
+                    let pid = execution.pid.map_or_else(
+                        || "with no recorded pid".to_string(),
+                        |pid| format!("pid {pid}"),
                     );
+                    return refuse(format!(
+                        "has a recorded child identity that is not proven gone: {pid} is {state}"
+                    ));
                 }
             }
             let now = timestamp_ms();
@@ -400,7 +493,7 @@ impl JobStore {
                 for (kind, message) in [
                     (
                         JobEventKind::Error,
-                        "daemon generation died before recording a child identity",
+                        "daemon generation died and no live execution identity is recorded",
                     ),
                     (
                         JobEventKind::Status,

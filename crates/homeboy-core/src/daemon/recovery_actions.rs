@@ -199,8 +199,43 @@ impl DaemonRecoveryPlan {
 /// live daemon process that holds no lease blocks everything, and the
 /// unauthorized remainder gets an explicit reason and a read-only step instead
 /// of nothing at all. Each outcome carries its lifecycle verdict.
+///
+/// A start that would be refused is never planned: while a service-managed
+/// daemon serves this store, the plan names that daemon instead.
 pub fn plan_recovery(status: &DaemonStatus) -> DaemonRecoveryPlan {
+    plan_recovery_beside(status, super::service_manager::managed_store_peer)
+}
+
+fn plan_recovery_beside(
+    status: &DaemonStatus,
+    managed_store_peer: impl FnOnce() -> Option<String>,
+) -> DaemonRecoveryPlan {
     let mut plan = plan_recovery_steps(status);
+    // `ensure-running` restarts a live service-managed daemon through its own
+    // manager; every other start spawns one, which the peer refuses.
+    let restarted_by_manager = status.running
+        && status
+            .state
+            .as_ref()
+            .is_some_and(|state| state.service_manager.is_some());
+    if !restarted_by_manager
+        && plan
+            .steps
+            .iter()
+            .any(|step| step.code == DAEMON_ENSURE_RUNNING)
+    {
+        if let Some(peer) = managed_store_peer() {
+            return DaemonRecoveryPlan::diagnose(
+                format!(
+                    "{peer}, so no daemon is started beside it; it recovers this scope's active jobs once this scope's daemon is proven gone"
+                ),
+                |reason| Plan::Blocked {
+                    cause: BlockCause::Unauthorized,
+                    reason,
+                },
+            );
+        }
+    }
     // A lease that cannot be decoded is not a lifecycle verdict anyone may
     // act on beyond the corrupt-lease repair the freshness report authorizes.
     if status.freshness.stale_reason_code == Some(DaemonStaleReasonCode::LeaseCorrupt)
@@ -652,6 +687,39 @@ mod tests {
                     codes: vec![DAEMON_ENSURE_RUNNING.to_string()],
                 },
             }
+        );
+    }
+
+    /// A managed daemon on the same store refuses any spawn, so the plan names
+    /// it rather than a start that cannot work. A daemon its own manager
+    /// restarts needs no spawn and keeps its repair.
+    #[test]
+    fn a_managed_store_peer_is_named_instead_of_a_start_it_would_refuse() {
+        let peer = || Some("homeboy-runner.service (pid 77) already serves".to_string());
+        let mut dead = status(
+            Some(super::super::DaemonStaleReasonCode::PidDead),
+            vec![DaemonRepairStep::executable(
+                DAEMON_ENSURE_RUNNING,
+                ensure_running(),
+            )],
+            1,
+        );
+        dead.running = false;
+
+        let plan = plan_recovery_beside(&dead, peer);
+        assert!(!plan.executable);
+        assert!(plan.reason.contains("homeboy-runner.service (pid 77)"));
+        assert_eq!(plan.steps[0].code, DAEMON_DIAGNOSE);
+        assert!(matches!(plan.lifecycle, Plan::Blocked { .. }));
+        assert!(plan_recovery_beside(&dead, || None).executable);
+
+        let mut managed = with_executable(dead, Default::default());
+        managed.running = true;
+        managed.state.as_mut().unwrap().service_manager =
+            Some(super::super::DaemonServiceManager::Systemd);
+        assert_eq!(
+            plan_recovery_beside(&managed, peer).steps[0].code,
+            DAEMON_ENSURE_RUNNING
         );
     }
 

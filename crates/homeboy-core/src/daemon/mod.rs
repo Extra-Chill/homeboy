@@ -66,6 +66,7 @@ mod runner_exec_worker;
 pub mod runner_health;
 pub mod runner_staging;
 pub(crate) mod runner_watch;
+mod scope_adoption;
 mod serve;
 mod service_manager;
 mod shutdown_deadline;
@@ -2159,9 +2160,12 @@ fn spawn_work_intent_deliverer(
 }
 
 /// Reclaim capacity even when no controller polls the daemon after a failed
-/// handoff. The store owns the fail-closed child-identity check.
+/// handoff. The store owns the fail-closed child-identity check. The first
+/// pass runs as the daemon starts. With `adopts_dead_scopes`, each pass also
+/// recovers jobs whose own scope's daemon is gone.
 fn spawn_local_child_reservation_reconciler(
     job_store: JobStore,
+    adopts_dead_scopes: bool,
     shutdown: mpsc::Receiver<()>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || loop {
@@ -2189,6 +2193,11 @@ fn spawn_local_child_reservation_reconciler(
                     .is_some_and(|job| job.status.is_terminal())
             });
         });
+        if adopts_dead_scopes {
+            observed_daemon_pass("dead-scope-recovery", || {
+                scope_adoption::recover_dead_scopes(&job_store)
+            });
+        }
         if shutdown.recv_timeout(std::time::Duration::from_secs(
             LOCAL_CHILD_RESERVATION_RECONCILE_INTERVAL_SECS,
         )) != Err(mpsc::RecvTimeoutError::Timeout)
@@ -3487,7 +3496,8 @@ fn enqueue_exec_job(
 /// Serve holds the exclusive owner lock, and only the lock holder writes the
 /// lease, so every in-scope lease other than `current_lease_id` belongs to a
 /// generation that is gone, whether or not its `state.json` survived. Jobs of
-/// other scopes in the shared ledger are never selected.
+/// other scopes in the shared ledger are never selected; a dead scope's jobs
+/// are moved into this one first (`scope_adoption`).
 ///
 /// Staged direct `runner.exec` handoffs run first: no child ever existed, so
 /// they are requeued under this generation. Runner exec children are then

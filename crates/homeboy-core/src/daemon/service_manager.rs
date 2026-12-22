@@ -55,11 +55,14 @@ impl DaemonServiceManager {
     }
 }
 
+const OWNER_FILE: &str = "service-manager-owner";
+
 /// Persist ownership independently of the ephemeral lease. A manager's restart
-/// delay must not become permission for a CLI to take over the store. Removing
-/// the daemon state directory explicitly resets this ownership declaration.
+/// delay must not become permission for a CLI, or another scope's daemon, to
+/// take over its work. Removing the daemon state directory explicitly resets
+/// this ownership declaration.
 pub(super) fn record_owner(manager: DaemonServiceManager) -> crate::error::Result<()> {
-    let path = crate::paths::daemon_state_file()?.with_file_name("service-manager-owner");
+    let path = crate::paths::daemon_state_file()?.with_file_name(OWNER_FILE);
     std::fs::write(&path, manager.as_str()).map_err(|error| {
         crate::error::Error::internal_io(
             error.to_string(),
@@ -68,19 +71,34 @@ pub(super) fn record_owner(manager: DaemonServiceManager) -> crate::error::Resul
     })
 }
 
-pub(super) fn refuse_managed_spawn() -> crate::error::Result<()> {
-    if let Some(peer) = super::store_peers::store_peers()
+/// Whether `state_dir`'s daemon is restarted by a service manager. Such a
+/// daemon that is down is between restarts, not gone.
+pub(super) fn manager_restarts(state_dir: &std::path::Path) -> bool {
+    !matches!(state_dir.join(OWNER_FILE).try_exists(), Ok(false))
+}
+
+/// The service-managed daemon that already serves this store, described for
+/// an operator. While one exists, no other daemon is spawned on the store.
+pub(super) fn managed_store_peer() -> Option<String> {
+    super::store_peers::store_peers()
         .into_iter()
-        .find(|peer| peer.service.is_some())
-    {
+        .find_map(|peer| {
+            let service = peer.service?;
+            Some(format!(
+                "{service} (pid {}) already serves this Homeboy store",
+                peer.pid
+            ))
+        })
+}
+
+pub(super) fn refuse_managed_spawn() -> crate::error::Result<()> {
+    if let Some(peer) = managed_store_peer() {
         return Err(crate::error::Error::internal_unexpected(format!(
-            "{} (pid {}) already serves this Homeboy store; refusing to spawn another daemon",
-            peer.service.as_deref().unwrap_or("runner service"),
-            peer.pid
+            "{peer}; refusing to spawn another daemon"
         ))
         .with_hint("Use the Lab runner connection to reach the service daemon"));
     }
-    let path = crate::paths::daemon_state_file()?.with_file_name("service-manager-owner");
+    let path = crate::paths::daemon_state_file()?.with_file_name(OWNER_FILE);
     match std::fs::read_to_string(&path) {
         Ok(manager) => Err(crate::error::Error::internal_unexpected(format!(
             "daemon is owned by service manager {}; Homeboy does not spawn its replacement",
