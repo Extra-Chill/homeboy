@@ -175,11 +175,14 @@ fn poll(checkpoint: Value) -> Result<WorkJobStep> {
     history.append(&mut child.events);
     child.events = history;
     let args = ShipArgs::single_publication();
+    let mut wait = Duration::from_secs(args.poll_seconds);
     let failure = if index.cancellation_fence.is_some() {
         Some("Cook was cancelled".into())
     } else if chrono::Utc::now().timestamp() >= checkpoint["deadline"].as_i64().unwrap_or(0) {
         Some(format!("landing timed out: {}", child.observed.1))
     } else if CookWait::pending(&record, &child.cook)? {
+        // Local records decide this, and the Cook is usually just exiting.
+        wait = Duration::from_secs(1);
         None
     } else {
         advance(&mut child, &args, true, args.max_updates.unwrap_or(1))
@@ -206,7 +209,7 @@ fn poll(checkpoint: Value) -> Result<WorkJobStep> {
     Ok(WorkJobStep::Continue {
         checkpoint,
         progress,
-        wait: Duration::from_secs(args.poll_seconds),
+        wait,
     })
 }
 

@@ -16,13 +16,13 @@ use std::collections::HashMap;
 const API_CAPTURE_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Pauses before each retry of a transient GitHub failure.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const TRANSIENT_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(2),
     Duration::from_secs(5),
     Duration::from_secs(15),
 ];
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const TRANSIENT_RETRY_DELAYS: [Duration; 3] = [Duration::from_millis(1); 3];
 
 /// GitHub's own server faults and network faults on the way to it, which a

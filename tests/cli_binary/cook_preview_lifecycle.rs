@@ -1317,6 +1317,8 @@ esac
         command
             .current_dir(&worktree)
             .env("PATH", &path)
+            // A loaded machine can hold local admission past the default 30s.
+            .env("HOMEBOY_COOK_DETACH_HANDOFF_TIMEOUT_MS", "120000")
             .args(["--placement", "local"]);
         command
     };

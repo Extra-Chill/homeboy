@@ -1778,7 +1778,16 @@ fn test_exec_reports_required_path_diagnostics() {
 
 #[test]
 fn test_exec_rejects_unreachable_ssh_runner_without_diagnostic_fallback() {
-    crate::test_support::with_isolated_home(|_| {
+    crate::test_support::with_isolated_home(|home| {
+        // What ssh reports once its ConnectTimeout expires, without the wait.
+        homeboy_test_support::write_executable(
+            home.path().join("ssh"),
+            "#!/bin/sh\necho 'ssh: connect to host 192.0.2.1 port 22: Connection timed out' >&2\nexit 255\n",
+            0o755,
+        )
+        .expect("fake ssh");
+        let path = std::env::var("PATH").expect("test PATH");
+        let _path = EnvVarGuard::set("PATH", &format!("{}:{path}", home.path().display()));
         server::create(
             // Use a TEST-NET address that cannot identify an actual runner, so
             // the transport preflight cannot accidentally reach a host on the
@@ -1839,8 +1848,7 @@ fn test_exec_rejects_unreachable_ssh_runner_without_diagnostic_fallback() {
 
         assert_eq!(err.code.as_str(), "validation.invalid_argument");
         assert!(
-            err.message.contains("SSH transport_unreachable")
-                || err.message.contains("SSH connectivity check failed"),
+            err.message.contains("SSH transport_unreachable"),
             "unexpected rejection: {err:?}"
         );
     });

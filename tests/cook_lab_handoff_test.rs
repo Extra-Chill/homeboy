@@ -168,82 +168,86 @@ fn contradictory_cook_arguments_survive_controller_transport_context() {
 
 #[test]
 fn explicit_wait_and_runner_owned_cooks_return_terminal_failure() {
-    for runner_owned in [false, true] {
-        let context = HermeticTestContext::new();
-        let (_checkout_guard, checkout) =
-            homeboy_core::test_support::shared_committed_git_repo_fixture("wait-terminal-failure");
-        std::fs::create_dir_all(checkout.join("docs")).unwrap();
-        std::fs::write(checkout.join("docs/agent-task-smoke.md"), "before\n").unwrap();
-        homeboy_core::test_support::run_git_fixture_command(
-            &checkout,
-            &["add", "docs/agent-task-smoke.md"],
-        );
-        homeboy_core::test_support::run_git_fixture_command(
-            &checkout,
-            &["commit", "-m", "seed patch input"],
-        );
-        let (_task_handle, task_worktree) = native_task_worktree(
-            &context,
-            "wait-terminal-failure",
-            &checkout,
-            "terminal-failure",
-        );
-        let started_file = context.root().join("provider-started");
-        let mut command = context.command(TestBinary::HomeboyFixture);
+    let runner_owned = std::thread::spawn(|| assert_cook_returns_terminal_failure(true));
+    assert_cook_returns_terminal_failure(false);
+    runner_owned.join().unwrap();
+}
+
+fn assert_cook_returns_terminal_failure(runner_owned: bool) {
+    let context = HermeticTestContext::new();
+    let (_checkout_guard, checkout) =
+        homeboy_core::test_support::shared_committed_git_repo_fixture("wait-terminal-failure");
+    std::fs::create_dir_all(checkout.join("docs")).unwrap();
+    std::fs::write(checkout.join("docs/agent-task-smoke.md"), "before\n").unwrap();
+    homeboy_core::test_support::run_git_fixture_command(
+        &checkout,
+        &["add", "docs/agent-task-smoke.md"],
+    );
+    homeboy_core::test_support::run_git_fixture_command(
+        &checkout,
+        &["commit", "-m", "seed patch input"],
+    );
+    let (_task_handle, task_worktree) = native_task_worktree(
+        &context,
+        "wait-terminal-failure",
+        &checkout,
+        "terminal-failure",
+    );
+    let started_file = context.root().join("provider-started");
+    let mut command = context.command(TestBinary::HomeboyFixture);
+    command
+        .env("GITHUB_ACTIONS", "true")
+        .env("HOMEBOY_FIXTURE_PROVIDER_STARTED_FILE", &started_file)
+        .env("HOMEBOY_FIXTURE_PROVIDER_DELAY_MS", "1000");
+    if runner_owned {
         command
-            .env("GITHUB_ACTIONS", "true")
-            .env("HOMEBOY_FIXTURE_PROVIDER_STARTED_FILE", &started_file)
-            .env("HOMEBOY_FIXTURE_PROVIDER_DELAY_MS", "1000");
-        if runner_owned {
-            command
-                .env("HOMEBOY_RUNNER_HOSTED_EXEC", "1")
-                .env("HOMEBOY_RUNNER_PLACEMENT_RESOLVED", "1")
-                .env("HOMEBOY_RUNNER_ID", "fixture-runner");
-        } else {
-            command.arg("--wait");
-        }
-        command.args([
-            "--placement",
-            "local",
-            "agent-task",
-            "cook",
-            "--backend",
-            "fixture",
-            "--repo",
-            "wait-terminal-failure",
-            "--model",
-            "fixture-model",
-            "--prompt",
-            "exercise terminal failure",
-            "--base",
-            "main",
-            "--cwd",
-            task_worktree.to_str().unwrap(),
-            "--to-worktree",
-            task_worktree.to_str().unwrap(),
-            "--verify",
-            // Pass on the pinned base, then reject the fixture provider's edit.
-            "test \"$(cat docs/agent-task-smoke.md)\" = before",
-            "--max-attempts",
-            "1",
-            "--no-finalize",
-        ]);
-        let started = Instant::now();
-        let output = bounded_output(command);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            started_file.exists(),
-            "provider must execute: {stdout}\n{stderr}"
-        );
-        assert!(started.elapsed() >= Duration::from_secs(1));
-        assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
-        assert!(
-            stdout.contains("Cook terminal") || stderr.contains("Cook terminal"),
-            "{stdout}\n{stderr}"
-        );
-        assert!(!stdout.contains("handoff/v1"), "{stdout}");
+            .env("HOMEBOY_RUNNER_HOSTED_EXEC", "1")
+            .env("HOMEBOY_RUNNER_PLACEMENT_RESOLVED", "1")
+            .env("HOMEBOY_RUNNER_ID", "fixture-runner");
+    } else {
+        command.arg("--wait");
     }
+    command.args([
+        "--placement",
+        "local",
+        "agent-task",
+        "cook",
+        "--backend",
+        "fixture",
+        "--repo",
+        "wait-terminal-failure",
+        "--model",
+        "fixture-model",
+        "--prompt",
+        "exercise terminal failure",
+        "--base",
+        "main",
+        "--cwd",
+        task_worktree.to_str().unwrap(),
+        "--to-worktree",
+        task_worktree.to_str().unwrap(),
+        "--verify",
+        // Pass on the pinned base, then reject the fixture provider's edit.
+        "test \"$(cat docs/agent-task-smoke.md)\" = before",
+        "--max-attempts",
+        "1",
+        "--no-finalize",
+    ]);
+    let started = Instant::now();
+    let output = bounded_output(command);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        started_file.exists(),
+        "provider must execute: {stdout}\n{stderr}"
+    );
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("Cook terminal") || stderr.contains("Cook terminal"),
+        "{stdout}\n{stderr}"
+    );
+    assert!(!stdout.contains("handoff/v1"), "{stdout}");
 }
 
 #[test]
