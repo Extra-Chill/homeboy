@@ -239,12 +239,12 @@ mod tests {
 
     #[test]
     fn lab_source_materialization_names_the_runner() {
-        let record = record(json!({
-            "runner_id": "homeboy-lab",
+        let mut record = record(json!({
             "phase": "materializing",
             "phase_started_at": "2026-11-29T19:40:25Z",
             "cook_progress": {"phase": "provider_start", "phase_started_at": "2026-11-29T19:40:00Z"},
         }));
+        record.set_runner_binding_for_test(Some("homeboy-lab"), None);
         let wait = cook_pre_provider_wait_at(&record, now()).expect("wait");
         assert_eq!(wait["waiting_for"], "lab_source_materialization");
         assert_eq!(wait["detail"], "Lab source materialization on homeboy-lab");
@@ -263,10 +263,11 @@ mod tests {
                 .is_some_and(|token| !token.is_empty()));
         }
         let mut bound = record(json!({
-            "runner_job_id": "job-1",
             "cook_progress": {"phase": "provider_start"},
         }));
+        bound.set_runner_binding_for_test(Some("homeboy-lab"), Some("job-1"));
         assert!(cook_pre_provider_wait_at(&bound, now()).is_none());
+        bound.set_runner_binding_for_test(None, None);
         bound.metadata = json!({"cook_progress": {"phase": "gate_toolchain_preflight"}});
         bound.set_state_for_test(RunExecutionState::Failed);
         assert!(cook_pre_provider_wait_at(&bound, now()).is_none());
