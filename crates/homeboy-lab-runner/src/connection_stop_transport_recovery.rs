@@ -10,16 +10,9 @@ use super::*;
 const REMOTE_LEASE_BOUND_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Capture the recorded session before a binary promotion changes runner
-/// configuration. The caller can later require this remote daemon owner.
+/// configuration.
 pub(crate) fn recorded_session(runner_id: &str) -> Result<Option<RunnerSession>> {
     read_session_or_live_peer(runner_id)
-}
-
-pub(crate) fn disconnect_with_force(
-    runner_id: &str,
-    force: bool,
-) -> Result<RunnerDisconnectReport> {
-    disconnect_with_session(runner_id, None, force)
 }
 
 /// Retire controller-owned state only after a read-only SSH status probe proves
@@ -99,13 +92,8 @@ fn partial_disconnect_report(
     })
 }
 
-/// Stop the daemon through the current live session after confirming it still
-/// owns the remote daemon observed by a caller's promotion transaction.
-pub(crate) fn disconnect_with_session(
-    runner_id: &str,
-    expected_session: Option<&RunnerSession>,
-    force: bool,
-) -> Result<RunnerDisconnectReport> {
+/// Stop the daemon named by the recorded session, then clear that session.
+pub fn disconnect(runner_id: &str) -> Result<RunnerDisconnectReport> {
     let roots = &homeboy_core::paths::PathRoots::from_environment()?;
     if load(runner_id)?.settings.service_managed {
         // The runner owns its daemon; disconnecting only detaches and takes
@@ -118,32 +106,7 @@ pub(crate) fn disconnect_with_session(
         runner_id.to_string(),
     )?;
     promotion_lease.assert_generation()?;
-    let local_session = read_session(runner_id)?;
-    let mut session = match expected_session {
-        Some(expected_session)
-            if local_session.as_ref().is_some_and(|current_session| {
-                same_remote_daemon_ownership(runner_id, expected_session, current_session)
-            }) =>
-        {
-            local_session
-        }
-        Some(_) => read_session_or_live_peer(runner_id)?,
-        None => local_session,
-    };
-    if let Some(expected_session) = expected_session {
-        if !session.as_ref().is_some_and(|current_session| {
-            same_remote_daemon_ownership(runner_id, expected_session, current_session)
-        }) {
-            return Err(Error::validation_invalid_argument(
-                "disconnect",
-                format!(
-                    "runner `{runner_id}` remote daemon ownership changed during refresh; refusing to stop a different daemon"
-                ),
-                Some(runner_id.to_string()),
-                Some(vec![format!("homeboy runner status {}", posix_quote_arg(runner_id))]),
-            ));
-        }
-    }
+    let mut session = read_session(runner_id)?;
     if let Some(session) = &mut session {
         if session.mode != RunnerTunnelMode::DirectSsh {
             remove_session(runner_id)?;
@@ -160,18 +123,15 @@ pub(crate) fn disconnect_with_session(
         // The runner's one current session is the only daemon this controller
         // routes to. Resolve the current daemon via SSH and clean up the local
         // tunnel only after its stop.
-        let recorded_session = session.clone();
-        let recorded = std::slice::from_ref(&recorded_session);
         let authoritative_status = match probe_authoritative_daemon_status(runner_id) {
             Ok(status) => status,
             Err(error) => {
                 return partial_disconnect_report(runner_id, session.clone().into(), error.message)
             }
         };
-        if remote_daemon::authoritative_stale_generations_are_dead(
-            &authoritative_status,
-            &eligible_stale_generation_leases(recorded).unwrap_or_default(),
-        ) {
+        if eligible_stale_generation_lease(session).is_some_and(|lease| {
+            remote_daemon::authoritative_stale_generation_is_dead(&authoritative_status, lease)
+        }) {
             // The session's daemon is proven dead and idle: clear it.
             remove_session(runner_id)?;
             remove_ownership(runner_id)?;
@@ -185,9 +145,9 @@ pub(crate) fn disconnect_with_session(
                 session_path: session_path(runner_id)?.display().to_string(),
             });
         }
-        let authoritative_session = match reconcile_authoritative_idle_stale_generations(
+        let authoritative_session = match reconcile_authoritative_idle_stale_generation(
             runner_id,
-            recorded,
+            session,
             &authoritative_status,
         ) {
             Ok(session) => session,
@@ -202,9 +162,9 @@ pub(crate) fn disconnect_with_session(
         let stop = if authoritative_rebind {
             // A rebound lease belongs to the SSH authority, while the recorded
             // session's local tunnel targets the daemon it replaced.
-            verify_remote_daemon_stopped(session, force)
+            verify_remote_daemon_stopped(session)
         } else {
-            disconnect_remote_daemon(session, force)
+            disconnect_remote_daemon(session)
         };
         if let Err(error) = stop {
             let unresolved = serde_json::json!({
@@ -222,9 +182,6 @@ pub(crate) fn disconnect_with_session(
             );
         }
         terminate_tunnel_if_owned(session);
-        if recorded_session.remote_daemon_lease_id != session.remote_daemon_lease_id {
-            terminate_tunnel_if_owned(&recorded_session);
-        }
         let ownership = read_ownership(runner_id)?;
         if should_stop_remote_daemon(session, ownership.as_ref(), has_live_peer_session(session)?) {
             remove_ownership(runner_id)?;
@@ -269,19 +226,16 @@ fn probe_authoritative_daemon_status(runner_id: &str) -> Result<remote_daemon::R
 /// An interrupted rotation can leave the recorded session naming a lease while
 /// the remote runner has one different, authoritative idle daemon. Reconcile only after
 /// the remote status and typed jobs probe prove the exact lease is safe to stop.
-fn reconcile_authoritative_idle_stale_generations(
+fn reconcile_authoritative_idle_stale_generation(
     runner_id: &str,
-    generations: &[RunnerSession],
+    session: &RunnerSession,
     status: &remote_daemon::RemoteDaemonStatus,
 ) -> Result<Option<RunnerSession>> {
-    let Some(persisted_leases) = eligible_stale_generation_leases(generations) else {
+    let Some(persisted_lease) = eligible_stale_generation_lease(session) else {
         return Ok(None);
     };
-    if persisted_leases.is_empty() {
-        return Ok(None);
-    }
     let Some(lease_id) =
-        remote_daemon::authoritative_idle_lease_for_stale_generations(status, &persisted_leases)
+        remote_daemon::authoritative_idle_lease_for_stale_generation(status, persisted_lease)
             .map_err(|error| {
                 Error::validation_invalid_argument(
                     "disconnect",
@@ -297,59 +251,32 @@ fn reconcile_authoritative_idle_stale_generations(
         .daemon
         .as_ref()
         .expect("authoritative lease requires daemon");
-    Ok(rebind_idle_generation_owner(generations, daemon, lease_id))
+    Ok(Some(rebind_idle_generation_owner(
+        session, daemon, lease_id,
+    )))
 }
 
 pub(in crate::connection) fn rebind_idle_generation_owner(
-    generations: &[RunnerSession],
+    session: &RunnerSession,
     daemon: &remote_daemon::RemoteDaemon,
     lease_id: String,
-) -> Option<RunnerSession> {
-    let mut authoritative_session = generations
-        .iter()
-        .min_by_key(|generation| {
-            (
-                generation
-                    .remote_daemon_lease_id
-                    .as_deref()
-                    .unwrap_or_default(),
-                generation.remote_daemon_pid.unwrap_or_default(),
-                generation
-                    .remote_daemon_address
-                    .as_deref()
-                    .unwrap_or_default(),
-                stable_generation_owner_identity(generation),
-            )
-        })?
-        .clone();
+) -> RunnerSession {
+    let mut authoritative_session = session.clone();
     authoritative_session.remote_daemon_lease_id = Some(lease_id);
     authoritative_session.remote_daemon_pid = daemon.pid;
     authoritative_session.remote_daemon_address = Some(daemon.address.clone());
-    Some(authoritative_session)
-}
-
-/// The final owner-selection key preserves every identity field that remains
-/// after the authoritative daemon lease, PID, and address are rebound.
-fn stable_generation_owner_identity(generation: &RunnerSession) -> String {
-    serde_json::to_string(generation)
-        .expect("persisted runner sessions must have a stable serialized identity")
+    authoritative_session
 }
 
 /// Clearing a recorded session is safe only when it is a lease-bearing direct
 /// SSH endpoint. Any other session remains on the normal disconnect path.
-pub(in crate::connection) fn eligible_stale_generation_leases(
-    generations: &[RunnerSession],
-) -> Option<Vec<String>> {
-    generations
-        .iter()
-        .map(|generation| {
-            (generation.mode == RunnerTunnelMode::DirectSsh)
-                .then_some(generation.remote_daemon_lease_id.as_deref())
-                .flatten()
-                .filter(|lease_id| !lease_id.is_empty())
-                .map(str::to_string)
-        })
-        .collect()
+pub(in crate::connection) fn eligible_stale_generation_lease(
+    session: &RunnerSession,
+) -> Option<&str> {
+    (session.mode == RunnerTunnelMode::DirectSsh)
+        .then_some(session.remote_daemon_lease_id.as_deref())
+        .flatten()
+        .filter(|lease_id| !lease_id.is_empty())
 }
 
 fn should_stop_remote_daemon(
@@ -381,10 +308,7 @@ fn same_remote_daemon_ownership(
         && expected.remote_daemon_pid == current.remote_daemon_pid
 }
 
-pub(super) fn disconnect_remote_daemon(
-    session: &RunnerSession,
-    force: bool,
-) -> std::result::Result<(), String> {
+pub(super) fn disconnect_remote_daemon(session: &RunnerSession) -> std::result::Result<(), String> {
     let client = Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
@@ -393,7 +317,7 @@ pub(super) fn disconnect_remote_daemon(
     probe_daemon_endpoint_identity(&client, session)?;
     // A tunnel endpoint can be rebound after a successful read-only probe. The
     // SSH status/stop protocol is the authenticated authority for mutation.
-    verify_remote_daemon_stopped(session, force)
+    verify_remote_daemon_stopped(session)
 }
 
 fn probe_daemon_endpoint_identity(
@@ -478,10 +402,7 @@ fn read_identity_response_body(
 /// A lifecycle stop acknowledgement alone is not proof that the daemon exited.
 /// Verify the exact recorded owner before reconnect can create a new session,
 /// otherwise it could reattach the stale lease it was meant to rotate.
-fn verify_remote_daemon_stopped(
-    session: &RunnerSession,
-    force: bool,
-) -> std::result::Result<(), String> {
+fn verify_remote_daemon_stopped(session: &RunnerSession) -> std::result::Result<(), String> {
     let runner = load(&session.runner_id)
         .map_err(|error| format!("re-probe runner after daemon stop: {}", error.message))?;
     let homeboy = remote_runner_homeboy_path(&runner, "runner disconnect stop verification")
@@ -497,7 +418,7 @@ fn verify_remote_daemon_stopped(
     complete_stop_transport_recovery(
         session,
         &status,
-        || execute_remote_lease_bound_daemon_stop(&client, homeboy, lease_id, force),
+        || execute_remote_lease_bound_daemon_stop(&client, homeboy, lease_id),
         || remote_daemon::remote_daemon_status(&client, homeboy, &session.runner_id),
     )
     .map_err(|error| {
@@ -598,9 +519,9 @@ fn remote_lease_bound_stop_recovery_command(
         Some(server_id) => format!(
             "homeboy ssh {} -- {}",
             posix_quote_arg(server_id),
-            remote_lease_bound_daemon_stop_command(homeboy, active_lease_id, false)
+            remote_lease_bound_daemon_stop_command(homeboy, active_lease_id)
         ),
-        None => remote_lease_bound_daemon_stop_command(homeboy, active_lease_id, false),
+        None => remote_lease_bound_daemon_stop_command(homeboy, active_lease_id),
     };
     if active_lease_id == persisted_lease_id {
         command
@@ -668,9 +589,8 @@ pub(super) fn execute_remote_lease_bound_daemon_stop(
     client: &SshClient,
     homeboy: &str,
     lease_id: &str,
-    force: bool,
 ) -> std::result::Result<(), String> {
-    let command = remote_lease_bound_daemon_stop_command(homeboy, lease_id, force);
+    let command = remote_lease_bound_daemon_stop_command(homeboy, lease_id);
     let output = client.execute_with_timeout(&command, REMOTE_LEASE_BOUND_STOP_TIMEOUT);
     validate_remote_lease_bound_daemon_stop_output(&output)
 }
@@ -718,15 +638,10 @@ fn validate_remote_lease_bound_daemon_stop_output(
     Ok(())
 }
 
-pub(super) fn remote_lease_bound_daemon_stop_command(
-    homeboy: &str,
-    lease_id: &str,
-    force: bool,
-) -> String {
+pub(super) fn remote_lease_bound_daemon_stop_command(homeboy: &str, lease_id: &str) -> String {
     format!(
-        "{} daemon stop{} --lease-id {}",
+        "{} daemon stop --lease-id {}",
         posix_quote_arg(homeboy),
-        if force { " --force" } else { "" },
         posix_quote_arg(lease_id)
     )
 }
@@ -830,11 +745,8 @@ mod tests {
         );
         assert!(local_recovery_zero_jobs_proven(&idle));
         assert_eq!(
-            remote_daemon::authoritative_idle_lease_for_stale_generations(
-                &idle,
-                &["lease-stale".to_string()],
-            )
-            .expect("same snapshot accepts a stale persisted lease"),
+            remote_daemon::authoritative_idle_lease_for_stale_generation(&idle, "lease-stale")
+                .expect("same snapshot accepts a stale persisted lease"),
             Some("lease-live".to_string())
         );
     }
@@ -845,10 +757,9 @@ mod tests {
         let mut idle = remote_daemon_status(true, 0, "lease-live", 4242, None);
         idle.work_evidence = remote_daemon::RemoteDaemonWorkEvidence::AuthoritativelyIdle;
 
-        let rebound =
-            reconcile_authoritative_idle_stale_generations("homeboy-lab", &[stale], &idle)
-                .expect("the idle observation reconciles stale ownership")
-                .expect("a different live lease is rebound");
+        let rebound = reconcile_authoritative_idle_stale_generation("homeboy-lab", &stale, &idle)
+            .expect("the idle observation reconciles stale ownership")
+            .expect("a different live lease is rebound");
         assert_eq!(
             rebound.remote_daemon_lease_id.as_deref(),
             Some("lease-live")
@@ -857,50 +768,9 @@ mod tests {
         let mut active = idle;
         active.active_jobs = 1;
         active.work_evidence = remote_daemon::RemoteDaemonWorkEvidence::ActiveOrUnresolved(1);
-        let error = reconcile_authoritative_idle_stale_generations(
-            "homeboy-lab",
-            &[direct_ssh_session("lease-stale")],
-            &active,
-        )
-        .expect_err("active user work must still reject rotation");
+        let error = reconcile_authoritative_idle_stale_generation("homeboy-lab", &stale, &active)
+            .expect_err("active user work must still reject rotation");
         assert!(error.message.contains("zero typed active jobs"));
-    }
-
-    #[test]
-    fn concurrent_stale_generations_rebind_the_same_canonical_owner() {
-        let mut first = direct_ssh_session("lease-stale");
-        first.controller_id = Some("controller-z".to_string());
-        first.local_port = Some(49154);
-        first.local_url = Some("http://127.0.0.1:49154".to_string());
-        first.worker_identity = Some("worker-z".to_string());
-        let mut second = direct_ssh_session("lease-stale");
-        second.controller_id = Some("controller-a".to_string());
-        second.local_port = Some(49155);
-        second.local_url = Some("http://127.0.0.1:49155".to_string());
-        second.worker_identity = Some("worker-a".to_string());
-        let daemon = remote_daemon_status(true, 0, "lease-live", 4242, None)
-            .daemon
-            .expect("live daemon");
-
-        let forward = rebind_idle_generation_owner(
-            &[first.clone(), second.clone()],
-            &daemon,
-            "lease-live".to_string(),
-        )
-        .expect("canonical owner");
-        let reverse = rebind_idle_generation_owner(
-            &[second.clone(), first],
-            &daemon,
-            "lease-live".to_string(),
-        )
-        .expect("canonical owner");
-
-        let mut expected = second;
-        expected.remote_daemon_lease_id = Some("lease-live".to_string());
-        expected.remote_daemon_pid = daemon.pid;
-        expected.remote_daemon_address = Some(daemon.address);
-        assert_eq!(forward, expected);
-        assert_eq!(reverse, expected);
     }
 
     #[test]
@@ -936,7 +806,7 @@ mod tests {
         let mut session = direct_ssh_session("lease-live");
         session.local_url = Some(format!("http://{address}"));
 
-        let error = disconnect_remote_daemon(&session, false)
+        let error = disconnect_remote_daemon(&session)
             .expect_err("foreign endpoint must not receive a lifecycle mutation");
 
         server.join().expect("foreign server");
@@ -991,7 +861,7 @@ mod tests {
             let mut session = direct_ssh_session("lease-live");
             session.local_url = Some(format!("http://{address}"));
 
-            let error = disconnect_remote_daemon(&session, false)
+            let error = disconnect_remote_daemon(&session)
                 .expect_err("the isolated fixture cannot authorize an SSH lifecycle mutation");
 
             server.join().expect("reused server");
@@ -1006,7 +876,6 @@ mod tests {
             remote_lease_bound_daemon_stop_command(
                 "/srv/homeboy builds/current/homeboy",
                 "lease with spaces",
-                false,
             ),
             "'/srv/homeboy builds/current/homeboy' daemon stop --lease-id 'lease with spaces'"
         );

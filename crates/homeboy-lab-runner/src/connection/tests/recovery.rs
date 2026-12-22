@@ -582,42 +582,18 @@ fn replaces_idle_stale_daemon_when_typed_jobs_are_zero_without_lease_recovery_ev
 }
 
 #[test]
-fn reconciles_multiple_stale_generation_leases_to_one_authoritative_idle_lease() {
-    let status = idle_stale_status(RemoteDaemonWorkEvidence::AuthoritativelyIdle);
-
-    assert_eq!(
-        authoritative_idle_lease_for_stale_generations(
-            &status,
-            &[
-                "lease-a".to_string(),
-                "lease-b".to_string(),
-                "lease-c".to_string()
-            ],
-        )
-        .expect("authoritative idle lease is bounded"),
-        Some("lease-stale".to_string())
-    );
-}
-
-#[test]
 fn converged_idle_generations_rebind_the_normal_disconnect_owner() {
     let status = idle_stale_status(RemoteDaemonWorkEvidence::AuthoritativelyIdle);
     let mut session = direct_ssh_session("lease-old");
     session.remote_daemon_pid = Some(1111);
     session.remote_daemon_address = Some("127.0.0.1:40501".to_string());
-    let mut second = direct_ssh_session("lease-older");
-    second.remote_daemon_pid = Some(2222);
-    second.remote_daemon_address = Some("127.0.0.1:35831".to_string());
-    let mut third = direct_ssh_session("lease-earliest");
-    third.remote_daemon_address = Some("127.0.0.1:42399".to_string());
     let daemon = status.daemon.expect("authoritative daemon");
 
     let rebound = super::super::stop_transport_recovery::rebind_idle_generation_owner(
-        &[session, second, third],
+        &session,
         &daemon,
         daemon.lease_id.clone().expect("lease"),
-    )
-    .expect("retained generation provides an endpoint template");
+    );
 
     assert_eq!(
         rebound.remote_daemon_lease_id.as_deref(),
@@ -631,32 +607,20 @@ fn converged_idle_generations_rebind_the_normal_disconnect_owner() {
 }
 
 #[test]
-fn stale_generation_reconciliation_requires_every_ledger_entry_to_be_leased() {
-    let first = direct_ssh_session("lease-a");
-    let second = direct_ssh_session("lease-b");
+fn stale_generation_reconciliation_requires_a_leased_session() {
+    use super::super::stop_transport_recovery::eligible_stale_generation_lease;
+
     let mut missing = direct_ssh_session("lease-b");
     missing.remote_daemon_lease_id = None;
     let mut empty = direct_ssh_session("lease-b");
     empty.remote_daemon_lease_id = Some(String::new());
 
     assert_eq!(
-        super::super::stop_transport_recovery::eligible_stale_generation_leases(&[first, second]),
-        Some(vec!["lease-a".to_string(), "lease-b".to_string()])
+        eligible_stale_generation_lease(&direct_ssh_session("lease-a")),
+        Some("lease-a")
     );
-    assert_eq!(
-        super::super::stop_transport_recovery::eligible_stale_generation_leases(&[
-            direct_ssh_session("lease-a"),
-            missing,
-        ]),
-        None
-    );
-    assert_eq!(
-        super::super::stop_transport_recovery::eligible_stale_generation_leases(&[
-            direct_ssh_session("lease-a"),
-            empty,
-        ]),
-        None
-    );
+    assert_eq!(eligible_stale_generation_lease(&missing), None);
+    assert_eq!(eligible_stale_generation_lease(&empty), None);
 }
 
 #[test]
@@ -667,18 +631,13 @@ fn stale_generation_reconciliation_refuses_active_jobs_changed_lease_or_unproven
     let mut unproven = idle_stale_status(RemoteDaemonWorkEvidence::AuthoritativelyIdle);
     unproven.endpoint_probe_error = Some("identity unavailable".to_string());
 
-    assert!(
-        authoritative_idle_lease_for_stale_generations(&active, &["lease-a".to_string()]).is_err()
-    );
+    assert!(authoritative_idle_lease_for_stale_generation(&active, "lease-a").is_err());
     assert_eq!(
-        authoritative_idle_lease_for_stale_generations(&changed, &["lease-stale".to_string()])
+        authoritative_idle_lease_for_stale_generation(&changed, "lease-stale")
             .expect("matching lease remains under normal fencing"),
         None
     );
-    assert!(
-        authoritative_idle_lease_for_stale_generations(&unproven, &["lease-a".to_string()])
-            .is_err()
-    );
+    assert!(authoritative_idle_lease_for_stale_generation(&unproven, "lease-a").is_err());
 }
 
 #[test]
@@ -693,18 +652,9 @@ fn authoritative_dead_lease_allows_stale_generation_tombstoning() {
     );
     let live = remote_daemon_status_for_test(true, true, 0, "lease-live", 5555);
 
-    assert!(!authoritative_stale_generations_are_dead(
-        &dead,
-        &["lease-old".to_string(), "lease-dead".to_string()],
-    ));
-    assert!(authoritative_stale_generations_are_dead(
-        &dead,
-        &["lease-dead".to_string()],
-    ));
-    assert!(!authoritative_stale_generations_are_dead(
-        &live,
-        &["lease-old".to_string(), "lease-dead".to_string()],
-    ));
+    assert!(!authoritative_stale_generation_is_dead(&dead, "lease-old"));
+    assert!(authoritative_stale_generation_is_dead(&dead, "lease-dead"));
+    assert!(!authoritative_stale_generation_is_dead(&live, "lease-old"));
 }
 
 #[test]

@@ -1224,7 +1224,7 @@ fn routine_disconnect_refuses_an_unbound_session_without_executing_a_configured_
     let mut session = direct_ssh_session("lease-live");
     session.local_url = None;
 
-    let error = stop_transport_recovery::disconnect_remote_daemon(&session, false)
+    let error = stop_transport_recovery::disconnect_remote_daemon(&session)
         .expect_err("routine disconnect must require the live daemon tunnel and exact lease");
 
     assert!(error.contains("no live daemon tunnel"));
@@ -1240,19 +1240,12 @@ fn terminal_reconciliation_routes_direct_sessions_to_the_daemon() {
 }
 
 #[test]
-fn refresh_disconnect_retains_a_rotated_tunnel_without_ssh_authority() {
+fn disconnect_retains_the_session_without_ssh_authority() {
     crate::test_support::with_isolated_home(|_| {
         crate::create(r#"{"id":"homeboy-lab","kind":"local"}"#, false).expect("create runner");
-        let recorded = direct_ssh_session("lease-stable");
-        let mut rotated = recorded.clone();
-        rotated.local_port = Some(49153);
-        rotated.local_url = Some("http://127.0.0.1:49153".to_string());
-        rotated.tunnel_pid = None;
-        rotated.connected_at = "2026-07-15T23:00:00Z".to_string();
-        rotated.homeboy_build_identity = Some("homeboy test+rotated".to_string());
-        write_session(&rotated).expect("record rotated tunnel");
+        write_session(&direct_ssh_session("lease-stable")).expect("record session");
 
-        let report = disconnect_with_session("homeboy-lab", Some(&recorded), false)
+        let report = disconnect("homeboy-lab")
             .expect("missing SSH authority is reported as a partial disconnect");
         assert!(report.partial);
         assert!(!report.disconnected);
@@ -1261,42 +1254,6 @@ fn refresh_disconnect_retains_a_rotated_tunnel_without_ssh_authority() {
             .as_deref()
             .is_some_and(|error| error.contains("requires an SSH authority")));
         assert!(read_session("homeboy-lab").expect("read session").is_some());
-    });
-}
-
-#[test]
-fn refresh_disconnect_refuses_remote_lease_address_or_pid_drift() {
-    crate::test_support::with_isolated_home(|_| {
-        crate::create(r#"{"id":"homeboy-lab","kind":"local"}"#, false).expect("create runner");
-        let recorded = direct_ssh_session("lease-stable");
-
-        for field in ["lease", "address", "pid"] {
-            let mut replacement = recorded.clone();
-            match field {
-                "lease" => {
-                    replacement.remote_daemon_lease_id = Some("lease-replacement".to_string());
-                    replacement.local_url = Some("http://127.0.0.1:9".to_string());
-                }
-                "address" => {
-                    replacement.remote_daemon_address = Some("127.0.0.1:49154".to_string())
-                }
-                "pid" => replacement.remote_daemon_pid = Some(4243),
-                _ => unreachable!(),
-            }
-            write_session(&replacement).expect("record remote drift");
-
-            let error = disconnect_with_session("homeboy-lab", Some(&recorded), false)
-                .expect_err("remote ownership drift is refused");
-            assert!(
-                error.message.contains("remote daemon ownership changed"),
-                "{field}"
-            );
-            assert_eq!(
-                read_session("homeboy-lab").expect("read session"),
-                Some(replacement),
-                "{field}: the drifted session is retained"
-            );
-        }
     });
 }
 
