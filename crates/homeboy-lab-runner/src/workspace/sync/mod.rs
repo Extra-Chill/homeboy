@@ -3542,6 +3542,8 @@ fn local_process_liveness(path: &Path) -> RunnerWorkspaceLivenessEvidence {
         );
     };
     let invokers = linux_process_ancestors(std::process::id());
+    #[cfg(test)]
+    let own_descendants = linux_process_descendants(std::process::id());
     let mut seen = 0usize;
     // Processes owned by another user (#12715). Counted, reported, and stepped
     // over -- see the note on `PermissionDenied` below.
@@ -3562,7 +3564,7 @@ fn local_process_liveness(path: &Path) -> RunnerWorkspaceLivenessEvidence {
         // `/proc` entries may be unreadable to its children. Unit tests own
         // only their own process tree; production still probes every process.
         #[cfg(test)]
-        if !linux_process_is_self_or_descendant(pid_number, std::process::id()) {
+        if !own_descendants.contains(&pid_number) {
             continue;
         }
         seen += 1;
@@ -3676,8 +3678,19 @@ fn linux_process_ancestors(mut pid: u32) -> Vec<u32> {
 }
 
 #[cfg(all(target_os = "linux", test))]
-fn linux_process_is_self_or_descendant(pid: u32, ancestor: u32) -> bool {
-    pid == ancestor || linux_process_ancestors(pid).contains(&ancestor)
+fn linux_process_descendants(root: u32) -> Vec<u32> {
+    let parents = fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            Some((pid, linux_process_parent(pid)?))
+        });
+    homeboy_engine_primitives::process_table::descendants(root, parents)
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect()
 }
 
 #[cfg(not(target_os = "linux"))]

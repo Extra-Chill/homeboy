@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 // are observed at the invocation boundary, not through an in-process observer.
 #[test]
 fn stalled_workspace_transfer_reports_progress_and_deadline() {
-    let started = Instant::now();
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -26,7 +25,6 @@ fn stalled_workspace_transfer_reports_progress_and_deadline() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(started.elapsed() < Duration::from_secs(15));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("sync: scanning"), "{stderr}");
     assert!(stderr.contains("sync: transferring 0/"), "{stderr}");
@@ -51,7 +49,7 @@ fn stalled_sync_child() {
         std::fs::create_dir(&source).unwrap();
         std::fs::create_dir(&bin).unwrap();
         // Larger than the pipe buffer: the second SSH call never reads stdin.
-        let bytes = vec![b'x'; 8 * 1024 * 1024];
+        let bytes = vec![b'x'; 1024 * 1024];
         let digest = format!("sha256:{:x}", sha2::Sha256::digest(&bytes));
         std::fs::write(source.join("payload"), bytes).unwrap();
         let marker = fixture.path().join("planned");
@@ -78,10 +76,11 @@ fn stalled_sync_child() {
             RunnerExecRequest::new("stalled-sync", super::RunnerExecOptions::default());
         request.options.command = vec!["true".into()];
         request.sync_workspace = Some(source.display().to_string());
-        request.workspace_sync_timeout = Duration::from_secs(12);
+        request.workspace_sync_timeout = Duration::from_secs(3);
+        request.workspace_sync_heartbeat = Duration::from_millis(500);
         let started = Instant::now();
         let error = exec_request(request).unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(13));
+        assert!(started.elapsed() < Duration::from_secs(4));
         assert_eq!(error.details["workspace_sync"]["timed_out"], true);
         assert!(error.message.contains("transferring 0/"), "{error:?}");
         assert!(

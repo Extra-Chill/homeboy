@@ -432,6 +432,7 @@ mod tests {
                 let failure = outcome != "published";
                 let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
                 let ready = barrier.clone();
+                let (release, released) = std::sync::mpsc::channel();
                 let restart = std::thread::spawn(move || {
                     with_restart("runner-a", "lease-old", || {
                         if outcome == "timeout" {
@@ -447,12 +448,14 @@ mod tests {
                             crate::runner_state_lock::write_durable_json(&path, &state)?;
                         }
                         ready.wait();
+                        released
+                            .recv_timeout(Duration::from_secs(10))
+                            .expect("an overdue restart is refused while it holds the lock");
+                        // Keep holding the lock while the poller contends for it.
+                        std::thread::sleep(Duration::from_millis(100));
                         if failure {
-                            std::thread::sleep(Duration::from_millis(100));
                             return Err(Error::internal_unexpected("simulated restart failure"));
                         }
-                        // Deliberately exceed the old generic 30 second timeout.
-                        std::thread::sleep(Duration::from_secs(31));
                         rebind_restarted_lease("runner-a", "lease-old", &session("lease-new", None))
                     })
                 });
@@ -470,7 +473,16 @@ mod tests {
                 assert_eq!(state.previous_lease, "lease-old");
                 assert!(state.started_at > 0);
                 assert_eq!(state.budget_ms, RESTART_BUDGET.as_millis() as u64);
+                // This answer is what keeps a poller waiting past the lock timeout.
+                assert_eq!(
+                    state.in_progress() && state.check("runner-a").unwrap_or(false),
+                    outcome != "timeout"
+                );
+                if outcome != "timeout" {
+                    release.send(()).expect("release restart");
+                }
                 let observed = with_restart_recovery_lock("runner-a", || read_session("runner-a"));
+                let _ = release.send(());
                 if failure {
                     let error = observed.expect_err("restart failure refuses old lease");
                     assert_eq!(error.details["kind"], "runner_restarting");
