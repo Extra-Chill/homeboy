@@ -62,7 +62,7 @@ pub(crate) fn service_unit_name() -> String {
 /// never restart it, and stopping it kills its whole tree, so nothing can
 /// block its own next start.
 pub(crate) fn job_tree_unit_name() -> String {
-    "homeboy-runner-jobs.service".to_string()
+    homeboy_core::daemon::store_peers::JOB_TREE_UNIT.to_string()
 }
 
 fn render_job_tree_unit() -> String {
