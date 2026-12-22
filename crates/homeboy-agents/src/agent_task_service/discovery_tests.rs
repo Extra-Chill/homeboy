@@ -233,14 +233,9 @@ fn admission_loads_terminal_cook_parent_outside_active_set() {
 fn admission_blocks_nonterminal_record_older_than_display_window() {
     with_isolated_home(|_| {
         let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
-        store
-            .write_record(&record(
-                "old-active",
-                "running",
-                "2000-01-01T00:00:00Z",
-                json!({"runner_id": "lab", "runner_job_id": "old-job"}),
-            ))
-            .unwrap();
+        let mut old_active = record("old-active", "running", "2000-01-01T00:00:00Z", json!({}));
+        old_active.set_runner_binding_for_test(Some("lab"), Some("old-job"));
+        store.write_record(&old_active).unwrap();
         // Only the observation history matters here, not terminal lifecycle
         // side effects (notably a host process-table scan per terminal write).
         // Project one real terminal record, then reuse its durable row shape

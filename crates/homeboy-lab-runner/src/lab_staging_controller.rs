@@ -5338,10 +5338,7 @@ mod tests {
                     let record = homeboy_agents::agent_task_lifecycle::exact_record(run_id)
                         .expect("planned Lab proxy");
                     assert!(!record.state().is_terminal(), "{record:#?}");
-                    assert_eq!(
-                        record.metadata["runner_execution_record"]["status"],
-                        "planned"
-                    );
+                    assert_eq!(record.runner_execution_status(), Some("planned"));
                     assert_eq!(record.metadata["phase"], "materializing");
                     Err(Error::internal_unexpected("stop after ownership assertion"))
                 },
@@ -7209,8 +7206,8 @@ mod tests {
             assert_eq!(record.metadata["phase"], "runtime_staging");
             assert_eq!(record.metadata["phase_activity"], "Homeboy runtime_staging");
             assert_eq!(
-                record.metadata["remote_workspace"],
-                "/runner/workspaces/attempt-1"
+                record.remote_workspace(),
+                Some("/runner/workspaces/attempt-1")
             );
         });
     }
