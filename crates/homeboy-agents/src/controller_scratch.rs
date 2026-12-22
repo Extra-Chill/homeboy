@@ -11,6 +11,12 @@ use homeboy_core::output::{OutputBudget, OutputPresentation, OutputTruncation};
 use homeboy_core::{git, paths, Error, Result};
 use homeboy_error::posix_quote_arg;
 
+mod dependency_trees;
+pub use dependency_trees::{
+    DependencyTree, DependencyTreeReport, DependencyTreeState, RetainedDependencyTree,
+    ShortenedRecoveryWindow,
+};
+
 pub const CONTROLLER_SCRATCH_SCHEMA: &str = "homeboy/controller-scratch/v1";
 const INTERRUPTED_RETENTION: &str = "P1D";
 const RETENTION_OWNER_SUMMARY_LIMIT: usize = 20;
@@ -66,6 +72,9 @@ pub struct ControllerScratchResource {
     /// knowing which repository holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_worktree: Option<ControllerScratchGitWorktree>,
+    /// Progress of reclaiming dependency and build trees inside this lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_trees: Option<DependencyTreeState>,
 }
 
 /// Where a linked Git worktree is registered.
@@ -184,6 +193,7 @@ fn allocate_attempt_at_roots(
             terminal_evidence: None,
             interrupted_at: None,
             git_worktree: None,
+            dependency_trees: None,
             base_sha: None,
         });
         write_index_at_unlocked(&index_path, &index)?;
@@ -611,6 +621,9 @@ pub struct ControllerScratchCleanupOutput {
     /// override is active.
     pub override_unlocked_bytes: u64,
     pub reclaimed_bytes: u64,
+    /// Dependency and build trees inside retained workspaces. None of the
+    /// counts or byte totals above include them.
+    pub dependency_trees: DependencyTreeReport,
     /// Workspaces reclaimed only after durable candidate preservation.
     pub preserved_workspace_bytes: u64,
     /// Preserved workspaces whose recovery omitted untracked files over the
@@ -828,6 +841,7 @@ struct RecoveryRetention {
     artifact_root: PathBuf,
     min_age: std::time::Duration,
     released_min_age: std::time::Duration,
+    trees: dependency_trees::TreeOutcome,
 }
 
 impl RecoveryRetention {
@@ -839,6 +853,7 @@ impl RecoveryRetention {
             artifact_root: paths::artifact_root()?,
             min_age: policy.controller_scratch_recovery_min_age(),
             released_min_age: policy.controller_scratch_recovery_min_age(),
+            trees: Default::default(),
         })
     }
 }
@@ -1101,6 +1116,7 @@ fn register_outcome_resources_unlocked(
                 terminal_evidence: None,
                 interrupted_at: None,
                 git_worktree: None,
+                dependency_trees: None,
                 base_sha: None,
             };
             index
@@ -1219,15 +1235,19 @@ pub fn cleanup(
 ) -> Result<ControllerScratchCleanupOutput> {
     let index_path = index_path()?;
     let observation = ObservationStore::open_initialized()?;
-    let recovery = RecoveryRetention::configured()?;
-    cleanup_at_index(
+    let mut recovery = RecoveryRetention::configured()?;
+    let dependency_trees =
+        dependency_trees::reclaim(&index_path, &observation, &mut recovery, options, deadline)?;
+    let mut output = cleanup_at_index(
         &index_path,
         &observation,
         &recovery,
         options,
         cursor,
         deadline,
-    )
+    )?;
+    output.dependency_trees = dependency_trees;
+    Ok(output)
 }
 
 fn cleanup_at_index(
@@ -1388,7 +1408,7 @@ fn cleanup_unlocked(
                 &path,
                 now,
                 options.retention_override_seconds,
-                recovery.released_min_age,
+                recovery.released_min_age_for(resource),
             )?
             .is_none()
             && terminal_recovery_inputs_established(resource, &path);
@@ -1421,7 +1441,7 @@ fn cleanup_unlocked(
                 &path,
                 now,
                 options.retention_override_seconds,
-                recovery.released_min_age,
+                recovery.released_min_age_for(resource),
             )?
         };
         if let Some(reason) = reason {
@@ -1461,8 +1481,9 @@ fn cleanup_unlocked(
             }
             continue;
         }
-        let measurement = sizing.measure_tree(&path);
-        let size_bytes = resource.size_bytes.or(measurement.map(|(bytes, _)| bytes));
+        let (size_bytes, inodes) = recovery
+            .trees
+            .workspace_size(resource, sizing.measure_tree(&path));
         // Would this candidate also be eligible under the DEFAULT policy (no
         // override)? The override only relaxes the retention time window, and
         // every other guard has already passed, so default-eligibility reduces
@@ -1473,7 +1494,7 @@ fn cleanup_unlocked(
             owning_run.as_ref(),
             &path,
             now,
-            recovery.released_min_age,
+            recovery.released_min_age_for(resource),
         ) {
             default_policy_eligible_bytes += size_bytes.unwrap_or(0);
         }
@@ -1482,7 +1503,7 @@ fn cleanup_unlocked(
             run_id: resource.run_id.clone(),
             task_id: resource.task_id.clone(),
             size_bytes,
-            inodes: measurement.map(|(_, inodes)| inodes),
+            inodes,
             owner_pid: resource.owner_pid,
             lease_id: resource.lease_id.clone(),
             reason: if recovery_pending {
@@ -1551,13 +1572,20 @@ fn cleanup_unlocked(
             break;
         }
         if options.apply {
+            let released_min_age = index
+                .resources
+                .iter()
+                .find(|resource| resource.lease_id == candidate.lease_id)
+                .map_or(recovery.released_min_age, |resource| {
+                    recovery.released_min_age_before_removal(resource)
+                });
             let removal = remove_candidate_from_index(
                 &mut index,
                 observation,
                 candidate,
                 now,
                 options.retention_override_seconds,
-                recovery.released_min_age,
+                released_min_age,
             );
             let removal = match removal {
                 Ok(removal) => removal,
@@ -1748,6 +1776,7 @@ fn cleanup_unlocked(
         default_policy_eligible_bytes,
         override_unlocked_bytes: estimated_bytes.saturating_sub(default_policy_eligible_bytes),
         reclaimed_bytes,
+        dependency_trees: DependencyTreeReport::default(),
         candidates,
         candidate_detail,
         recovery_candidates,
@@ -3585,6 +3614,7 @@ mod tests {
             artifact_root: data_root.join("artifacts"),
             min_age: std::time::Duration::from_secs(14 * 86_400),
             released_min_age: std::time::Duration::ZERO,
+            trees: Default::default(),
         }
     }
 
@@ -3609,6 +3639,7 @@ mod tests {
             terminal_evidence: None,
             interrupted_at: None,
             git_worktree: None,
+            dependency_trees: None,
             base_sha: None,
         }
     }
@@ -5596,6 +5627,7 @@ mod tests {
                 &observation,
                 &RecoveryRetention {
                     released_min_age: std::time::Duration::from_secs(86_400),
+                    trees: Default::default(),
                     ..test_recovery_retention(data_root.path())
                 },
                 ControllerScratchCleanupOptions {

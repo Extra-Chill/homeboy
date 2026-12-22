@@ -1,0 +1,360 @@
+//! Every test drives the public `cleanup` entry point in an isolated home.
+
+use super::*;
+use crate::controller_scratch::{
+    abandon_attempt_for_test, allocate_attempt_at, cleanup, index_path, release_attempt,
+    ControllerScratchCleanupOutput,
+};
+use homeboy_core::observation::disk_budget::test_seam::{
+    override_disk_capacity_for_test, DiskCapacityFixtureGuard,
+};
+use homeboy_core::observation::disk_budget::FilesystemCapacity;
+use homeboy_core::observation::{NewRunRecordBuilder, RunStatus};
+use homeboy_core::test_support::HomeGuard;
+use homeboy_test_support::git::run as run_git;
+
+struct Fixture {
+    _home: HomeGuard,
+    _capacity: DiskCapacityFixtureGuard,
+    data: PathBuf,
+}
+
+fn fixture_with(capacity: FilesystemCapacity) -> Fixture {
+    let home = HomeGuard::new();
+    let data = homeboy_core::paths::homeboy_data().expect("data root");
+    fs::create_dir_all(&data).expect("create data root");
+    Fixture {
+        _capacity: override_disk_capacity_for_test(&data, capacity),
+        _home: home,
+        data,
+    }
+}
+
+fn fixture() -> Fixture {
+    fixture_with(FilesystemCapacity::AMPLE_FOR_TEST)
+}
+
+/// Plenty of bytes, fewer inodes than the default reserve.
+fn low_inodes() -> FilesystemCapacity {
+    FilesystemCapacity {
+        available_inodes: 10,
+        ..FilesystemCapacity::AMPLE_FOR_TEST
+    }
+}
+
+impl Fixture {
+    /// A lease released two days ago by an exited owner. Its checkout declares
+    /// `deps` and `packages/app/deps`, ignores both, and has an uncommitted
+    /// edit and an untracked file.
+    fn finished_attempt(&self, run_id: &str) -> PathBuf {
+        let allocation =
+            allocate_attempt_at(&self.data, run_id, "plan", "task", 1).expect("allocate");
+        let workspace = allocation.path.join("workspace");
+        fs::create_dir(&workspace).expect("workspace");
+        run_git(&workspace, &["init", "-b", "main"]);
+        write(&workspace, "source.txt", "base\n");
+        write(&workspace, ".gitignore", "deps\n");
+        write(
+            &workspace,
+            "homeboy.json",
+            r#"{"artifact_cleanup_paths":["deps","packages/app/deps"]}"#,
+        );
+        commit(&workspace);
+        write(&workspace, "source.txt", "candidate\n");
+        write(&workspace, "notes.txt", "untracked\n");
+        write(&workspace, "deps/library/index.js", "dependency\n");
+        write(&workspace, "packages/app/deps/index.js", "dependency\n");
+        release_attempt(&allocation, "test", serde_json::Value::Null).expect("release");
+        abandon_attempt_for_test(&allocation).expect("exited owner");
+        let index_path = index_path().expect("index path");
+        with_index_lock(&index_path, || {
+            let mut index = read_index_at_unlocked(&index_path)?;
+            for resource in &mut index.resources {
+                if resource.run_id == run_id {
+                    resource.finalized_at =
+                        Some((chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339());
+                }
+            }
+            write_index_at_unlocked(&index_path, &index)
+        })
+        .expect("age lease");
+        workspace
+    }
+}
+
+fn write(root: &Path, relative: &str, content: &str) {
+    let path = root.join(relative);
+    fs::create_dir_all(path.parent().expect("parent")).expect("directories");
+    fs::write(path, content).expect("write");
+}
+
+fn commit(workspace: &Path) {
+    run_git(workspace, &["add", "."]);
+    run_git(
+        workspace,
+        &[
+            "-c",
+            "user.name=Homeboy",
+            "-c",
+            "user.email=homeboy@example.test",
+            "commit",
+            "-m",
+            "state",
+        ],
+    );
+}
+
+fn run_cleanup(apply: bool) -> ControllerScratchCleanupOutput {
+    run_cleanup_until(apply, None)
+}
+
+fn run_cleanup_until(apply: bool, deadline: Option<Instant>) -> ControllerScratchCleanupOutput {
+    cleanup(
+        ControllerScratchCleanupOptions {
+            apply,
+            limit: 20,
+            full: false,
+            retention_override_seconds: None,
+        },
+        None,
+        deadline,
+    )
+    .expect("cleanup")
+}
+
+fn assert_work_is_kept(workspace: &Path) {
+    let read = |name: &str| fs::read_to_string(workspace.join(name)).expect(name);
+    assert_eq!(read("source.txt"), "candidate\n");
+    assert_eq!(read("notes.txt"), "untracked\n");
+    assert!(workspace.join(".git").exists());
+}
+
+fn assert_retained(output: &ControllerScratchCleanupOutput, reason: &str) {
+    let retained = &output.dependency_trees.retained_by_reason;
+    assert!(retained.contains_key(reason), "{retained:?}");
+}
+
+#[test]
+fn a_finished_dirty_workspace_loses_only_its_dependency_trees() {
+    let fixture = fixture();
+    let workspace = fixture.finished_attempt("finished");
+
+    let preview = run_cleanup(false);
+    assert_eq!(preview.mode, "dry_run");
+    assert_eq!(preview.dependency_trees.candidate_count, 2);
+    assert_eq!(preview.dependency_trees.removed_count, 0);
+    assert_eq!(preview.dependency_trees.reclaimed_inodes, 0);
+    assert!(workspace.join("deps/library/index.js").exists());
+    assert!(workspace.join("packages/app/deps/index.js").exists());
+
+    let applied = run_cleanup(true);
+    let trees = &applied.dependency_trees;
+    assert!(!workspace.join("deps").exists());
+    assert!(!workspace.join("packages/app/deps").exists());
+    assert_work_is_kept(&workspace);
+    assert_eq!(trees.removed_count, 2);
+    assert_eq!(
+        trees.reclaimed_bytes,
+        preview.dependency_trees.estimated_bytes
+    );
+    assert_eq!(
+        trees.reclaimed_inodes,
+        preview.dependency_trees.estimated_inodes
+    );
+    assert_eq!(applied.applied_count, 0, "no whole workspace was removed");
+    assert_eq!(applied.reclaimed_bytes, 0);
+
+    // Settled: a later pass does not look inside the workspace again.
+    write(&workspace, "deps/index.js", "again\n");
+    assert_eq!(run_cleanup(true).dependency_trees.candidate_count, 0);
+    assert!(workspace.join("deps/index.js").exists());
+}
+
+#[test]
+fn a_workspace_that_can_still_be_used_is_untouched() {
+    let fixture = fixture();
+    let observation = ObservationStore::open_initialized().expect("observation");
+    let run = observation
+        .start_run(NewRunRecordBuilder::new("test").build())
+        .expect("run");
+    let active = fixture.finished_attempt(&run.id);
+    let owned = fixture.finished_attempt("live-owner");
+    let index_path = index_path().expect("index path");
+    with_index_lock(&index_path, || {
+        let mut index = read_index_at_unlocked(&index_path)?;
+        for resource in &mut index.resources {
+            if resource.run_id == "live-owner" {
+                resource.owner_pid = std::process::id();
+            }
+        }
+        write_index_at_unlocked(&index_path, &index)
+    })
+    .expect("live owner");
+
+    let output = run_cleanup(true);
+    assert_eq!(output.dependency_trees.candidate_count, 0);
+    assert_retained(&output, "owning run is still active");
+    assert_retained(&output, "owner process is still running");
+    assert!(active.join("deps/library/index.js").exists());
+    assert!(owned.join("deps/library/index.js").exists());
+
+    observation
+        .finish_run(&run.id, RunStatus::Pass, None)
+        .expect("finish run");
+    run_cleanup(true);
+    assert!(!active.join("deps").exists());
+    assert!(owned.join("deps").exists());
+}
+
+/// A gate runs in the checkout without owning the lease.
+#[cfg(unix)]
+#[test]
+fn a_live_process_in_the_workspace_retains_it() {
+    let fixture = fixture();
+    let workspace = fixture.finished_attempt("gated");
+    let mut gate = std::process::Command::new("sleep")
+        .arg("60")
+        .current_dir(&workspace)
+        .spawn()
+        .expect("gate");
+
+    let held = run_cleanup(true);
+    let kept = workspace.join("deps").exists();
+    gate.kill().expect("stop gate");
+    gate.wait().expect("reap gate");
+
+    assert!(kept);
+    assert_retained(&held, "a live process uses this workspace");
+    run_cleanup(true);
+    assert!(!workspace.join("deps").exists());
+}
+
+/// The attempt itself is finished; a queued Cook names its checkout.
+#[test]
+fn a_live_cook_that_names_the_workspace_retains_it() {
+    let fixture = fixture();
+    let workspace = fixture.finished_attempt("continued");
+    let mut request: crate::agent_task::AgentTaskRequest =
+        serde_json::from_value(serde_json::json!({
+            "task_id": "provider",
+            "executor": { "backend": "fixture", "model": "fixture-model" },
+            "instructions": "continue"
+        }))
+        .expect("request");
+    request.workspace.root = Some(workspace.display().to_string());
+    AgentTaskLifecycleStore::from_environment()
+        .expect("store")
+        .submit_plan_with_runtime_admission(
+            &crate::agent_task_scheduler::AgentTaskPlan::new("continuation", vec![request]),
+            "continuation",
+            |_| Ok(serde_json::json!({})),
+        )
+        .expect("queued continuation");
+
+    let output = run_cleanup(true);
+    assert!(workspace.join("deps/library/index.js").exists());
+    assert_retained(&output, "a live Cook or gate uses this workspace");
+}
+
+#[cfg(unix)]
+#[test]
+fn tracked_linked_and_nested_checkout_trees_are_kept() {
+    let fixture = fixture();
+    let workspace = fixture.finished_attempt("guarded");
+    write(
+        &workspace,
+        "homeboy.json",
+        r#"{"artifact_cleanup_paths":["vendor","linked","parent/deps","nested","deps"]}"#,
+    );
+    write(&workspace, "vendor/library.php", "tracked\n");
+    write(&workspace, ".gitignore", "deps\nlinked\nparent\nnested\n");
+    commit(&workspace);
+    write(&workspace, "source.txt", "candidate\n");
+    write(&workspace, "vendor/generated.php", "untracked\n");
+    write(&workspace, "nested/library/file.txt", "work\n");
+    run_git(workspace.join("nested/library"), &["init"]);
+    let outside = fixture.data.join("outside");
+    write(&outside, "deps/file.txt", "outside\n");
+    std::os::unix::fs::symlink(&outside, workspace.join("linked")).expect("link");
+    std::os::unix::fs::symlink(&outside, workspace.join("parent")).expect("parent link");
+    std::os::unix::fs::symlink(&outside, workspace.join("deps/escape")).expect("inner link");
+
+    let output = run_cleanup(true);
+    assert!(!workspace.join("deps").exists());
+    assert!(workspace.join("vendor/library.php").exists());
+    assert!(workspace.join("vendor/generated.php").exists());
+    assert!(workspace.join("nested/library/file.txt").exists());
+    assert!(workspace.join("linked").exists());
+    assert!(outside.join("deps/file.txt").exists());
+    assert_eq!(output.dependency_trees.removed_count, 1);
+    assert_retained(&output, "tree is a symlink or is reached through one");
+    assert_retained(&output, "tree contains a nested Git checkout");
+}
+
+#[test]
+fn an_expired_deadline_still_progresses_and_the_next_pass_resumes() {
+    let fixture = fixture();
+    let workspace = fixture.finished_attempt("bounded");
+    let mut passes = 0;
+    loop {
+        let output = run_cleanup_until(true, Some(Instant::now()));
+        passes += 1;
+        assert!(passes < 100, "passes must converge");
+        if output.dependency_trees.complete {
+            break;
+        }
+    }
+    assert!(passes > 1);
+    assert!(!workspace.join("deps").exists());
+    assert!(!workspace.join("packages/app/deps").exists());
+    assert_work_is_kept(&workspace);
+}
+
+/// Inodes alone shorten the window, and only the window.
+#[test]
+fn low_inodes_shorten_the_window_and_keep_every_guard() {
+    let clean_attempt = |fixture: &Fixture| {
+        let workspace = fixture.finished_attempt("clean");
+        let remote = fixture.data.join("remote.git");
+        run_git(
+            &fixture.data,
+            &["init", "--bare", remote.to_str().expect("remote")],
+        );
+        commit(&workspace);
+        run_git(
+            &workspace,
+            &["remote", "add", "origin", remote.to_str().expect("remote")],
+        );
+        run_git(&workspace, &["push", "-u", "origin", "main"]);
+        workspace
+    };
+
+    let ample = fixture();
+    let clean = clean_attempt(&ample);
+    let output = run_cleanup(true);
+    assert!(output.dependency_trees.recovery_window.is_none());
+    assert!(clean.join("source.txt").exists(), "still inside its window");
+    drop(ample);
+
+    let low = fixture_with(low_inodes());
+    let clean = clean_attempt(&low);
+    let dirty = low.finished_attempt("dirty");
+    let observation = ObservationStore::open_initialized().expect("observation");
+    let run = observation
+        .start_run(NewRunRecordBuilder::new("test").build())
+        .expect("run");
+    let active = low.finished_attempt(&run.id);
+
+    let preview = run_cleanup(false);
+    assert_eq!(preview.candidate_count, 1);
+    assert!(clean.join("deps").exists());
+
+    let output = run_cleanup(true);
+    let window = output.dependency_trees.recovery_window.expect("pressure");
+    assert_eq!(window.capacity, CapacityStatus::Warning);
+    assert_eq!(output.applied_count, 1);
+    assert!(!clean.exists());
+    assert_work_is_kept(&dirty);
+    assert!(!dirty.join("deps").exists());
+    assert!(active.join("deps/library/index.js").exists());
+}
