@@ -3904,8 +3904,8 @@ mod tests {
                     );
                     record.metadata["cook_id"] = json!(cook_id);
                     record.metadata["cook_attempt"] = json!(1);
-                    // The runner job this Lab attempt named is gone from the
-                    // daemon's job store, and its projection heartbeat aged out.
+                    // The runner this Lab attempt named was removed, and its
+                    // projection heartbeat aged out.
                     let runner = record.runner_id().unwrap_or("homeboy-lab").to_owned();
                     record.set_runner_binding_for_test(
                         Some(&runner),
@@ -3920,6 +3920,9 @@ mod tests {
             .expect("stale runner-backed Cook attempt");
             persist_single_attempt_recipe(&store, cook_id, run_id, &plan);
 
+            let _runner = agent_task_lifecycle::RunnerContinuationTestGuard::install(Box::new(
+                super::super::tests::RunnerAuthorityFixture::removed(),
+            ));
             let report = super::super::reconcile_run_in_store(&store, run_id, false)
                 .expect("reconcile stale attempt");
             assert_eq!(report.reconciled, 1, "{report:?}");
@@ -3946,10 +3949,7 @@ mod tests {
                     .unwrap()["cause"],
                 "reconcile"
             );
-            assert_eq!(
-                cancelled.cancellation_reason(),
-                Some("runner_job_not_found")
-            );
+            assert_eq!(cancelled.cancellation_reason(), Some("runner_removed"));
 
             let retry = retryable_cook_attempt(&store, &cancelled)
                 .expect("reconcile cancellation leaves the Cook admitted")
