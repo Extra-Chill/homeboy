@@ -38,6 +38,7 @@ fn workflow_show_renders_live_fanout_progress_and_links_large_inputs() {
 
     let large_input = "payload".repeat(2048);
     let file = home.path().join("progress.json");
+    let held_pid = home.path().join("held.pid");
     std::fs::write(
         &file,
         json!({
@@ -49,7 +50,8 @@ fn workflow_show_renders_live_fanout_progress_and_links_large_inputs() {
                 {"id": "fanout", "needs": ["prepare"], "always": true,
                  "foreach": ["done", "done", "failed", "hold", "pending", "pending"],
                  "max_parallel": 1, "exec": {"program": "sh", "args": ["-c",
-                    "case \"$1\" in failed) exit 1;; hold) exec sleep 120;; esac", "fanout", "{{item}}"
+                    "case \"$1\" in failed) exit 1;; hold) echo $$ > \"$2\"; exec sleep 120;; esac",
+                    "fanout", "{{item}}", held_pid.to_str().unwrap()
                  ]}},
                 {"id": "finish", "needs": ["fanout"], "exec": {"program": "true"}}
             ]
@@ -82,7 +84,10 @@ fn workflow_show_renders_live_fanout_progress_and_links_large_inputs() {
         let stdout = show(&[]);
         let snapshot: Value = serde_json::from_str(&stdout).unwrap();
         let active = &snapshot["data"]["steps"]["fanout"]["items"][3];
-        if active["phase"] == "running" && active["job"]["job_id"].is_string() {
+        if active["phase"] == "running"
+            && active["job"]["job_id"].is_string()
+            && std::fs::read_to_string(&held_pid).is_ok_and(|pid| pid.ends_with('\n'))
+        {
             assert!(!stdout.contains(&large_input));
             break snapshot;
         }
@@ -140,6 +145,25 @@ fn workflow_show_renders_live_fanout_progress_and_links_large_inputs() {
     );
     let cancelled = json_output(&bin, home.path(), &["workflow", "cancel", instance]);
     assert_eq!(cancelled["success"], true, "{cancelled}");
+    // The daemon ends the held step. Killing the daemon first would leave the
+    // step's process running after this test.
+    let held: i64 = std::fs::read_to_string(&held_pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let settled = json_output(&bin, home.path(), &["runs", "show", instance]);
+        if settled["data"]["status"] == "cancelled" && !pid_alive(held) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cancelling must end held process {held}: {settled}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn homeboy_bin() -> PathBuf {
