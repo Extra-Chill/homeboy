@@ -1406,7 +1406,10 @@ mod tests {
             .with_timezone(&chrono::Utc);
         let stepped = queued_record(Some("agent-task-exec:retry-attempt:1:0"));
         let mut retry = queued_record(None);
-        retry.metadata["retry_of"] = json!("source-attempt");
+        retry.set_retry_lineage_for_test(Some(crate::agent_task_lifecycle::RetryLineage {
+            retry_of: Some("source-attempt".into()),
+            ..Default::default()
+        }));
         let unowned = queued_record(None);
 
         for (label, record, at, expected) in [

@@ -2761,7 +2761,7 @@ fn assert_cook_rearm_queue_ownership(block_capacity: bool) {
             RunExecutionState::Queued,
             "{successor:#?}"
         );
-        assert_eq!(successor.metadata["retry_of"], source_run_id);
+        assert_eq!(successor.retry_of(), Some(source_run_id));
         assert_eq!(successor.provider_executions_consumed(), 0);
         assert_eq!(recipe.attempts.len(), 2, "one Cook owns both attempts");
         // The successor is reserved through the control-plane Retry action, so
@@ -4809,7 +4809,7 @@ fn cook_retry_run_recovers_a_historical_transport_recipe_after_zero_provider_exe
         let recovered = test_lifecycle_store()
             .read_record(&recipe.attempts.last().expect("replacement attempt").run_id)
             .expect("read recovered replacement");
-        assert_eq!(recovered.metadata["retry_of"], run_id);
+        assert_eq!(recovered.retry_of(), Some(run_id));
         assert_eq!(recovered.provider_executions_consumed(), 0);
         assert!(recovered
             .metadata
@@ -7998,7 +7998,7 @@ fn retry_command_returns_the_replayable_control_plane_acknowledgement() {
         );
         assert_eq!(acknowledgement.result.data["record"]["state"], "queued");
         assert_eq!(
-            acknowledgement.result.data["record"]["metadata"]["retry_of"],
+            acknowledgement.result.data["record"]["retry_lineage"]["retry_of"],
             json!(source_run_id)
         );
         assert_eq!(
@@ -8198,7 +8198,7 @@ fn competing_retry_run_consumers_dispatch_a_queued_cook_replacement_exactly_once
         assert_eq!(RETRY_RUN_DISPATCHES.load(Ordering::SeqCst), 1);
         let record = agent_task_lifecycle::reconcile_status(&replacement.record.run_id)
             .expect("read replacement record");
-        assert_eq!(record.metadata["retry_of"], source_run_id);
+        assert_eq!(record.retry_of(), Some(source_run_id));
         assert_eq!(record.metadata["cook_id"], cook_id);
         assert_eq!(
             Some(record.execution_step_process().unwrap().intent_id.as_str()),

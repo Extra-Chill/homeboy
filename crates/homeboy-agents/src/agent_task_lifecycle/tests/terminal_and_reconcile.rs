@@ -874,15 +874,10 @@ fn failed_lab_handoff_retry_recovers_the_materialized_user_plan() {
     assert!(!serde_json::to_string(&recovered)
         .expect("plan json")
         .contains("pending"));
-    assert_eq!(retry.metadata["retry_origin"]["runner_id"], "homeboy-lab");
-    assert_eq!(
-        retry.metadata["retry_origin"]["remote_workspace"],
-        "pending"
-    );
-    assert_eq!(
-        retry.metadata["retry_origin"]["pre_execution_failure"]["phase"],
-        "lab_handoff"
-    );
+    let origin = retry.retry_lineage().unwrap().origin.as_ref().unwrap();
+    assert_eq!(origin["runner_id"], "homeboy-lab");
+    assert_eq!(origin["remote_workspace"], "pending");
+    assert_eq!(origin["pre_execution_failure"]["phase"], "lab_handoff");
 }
 
 #[test]
@@ -2822,7 +2817,8 @@ fn finished_lab_cook_attempt_fits_metadata_budget() {
         assert_eq!(outcome.outputs["details"], error.details);
         assert_eq!(outcome.diagnostics[0].data["details"], error.details);
         assert_eq!(
-            retry.metadata["retry_origin"]["pre_execution_failure"]["details"]["field"],
+            retry.retry_lineage().unwrap().origin.as_ref().unwrap()["pre_execution_failure"]
+                ["details"]["field"],
             "runner"
         );
     });

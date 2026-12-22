@@ -279,7 +279,10 @@ pub(crate) fn prepare_execution_intent(
                 ),
             }
         };
-    let retry_placement = &record.metadata["cook_retry_placement"];
+    let retry_placement = record
+        .retry_lineage()
+        .and_then(|lineage| lineage.cook_placement.clone())
+        .unwrap_or_default();
     let local = admission
         .as_ref()
         .is_some_and(|admission| admission.binding["placement"]["requested"] == "local")

@@ -114,7 +114,10 @@ fn destination_passes_to_retries_and_to_successors_of_a_terminal_cook() {
                 lifecycle::rewrite_record_for_test(id, |record| {
                     lifecycle::set_run_state(record, state);
                     if let Some(parent) = retry_of {
-                        record.metadata["retry_of"] = serde_json::json!(parent);
+                        record.set_retry_lineage_for_test(Some(lifecycle::RetryLineage {
+                            retry_of: Some(parent.into()),
+                            ..Default::default()
+                        }));
                     }
                 })
                 .unwrap();

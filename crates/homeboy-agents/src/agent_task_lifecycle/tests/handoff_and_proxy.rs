@@ -770,10 +770,7 @@ fn retry_stamps_replacement_run_with_current_runtime_not_stale_source() {
             current_identity,
             "replacement run must be stamped with the current runtime that created it"
         );
-        assert_eq!(
-            replacement.metadata["retry_of"].as_str(),
-            Some(source.run_id.as_str())
-        );
+        assert_eq!(replacement.retry_of(), Some(source.run_id.as_str()));
 
         // (2) A same-runtime retry retains current behavior: the replacement is
         //     owned by the current runtime and the source is untouched.
