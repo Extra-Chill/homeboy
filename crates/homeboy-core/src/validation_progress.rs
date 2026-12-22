@@ -404,7 +404,6 @@ mod tests {
                     .command("homeboy test fixture")
                     .metadata(serde_json::json!({
                         "source": "test",
-                        "run_dir": run_dir.path().to_string_lossy(),
                     }))
                     .build(),
             )

@@ -4,15 +4,12 @@
 //! one automatic cadence (the daemon orchestration tick); reads do not write.
 //!
 //! Runner terminal status maps to Pass/Fail rather than Stale, selected
-//! mirrored evidence is refreshed before settlement, and run-dir artifacts
-//! and extension-child metadata are reconciled onto the settled row.
+//! mirrored evidence is refreshed before settlement.
 
 use serde::Serialize;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
 
 use super::selected_mirrored_daemon_job_status;
-use crate::engine::run_dir;
 use crate::observation::{
     run_has_active_remote_job, run_owner_pid, ObservationStore, RunListFilter, RunRecord,
     RunStatus, OWNERLESS_RUNNING_STALE_THRESHOLD_MINUTES,
@@ -227,23 +224,10 @@ fn reconcile_orphaned_running_run(
     dry_run: bool,
 ) -> Result<Option<ReconciledRunSummary>> {
     let owner_pid = run_owner_pid(run);
-    let artifact_count = if dry_run {
-        store.list_artifacts(&run.id)?.len()
-    } else {
-        reconcile_available_run_dir_artifacts(store, run)?
-    };
+    let artifact_count = store.list_artifacts(&run.id)?.len();
     let terminal_status = remote_job_status.as_deref().and_then(terminal_run_status);
     let (status, finished) = if dry_run {
         (terminal_status.unwrap_or(RunStatus::Stale), None)
-    } else if remote_job_status.as_deref() == Some("not_found") {
-        let refreshed = store.get_run(&run.id)?;
-        (
-            refreshed
-                .as_ref()
-                .and_then(|run| RunStatus::from_label(&run.status))
-                .unwrap_or(RunStatus::Stale),
-            refreshed.and_then(|run| run.finished_at),
-        )
     } else if let Some(status) = terminal_status {
         let metadata = with_runner_terminal_metadata(
             run,
@@ -263,8 +247,7 @@ fn reconcile_orphaned_running_run(
             refreshed.finished_at,
         )
     } else {
-        let metadata =
-            with_reconcile_metadata(run, owner_pid, reason, &reconcile_run_dir_metadata(run));
+        let metadata = with_reconcile_metadata(run, owner_pid, reason);
         (RunStatus::Stale, {
             let Some(refreshed) = store.finish_running_run_if_metadata(
                 &run.id,
@@ -329,8 +312,7 @@ fn with_runner_terminal_metadata(
     reason: &str,
     remote_job_status: &str,
 ) -> Value {
-    let mut metadata =
-        with_reconcile_metadata(run, owner_pid, reason, &reconcile_run_dir_metadata(run));
+    let mut metadata = with_reconcile_metadata(run, owner_pid, reason);
     let status = terminal_run_status(remote_job_status).expect("terminal status is known");
     if let Some(marker) = metadata
         .get_mut("homeboy_reconciled")
@@ -445,12 +427,7 @@ fn metadata_string(value: &Value, keys: &[&str]) -> Option<String> {
 /// module; the owner is `observation::lifecycle`.
 pub use crate::observation::running_status_note;
 
-fn with_reconcile_metadata(
-    run: &RunRecord,
-    owner_pid: Option<u32>,
-    reason: &str,
-    run_dir_metadata: &Value,
-) -> Value {
+fn with_reconcile_metadata(run: &RunRecord, owner_pid: Option<u32>, reason: &str) -> Value {
     let mut metadata = run.metadata_json.clone();
     let mut marker = serde_json::json!({
         "status": RunStatus::Stale.as_str(),
@@ -465,13 +442,6 @@ fn with_reconcile_metadata(
                 .unwrap_or(Value::Null),
         );
     }
-    if let (Some(marker), Some(run_dir_metadata)) =
-        (marker.as_object_mut(), run_dir_metadata.as_object())
-    {
-        for (key, value) in run_dir_metadata {
-            marker.insert(key.clone(), value.clone());
-        }
-    }
 
     if let Some(object) = metadata.as_object_mut() {
         object.insert("homeboy_reconciled".to_string(), marker);
@@ -482,79 +452,6 @@ fn with_reconcile_metadata(
         "homeboy_reconciled": marker,
         "homeboy_original_metadata": metadata,
     })
-}
-
-fn reconcile_available_run_dir_artifacts(
-    store: &ObservationStore,
-    run: &RunRecord,
-) -> Result<usize> {
-    if let Some(path) = run_dir_path(run) {
-        let resource_summary = path.join(run_dir::files::RESOURCE_SUMMARY);
-        if resource_summary.is_file() {
-            let already_recorded = store
-                .list_artifacts(&run.id)?
-                .iter()
-                .any(|artifact| artifact.kind == "resource_summary");
-            if !already_recorded {
-                let _ = store.record_artifact(&run.id, "resource_summary", &resource_summary);
-            }
-        }
-    }
-
-    Ok(store.list_artifacts(&run.id)?.len())
-}
-
-fn reconcile_run_dir_metadata(run: &RunRecord) -> Value {
-    let Some(path) = run_dir_path(run) else {
-        return Value::Null;
-    };
-    let extension_children = read_extension_children(&path);
-    if extension_children.is_empty() {
-        return Value::Null;
-    }
-    serde_json::json!({
-        "run_dir": path.to_string_lossy().to_string(),
-        "extension_children": extension_children,
-    })
-}
-
-fn run_dir_path(run: &RunRecord) -> Option<PathBuf> {
-    run.metadata_json
-        .get("run_dir")
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-        .filter(|path| path.is_dir())
-}
-
-fn read_extension_children(run_dir_path: &Path) -> Vec<Value> {
-    let dir = run_dir_path.join(run_dir::files::EXTENSION_CHILDREN_DIR);
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut children = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(content) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        if let Ok(value) = serde_json::from_str::<Value>(&content) {
-            children.push(value);
-        }
-    }
-    children.sort_by(|a, b| {
-        a.get("started_at")
-            .and_then(Value::as_str)
-            .cmp(&b.get("started_at").and_then(Value::as_str))
-            .then(
-                a.get("root_pid")
-                    .and_then(Value::as_u64)
-                    .cmp(&b.get("root_pid").and_then(Value::as_u64)),
-            )
-    });
-    children
 }
 
 #[cfg(test)]
@@ -1027,63 +924,6 @@ mod tests {
 
             assert!(reconciled.is_none());
             assert_eq!(unchanged.status, RunStatus::Pass.as_str());
-        });
-    }
-
-    #[test]
-    fn reconcile_preserves_run_dir_child_metadata_when_parent_was_killed() {
-        with_isolated_home(|home| {
-            let _xdg = homeboy_core::test_support::EnvVarGuard::unset("XDG_DATA_HOME");
-            let store = ObservationStore::open_initialized().expect("store");
-            let run_dir = home.path().join("homeboy-run-fixture");
-            let children_dir = run_dir.join(run_dir::files::EXTENSION_CHILDREN_DIR);
-            std::fs::create_dir_all(&children_dir).expect("children dir");
-            std::fs::write(run_dir.join(run_dir::files::RESOURCE_SUMMARY), b"{}").expect("summary");
-            std::fs::write(
-                children_dir.join("123.json"),
-                serde_json::to_vec_pretty(&serde_json::json!({
-                    "root_pid": 123,
-                    "command_label": "bench-runner.sh",
-                    "started_at": "2026-06-02T02:48:48.860570691+00:00",
-                    "finished_at": "2026-06-02T02:48:48.966939782+00:00",
-                    "duration_ms": 106,
-                    "sampled_peak_rss_bytes": 2052096,
-                    "sampled_peak_cpu_percent": 0,
-                    "warnings": []
-                }))
-                .expect("serialize child"),
-            )
-            .expect("child summary");
-
-            let run = store
-                .start_run(sample_run(
-                    "bench",
-                    "homeboy",
-                    "studio",
-                    serde_json::json!({ "run_dir": run_dir }),
-                ))
-                .expect("run");
-
-            let reconciled = reconcile_orphaned_running_runs(
-                &store,
-                running_runs(&store, 1000).expect("runs"),
-                false,
-                |_| false,
-            )
-            .expect("reconcile");
-            let updated = store
-                .get_run(&run.id)
-                .expect("get run")
-                .expect("run exists");
-
-            assert_eq!(reconciled.len(), 1);
-            assert_eq!(reconciled[0].artifact_count, 1);
-            assert_eq!(updated.status, "stale");
-            assert_eq!(
-                updated.metadata_json["homeboy_reconciled"]["extension_children"][0]["root_pid"],
-                123
-            );
-            assert_eq!(store.list_artifacts(&run.id).expect("artifacts").len(), 1);
         });
     }
 
