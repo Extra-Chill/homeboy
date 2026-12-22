@@ -2674,6 +2674,8 @@ fn execution_supervisor_loop(
     let mut delivered = 0;
     let mut controller_loss = false;
     let mut phase_deadline = supervisor_now();
+    // Short Git commands are often chained: poll quickly at first, then settle.
+    let mut poll = Duration::from_millis(1);
 
     loop {
         loop {
@@ -2749,7 +2751,8 @@ fn execution_supervisor_loop(
             }
         }
 
-        supervisor_idle(&mut liveness_fd);
+        supervisor_idle(&mut liveness_fd, poll);
+        poll = (poll * 2).min(PROCESS_TREE_POLL_INTERVAL);
     }
 }
 
@@ -2894,20 +2897,14 @@ fn supervisor_liveness_closed(fd: &mut RawFd) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn supervisor_idle(fd: &mut RawFd) {
+fn supervisor_idle(fd: &mut RawFd, interval: Duration) {
     if *fd >= 0 {
         let mut pollfd = libc::pollfd {
             fd: *fd,
             events: libc::POLLIN | libc::POLLHUP,
             revents: 0,
         };
-        let result = unsafe {
-            libc::poll(
-                &mut pollfd,
-                1,
-                PROCESS_TREE_POLL_INTERVAL.as_millis() as libc::c_int,
-            )
-        };
+        let result = unsafe { libc::poll(&mut pollfd, 1, interval.as_millis() as libc::c_int) };
         if result > 0 && pollfd.revents & (libc::POLLHUP | libc::POLLIN | libc::POLLERR) != 0 {
             if supervisor_liveness_closed(fd) {
                 return;
@@ -2917,7 +2914,7 @@ fn supervisor_idle(fd: &mut RawFd) {
     }
     let mut sleep_for = libc::timespec {
         tv_sec: 0,
-        tv_nsec: PROCESS_TREE_POLL_INTERVAL.as_nanos() as libc::c_long,
+        tv_nsec: interval.as_nanos() as libc::c_long,
     };
     unsafe {
         libc::nanosleep(&mut sleep_for, std::ptr::null_mut());
