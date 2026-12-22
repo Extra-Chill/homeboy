@@ -24,6 +24,11 @@ const DEFAULT_DECLARED_BASE_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// so a slow but live fetch of a large repository under load still finishes.
 const DECLARED_BASE_GIT_CEILING: Duration = Duration::from_secs(10 * 60);
 const DECLARED_BASE_GIT_TIMEOUT_ENV: &str = "HOMEBOY_GIT_BASE_PREFLIGHT_TIMEOUT_SECS";
+/// Overrides the in-place transport retry window, in milliseconds, in unit
+/// tests about what follows an outage rather than about riding one out.
+#[cfg(test)]
+pub(crate) const TEST_DECLARED_BASE_RETRY_WINDOW_MS_ENV: &str =
+    "HOMEBOY_TEST_DECLARED_BASE_RETRY_WINDOW_MS";
 const DECLARED_BASE_GIT_HEARTBEAT: Duration = Duration::from_secs(1);
 const PROXY_ENV_KEYS: [&str; 6] = [
     "HTTPS_PROXY",
@@ -5193,7 +5198,7 @@ fn fetch_declared_base_sha(
 /// (`run_declared_base_git` retries within three stall deadlines, and a
 /// progressing attempt runs up to the overall ceiling).
 fn declared_base_authority_wait(timeout: Duration) -> Duration {
-    declared_base_git_ceiling(timeout) + timeout * 3
+    declared_base_git_ceiling(timeout) + declared_base_retry_window(timeout)
 }
 
 /// The wall-clock ceiling for one preflight Git command; never shorter than
@@ -5300,6 +5305,19 @@ fn phase_gerund(phase: &str) -> &'static str {
     }
 }
 
+/// How long transient transport failures of one preflight Git command are
+/// retried in place: three stall deadlines.
+fn declared_base_retry_window(timeout: Duration) -> Duration {
+    #[cfg(test)]
+    if let Some(window) = std::env::var(TEST_DECLARED_BASE_RETRY_WINDOW_MS_ENV)
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        return Duration::from_millis(window);
+    }
+    timeout * 3
+}
+
 /// `timeout` is a no-progress deadline: an attempt fails once Git stays silent
 /// that long (fetches run with `--progress`), and otherwise runs up to the
 /// overall ceiling. A transient transport failure (stall, ceiling, spawn,
@@ -5318,7 +5336,8 @@ fn run_declared_base_git(
     // too. Rejected credentials or agent refusals are not healed by waiting,
     // so they reach the caller's classification at once.
     let mut transport_failure = None;
-    homeboy_core::worktree::convergence::retry_fetch_within(timeout * 3, || {
+    let window = declared_base_retry_window(timeout);
+    homeboy_core::worktree::convergence::retry_fetch_within(window, || {
         let output = run_declared_base_git_once(
             worktree_path,
             git,

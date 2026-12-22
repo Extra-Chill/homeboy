@@ -671,6 +671,8 @@ pub(crate) fn open_initialized_connection(path: &Path) -> Result<Connection> {
                 .map_err(sqlite_error("open observation store WAL"))
                 .map_err(|error| classify_storage_exhaustion(path, error))?;
         }
+        #[cfg(any(test, feature = "test-support"))]
+        skip_disk_sync(&connection)?;
         return Ok(connection);
     }
     let connection = with_initialization_lock(path, || {
@@ -779,6 +781,15 @@ pub(crate) fn open_connection(path: &Path) -> Result<Connection> {
     enforce_foreign_keys(&connection)?;
     keep_wal_files(&connection)?;
     Ok(connection)
+}
+
+/// Test stores live in throwaway directories. Tests kill processes but never
+/// the machine, so waiting for the disk on every commit proves nothing.
+#[cfg(any(test, feature = "test-support"))]
+fn skip_disk_sync(connection: &Connection) -> Result<()> {
+    connection
+        .pragma_update(None, "synchronous", "OFF")
+        .map_err(sqlite_error("set test observation store synchronous mode"))
 }
 
 /// Leave the `-wal` and `-shm` files in place when the last connection closes.

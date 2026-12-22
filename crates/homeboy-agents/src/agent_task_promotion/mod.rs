@@ -34,6 +34,8 @@ pub use fingerprint::{
     candidate_fingerprint, candidate_identity_differences, AgentTaskCandidateFingerprint,
     AgentTaskPromotionCandidate, CandidateIdentityDifference,
 };
+#[cfg(test)]
+pub(crate) use promote::TEST_DECLARED_BASE_RETRY_WINDOW_MS_ENV;
 pub(crate) use promote::{
     active_gate_supervision, verify_publication_candidate, with_gate_supervision,
 };
