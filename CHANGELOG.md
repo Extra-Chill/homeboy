@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.563.1] - 2026-12-22
+
+### Fixed
+- keep a re-adopted job's result when its child exits
+- release terminal runs whose pull request merged or closed
+
 ## [0.563.0] - 2026-12-22
 
 ### Added
