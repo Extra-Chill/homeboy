@@ -133,7 +133,8 @@ pub use runner_evidence::{
     RunnerEvidenceProvider, StaleRunnerJobInfo,
 };
 pub use terminal_file_state::{
-    register_cook_retention_provider, CookRetentionProvider, TerminalRunFileStateSummary,
+    register_cook_retention_provider, CookRetentionProvider, CookRetentionWalk,
+    TerminalRunFileStateSummary,
 };
 pub use terminal_retention::*;
 
