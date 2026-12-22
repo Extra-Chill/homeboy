@@ -44,6 +44,59 @@ pub(crate) fn reject_retired_plan_workspace_evidence(
     })
 }
 
+/// Refuse an attempt written with the retired layout, naming the finished
+/// candidate `recover` gates and publishes without reading any retired value.
+pub(crate) fn reject_retired_attempt_evidence(
+    store: &super::AgentTaskLifecycleStore,
+    record: Option<&super::AgentTaskRunRecord>,
+    plan: Option<&crate::agent_task_schedule::AgentTaskPlan>,
+    run_id: &str,
+) -> homeboy_core::Result<()> {
+    let checked = record
+        .map_or(Ok(()), |record| {
+            reject_retired_run_workspace_evidence(&record.metadata, run_id)
+        })
+        .and_then(|()| {
+            plan.map_or(Ok(()), |plan| {
+                reject_retired_plan_workspace_evidence(plan, run_id)
+            })
+        });
+    checked.map_err(|mut error| {
+        if let Some(candidate) = finished_attempt_candidate(store, run_id) {
+            let command = format!(
+                "homeboy agent-task recover {}",
+                homeboy_core::error::posix_quote_arg(run_id)
+            );
+            error.message = format!(
+                "{}. Its finished candidate `{}` is preserved; gate and publish it with `{command}`",
+                error.message, candidate.candidate_sha
+            );
+            error.details["candidate_sha"] = candidate.candidate_sha.into();
+            error.details["next_command"] = command.into();
+        }
+        error
+    })
+}
+
+/// The immutable candidate a terminal attempt finished with, when its outcome
+/// is one promotion accepts.
+pub(crate) fn finished_attempt_candidate(
+    store: &super::AgentTaskLifecycleStore,
+    run_id: &str,
+) -> Option<crate::agent_task::AgentTaskCandidate> {
+    use crate::agent_task::AgentTaskOutcomeStatus::{CandidateRecoverable, Succeeded};
+    let (task_id, _) = super::substantive_candidate_in_store(run_id, Some(store))?;
+    store
+        .read_aggregate(run_id)
+        .ok()?
+        .outcomes
+        .into_iter()
+        .find(|outcome| {
+            outcome.task_id == task_id && matches!(outcome.status, Succeeded | CandidateRecoverable)
+        })?
+        .candidate
+}
+
 /// Outcome metadata and promotion provenance written before the gate-feedback
 /// baseline became a typed field on both.
 pub(crate) fn reject_retired_gate_feedback_evidence(

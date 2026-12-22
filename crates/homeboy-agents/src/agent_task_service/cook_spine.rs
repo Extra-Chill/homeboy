@@ -41,14 +41,16 @@ fn resolve_cook_admission(
     // at each durable/external boundary so a dead launcher cannot revive work.
     lifecycle_store.require_detached_cook_handoff_fence_open(&options.identity.cook_id)?;
     let run_id = &options.identity.initial_run_id;
-    agent_task_lifecycle::reject_retired_plan_workspace_evidence(
-        &options.identity.initial_plan,
+    let recorded = lifecycle_store
+        .record_exists(run_id)?
+        .then(|| lifecycle_store.read_record_bounded(run_id))
+        .transpose()?;
+    agent_task_lifecycle::reject_retired_attempt_evidence(
+        lifecycle_store,
+        recorded.as_ref(),
+        Some(&options.identity.initial_plan),
         run_id,
     )?;
-    if lifecycle_store.record_exists(run_id)? {
-        let record = lifecycle_store.read_record_bounded(run_id)?;
-        agent_task_lifecycle::reject_retired_run_workspace_evidence(&record.metadata, run_id)?;
-    }
     // Validate new Cooks before provider discovery, workspace staging, recipe
     // persistence, or a detached handoff can spend provider work. Historical
     // immutable recipes retain their persisted behavior and receive actionable
@@ -146,9 +148,17 @@ fn resolve_cook_admission(
     };
     let existing_recipe = !recipe_materialization.created;
     let recipe = recipe_materialization.recipe;
-    for attempt in &recipe.attempts {
-        agent_task_lifecycle::reject_retired_plan_workspace_evidence(
-            &attempt.plan,
+    // Only the attempt being admitted executes from its plan. An earlier one
+    // written with the retired layout is history its successor never reads.
+    if let Some(attempt) = recipe
+        .attempts
+        .iter()
+        .find(|attempt| attempt.run_id == options.identity.initial_run_id)
+    {
+        agent_task_lifecycle::reject_retired_attempt_evidence(
+            lifecycle_store,
+            None,
+            Some(&attempt.plan),
             &attempt.run_id,
         )?;
     }
@@ -185,8 +195,10 @@ fn resolve_cook_admission(
                 // Resolve the former back to its active path: the baseline is
                 // execution evidence, not a task-worktree identity.
                 let continuation_plan = lifecycle_store.read_controller_plan(&attempt.run_id)?;
-                agent_task_lifecycle::reject_retired_plan_workspace_evidence(
-                    &continuation_plan,
+                agent_task_lifecycle::reject_retired_attempt_evidence(
+                    lifecycle_store,
+                    None,
+                    Some(&continuation_plan),
                     &attempt.run_id,
                 )?;
                 rebind_baseline_continuation_workspace(&mut reconstructed, &continuation_plan)?;
@@ -1287,11 +1299,16 @@ pub(super) fn run_cook_spine(
             Some(plan) => plan,
             None => lifecycle_store.read_controller_plan(&run_id)?,
         };
-        if lifecycle_store.record_exists(&run_id)? {
-            let record = lifecycle_store.read_record_bounded(&run_id)?;
-            agent_task_lifecycle::reject_retired_run_workspace_evidence(&record.metadata, &run_id)?;
-        }
-        agent_task_lifecycle::reject_retired_plan_workspace_evidence(&plan, &run_id)?;
+        let recorded = lifecycle_store
+            .record_exists(&run_id)?
+            .then(|| lifecycle_store.read_record_bounded(&run_id))
+            .transpose()?;
+        agent_task_lifecycle::reject_retired_attempt_evidence(
+            lifecycle_store,
+            recorded.as_ref(),
+            Some(&plan),
+            &run_id,
+        )?;
         // A lost controller watch must adopt the existing daemon result, not
         // consume another provider attempt or retain the transport failure.
         agent_task_lifecycle::recover_disconnected_runner_in_store(lifecycle_store, &run_id)?;

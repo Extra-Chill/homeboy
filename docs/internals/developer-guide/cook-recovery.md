@@ -57,7 +57,7 @@ abandoned admission before removing its reservation.
 | `Retry { replaces_checkpoint }` | Retry admission accepts a fresh attempt; `replaces_checkpoint` is true when the exact checkpoint no longer matches its destination. | Reserves and runs a successor attempt. A checkpoint replacement keeps the evidence and refuses continuation overrides. |
 | `Reconcile` | A promotion claim is still held, the attempt's runner was removed, or its controller job is orphaned. | Reconciles the claim first. A removed-runner or orphaned attempt is settled as retryable work loss and planned again in the same call, normally into `Retry`. |
 | `Publish` | A verified candidate is unpublished. | Publishes it from the durable record (as a draft without a usable review form). |
-| `Adopt` | `no_changes`, but the destination branch has commits ahead of base. | Adopts that revision as the candidate. |
+| `Adopt` | `no_changes`, but the destination branch has commits ahead of base; or a finished attempt was written with a retired workspace layout. | Adopts that revision as the candidate. |
 | `Blocked` | The previous `recover` performed this same step from this same state with no change. | Nothing; names the blocker so recovery cannot loop. |
 | `None` | Nothing is legal (in flight, live driver, settled, incomplete review form, ...). | Nothing; `reason` says what is required. |
 
@@ -123,6 +123,17 @@ Cook launcher's runner job exits successfully, that only confirms the handoff,
 so the runner sends no notification for agent-task Cook workloads. A run that
 ends `candidate_recoverable` without a PR reports as needing attention, not
 succeeded.
+
+## Attempts from a retired layout
+
+A controller upgrade can retire the metadata an in-flight attempt was written
+with. No step interprets those values. When such an attempt finished with a
+candidate, the refusal names the commit and `recover <run>` plans `Adopt`:
+adoption takes the candidate and its base from the outcome, resolves the
+declared base branch again, and runs the recorded gates and publication. Red
+gates remediate in a fresh attempt written with the current layout. An attempt
+without a finished candidate stays not recoverable. Use this path when retiring
+a layout; do not add a reader for the old one.
 
 ## Inputs
 

@@ -144,7 +144,7 @@ fn adoption_fast_forwards_a_clean_base_onto_the_candidate() {
         options.dry_run = dry_run;
         options
     };
-    let adopt = |dry_run| super::super::committed_changes::adopted_commit(&options(dry_run));
+    let adopt = |dry_run| super::super::committed_changes::adopted_commit(&options(dry_run), None);
     assert!(adopt(true).unwrap().is_some());
     assert_eq!(git_head(&repo, "HEAD"), base);
 

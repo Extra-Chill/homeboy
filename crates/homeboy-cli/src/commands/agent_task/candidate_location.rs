@@ -40,9 +40,14 @@ fn promotion(record: &AgentTaskRunRecord) -> Option<&Value> {
 }
 
 /// Ordered by authority: where the ref was pinned, the destination worktree,
-/// the recipe's source worktree, the recorded source checkout (and the main
-/// worktree sharing its object store), then the registered component.
-fn probes(record: &AgentTaskRunRecord, recipe_source: Option<&str>) -> Vec<CandidateRepoProbe> {
+/// the recipe's source worktree, the Cook's own destination worktree, the
+/// recorded source checkout (and the main worktree sharing its object store),
+/// then the registered component.
+fn probes(
+    record: &AgentTaskRunRecord,
+    recipe_source: Option<&str>,
+    cook_worktree: Option<&str>,
+) -> Vec<CandidateRepoProbe> {
     let mut probes = Vec::new();
     let mut push = |source: &'static str, path: Option<&str>| {
         if let Some(path) = path.filter(|path| !path.trim().is_empty()) {
@@ -66,6 +71,7 @@ fn probes(record: &AgentTaskRunRecord, recipe_source: Option<&str>) -> Vec<Candi
             .and_then(Value::as_str),
     );
     push("recipe_source_worktree", recipe_source);
+    push("cook_worktree", cook_worktree);
     push(
         "source_checkout",
         record
@@ -105,17 +111,18 @@ fn worktree_root(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
-/// Resolve the candidate location from the record and an optional recipe
-/// source worktree. Returns `None` when the record names no candidate commit.
+/// Resolve the candidate location from the record and the recipe's optional
+/// source and destination worktrees. Returns `None` when the record names no candidate commit.
 pub(crate) fn candidate_location_from(
     record: &AgentTaskRunRecord,
     recipe_source: Option<&str>,
+    cook_worktree: Option<&str>,
 ) -> Option<Value> {
     let sha = candidate_sha(record)?;
     let reference = promotion(record)
         .and_then(|promotion| promotion.get("candidate_ref"))
         .and_then(Value::as_str);
-    let probes = probes(record, recipe_source);
+    let probes = probes(record, recipe_source, cook_worktree);
     let recorded = probes.first().map(|probe| worktree_root(&probe.path));
     let Some(found) = probes.iter().find(|probe| holds_commit(&probe.path, &sha)) else {
         return Some(json!({
@@ -170,7 +177,7 @@ pub(crate) fn candidate_location_from(
 }
 
 /// Resolve the candidate location for a record, reading the recipe's source
-/// worktree when one exists.
+/// and destination worktrees when they exist.
 pub(crate) fn candidate_location(record: &AgentTaskRunRecord) -> Option<Value> {
     candidate_sha(record)?;
     let recipe =
@@ -179,7 +186,21 @@ pub(crate) fn candidate_location(record: &AgentTaskRunRecord) -> Option<Value> {
     let recipe_source = recipe
         .as_ref()
         .and_then(|recipe| recipe.finalization["source_worktree_path"].as_str());
-    candidate_location_from(record, recipe_source)
+    // An attempt that finished but was never promoted records no target; the
+    // recipe still names the worktree the Cook was given.
+    let cook_worktree = recipe
+        .as_ref()
+        .and_then(|recipe| recipe.finalization["to_worktree"].as_str())
+        .and_then(|destination| {
+            if Path::new(destination).is_dir() {
+                return Some(destination.to_string());
+            }
+            homeboy::core::worktree_provider::resolve_native_worktree_mutation_target(destination)
+                .ok()
+                .flatten()
+                .map(|worktree| worktree.path.display().to_string())
+        });
+    candidate_location_from(record, recipe_source, cook_worktree.as_deref())
 }
 
 /// Copy the resolved location fields onto a status or diagnose payload.
@@ -372,7 +393,7 @@ mod tests {
                     "candidate": {"candidate_sha": sha},
                 }}},
             }));
-            let location = candidate_location_from(&record, None).unwrap();
+            let location = candidate_location_from(&record, None, None).unwrap();
             let path = location["candidate_repo_path"].as_str().unwrap();
             assert_eq!(
                 Path::new(path).canonicalize().unwrap(),
@@ -411,11 +432,73 @@ mod tests {
                     "candidate": {"candidate_sha": sha},
                 }}},
             }));
-            let location = candidate_location_from(&record, None).unwrap();
+            let location = candidate_location_from(&record, None, None).unwrap();
             assert_eq!(location["candidate_repo_source"], "promotion_target");
             assert_eq!(location["candidate_ref_resolves"], true);
             assert!(location.get("candidate_repo_note").is_none());
             assert!(location["candidate_ref_inspect_command"].is_string());
+        });
+    }
+
+    /// #21056: an attempt that finished but was never promoted records no
+    /// target; its candidate is in the worktree the recipe gave the Cook.
+    #[test]
+    fn unpromoted_candidate_is_found_in_the_cooks_own_worktree() {
+        with_isolated_home(|home| {
+            use homeboy::agents::agent_task_service::{
+                persist_initial_recipe, CookFinalization, CookIdentity, CookProviderTransport,
+                CookRequest, CookRetryPolicy, CookWorkspace,
+            };
+            let worktree = home.path().join("cook-worktree");
+            repo(&worktree);
+            let sha = homeboy_test_support::git::output(&worktree, &["rev-parse", "HEAD"]);
+            let mut record = record_with(json!({"cook_id": "cook"}));
+            persist_initial_recipe(&CookRequest {
+                identity: CookIdentity {
+                    cook_id: "cook".into(),
+                    initial_run_id: record.run_id.clone(),
+                    initial_plan: crate::commands::agent_task::tests::support::test_plan(),
+                },
+                workspace: CookWorkspace {
+                    to_worktree: worktree.display().to_string(),
+                    source_worktree_path: None,
+                    task_base_sha: None,
+                    source_refs: vec![],
+                },
+                provider_transport: CookProviderTransport {
+                    provider_invocation: None,
+                    attempt_dispatcher: None,
+                },
+                gates: Default::default(),
+                retry_policy: CookRetryPolicy { max_attempts: 1 },
+                finalization: CookFinalization {
+                    publish_mode: Default::default(),
+                    publish_incomplete_draft: false,
+                    no_finalize: true,
+                    draft_pr: false,
+                    base: "main".into(),
+                    head: None,
+                    title: "fix: candidate".into(),
+                    commit_message: "fix: candidate".into(),
+                    protected_branches: vec![],
+                },
+                harvest_context: Default::default(),
+            })
+            .unwrap();
+            record.candidate = Some(
+                serde_json::from_value(json!({
+                    "base_sha": sha, "candidate_sha": sha, "tree_sha": sha,
+                }))
+                .unwrap(),
+            );
+            let location = candidate_location(&record).unwrap();
+            assert_eq!(location["candidate_repo_source"], "cook_worktree");
+            assert_eq!(
+                Path::new(location["candidate_repo_path"].as_str().unwrap())
+                    .canonicalize()
+                    .unwrap(),
+                worktree.canonicalize().unwrap()
+            );
         });
     }
 
@@ -430,7 +513,7 @@ mod tests {
                     "candidate": {"candidate_sha": "0123456789abcdef0123456789abcdef01234567"},
                 }}},
             }));
-            let location = candidate_location_from(&record, None).unwrap();
+            let location = candidate_location_from(&record, None, None).unwrap();
             assert!(location["candidate_repo_path"].is_null());
             assert_eq!(
                 location["candidate_repo_unavailable"]["tried"][0]["source"],
