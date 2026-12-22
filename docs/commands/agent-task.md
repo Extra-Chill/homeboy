@@ -1965,6 +1965,12 @@ and review evidence show the author, timestamp, state, mode, and SHA-256.
 identical text with the same author, source and candidate selection to retrieve
 the existing record (`created: false`).
 
+A pending finding blocks publication of a candidate that no attempt built with
+it. When the latest candidate already satisfies the finding, retire it with
+`cook-feedback <cook-id> --resolve <feedback-id> --candidate <sha>`, then run
+`recover` to publish. Homeboy refuses any commit other than the latest
+candidate, and the ledger keeps the finding and who resolved it.
+
 Use `cook-feedback <cook-id> --verify '<command>'` or `--verify-file <path>`
 to replace the public gates, with or without a finding. Homeboy validates the
 replacement before queuing it and records the old and new commands and the

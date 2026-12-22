@@ -1774,7 +1774,7 @@ fn finish_without_step(mut report: CookRecoveryReport) -> (CookRecoveryReport, i
     if let CookRecoveryStep::FeedbackHandoff { command } = &report.step {
         report.failure = Some(serde_json::json!({
             "code": "cook_feedback.attempt_budget_exhausted",
-            "message": format!("The Cook has used its attempt budget. Apply the pending feedback with a new Cook: `{command}`."),
+            "message": format!("The Cook has used its attempt budget. Apply the pending feedback with a new Cook: `{command}`. If the candidate already satisfies a finding, retire it with `homeboy agent-task cook-feedback {} --resolve <feedback-id> --candidate <sha>`, then recover again.", homeboy_core::error::posix_quote_arg(&report.cook_id)),
             "next_command": command,
         }));
         return (report, 1);
