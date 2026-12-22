@@ -337,7 +337,8 @@ fn recover_at_startup(job_store: &JobStore, lease_id: &str) -> Result<()> {
 }
 
 /// Keep the `/health` freshness snapshot current off the request path: soon
-/// after a revision bump, and at least every five seconds.
+/// after a revision bump, and at least every five seconds. The same thread
+/// logs this daemon's own resource use.
 fn spawn_health_updater(
     job_store: JobStore,
     stop: mpsc::Receiver<()>,
@@ -345,6 +346,7 @@ fn spawn_health_updater(
     std::thread::spawn(move || {
         let mut revision = job_store.health_revision.load(Ordering::Acquire);
         let mut refreshed = Instant::now();
+        let mut usage = self_report::UsageReporter::start();
         while stop.recv_timeout(Duration::from_millis(100)) == Err(mpsc::RecvTimeoutError::Timeout)
         {
             let current = job_store.health_revision.load(Ordering::Acquire);
@@ -355,6 +357,7 @@ fn spawn_health_updater(
                 revision = current;
                 refreshed = Instant::now();
             }
+            usage.tick(&job_store);
         }
     })
 }

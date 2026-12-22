@@ -58,6 +58,16 @@ the launching CLI opens. A launch truncates the file first once it has grown
 past 4 MiB; it is never rotated. When a launch fails, the startup error's
 `daemon_log` detail carries a bounded, redacted tail of what that launch wrote.
 
+The daemon also logs its own cost there:
+
+- Every five minutes, a `usage` line for that interval: CPU as a percentage of
+  one core, current RSS, storage bytes read and written, requests served, and
+  live jobs. Reaped children are not counted, and a value the platform does not
+  report is left out.
+- A `slow request` line for a request that took more than one second, with ids
+  replaced by `:id` and the query dropped. Job watches and artifact downloads
+  are excluded, and each route is logged at most once every five minutes.
+
 `termination.json` holds the last termination evidence: `classification`
 (`clean_stop` or `unexpected_exit`), `observed_at`, `lease_id`, `pid`,
 `binary_identity`, `active_jobs`, `resource_evidence`, `os_evidence`, and
