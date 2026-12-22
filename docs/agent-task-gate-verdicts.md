@@ -8,7 +8,10 @@ It reuses measurements for the same repository, commit, command, and gate
 environment. A partially failing base is comparable only when the report
 names all its failures. A compile or setup failure, missing identities, or an
 all-red suite stops admission as `baseline_red` with the reason and the failing
-tests, or the stored gate output when no test can be named.
+tests, or the stored gate output when no test can be named. If the filter
+matched no tests, the reason says so and names the command. If storage runs out
+during the measurement, Cook stops as `blocked_environment` instead and records
+nothing about the base.
 
 On the candidate, shared failures are recorded as `pre_existing`. A new
 failure gets one bounded rerun; if it clears, Cook records it as `flaky`.

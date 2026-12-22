@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
+/// A run whose harness reported that nothing was selected.
+pub(crate) const NO_TESTS_MATCHED: &str = "the test filter matched no tests";
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TestRunner {
     Cargo,
@@ -70,6 +73,9 @@ impl TestRunner {
         if succeeded && failures.failed == 0 && failures.passed > 0 {
             return Ok(failures);
         }
+        if failures.reported && !failures.incomplete && !failures.selected_any() {
+            return Err(NO_TESTS_MATCHED);
+        }
         if succeeded
             || failures.incomplete
             || failures.ids.is_empty()
@@ -124,9 +130,13 @@ impl TestRunner {
                         failures.passed += summary.passed;
                         failures.failed += summary.failed;
                         failures.failed_targets += u64::from(summary.failed > 0);
+                        failures.ignored += summary.ignored;
+                        failures.reported = true;
                     }
                 }
                 Self::Vitest | Self::Jest => {
+                    failures.reported |= line.starts_with("No test files found")
+                        || line.starts_with("No tests found");
                     if let Some(summary) = line
                         .strip_prefix("Tests:")
                         .or_else(|| line.strip_prefix("Tests "))
@@ -187,7 +197,18 @@ pub(crate) struct TestFailures {
     #[serde(skip)]
     failed_targets: u64,
     #[serde(skip)]
+    ignored: u64,
+    #[serde(skip)]
     incomplete: bool,
+    /// The harness reported a result: with nothing selected, an empty filter.
+    #[serde(skip)]
+    reported: bool,
+}
+
+impl TestFailures {
+    fn selected_any(&self) -> bool {
+        self.passed + self.failed + self.ignored > 0 || !self.ids.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

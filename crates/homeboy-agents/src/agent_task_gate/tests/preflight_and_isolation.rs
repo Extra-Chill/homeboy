@@ -1265,3 +1265,31 @@ fn declared_extension_home_paths_are_linked_into_isolated_home() {
             .is_empty()
     );
 }
+
+/// #20914: the isolated data root is too deep for a socket-safe temp owner, so
+/// the gate is told which host root keeps its nested bulk temp on disk.
+#[cfg(unix)]
+#[test]
+fn cook_test_delta_isolated_gate_names_the_host_runtime_temp_root() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let host = tempfile::Builder::new()
+            .prefix("hb")
+            .tempdir_in("/tmp")
+            .expect("short host root");
+        let _runtime =
+            homeboy_core::test_support::EnvVarGuard::set("HOMEBOY_RUNTIME_TMPDIR", host.path());
+        let selected = selected_gate_environment(
+            &AgentTaskGateEnvironmentPolicy::default(),
+            Some(host.path()),
+        )
+        .expect("gate environment");
+        assert_eq!(
+            selected
+                .hydration_environment()
+                .set
+                .get(homeboy_core::engine::temp::HOST_RUNTIME_TMPDIR_ENV)
+                .map(PathBuf::from),
+            Some(host.path().to_path_buf())
+        );
+    });
+}

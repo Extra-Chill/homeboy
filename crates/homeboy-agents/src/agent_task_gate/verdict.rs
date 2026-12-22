@@ -126,6 +126,7 @@ impl GateVerdict {
         // This locates storage, not a gate input; agent processes carry it
         // through their isolated per-attempt environment.
         env.remove("HOMEBOY_GATE_VERDICT_DATA_ROOT");
+        env.remove(homeboy_core::engine::temp::HOST_RUNTIME_TMPDIR_ENV);
         // Older verdicts may have run from a component directory.
         let payload = serde_json::to_vec(&(
             3,

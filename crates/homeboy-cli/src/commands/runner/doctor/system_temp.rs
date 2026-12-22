@@ -33,8 +33,8 @@ if [ "$(uname -s)" != Linux ]; then printf 'unsupported\n'; exit 0; fi
 # Do not inspect the doctor process's own job scratch.
 cd /tmp
 path=$(pwd -P)
-set -- $(stat -f -c '%T %S %b' -- .)
-printf '%s\t%s\t' "$1" "$(($2 * $3))"
+set -- $(stat -f -c '%T %S %b %a' -- .)
+printf '%s\t%s\t%s\t' "$1" "$(($2 * $3))" "$(($2 * $4))"
 # Keep the capacity result even when the walk runs out of time.
 timeout 2s sh -c {measure} | awk '
     /^[0-9]+$/ {{ bytes += $1 }}
@@ -61,16 +61,17 @@ fn report(line: Option<String>) -> RunnerCheck {
     if line.as_deref() == Some("unsupported") {
         return checks::ok(ID, "System tmpfs check is Linux-only".into(), None);
     }
-    if let Some((kind, capacity, bytes, complete, path)) = line.as_deref().and_then(parse) {
+    if let Some((kind, capacity, free, bytes, complete, path)) = line.as_deref().and_then(parse) {
         let details = BTreeMap::from([
             ("path".into(), path.into()),
             ("filesystem".into(), kind.into()),
             ("capacity_bytes".into(), capacity.to_string()),
+            ("free_bytes".into(), free.to_string()),
             ("unowned_bytes".into(), bytes.to_string()),
             ("measurement_complete".into(), complete.to_string()),
         ]);
         let qualifier = if complete { "" } else { "at least " };
-        let message = format!("System temp {path} ({kind}, {capacity} bytes capacity) contains {qualifier}{bytes} bytes outside Homeboy-owned trees");
+        let message = format!("System temp {path} ({kind}, {capacity} bytes capacity, {free} bytes free) contains {qualifier}{bytes} bytes outside Homeboy-owned trees");
         if kind == "tmpfs" && capacity < SMALL_TMPFS_BYTES {
             return checks::warning_with_details(
                 ID,
@@ -84,13 +85,39 @@ fn report(line: Option<String>) -> RunnerCheck {
     checks::warning(ID, "System temp usage could not be measured".into(), None)
 }
 
-fn parse(line: &str) -> Option<(&str, u64, u64, bool, &str)> {
-    let mut fields = line.splitn(5, '\t');
+fn parse(line: &str) -> Option<(&str, u64, u64, u64, bool, &str)> {
+    let mut fields = line.splitn(6, '\t');
     Some((
         fields.next()?,
         fields.next()?.parse().ok()?,
         fields.next()?.parse().ok()?,
         fields.next()?.parse().ok()?,
+        fields.next()?.parse().ok()?,
         fields.next()?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_temp_reports_free_bytes() {
+        let check = report(Some("tmpfs\t4096\t1024\t512\ttrue\t/tmp".into()));
+        assert_eq!(check.details["free_bytes"], "1024");
+        assert_eq!(check.details["unowned_bytes"], "512");
+        assert_eq!(check.details["path"], "/tmp");
+        assert!(
+            check.message.contains("1024 bytes free"),
+            "{}",
+            check.message
+        );
+
+        if cfg!(target_os = "linux") {
+            let live = local();
+            let free: u64 = live.details["free_bytes"].parse().unwrap();
+            let capacity: u64 = live.details["capacity_bytes"].parse().unwrap();
+            assert!(free <= capacity, "{live:?}");
+        }
+    }
 }

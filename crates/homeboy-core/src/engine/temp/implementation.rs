@@ -284,8 +284,12 @@ struct RuntimeRunOwner {
 pub enum TempPlacement {
     /// The default: the data-volume runtime root, per #11125.
     DataRoot,
-    /// The short invocation runtime root, chosen because the data-volume path
-    /// could not satisfy the `sockaddr_un` budget.
+    /// The host's runtime temp root, named by the process that isolated this
+    /// one, chosen because this process's own data root is over budget. The
+    /// host's retention owns these entries like any other in that root.
+    HostRuntimeRoot,
+    /// The short invocation runtime root, the last resort because it usually
+    /// sits on a memory-backed `/tmp`.
     InvocationRuntimeRoot,
 }
 
@@ -295,6 +299,7 @@ impl TempPlacement {
             // Absent means "the default", which keeps every pre-existing owner
             // record valid without a migration.
             Self::DataRoot => None,
+            Self::HostRuntimeRoot => Some("host-runtime-root".to_string()),
             Self::InvocationRuntimeRoot => Some("invocation-runtime-root".to_string()),
         }
     }
@@ -508,11 +513,12 @@ pub(crate) fn managed_run_temp_dir_for_producer(
 /// `created_at`, which is already where cleanup reads an entry's age from.
 ///
 /// When even the short name cannot fit under the data root — a long `$HOME` or
-/// `HOMEBOY_DATA_DIR` — the owner is allocated under the short invocation
-/// runtime root instead and the degradation is recorded in `owner.json`.
-/// #11125 (durable bytes follow the data volume) is preserved everywhere it
-/// can be honored, and given up only where honoring it would silently hand out
-/// an unusable `TMPDIR`.
+/// `HOMEBOY_DATA_DIR` — the owner is allocated under another root and the
+/// degradation is recorded in `owner.json`. The host runtime temp root an
+/// isolating parent passed down comes first, because it keeps the bytes on the
+/// host's data volume (#11125). The short invocation runtime root is the last
+/// resort: it is usually a small tmpfs, and filling it fails every workload on
+/// the host (#20914).
 pub(crate) fn socket_safe_run_temp_dir(
     short: &str,
     prefix: &str,
@@ -522,7 +528,7 @@ pub(crate) fn socket_safe_run_temp_dir(
     // owner should not be materialized, and `ensure_runtime_tmp_dir` also runs
     // capacity preflight and automatic retention against whatever it is handed.
     let data_root = runtime_root()?;
-    if crate::engine::invocation::enforce_path_budget(&data_root.join(short)).is_ok() {
+    if fits_socket_safe_owner(&data_root) {
         let data_root = ensure_runtime_tmp_dir()?;
         let (path, pin) = managed_run_temp_dir_in_root(
             &data_root,
@@ -532,6 +538,33 @@ pub(crate) fn socket_safe_run_temp_dir(
             TempPlacement::DataRoot,
         )?;
         return Ok((path, pin, TempPlacement::DataRoot));
+    }
+
+    if let Some(host_root) = inherited_host_runtime_root() {
+        fs::create_dir_all(&host_root).map_err(|error| {
+            Error::internal_io(
+                error.to_string(),
+                Some(format!(
+                    "create host runtime temp root {}",
+                    host_root.display()
+                )),
+            )
+        })?;
+        // A full host volume is reported, never spilled into memory-backed temp.
+        crate::capacity::preflight_capacity(
+            &host_root,
+            "host runtime temporary storage",
+            crate::capacity::CapacityReserve::configured_for_path(&host_root),
+        )
+        .into_result()?;
+        let (path, pin) = managed_run_temp_dir_in_root(
+            &host_root,
+            short,
+            prefix,
+            producer,
+            TempPlacement::HostRuntimeRoot,
+        )?;
+        return Ok((path, pin, TempPlacement::HostRuntimeRoot));
     }
 
     let fallback_root = crate::engine::invocation::invocation_runtime_root()?;
@@ -935,6 +968,22 @@ mod owner_support {
         Ok(paths::homeboy_data()?.join("runtime").join("tmp"))
     }
 
+    /// The host runtime temp root an isolating parent passed down, when it can
+    /// host a socket-safe owner.
+    pub(super) fn inherited_host_runtime_root() -> Option<PathBuf> {
+        let root = PathBuf::from(env::var(HOST_RUNTIME_TMPDIR_ENV).ok()?.trim());
+        (root.is_absolute() && fits_socket_safe_owner(&root)).then_some(root)
+    }
+
+    /// Whether a socket-safe owner directly under `root` satisfies the
+    /// `sockaddr_un` budget. Every short id has the same length.
+    pub(super) fn fits_socket_safe_owner(root: &Path) -> bool {
+        crate::engine::invocation::enforce_path_budget(
+            &root.join("0".repeat(SHORT_INVOCATION_ID_LEN)),
+        )
+        .is_ok()
+    }
+
     pub(super) fn runtime_tmpdir_env() -> String {
         crate::product_identity::PRODUCT_IDENTITY.env_var("RUNTIME_TMPDIR")
     }
@@ -1128,10 +1177,7 @@ fn reap_invocation_temp_dirs_in(
         if !name
             .to_str()
             .and_then(|name| name.strip_suffix(".t"))
-            .is_some_and(|id| {
-                id.len() == SHORT_INVOCATION_ID_LEN
-                    && id.bytes().all(|byte| byte.is_ascii_hexdigit())
-            })
+            .is_some_and(is_short_invocation_id)
         {
             continue;
         }
@@ -1172,6 +1218,71 @@ fn reap_invocation_temp_dirs_in(
             continue;
         }
         let _ = fs::remove_dir_all(path);
+    }
+    reap_stale_invocation_dirs(root, ttl);
+}
+
+/// Remove the state and artifact directories, and temp aliases, that killed
+/// invocations left under the invocation runtime root.
+///
+/// The directories themselves carry no owner record, because the workload owns
+/// their contents. The invocation's temp owner, reached through its `.t`
+/// sibling, is what proves it is live: leases sit in the creator's config
+/// root, which this process cannot see for an isolated gate.
+fn reap_stale_invocation_dirs(root: &Path, ttl: Duration) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let alias = name.strip_suffix(".t");
+        let id = alias.or_else(|| name.strip_suffix(".a")).unwrap_or(name);
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let expected_kind = if alias.is_some() {
+            metadata.file_type().is_symlink()
+        } else {
+            metadata.is_dir()
+        };
+        let expired = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age >= ttl);
+        if !is_short_invocation_id(id)
+            || !expected_kind
+            || !expired
+            || invocation_is_live(root, id, ttl)
+        {
+            continue;
+        }
+        let _ = remove_runtime_tmp_entry(&path, &metadata);
+    }
+}
+
+fn is_short_invocation_id(id: &str) -> bool {
+    id.len() == SHORT_INVOCATION_ID_LEN
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn invocation_is_live(root: &Path, id: &str, ttl: Duration) -> bool {
+    if crate::engine::invocation::InvocationGuard::lease_is_active(&format!("inv-{id}")) {
+        return true;
+    }
+    let temp = root.join(format!("{id}.t"));
+    match read_run_owner(&temp) {
+        Ok(owner) => managed_deletion_protection(&temp, &owner, ttl.as_secs()).is_some(),
+        Err(_) => matches!(
+            runtime_temp_pin_state(&temp),
+            RuntimeTempPinState::Active(_)
+        ),
     }
 }
 
@@ -1249,13 +1360,7 @@ fn socket_safe_fallback_root() -> Option<PathBuf> {
         return None;
     }
 
-    let allocates_here = crate::engine::invocation::enforce_path_budget(
-        // Any short id has the same length, so this measures the shape the
-        // allocator would produce rather than a specific allocation.
-        &active.join("0".repeat(SHORT_INVOCATION_ID_LEN)),
-    )
-    .is_err();
-    if allocates_here || root_holds_fallback_owner(&fallback) {
+    if !fits_socket_safe_owner(&active) || root_holds_fallback_owner(&fallback) {
         return Some(fallback);
     }
     None
@@ -2370,6 +2475,24 @@ mod cleanup_support {
 }
 use cleanup_support::*;
 
+/// Names the host's runtime temp root for a process whose own data root an
+/// isolating parent redirected.
+///
+/// An isolated home nested inside the host's runtime temp root is always too
+/// deep for a socket-safe temp owner. This gives that process a short root on
+/// the host's data volume without exposing any other host state.
+pub const HOST_RUNTIME_TMPDIR_ENV: &str = "HOMEBOY_HOST_RUNTIME_TMPDIR";
+
+/// The root to pass to an isolated child as [`HOST_RUNTIME_TMPDIR_ENV`]: this
+/// process's own runtime temp root, or the one it inherited when its own is
+/// already too deep. `None` when neither can host a socket-safe owner.
+pub fn host_runtime_tmp_root() -> Option<PathBuf> {
+    runtime_root()
+        .ok()
+        .filter(|root| root.is_absolute() && fits_socket_safe_owner(root))
+        .or_else(inherited_host_runtime_root)
+}
+
 /// The active runtime-temp root, without creating it.
 pub fn runtime_tmp_root() -> Result<PathBuf> {
     runtime_root()
@@ -2378,7 +2501,8 @@ pub fn runtime_tmp_root() -> Result<PathBuf> {
 /// Whether `path` is (or lies inside) a workload-scoped Homeboy temp owner.
 ///
 /// Workload owners and their exported aliases live strictly below the runtime
-/// temp root or the invocation runtime root, and are reclaimed when their
+/// temp root, the inherited host runtime temp root, or the invocation runtime
+/// root, and are reclaimed when their
 /// workload ends. The roots themselves are durable service-wide locations.
 pub fn is_workload_scoped_temp_dir(path: &Path) -> bool {
     let canonical = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -2387,6 +2511,7 @@ pub fn is_workload_scoped_temp_dir(path: &Path) -> bool {
     let candidates = [path.to_path_buf(), canonical(path)];
     [
         runtime_root().ok(),
+        inherited_host_runtime_root(),
         crate::engine::invocation::invocation_runtime_root().ok(),
     ]
     .into_iter()
@@ -2576,7 +2701,60 @@ mod tests {
         reap_invocation_temp_dirs_in(root.path(), Duration::ZERO, |_| false);
         assert!(live.exists());
         assert!(!fresh.exists());
-        assert!(artifact.exists());
+        assert!(!artifact.exists(), "its invocation is gone and it expired");
+    }
+
+    /// An invocation killed before teardown leaves its directories behind;
+    /// only those with no live owner, and only Homeboy's names, are removed.
+    #[cfg(unix)]
+    #[test]
+    fn stale_invocation_dirs_are_reaped_and_live_or_foreign_ones_survive() {
+        with_isolated_home(|_| {
+            let root = crate::engine::invocation::invocation_runtime_root().unwrap();
+            let run_dir = crate::engine::run_dir::RunDir::create().unwrap();
+            let live = crate::engine::invocation::InvocationGuard::acquire(
+                &run_dir,
+                &crate::engine::invocation::InvocationRequirements::default(),
+            )
+            .unwrap();
+            let context = live.context();
+            // The daemon cannot see the lease of an isolated invocation.
+            fs::remove_dir_all(paths::homeboy().unwrap().join("invocation-leases")).unwrap();
+
+            let dead_owner = seed_dead_owner_run(&runtime_root().unwrap(), "aaaaaaaaaa", "active");
+            let dead_alias = root.join("aaaaaaaaaa.t");
+            std::os::unix::fs::symlink(&dead_owner, &dead_alias).unwrap();
+            let stale = [root.join("aaaaaaaaaa"), root.join("aaaaaaaaaa.a")];
+            let foreign = [
+                root.join("notes"),
+                root.join("notes.a"),
+                root.join("AAAAAAAAAA"),
+            ];
+            for dir in stale.iter().chain(&foreign) {
+                fs::create_dir_all(dir.join("nested")).unwrap();
+            }
+            let foreign_file = root.join("bbbbbbbbbb");
+            fs::write(&foreign_file, "not a directory").unwrap();
+
+            reap_invocation_temp_dirs_in(&root, Duration::from_secs(3600), |_| false);
+            assert!(stale.iter().all(|dir| dir.exists()), "still inside the TTL");
+
+            reap_invocation_temp_dirs_in(&root, Duration::ZERO, |_| false);
+            assert!(stale.iter().all(|dir| !dir.exists()));
+            assert!(fs::symlink_metadata(&dead_alias).is_err());
+            assert!(dead_owner.exists(), "runtime retention owns the target");
+            assert!(foreign.iter().all(|dir| dir.exists()));
+            assert!(foreign_file.exists());
+            assert!(context.state_dir.exists());
+            assert!(context.artifact_dir.exists());
+            assert!(context.tmp_dir.exists());
+
+            drop(live);
+            assert!(!context.state_dir.exists());
+            assert!(!context.artifact_dir.exists());
+            assert!(fs::symlink_metadata(&context.tmp_dir).is_err());
+            run_dir.cleanup();
+        });
     }
 
     /// Put a completed run directory on disk: owner metadata, no pin, a dead

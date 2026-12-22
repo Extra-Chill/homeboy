@@ -468,6 +468,11 @@ fn compact_pressure(
         "disk": pressure.disk.as_ref().map(|disk| serde_json::json!({
             "used_bytes": disk.used_bytes, "free_bytes": disk.free_bytes,
         })),
+        // A small tmpfs can run out of either, so both stay visible here.
+        "system_temp": pressure.system_temp.as_ref().map(|temp| serde_json::json!({
+            "used_bytes": temp.used_bytes, "free_bytes": temp.free_bytes,
+            "free_inodes": temp.free_inodes,
+        })),
         "memory": pressure.memory,
         "load_per_cpu": pressure.load.as_ref().map(|load| load.load_per_cpu),
         "roots": pressure.roots.iter().map(|root| serde_json::json!({

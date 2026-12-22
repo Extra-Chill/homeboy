@@ -713,6 +713,7 @@ impl HermeticTestContext {
             )
             .env("HOMEBOY_ARTIFACT_ROOT", self.artifact_dir())
             .env("HOMEBOY_RUNTIME_TMPDIR", self.runtime_dir())
+            .env_remove(crate::engine::temp::HOST_RUNTIME_TMPDIR_ENV)
             .env("TMPDIR", self.temp_dir())
             .env("TEMP", self.temp_dir())
             .env("TMP", self.temp_dir())
@@ -1099,6 +1100,7 @@ impl HomeGuard {
         let prior_root_env: Vec<(&'static str, Option<String>)> =
             crate::paths::HOMEBOY_ROOT_ENV_VARS
                 .iter()
+                .chain([&crate::engine::temp::HOST_RUNTIME_TMPDIR_ENV])
                 .map(|name| (*name, std::env::var(name).ok()))
                 .collect();
         let prior_daemon_state_dir = std::env::var(crate::paths::DAEMON_STATE_DIR_ENV).ok();
@@ -1142,6 +1144,8 @@ impl HomeGuard {
         for name in crate::paths::HOMEBOY_ROOT_ENV_VARS {
             std::env::remove_var(name);
         }
+        // A gate running this suite names the host's real runtime temp root.
+        std::env::remove_var(crate::engine::temp::HOST_RUNTIME_TMPDIR_ENV);
         std::env::set_var(crate::paths::DAEMON_STATE_DIR_ENV, context.daemon_dir());
         std::env::set_var(TEST_DAEMON_NAMESPACE_ENV, context.daemon_dir());
         std::env::set_var(

@@ -840,6 +840,87 @@ fn a_data_root_over_budget_falls_back_to_the_short_runtime_root() {
     });
 }
 
+/// #20914: an isolated home is always too deep, and its bulk temp belongs on
+/// the host's data volume rather than in memory-backed `/tmp`.
+#[cfg(unix)]
+#[test]
+fn a_data_root_over_budget_prefers_the_inherited_host_runtime_root() {
+    with_isolated_home(|home| {
+        let long_data_root = home.path().join("d".repeat(80));
+        env::set_var(runtime_tmpdir_env(), &long_data_root);
+        let host = owned_runtime_tmp_root();
+        let _host_env =
+            crate::test_support::EnvVarGuard::set(super::HOST_RUNTIME_TMPDIR_ENV, host.path());
+        let host_root = host.path().canonicalize().unwrap();
+        // A second level of isolation passes the same host root on.
+        assert_eq!(super::host_runtime_tmp_root().as_deref(), Some(host.path()));
+
+        let run_dir = super::super::super::run_dir::RunDir::create().expect("run dir");
+        let invocation = super::super::super::invocation::InvocationGuard::acquire(
+            &run_dir,
+            &super::super::super::invocation::InvocationRequirements::default(),
+        )
+        .expect("invocation");
+        let workload = RuntimeTempOwner::allocate("gate", "test").expect("workload temp");
+        let exported = [
+            invocation.context().tmp_dir,
+            PathBuf::from(&workload.child_env_vars()[0].1),
+        ];
+        let resolved = exported.clone().map(|path| path.canonicalize().unwrap());
+        for path in exported.iter().chain(&resolved) {
+            crate::engine::invocation::enforce_path_budget(path).expect("socket-safe TMPDIR");
+        }
+        for path in &resolved {
+            assert!(path.starts_with(&host_root), "{}", path.display());
+            assert_eq!(
+                read_run_owner(path).unwrap().placement.as_deref(),
+                Some("host-runtime-root")
+            );
+            fs::write(path.join("payload.bin"), vec![b'x'; 4096]).unwrap();
+        }
+
+        // The host sweeps this root as its own.
+        env::set_var(runtime_tmpdir_env(), host.path());
+        let mut options = bounded_options(true, None);
+        options.older_than_days = 0;
+        assert_eq!(
+            cleanup_runtime_tmp_bounded(options).unwrap().removed_count,
+            0
+        );
+        drop(workload);
+        drop(invocation);
+        assert!(exported
+            .iter()
+            .all(|alias| fs::symlink_metadata(alias).is_err()));
+        assert_eq!(
+            cleanup_runtime_tmp_bounded(options).unwrap().removed_count,
+            2
+        );
+        assert!(resolved.iter().all(|path| !path.exists()));
+
+        run_dir.cleanup();
+    });
+}
+
+/// A host root that is itself too deep is not aliased; the last resort is used.
+#[cfg(unix)]
+#[test]
+fn an_over_budget_host_runtime_root_is_not_used() {
+    with_isolated_home(|home| {
+        let deep = home.path().join("d".repeat(80));
+        env::set_var(runtime_tmpdir_env(), &deep);
+        let _host_env = crate::test_support::EnvVarGuard::set(
+            super::HOST_RUNTIME_TMPDIR_ENV,
+            deep.join("host"),
+        );
+        assert_eq!(super::host_runtime_tmp_root(), None);
+        let (path, _pin, placement) =
+            socket_safe_run_temp_dir("0123456789", "gate", None).expect("last resort");
+        assert_eq!(placement, TempPlacement::InvocationRuntimeRoot);
+        assert!(path.starts_with(crate::engine::invocation::invocation_runtime_root().unwrap()));
+    });
+}
+
 /// Cleanup has to find fallback-placed bytes, and must not mistake a live
 /// invocation's state directories — siblings in the same root, with no owner
 /// record — for strays.
