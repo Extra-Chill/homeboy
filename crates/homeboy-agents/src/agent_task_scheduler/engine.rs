@@ -1,3 +1,4 @@
+use crate::agent_task::WorkspaceEvidence;
 use homeboy_core::git::run_git_trimmed;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -5,6 +6,7 @@ use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::agent_task::AgentTaskProviderReadinessExhaustion;
 use crate::agent_task_service::DerivedCookBaselineCapability;
 
 use super::scheduling::UsageCapSkip;
@@ -423,26 +425,17 @@ impl AgentTaskScheduler {
                         );
                     }
                 }
-                let rotation_index = request
-                    .metadata
-                    .pointer("/provider_readiness_routing/next_rotation_index")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|index| index as usize)
-                    .unwrap_or_else(|| {
-                        rotation_policy.as_ref().map_or(0, |policy| {
-                            AgentTaskScheduleSupport::initial_rotation_index(&request, policy)
-                        })
-                    });
-                let rotation_transitions_used = request
-                    .metadata
-                    .pointer("/provider_readiness_routing/provider_rotations_used")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or_default() as usize;
-                let readiness_skips = request
-                    .metadata
-                    .pointer("/provider_readiness_routing/skipped")
-                    .and_then(serde_json::Value::as_array)
-                    .cloned()
+                let readiness_routing = request
+                    .provider_readiness_routing
+                    .clone()
+                    .unwrap_or_default();
+                let rotation_index = readiness_routing.next_rotation_index.unwrap_or_else(|| {
+                    rotation_policy.as_ref().map_or(0, |policy| {
+                        AgentTaskScheduleSupport::initial_rotation_index(&request, policy)
+                    })
+                });
+                let rotation_transitions_used = readiness_routing
+                    .provider_rotations_used
                     .unwrap_or_default();
                 ScheduledTask {
                     workspace_key: AgentTaskScheduleSupport::workspace_key(&request),
@@ -455,10 +448,7 @@ impl AgentTaskScheduler {
                     rotation_index,
                     rotation_transitions_used,
                     rotation_attempts: Vec::new(),
-                    readiness_skips: readiness_skips
-                        .into_iter()
-                        .filter_map(|value| serde_json::from_value(value).ok())
-                        .collect(),
+                    readiness_skips: readiness_routing.skipped,
                     capacity_key: None,
                     candidate_artifacts: Vec::new(),
                     retry_attempts: Vec::new(),
@@ -842,9 +832,8 @@ impl AgentTaskScheduler {
                     record_completed_outcome(&mut completed_by_task, &mut outcomes, outcome);
                     continue;
                 }
-                let source_identity_valid = request
-                    .metadata
-                    .get("cook_workspace_identity")
+                let source_identity_valid = WorkspaceEvidence::Identity
+                    .get(&request.metadata)
                     .map(|attestation| {
                         request.workspace.root.as_deref().is_some_and(|root| {
                             crate::agent_task_workspace_identity::workspace_matches_attestation(
@@ -1037,9 +1026,8 @@ impl AgentTaskScheduler {
                     cancellation: task_cancellation.clone(),
                     lifecycle_store: self.durable_lifecycle_store().ok().cloned(),
                     provider_capacity_key: scheduled.capacity_key.clone(),
-                    cook_attempt_scratch: request
-                        .metadata
-                        .get("cook_workspace_identity")
+                    cook_attempt_scratch: WorkspaceEvidence::Identity
+                        .get(&request.metadata)
                         .map(|_| scratch.path.clone()),
                 };
 
@@ -1396,10 +1384,8 @@ impl AgentTaskScheduler {
                     let candidate_ready_for_convergence = outcome.failure_classification
                         != Some(AgentTaskFailureClassification::Stalled)
                         && outcome.outcome_candidate().is_some();
-                    let cook_auth_blocked = running_task
-                        .request
-                        .metadata
-                        .get("cook_workspace_identity")
+                    let cook_auth_blocked = WorkspaceEvidence::Identity
+                        .get(&running_task.request.metadata)
                         .is_some()
                         && crate::agent_task_provider::credentials_rejected(&outcome);
                     let rotation_takes_over = !cook_auth_blocked
@@ -2600,15 +2586,12 @@ fn provider_readiness_exhausted_outcome(
                 .unwrap_or_else(|| readiness_exhaustion_message(&scheduled.readiness_skips)),
             data: diagnostic_data,
         }],
+        provider_readiness_exhaustion: Some(AgentTaskProviderReadinessExhaustion {
+            classifications: classifications.into_iter().map(str::to_string).collect(),
+            retryable,
+        }),
         ..Default::default()
     };
-    if !outcome.metadata.is_object() {
-        outcome.metadata = serde_json::json!({});
-    }
-    outcome.metadata["provider_readiness_exhaustion"] = serde_json::json!({
-        "classifications": classifications,
-        "retryable": retryable,
-    });
     attach_pre_dispatch_attempt_history(&mut outcome, scheduled);
     AgentTaskScheduleSupport::attach_readiness_skip_evidence(
         &mut outcome,

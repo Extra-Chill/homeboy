@@ -5,6 +5,11 @@
 aliases). The rich report and tooling footer go to `GITHUB_STEP_SUMMARY` in all
 modes. Inline annotations are independent of comment mode.
 
+The rich report is rendered from the job's `RESULTS` and the result JSON its
+commands already wrote to the output directory. Reporting never runs
+`homeboy review` again. When the action fell back to a release binary, the
+section opens with a `binary-source` warning.
+
 Lint attribution subtracts baseline `lint_findings` fingerprints. If no baseline
 finding set is available, the action uses findings in PR-changed files (GitHub's
 paginated files API); API failure yields no attributed findings. Counts alone can

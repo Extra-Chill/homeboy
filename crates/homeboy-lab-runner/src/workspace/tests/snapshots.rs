@@ -2,6 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use super::git;
 use crate::workspace::sync::workspace_metadata_file;
@@ -417,81 +418,14 @@ fn same_commit_prepared_source_cache_creates_private_job_views_across_worktrees(
         assert!(!std::path::Path::new(&first.remote_path)
             .join("job-only")
             .exists());
-        assert!(runner_root
-            .path()
-            .join("_lab_prepared_sources")
+        let cache_root = runner_root.path().join("_lab_prepared_sources");
+        let cached = cache_root
             .read_dir()
             .expect("prepared cache directory")
-            .next()
-            .is_some());
-        make_cache_fixture_writable(&runner_root.path().join("_lab_prepared_sources"));
-    });
-}
-
-#[test]
-fn prepared_source_cache_retains_a_bounded_completed_working_set() {
-    crate::test_support::with_isolated_home(|_| {
-        let runner_root = tempfile::tempdir().expect("runner root");
-        create_local_runner("lab-local-prepared-cache-retention", runner_root.path());
-        let source = git_source(
-            "homeboy@prepared-cache-retention",
-            "fix/prepared-cache",
-            "one\n",
-        );
-        git(
-            source.path(),
-            &[
-                "remote",
-                "add",
-                "origin",
-                "https://example.test/prepared-cache-retention.git",
-            ],
-        );
-        let mut options = sync_options(
-            source.path().display().to_string(),
-            Some("job-0".to_string()),
-        );
-        options.mode = RunnerWorkspaceSyncMode::Git;
-        options.controller_routed_git = true;
-
-        for index in 0..=8 {
-            fs::write(source.path().join("file.txt"), format!("source-{index}\n"))
-                .expect("update source");
-            git(source.path(), &["add", "."]);
-            git(source.path(), &["commit", "-m", &format!("source {index}")]);
-            options.run_isolation_token = Some(format!("job-{index}"));
-            let (synced, _) = sync_workspace(
-                "lab-local-prepared-cache-retention",
-                options.clone(),
-                &crate::WorkspaceControl::default(),
-            )
-            .expect("materialize source");
-            save_prepared_source_cache(
-                "lab-local-prepared-cache-retention",
-                &synced.local_path,
-                &synced.remote_path,
-            )
-            .expect("save prepared cache");
-        }
-
-        let cache_root = runner_root.path().join("_lab_prepared_sources");
-        let completed = cache_root
-            .read_dir()
-            .expect("prepared cache root")
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                Path::new(&runner_workspace_prepared_source_marker_path(
-                    &entry.path().display().to_string(),
-                ))
-                .is_file()
-            })
-            .count();
-        assert_eq!(completed, 8);
-        for entry in cache_root
-            .read_dir()
-            .expect("prepared cache root")
             .flatten()
-        {
+            .collect::<Vec<_>>();
+        assert!(!cached.is_empty());
+        for entry in cached {
             assert!(
                 !entry.path().join(".homeboy").exists(),
                 "prepared source cache entries carry no in-tree Homeboy state"
@@ -499,6 +433,47 @@ fn prepared_source_cache_retains_a_bounded_completed_working_set() {
         }
         make_cache_fixture_writable(&cache_root);
     });
+}
+
+#[test]
+#[cfg(unix)]
+fn prepared_source_cache_retains_a_bounded_completed_working_set() {
+    let root = tempfile::tempdir().expect("cache root");
+    let cache_root = root.path().join("_lab_prepared_sources");
+    let entries = (0..=8)
+        .map(|index| cache_root.join(format!("revision-{index}")))
+        .collect::<Vec<_>>();
+    let (published, existing) = entries.split_last().expect("cache entries");
+    let now = std::time::SystemTime::now();
+    for (index, entry) in existing.iter().enumerate() {
+        fs::create_dir_all(entry).expect("completed cache entry");
+        write_prepared_source_marker(entry);
+        fs::File::open(entry)
+            .and_then(|dir| dir.set_modified(now - Duration::from_secs(60 - index as u64)))
+            .expect("order cache entries by age");
+    }
+    let source = root.path().join("source");
+    fs::create_dir_all(&source).expect("source");
+
+    let output = run_prepared_source_publisher(published, &cache_root, &source, root.path(), &[]);
+
+    assert!(output.status.success(), "{output:?}");
+    let retained = entries
+        .iter()
+        .filter(|entry| {
+            Path::new(&runner_workspace_prepared_source_marker_path(
+                entry.to_str().unwrap(),
+            ))
+            .is_file()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        retained,
+        entries[1..].iter().collect::<Vec<_>>(),
+        "publishing past the bound drops only the oldest entry: {output:?}"
+    );
+    assert!(!entries[0].exists());
+    make_cache_fixture_writable(&cache_root);
 }
 
 #[test]

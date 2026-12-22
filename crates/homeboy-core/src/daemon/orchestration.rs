@@ -175,7 +175,6 @@ fn drain_work_intents_in(
     mut schedule: impl FnMut(&WorkIntent) -> Result<WorkIntentReceipt>,
 ) -> Result<Value> {
     let now_ms = crate::api_jobs::timestamp_ms();
-    store.release_legacy_receipt_deferrals(now_ms)?;
     let mut scheduled = Vec::new();
     let mut deferred = Vec::new();
     while let Some(intent) = store.next_pending_work_intent(now_ms)? {

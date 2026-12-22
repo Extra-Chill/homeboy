@@ -1007,7 +1007,6 @@ fn retry_lineage_refuses_an_active_successor_and_requires_force_after_terminal_s
             Some(requested_run_id),
             force,
             true,
-            None,
             |_| Ok(json!({})),
         )
     };
@@ -1089,7 +1088,6 @@ fn retry_lineage_does_not_require_force_after_continuation_only_cook_successors(
             Some(requested_run_id),
             false,
             true,
-            None,
             |_| Ok(json!({})),
         )
     };
@@ -1132,7 +1130,6 @@ fn retry_lineage_does_not_require_force_after_continuation_only_cook_successors(
         Some("continuation-only-next"),
         false,
         true,
-        None,
         |_| Ok(json!({})),
     )
     .expect("retrying the newest attempt needs no --force");
@@ -1159,7 +1156,6 @@ fn execution_step_claim_preserves_existing_retry_lineage_metadata() {
         Some(first_retry_id),
         false,
         true,
-        None,
         |_| Ok(json!({})),
     )
     .expect("reserve first retry");
@@ -1169,7 +1165,6 @@ fn execution_step_claim_preserves_existing_retry_lineage_metadata() {
         Some(second_retry_id),
         true,
         true,
-        None,
         |_| Ok(json!({})),
     )
     .expect("record descendant retry");
@@ -1179,7 +1174,6 @@ fn execution_step_claim_preserves_existing_retry_lineage_metadata() {
         &plan,
         Some(first_retry_id),
         Some("fixture-runner".to_string()),
-        None,
         None,
         |_| Ok(json!({ "runner": "fixture-runtime" })),
     )
@@ -2171,8 +2165,10 @@ fn run_outcome_siblings_record_placement_and_acceptance() {
         .expect("read the seeded record back");
     assert_eq!(persisted.execution_placement_decision(), Some(&decision));
     assert_eq!(
-        persisted.metadata["execution_placement_outcome"]["decision_id"],
-        decision.decision_id
+        persisted
+            .execution_placement_outcome()
+            .map(|outcome| &outcome.decision_id),
+        Some(&decision.decision_id)
     );
     assert_eq!(
         persisted

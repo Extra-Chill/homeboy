@@ -467,7 +467,7 @@ pub struct DaemonAttestAbsentResult {
 }
 
 /// Terminalize exactly `job_ids`, each a dead generation's in-scope job with
-/// no recorded child identity, on the operator's attestation that its
+/// no live or unverifiable recorded process, on the operator's attestation that its
 /// workload is gone (#17429, #15556 chaos case 2).
 ///
 /// Startup recovery cannot prove such a job's workload absent, so it leaves it

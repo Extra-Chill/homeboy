@@ -342,6 +342,7 @@ pub fn build_dispatch_plan_with_provider_requirements(
                 "required_capabilities": request.required_capabilities,
                 "runtime_dependency_graph": runtime_dependency_graph_evidence,
             }),
+            provider_readiness_routing: None,
         });
     }
 

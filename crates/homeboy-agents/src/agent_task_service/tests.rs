@@ -2249,8 +2249,11 @@ fn submitted_run_persists_and_executes_its_admitted_fallback_route() {
         let persisted = agent_task_lifecycle::load_plan("submitted-fallback").expect("plan");
         assert_eq!(persisted.tasks[0].executor.model(), Some("test/fallback"));
         assert_eq!(
-            persisted.tasks[0].metadata["provider_readiness_routing"]["next_rotation_index"],
-            1
+            persisted.tasks[0]
+                .provider_readiness_routing
+                .as_ref()
+                .and_then(|routing| routing.next_rotation_index),
+            Some(1)
         );
     });
 }
@@ -3089,7 +3092,13 @@ fn superseded_workflow_cook_step_follows_its_owner_until_it_settles() {
         agent_task_lifecycle::rewrite_record_for_test(superseded, |record| {
             agent_task_lifecycle::set_run_state(record, RunExecutionState::Cancelled);
             record.metadata["cook_id"] = serde_json::json!(superseded);
-            record.metadata["superseded_by_active_cook"] = serde_json::json!({"cook_id": owner});
+            record
+                .cook_workspace_binding_for_test()
+                .superseded_by_active_cook = Some(agent_task_lifecycle::ActiveCookWorkspaceOwner {
+                cook_id: owner.to_string(),
+                worktree: "repo@branch".into(),
+                path: "/repo".into(),
+            });
         })
         .unwrap();
         assert!(matches!(
@@ -3132,7 +3141,13 @@ fn superseded_workflow_cook_step_settles_when_its_owner_mission_is_fenced() {
         agent_task_lifecycle::rewrite_record_for_test(superseded, |record| {
             agent_task_lifecycle::set_run_state(record, RunExecutionState::Cancelled);
             record.metadata["cook_id"] = serde_json::json!(superseded);
-            record.metadata["superseded_by_active_cook"] = serde_json::json!({"cook_id": owner});
+            record
+                .cook_workspace_binding_for_test()
+                .superseded_by_active_cook = Some(agent_task_lifecycle::ActiveCookWorkspaceOwner {
+                cook_id: owner.to_string(),
+                worktree: "repo@branch".into(),
+                path: "/repo".into(),
+            });
         })
         .unwrap();
         let pending = super::cook_step::workflow_cook_outcome(superseded);
@@ -5496,6 +5511,7 @@ fn test_plan() -> AgentTaskPlan {
             output_declarations: Vec::new(),
             runtime_tools: Vec::new(),
             metadata: Value::Null,
+            provider_readiness_routing: None,
         }],
     )
 }

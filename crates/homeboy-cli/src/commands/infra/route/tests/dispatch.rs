@@ -1,6 +1,7 @@
 #![cfg(test)]
 
 use super::*;
+use homeboy::agents::agent_task::WorkspaceEvidence;
 
 #[test]
 fn runner_readiness_query_dispatches_once_to_selected_runner_without_global_flags() {
@@ -598,10 +599,7 @@ fn durable_placement_identity_survives_workspace_exception_retry_continuation_an
             )
             .expect("preserve placement decision");
             assert_eq!(decision.decision_id, initial.decision_id, "{run_id}");
-            assert!(plan
-                .metadata
-                .get("execution_placement_invalidated")
-                .is_none());
+            assert!(plan.execution_placement_invalidation.is_none());
             agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("persist attempt");
             homeboy_agents::agent_task_lifecycle::record_execution_placement_outcome(
                 run_id,
@@ -622,8 +620,10 @@ fn durable_placement_identity_survives_workspace_exception_retry_continuation_an
                 Some(initial.decision_id.as_str())
             );
             assert_eq!(
-                record.metadata["execution_placement_outcome"]["decision_id"],
-                initial.decision_id
+                record
+                    .execution_placement_outcome()
+                    .map(|outcome| &outcome.decision_id),
+                Some(&initial.decision_id)
             );
         }
 
@@ -645,25 +645,19 @@ fn durable_placement_identity_survives_workspace_exception_retry_continuation_an
             Some(&replacement_workspace),
         )
         .expect("replace stale decision");
-        assert_ne!(
-            replacement.decision_id,
-            replacement_plan.metadata["execution_placement_invalidated"]["prior_decision_id"]
-        );
-        assert_eq!(
-            replacement_plan.metadata["execution_placement_invalidated"]["reasons"],
-            serde_json::json!(["workspace_changed"])
-        );
+        let invalidation = replacement_plan
+            .execution_placement_invalidation
+            .clone()
+            .expect("replaced decision evidence");
+        assert_ne!(replacement.decision_id, invalidation.prior_decision_id);
+        assert_eq!(invalidation.reasons, ["workspace_changed"]);
         agent_task_lifecycle::submit_plan(&replacement_plan, Some("workspace-replacement"))
             .expect("persist replacement");
         let replacement_record = agent_task_lifecycle::reconcile_status("workspace-replacement")
             .expect("replacement record");
         assert_eq!(
-            replacement_record.metadata["execution_placement_invalidated"]["prior_decision_id"],
-            replacement_plan.metadata["execution_placement_invalidated"]["prior_decision_id"]
-        );
-        assert_eq!(
-            replacement_record.metadata["execution_placement_invalidated"]["reasons"],
-            serde_json::json!(["workspace_changed"])
+            replacement_record.execution_placement_invalidation(),
+            Some(&invalidation)
         );
         homeboy_agents::agent_task_lifecycle::record_execution_placement_outcome(
             "workspace-replacement",
@@ -679,8 +673,10 @@ fn durable_placement_identity_survives_workspace_exception_retry_continuation_an
         let replacement_record = agent_task_lifecycle::reconcile_status("workspace-replacement")
             .expect("replacement record");
         assert_eq!(
-            replacement_record.metadata["execution_placement_outcome"]["decision_id"],
-            replacement.decision_id
+            replacement_record
+                .execution_placement_outcome()
+                .map(|outcome| &outcome.decision_id),
+            Some(&replacement.decision_id)
         );
     });
 }
@@ -841,10 +837,12 @@ fn cook_dispatch_stages_runner_identity_without_starting_handoff_lease() {
             0
         );
         assert!(
-            record.metadata["execution_placement_invalidated"]["reasons"]
-                .as_array()
-                .expect("placement invalidation reasons")
-                .contains(&serde_json::json!("workspace_changed")),
+            record
+                .execution_placement_invalidation()
+                .expect("placement invalidation")
+                .reasons
+                .iter()
+                .any(|reason| reason == "workspace_changed"),
             "materializing the planned destination replaces the pre-admission placement identity"
         );
         let placement_decision = record
@@ -1558,9 +1556,12 @@ fn cook_lab_source_uses_the_recorded_execution_worktree_not_controller_context()
             }))
             .expect("materialized ordinary workspace")],
         );
-        plan.tasks[0].metadata["cook_continuation_workspace"] = serde_json::json!({
-            "candidate_source_root": execution_workspace.path(),
-        });
+        WorkspaceEvidence::Continuation.set(
+            &mut plan.tasks[0].metadata,
+            serde_json::json!({
+                "candidate_source_root": execution_workspace.path(),
+            }),
+        );
         let dispatcher = LabCookAttemptDispatcher {
             runner_id: "missing-homeboy-lab".to_string(),
             placement_decision: fixture_preflight_decision(
@@ -2864,7 +2865,9 @@ fn retry_handoff_restores_distinct_cook_candidate_source_after_baseline_cleanup(
             Some(source.path().to_str().expect("source path"))
         );
         assert_eq!(
-            handoff.plan.tasks[0].metadata["cook_continuation_workspace"]["task_workspace"]["root"],
+            WorkspaceEvidence::Continuation
+                .get(&handoff.plan.tasks[0].metadata)
+                .unwrap_or(&serde_json::Value::Null)["task_workspace"]["root"],
             serde_json::json!(managed.path())
         );
     });
@@ -4615,9 +4618,12 @@ fn controller_owned_agent_task_attempt_waits_for_lab_runner_eligibility() {
         let waiting = waiting_record.expect("record observed while waiting");
         assert!(!waiting.state().is_terminal(), "the attempt stays pending");
         assert!(waiting.metadata["pre_execution_failure"].is_null());
-        assert!(waiting.metadata["lab_admission_wait"]["blocker"]
-            .as_str()
-            .is_some_and(|blocker| blocker == "homeboy-lab refused: not connected"));
+        assert_eq!(
+            waiting
+                .admission_wait()
+                .and_then(|wait| wait.blocker.as_deref()),
+            Some("homeboy-lab refused: not connected")
+        );
 
         let refusal =
             super::controller_lab_local_refusal(run_id, "homeboy-lab", local_route(&decision));
@@ -4678,7 +4684,9 @@ fn controller_owned_agent_task_attempt_refuses_permanent_lab_fallback_on_first_p
         assert_eq!(error.retryable, Some(false));
         assert!(error.details.get("substrate_waited_seconds").is_none());
         let record = agent_task_lifecycle::exact_record(run_id).expect("read attempt");
-        assert!(record.metadata["lab_admission_wait"]["blocker"].is_null());
+        assert!(record
+            .admission_wait()
+            .is_some_and(|wait| wait.blocker.is_none()));
 
         let expired = super::await_controller_lab_admission(
             run_id,

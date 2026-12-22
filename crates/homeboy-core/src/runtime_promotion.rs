@@ -390,9 +390,7 @@ pub fn protect_runtime_selection_waiting_with_status(
     let root = paths::runtime_promotion_dir()?;
     fs::create_dir_all(&root).map_err(io("create runtime promotion directory"))?;
     let admission_lock = open_admission_lock(&root)?;
-    let started = Instant::now();
-    let deadline = started + timeout;
-    let mut last_progress = None;
+    let mut wait = AdmissionWait::new(Some(timeout), &mut progress);
     loop {
         match FileExt::try_lock_shared(&admission_lock) {
             Ok(true) => break,
@@ -402,8 +400,7 @@ pub fn protect_runtime_selection_waiting_with_status(
                 })? {
                     Some(owner) => owner,
                     None => {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
+                        let Ok(pause) = wait.next_poll(Instant::now(), COMPATIBLE_WAIT_POLL) else {
                             match FileExt::try_lock_shared(&admission_lock) {
                                 Ok(true) => break,
                                 Ok(false) => {
@@ -413,35 +410,15 @@ pub fn protect_runtime_selection_waiting_with_status(
                                     return Err(io("protect runtime selection")(error));
                                 }
                             }
-                        }
-                        std::thread::sleep(remaining.min(COMPATIBLE_WAIT_POLL));
+                        };
+                        std::thread::sleep(pause);
                         continue;
                     }
                 };
-                if last_progress
-                    .is_none_or(|last: Instant| last.elapsed() >= COMPATIBLE_WAIT_HEARTBEAT)
-                {
-                    progress(RuntimePromotionWaitEvent {
-                        schema: "homeboy/runtime-promotion-admission/v1",
-                        state: "queued",
-                        resource_class: "runtime_promotion",
-                        wait_timeout_ms: timeout.as_millis(),
-                        waited_ms: started.elapsed().min(timeout).as_millis(),
-                        wait_stage: "os_lock",
-                        owner_pid: owner.pid,
-                        owner_operation: owner.operation.clone(),
-                        owner_operation_id: owner.operation_id.clone(),
-                        owner_status_command: owner.status_command.clone(),
-                        target: owner.target.clone(),
-                        owner_generation: owner.generation.clone(),
-                    });
-                    last_progress = Some(Instant::now());
+                if wait.heartbeat_due(Instant::now()) {
+                    wait.publish(&owner, "os_lock");
                 }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(wait_timeout_error(&owner, timeout, "os_lock"));
-                }
-                std::thread::sleep(remaining.min(COMPATIBLE_WAIT_POLL));
+                wait.pause(&owner, "os_lock", COMPATIBLE_WAIT_POLL)?;
             }
             Err(error) => return Err(io("protect runtime selection")(error)),
         }
@@ -603,19 +580,10 @@ fn acquire_waiting_for_compatible_key_and_status(
     let target = target.into();
     let compatibility_key = compatibility_key.into();
     let generation = current_generation();
-    let started = Instant::now();
-    let deadline = started + timeout;
+    let mut admission = AdmissionWait::new(Some(timeout), &mut progress);
     let mut last_owner = None;
-    let mut last_progress = None;
 
     loop {
-        let mut admission = BoundedAdmission {
-            timeout,
-            started,
-            deadline,
-            progress: &mut progress,
-            last_progress: &mut last_progress,
-        };
         match acquire_lease(
             root,
             operation,
@@ -637,42 +605,83 @@ fn acquire_waiting_for_compatible_key_and_status(
                     return Err(error);
                 }
                 let owner_identity = blocker_identity(&owner);
-                if last_owner.as_ref() != Some(&owner_identity) || admission.should_publish() {
+                if last_owner.as_ref() != Some(&owner_identity)
+                    || admission.heartbeat_due(Instant::now())
+                {
                     admission.publish(&owner, "lease_record");
                     last_owner = Some(owner_identity);
                 }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(wait_timeout_error(&owner, timeout, "lease_record"));
-                }
-                std::thread::sleep(remaining.min(COMPATIBLE_WAIT_POLL));
+                admission.pause(&owner, "lease_record", COMPATIBLE_WAIT_POLL)?;
             }
             Err(error) => return Err(error),
         }
     }
 }
 
-struct BoundedAdmission<'a> {
-    timeout: Duration,
+/// Deadline and heartbeat state shared by every promotion admission wait.
+struct AdmissionWait<'a> {
+    /// `None` waits for as long as the admission owner is live.
+    timeout: Option<Duration>,
     started: Instant,
-    deadline: Instant,
     progress: &'a mut dyn FnMut(RuntimePromotionWaitEvent),
-    last_progress: &'a mut Option<Instant>,
+    last_progress: Option<Instant>,
 }
 
-impl BoundedAdmission<'_> {
-    fn should_publish(&self) -> bool {
+impl<'a> AdmissionWait<'a> {
+    fn new(
+        timeout: Option<Duration>,
+        progress: &'a mut dyn FnMut(RuntimePromotionWaitEvent),
+    ) -> Self {
+        Self {
+            timeout,
+            started: Instant::now(),
+            progress,
+            last_progress: None,
+        }
+    }
+
+    fn heartbeat_due(&self, now: Instant) -> bool {
         self.last_progress
-            .is_none_or(|last| last.elapsed() >= COMPATIBLE_WAIT_HEARTBEAT)
+            .is_none_or(|last| now.duration_since(last) >= COMPATIBLE_WAIT_HEARTBEAT)
+    }
+
+    /// How long to sleep before the next attempt, or the spent timeout.
+    fn next_poll(&self, now: Instant, poll: Duration) -> std::result::Result<Duration, Duration> {
+        let Some(timeout) = self.timeout else {
+            return Ok(poll);
+        };
+        let remaining = timeout.saturating_sub(now.duration_since(self.started));
+        if remaining.is_zero() {
+            return Err(timeout);
+        }
+        Ok(remaining.min(poll))
+    }
+
+    fn pause(
+        &self,
+        owner: &RuntimePromotionLeaseRecord,
+        wait_stage: &'static str,
+        poll: Duration,
+    ) -> Result<()> {
+        let pause = self
+            .next_poll(Instant::now(), poll)
+            .map_err(|timeout| wait_timeout_error(owner, timeout, wait_stage))?;
+        std::thread::sleep(pause);
+        Ok(())
     }
 
     fn publish(&mut self, owner: &RuntimePromotionLeaseRecord, wait_stage: &'static str) {
+        let waited = self.started.elapsed();
         (self.progress)(RuntimePromotionWaitEvent {
             schema: "homeboy/runtime-promotion-admission/v1",
             state: "queued",
             resource_class: "runtime_promotion",
-            wait_timeout_ms: self.timeout.as_millis(),
-            waited_ms: self.started.elapsed().min(self.timeout).as_millis(),
+            // 0 means the wait is bounded by owner liveness.
+            wait_timeout_ms: self.timeout.map_or(0, |timeout| timeout.as_millis()),
+            waited_ms: self
+                .timeout
+                .map_or(waited, |timeout| waited.min(timeout))
+                .as_millis(),
             wait_stage,
             owner_pid: owner.pid,
             owner_operation: owner.operation.clone(),
@@ -681,11 +690,7 @@ impl BoundedAdmission<'_> {
             target: owner.target.clone(),
             owner_generation: owner.generation.clone(),
         });
-        *self.last_progress = Some(Instant::now());
-    }
-
-    fn remaining(&self) -> Duration {
-        self.deadline.saturating_duration_since(Instant::now())
+        self.last_progress = Some(Instant::now());
     }
 }
 
@@ -695,7 +700,7 @@ fn acquire_lease(
     target: String,
     compatibility_key: String,
     owner_status: Option<RuntimePromotionOwnerStatus>,
-    mut admission: Option<&mut BoundedAdmission<'_>>,
+    mut admission: Option<&mut AdmissionWait<'_>>,
 ) -> Result<RuntimePromotionLease> {
     fs::create_dir_all(root).map_err(io("create runtime promotion directory"))?;
     let path = root.join(LEASE_DIR);
@@ -705,6 +710,7 @@ fn acquire_lease(
     let mut lease = match acquire_lease_dir_with_retry(
         || create_lease_dir(&path),
         || read_record_for_acquisition(&path),
+        admission.as_deref(),
     )? {
         None => {
             let capability = uuid::Uuid::new_v4().to_string();
@@ -832,29 +838,37 @@ fn acquire_lease(
 
 /// Create the lease directory or return its existing record. A previous owner
 /// can remove its directory after our create attempt observes it. Publication
-/// also has a brief mkdir-to-record window, so readers retry within a bounded
-/// interval when the record is not yet visible.
+/// also has a mkdir-to-record window, so readers retry when the record is not
+/// visible. A slow disk can stretch either window, so a waiting caller spends its
+/// own deadline on it; other callers retry within a short bounded interval.
 fn acquire_lease_dir_with_retry<Create, Read>(
     mut create: Create,
     mut read: Read,
+    wait: Option<&AdmissionWait<'_>>,
 ) -> Result<Option<RuntimePromotionLeaseRecord>>
 where
     Create: FnMut() -> std::io::Result<()>,
     Read: FnMut() -> std::result::Result<RuntimePromotionLeaseRecord, LeaseRecordReadError>,
 {
-    for attempt in 0..=ACQUIRE_DISAPPEARED_LEASE_RETRIES {
+    let mut attempt = 0;
+    loop {
         match create() {
             Ok(()) => return Ok(None),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => match read() {
                 Ok(record) => return Ok(Some(record)),
-                Err(LeaseRecordReadError::Disappeared(_))
-                    if attempt < ACQUIRE_DISAPPEARED_LEASE_RETRIES =>
-                {
-                    std::thread::sleep(Duration::from_millis(2));
-                    continue;
-                }
                 Err(LeaseRecordReadError::Disappeared(error)) => {
-                    return Err(io("read runtime promotion lease")(error));
+                    let pause = if attempt < ACQUIRE_DISAPPEARED_LEASE_RETRIES {
+                        Some(Duration::from_millis(2))
+                    } else {
+                        wait.and_then(|wait| {
+                            wait.next_poll(Instant::now(), COMPATIBLE_WAIT_POLL).ok()
+                        })
+                    };
+                    let Some(pause) = pause else {
+                        return Err(io("read runtime promotion lease")(error));
+                    };
+                    attempt += 1;
+                    std::thread::sleep(pause);
                 }
                 Err(LeaseRecordReadError::Failure(error)) => return Err(error),
             },
@@ -866,8 +880,6 @@ where
             }
         }
     }
-
-    unreachable!("the bounded acquisition loop always returns")
 }
 
 impl RuntimePromotionLease {
@@ -880,19 +892,10 @@ impl RuntimePromotionLease {
         mut progress: impl FnMut(RuntimePromotionWaitEvent),
     ) -> Result<()> {
         self.assert_generation()?;
-        let started = Instant::now();
-        let mut last_progress = None;
-        let mut admission = BoundedAdmission {
-            timeout,
-            started,
-            deadline: started + timeout,
-            progress: &mut progress,
-            last_progress: &mut last_progress,
-        };
         wait_for_foreign_generation_pins(
             self.path.parent().expect("lease root"),
             self,
-            &mut admission,
+            &mut AdmissionWait::new(Some(timeout), &mut progress),
         )
     }
 
@@ -1135,60 +1138,30 @@ fn pin_cook_generation_with_deadline(
         .transpose()?;
     let _admission_lock = if transaction.is_none() {
         let admission_lock = open_admission_lock(&promotion_root)?;
-        let started = Instant::now();
-        let deadline = timeout.map(|timeout| started + timeout);
-        let mut last_progress: Option<Instant> = None;
+        let mut wait = AdmissionWait::new(timeout, &mut progress);
         let mut wait_span = None;
         loop {
             if is_cancelled() {
-                return Err(pin_admission_cancelled(started.elapsed()));
+                return Err(pin_admission_cancelled(wait.started.elapsed()));
             }
             match FileExt::try_lock_shared(&admission_lock) {
                 Ok(true) => break,
                 Ok(false) => {
                     let owner = admission_lock_owner(&promotion_root.join(LEASE_DIR))?;
-                    if last_progress.is_none_or(|last| last.elapsed() >= COMPATIBLE_WAIT_HEARTBEAT)
-                    {
-                        progress(RuntimePromotionWaitEvent {
-                            schema: "homeboy/runtime-promotion-admission/v1",
-                            state: "queued",
-                            resource_class: "runtime_promotion",
-                            // 0 means the wait is bounded by owner liveness.
-                            wait_timeout_ms: timeout.map_or(0, |timeout| timeout.as_millis()),
-                            waited_ms: timeout
-                                .map_or(started.elapsed(), |timeout| started.elapsed().min(timeout))
-                                .as_millis(),
-                            wait_stage: "os_lock",
-                            owner_pid: owner.pid,
-                            owner_operation: owner.operation.clone(),
-                            owner_operation_id: owner.operation_id.clone(),
-                            owner_status_command: owner.status_command.clone(),
-                            target: owner.target.clone(),
-                            owner_generation: owner.generation.clone(),
-                        });
-                        last_progress = Some(Instant::now());
+                    if wait.heartbeat_due(Instant::now()) {
+                        wait.publish(&owner, "os_lock");
                     }
-                    let remaining =
-                        deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-                    if remaining != Some(Duration::ZERO) {
-                        wait_span.get_or_insert_with(|| {
-                            homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-                                .into_guard("admit.runtime.wait")
-                                .with_blocking_reason("lease")
-                        });
-                    }
-                    let Some((remaining, timeout)) = remaining.zip(timeout) else {
-                        std::thread::sleep(COMPATIBLE_WAIT_POLL);
-                        continue;
-                    };
-                    if remaining.is_zero() {
-                        return Err(pin_admission_wait_timeout(
-                            &owner,
-                            timeout,
-                            started.elapsed(),
-                        ));
-                    }
-                    std::thread::sleep(remaining.min(COMPATIBLE_WAIT_POLL));
+                    let pause = wait
+                        .next_poll(Instant::now(), COMPATIBLE_WAIT_POLL)
+                        .map_err(|timeout| {
+                            pin_admission_wait_timeout(&owner, timeout, wait.started.elapsed())
+                        })?;
+                    wait_span.get_or_insert_with(|| {
+                        homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                            .into_guard("admit.runtime.wait")
+                            .with_blocking_reason("lease")
+                    });
+                    std::thread::sleep(pause);
                 }
                 Err(error) => return Err(io("join runtime promotion admission")(error)),
             }
@@ -1967,7 +1940,7 @@ fn capability_matches_record(
 fn wait_for_foreign_generation_pins(
     root: &Path,
     waiting_lease: &RuntimePromotionLease,
-    admission: &mut BoundedAdmission<'_>,
+    admission: &mut AdmissionWait<'_>,
 ) -> Result<()> {
     let pins = root.join(PIN_DIR);
     if !pins.exists() {
@@ -1995,22 +1968,14 @@ fn wait_for_foreign_generation_pins(
         };
         let owner = pin_owner_record(foreign_pin);
         heartbeat_wait(waiting_lease, admission, &owner, "foreign_generation_pins")?;
-        let remaining = admission.remaining();
-        if remaining.is_zero() {
-            return Err(wait_timeout_error(
-                &owner,
-                admission.timeout,
-                "foreign_generation_pins",
-            ));
-        }
-        std::thread::sleep(remaining.min(PIN_DRAIN_POLL));
+        admission.pause(&owner, "foreign_generation_pins", PIN_DRAIN_POLL)?;
     }
 }
 
 fn wait_for_admission_lock(
     lease: &RuntimePromotionLease,
     admission_lock: &fs::File,
-    admission: &mut BoundedAdmission<'_>,
+    admission: &mut AdmissionWait<'_>,
 ) -> Result<()> {
     loop {
         match admission_lock.try_lock_exclusive() {
@@ -2018,11 +1983,7 @@ fn wait_for_admission_lock(
             Ok(false) => {
                 let owner = admission_lock_owner(&lease.path)?;
                 heartbeat_wait(lease, admission, &owner, "os_lock")?;
-                let remaining = admission.remaining();
-                if remaining.is_zero() {
-                    return Err(wait_timeout_error(&owner, admission.timeout, "os_lock"));
-                }
-                std::thread::sleep(remaining.min(COMPATIBLE_WAIT_POLL));
+                admission.pause(&owner, "os_lock", COMPATIBLE_WAIT_POLL)?;
             }
             Err(error) => return Err(io("reserve runtime promotion admission")(error)),
         }
@@ -2031,11 +1992,11 @@ fn wait_for_admission_lock(
 
 fn heartbeat_wait(
     lease: &RuntimePromotionLease,
-    admission: &mut BoundedAdmission<'_>,
+    admission: &mut AdmissionWait<'_>,
     owner: &RuntimePromotionLeaseRecord,
     wait_stage: &'static str,
 ) -> Result<()> {
-    if admission.should_publish() {
+    if admission.heartbeat_due(Instant::now()) {
         lease.heartbeat()?;
         admission.publish(owner, wait_stage);
     }
@@ -2177,15 +2138,6 @@ mod tests {
     }
 
     #[test]
-    fn killed_owner_is_reclaimed_automatically() {
-        crate::test_support::with_isolated_home(|_| {
-            let mut owner = compatible_wait_owner();
-            owner.kill().expect("kill owner");
-            owner.wait().expect("reap owner");
-            acquire("recovery", "lab").expect("dead owner is reclaimed without a manual takeover");
-        });
-    }
-    #[test]
     fn blocked_diagnostic_names_owner_operation_target_and_followup() {
         let held = RuntimePromotionLeaseRecord {
             schema: "v1".to_string(),
@@ -2247,7 +2199,7 @@ mod tests {
             for _ in 0..3 {
                 assert_eq!(
                     queued_result
-                        .recv_timeout(Duration::from_secs(1))
+                        .recv()
                         .expect("contender reports the current owner"),
                     (std::process::id(), "lab".to_string(), current_generation(),)
                 );
@@ -2264,11 +2216,38 @@ mod tests {
     }
 
     #[test]
-    fn compatible_wait_exposes_the_owner_operation_status_contract() {
+    fn admission_wait_decides_heartbeat_and_deadline_from_supplied_times() {
+        let mut ignore = |_| {};
+        let mut wait = AdmissionWait::new(Some(Duration::from_secs(30)), &mut ignore);
+        let at = |offset| wait.started + offset;
+        let poll = COMPATIBLE_WAIT_POLL;
+        let tick = Duration::from_millis(1);
+        let timeout = Duration::from_secs(30);
+        for (elapsed, bounded) in [
+            (Duration::ZERO, Ok(poll)),
+            (timeout - tick, Ok(tick)),
+            (timeout, Err(timeout)),
+            (timeout * 100, Err(timeout)),
+        ] {
+            assert_eq!(wait.next_poll(at(elapsed), poll), bounded, "{elapsed:?}");
+        }
+        assert!(wait.heartbeat_due(at(Duration::ZERO)), "first is immediate");
+
+        let published = wait.started;
+        wait.last_progress = Some(published);
+        assert!(!wait.heartbeat_due(published + COMPATIBLE_WAIT_HEARTBEAT - tick));
+        assert!(wait.heartbeat_due(published + COMPATIBLE_WAIT_HEARTBEAT));
+
+        wait.timeout = None;
+        assert_eq!(wait.next_poll(published + timeout * 100, poll), Ok(poll));
+    }
+
+    #[test]
+    fn compatible_wait_timeout_leaves_no_queue_state() {
         crate::test_support::with_isolated_home(|_| {
             let owner = acquire_waiting_for_compatible_with_status(
                 "controller upgrade",
-                "active controller",
+                "lab",
                 RuntimePromotionOwnerStatus {
                     operation_id: "upgrade-123".to_string(),
                     status_command: "homeboy self status upgrade-123".to_string(),
@@ -2277,47 +2256,20 @@ mod tests {
                 |_| unreachable!("uncontended owner does not queue"),
             )
             .expect("owner acquires lease");
-            let contender = std::thread::spawn(|| {
-                let events = std::sync::Mutex::new(Vec::new());
+            // Another thread, so the owner's local capability does not apply.
+            let (error, events) = std::thread::spawn(|| {
+                let mut events = Vec::new();
                 let error = acquire_waiting_for_compatible(
-                    "controller upgrade",
-                    "active controller",
-                    Duration::ZERO,
-                    |event| events.lock().expect("collect event").push(event),
+                    "cancelled contender",
+                    "lab",
+                    Duration::from_millis(25),
+                    |event| events.push(event),
                 )
-                .expect_err("live compatible owner remains bounded");
-                (error, events.into_inner().expect("events are not poisoned"))
-            });
-
-            let (error, events) = contender.join().expect("contender exits");
-            drop(owner);
-            assert_eq!(error.code, ErrorCode::RuntimePromotionWaitTimeout);
-            assert_eq!(error.details["holder_operation_id"], "upgrade-123");
-            assert_eq!(
-                error.details["holder_status_command"],
-                "homeboy self status upgrade-123"
-            );
-            assert_eq!(events.len(), 1);
-            assert_eq!(events[0].owner_operation_id.as_deref(), Some("upgrade-123"));
-            assert_eq!(
-                events[0].owner_status_command.as_deref(),
-                Some("homeboy self status upgrade-123")
-            );
-        });
-    }
-
-    #[test]
-    fn compatible_wait_timeout_leaves_no_queue_state() {
-        crate::test_support::with_isolated_home(|_| {
-            let mut owner = compatible_wait_owner();
-            let events = std::sync::Mutex::new(Vec::new());
-            let error = acquire_waiting_for_compatible(
-                "cancelled contender",
-                "lab",
-                Duration::from_millis(25),
-                |event| events.lock().expect("collect admission events").push(event),
-            )
-            .expect_err("bounded contender wait times out");
+                .expect_err("bounded contender wait times out");
+                (error, events)
+            })
+            .join()
+            .expect("contender exits");
             assert_eq!(error.code, ErrorCode::RuntimePromotionWaitTimeout);
             assert_eq!(
                 error.details["queue_state"],
@@ -2325,26 +2277,25 @@ mod tests {
             );
             assert_eq!(error.details["resource_class"], "runtime_promotion");
             assert_eq!(error.details["state"], "busy");
-            let events = events
-                .into_inner()
-                .expect("admission events are not poisoned");
-            assert!(
-                events.len() >= 2,
-                "the queued wait must emit an immediate event and a heartbeat"
+            assert_eq!(error.details["holder_operation_id"], "upgrade-123");
+            assert_eq!(
+                error.details["holder_status_command"],
+                "homeboy self status upgrade-123"
             );
+            assert!(!events.is_empty(), "a queued wait reports its owner");
             assert!(events.iter().all(|event| {
                 event.schema == "homeboy/runtime-promotion-admission/v1"
                     && event.state == "queued"
                     && event.resource_class == "runtime_promotion"
                     && event.target == "lab"
-                    && event.owner_pid == owner.id()
+                    && event.owner_pid == std::process::id()
+                    && event.owner_operation_id.as_deref() == Some("upgrade-123")
+                    && event.owner_status_command.as_deref()
+                        == Some("homeboy self status upgrade-123")
                     && event.wait_timeout_ms == 25
             }));
-            assert!(events
-                .windows(2)
-                .all(|events| events[1].waited_ms >= events[0].waited_ms));
 
-            owner.wait().expect("owner exits");
+            drop(owner);
             acquire("later contender", "lab")
                 .expect("timed-out contender did not leave a queue entry behind");
         });
@@ -2363,19 +2314,22 @@ mod tests {
                 },
             )
             .expect("hold shared controller selection");
-            let events = std::sync::Mutex::new(Vec::new());
+            let mut events = Vec::new();
+            let contend = |timeout, progress: &mut dyn FnMut(RuntimePromotionWaitEvent)| {
+                acquire_waiting_for_target_with_status(
+                    "controller upgrade",
+                    "active controller",
+                    RuntimePromotionOwnerStatus {
+                        operation_id: "upgrade-contender".to_string(),
+                        status_command: "homeboy self status upgrade-contender".to_string(),
+                    },
+                    timeout,
+                    progress,
+                )
+            };
 
-            let error = acquire_waiting_for_target_with_status(
-                "controller upgrade",
-                "active controller",
-                RuntimePromotionOwnerStatus {
-                    operation_id: "upgrade-contender".to_string(),
-                    status_command: "homeboy self status upgrade-contender".to_string(),
-                },
-                Duration::from_millis(250),
-                |event| events.lock().expect("collect admission events").push(event),
-            )
-            .expect_err("the shared OS lock consumes the same bounded deadline");
+            let error = contend(Duration::from_millis(25), &mut |event| events.push(event))
+                .expect_err("the shared OS lock consumes the same bounded deadline");
 
             assert_eq!(error.code, ErrorCode::RuntimePromotionWaitTimeout);
             assert_eq!(error.details["wait_stage"], "os_lock");
@@ -2385,11 +2339,7 @@ mod tests {
                 error.details["holder_operation"],
                 "controller extension refresh"
             );
-            let events = events.into_inner().expect("events are not poisoned");
-            assert!(
-                events.len() >= 2,
-                "OS-lock waiting emits progress heartbeats"
-            );
+            assert!(!events.is_empty(), "OS-lock waiting reports its owner");
             assert!(events.iter().all(|event| event.wait_stage == "os_lock"));
             assert!(events.iter().all(|event| {
                 event.owner_operation_id.as_deref() == Some("upgrade-blocker")
@@ -2399,51 +2349,11 @@ mod tests {
                 !root.join(LEASE_DIR).exists(),
                 "timed-out owner lease is removed"
             );
-            drop(blocker);
-        });
-    }
 
-    #[test]
-    fn shared_selection_blocks_replacement_for_its_full_lifetime() {
-        crate::test_support::with_isolated_home(|_| {
-            let guard = protect_runtime_selection_with_status(
-                "controller extension refresh",
-                "active controller",
-                RuntimePromotionOwnerStatus {
-                    operation_id: "refresh-owner".to_string(),
-                    status_command: "homeboy self status refresh-owner".to_string(),
-                },
-            )
-            .expect("protect extension refresh");
-            let (queued_tx, queued_rx) = std::sync::mpsc::channel();
-            let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
-            let contender = std::thread::spawn(move || {
-                let lease = acquire_waiting_for_target_with_status(
-                    "controller replacement",
-                    "active controller",
-                    RuntimePromotionOwnerStatus {
-                        operation_id: "replacement".to_string(),
-                        status_command: "homeboy self status replacement".to_string(),
-                    },
-                    Duration::from_secs(1),
-                    |_| {
-                        let _ = queued_tx.send(());
-                    },
-                )
-                .expect("replacement acquires after refresh");
-                acquired_tx.send(()).expect("report replacement admission");
-                lease
-            });
-
-            queued_rx
-                .recv_timeout(Duration::from_secs(1))
-                .expect("replacement waits on the shared selection");
-            assert!(acquired_rx.try_recv().is_err());
-            drop(guard);
-            acquired_rx
-                .recv_timeout(Duration::from_secs(1))
-                .expect("replacement proceeds after refresh guard drops");
-            drop(contender.join().expect("replacement exits"));
+            let mut blocker = Some(blocker);
+            contend(Duration::from_secs(1), &mut |_| drop(blocker.take()))
+                .expect("a queued replacement proceeds once the selection is released");
+            assert!(blocker.is_none(), "the replacement waited on the selection");
         });
     }
 
@@ -2492,42 +2402,6 @@ mod tests {
     }
 
     #[test]
-    fn cook_pin_waits_for_a_process_owner_then_dispatches_once() {
-        crate::test_support::with_isolated_home(|_| {
-            let mut owner = cook_pin_admission_owner();
-            let (events_tx, events_rx) = std::sync::mpsc::channel();
-            let release = paths::runtime_promotion_dir()
-                .expect("runtime promotion directory")
-                .join("cook-pin-owner-release");
-            let pin = pin_cook_generation_waiting(
-                "queued-cook",
-                Duration::from_secs(1),
-                || false,
-                |event| {
-                    events_tx.send(event).expect("report cook admission wait");
-                    fs::write(&release, b"release").expect("release observed process owner");
-                },
-            )
-            .expect("cook pin admits after the owner disappears");
-
-            let event = events_rx
-                .recv_timeout(Duration::from_secs(1))
-                .expect("cook wait reports the live owner");
-            assert_eq!(event.owner_pid, owner.id());
-            assert_eq!(event.owner_operation, "process promotion owner");
-            assert_eq!(event.wait_stage, "os_lock");
-            assert!(event.waited_ms <= event.wait_timeout_ms);
-            let pins = paths::runtime_promotion_dir()
-                .expect("runtime promotion directory")
-                .join(PIN_DIR);
-            assert_eq!(fs::read_dir(pins).expect("list dispatched pins").count(), 1);
-
-            owner.wait().expect("owner exits");
-            drop(pin);
-        });
-    }
-
-    #[test]
     fn cook_pin_wait_can_be_cancelled_without_publishing_a_pin() {
         crate::test_support::with_isolated_home(|_| {
             let (owner_ready_tx, owner_ready_rx) = std::sync::mpsc::channel();
@@ -2541,12 +2415,13 @@ mod tests {
             owner_ready_rx
                 .recv()
                 .expect("owner acquires before cancellation test");
-            let cancelled = std::cell::Cell::new(false);
-            let error = pin_cook_generation_waiting(
+            // Cancelling on the second report proves the wait keeps reporting,
+            // however long the heartbeat takes to come round.
+            let reports = std::cell::Cell::new(0);
+            let error = pin_cook_generation_while_owner_live(
                 "cancelled-cook",
-                Duration::from_secs(1),
-                || cancelled.get(),
-                |_| cancelled.set(true),
+                || reports.get() == 2,
+                |_| reports.set(reports.get() + 1),
             )
             .expect_err("cancelled cook does not enter provider execution");
 
@@ -2604,20 +2479,18 @@ mod tests {
             let mut owner = duplicate_cook_admission_owner();
             let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
             let first = std::thread::spawn(move || {
-                pin_cook_generation_waiting(
+                pin_cook_generation_while_owner_live(
                     "duplicate-wait-cook",
-                    Duration::from_secs(1),
                     || false,
                     |event| waiting_tx.send(event).expect("report first waiter"),
                 )
             });
             waiting_rx
-                .recv_timeout(Duration::from_secs(1))
+                .recv()
                 .expect("first waiter publishes durable owner evidence");
 
-            let error = pin_cook_generation_waiting(
+            let error = pin_cook_generation_while_owner_live(
                 "duplicate-wait-cook",
-                Duration::from_secs(1),
                 || false,
                 |_| panic!("duplicate waiter must not emit progress"),
             )
@@ -2640,72 +2513,36 @@ mod tests {
         });
     }
 
-    fn cook_pin_admission_owner() -> std::process::Child {
-        let executable = std::env::current_exe().expect("resolve test executable");
-        let child = Command::new(executable)
-            .args([
-                "--ignored",
-                "--exact",
-                "runtime_promotion::tests::cook_pin_admission_owner_child",
-            ])
-            .spawn()
-            .expect("start process promotion owner");
-        let ready = paths::runtime_promotion_dir()
-            .expect("runtime promotion directory")
-            .join("cook-pin-owner-ready");
-        for _ in 0..100 {
-            if ready.exists() {
-                return child;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("process promotion owner did not acquire the lease");
-    }
-
-    #[test]
-    #[ignore = "invoked by cook pin admission process test"]
-    fn cook_pin_admission_owner_child() {
-        let _lease = acquire("process promotion owner", "controller")
-            .expect("process owner acquires promotion lease");
-        let root = paths::runtime_promotion_dir().expect("runtime promotion directory");
-        fs::write(root.join("cook-pin-owner-ready"), b"ready").expect("publish acquired owner");
-        let started = Instant::now();
-        while !root.join("cook-pin-owner-release").exists() {
-            assert!(
-                started.elapsed() < Duration::from_secs(10),
-                "parent releases owner"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     /// A controller upgrade can hold exclusive admission for minutes while it
     /// rebuilds the binary. Cook admission must keep waiting while that owner
-    /// is alive (past the former fixed 30s deadline) and proceed as soon as the
-    /// owner dies, rather than failing the Cook.
+    /// is alive and proceed as soon as the owner dies, rather than failing the
+    /// Cook. A reported timeout of 0 is a wait without a deadline.
     #[test]
     fn cook_admission_outlasts_a_live_upgrade_owner_and_reclaims_when_it_dies() {
         crate::test_support::with_isolated_home(|_| {
             let mut owner = duplicate_cook_admission_owner();
-            let (done_tx, done_rx) = std::sync::mpsc::channel();
-            let waiter = std::thread::spawn(move || {
-                let pin = pin_cook_generation("cook-behind-upgrade");
-                done_tx.send(()).expect("report admission outcome");
-                pin
-            });
+            let owner_pid = owner.id();
+            let mut events = Vec::new();
+            let pin = pin_cook_generation_while_owner_live(
+                "cook-behind-upgrade",
+                || false,
+                |event| {
+                    events.push(event);
+                    owner.kill().expect("kill upgrade owner");
+                    owner.wait().expect("reap upgrade owner");
+                },
+            )
+            .expect("Cook is admitted once the dead owner releases admission");
 
-            let finished_while_owner_alive = done_rx.recv_timeout(Duration::from_secs(31)).is_ok();
-            owner.kill().expect("kill upgrade owner");
-            owner.wait().expect("reap upgrade owner");
-            assert!(
-                !finished_while_owner_alive,
-                "Cook admission must not give up while the upgrade owner is alive"
-            );
-
-            let pin = waiter
-                .join()
-                .expect("admission waiter joins")
-                .expect("Cook is admitted once the dead owner releases admission");
+            assert_eq!(events.len(), 1, "the dead owner no longer blocks admission");
+            assert_eq!(events[0].wait_timeout_ms, 0);
+            assert_eq!(events[0].wait_stage, "os_lock");
+            assert_eq!(events[0].owner_pid, owner_pid);
+            assert_eq!(events[0].owner_operation, "duplicate-wait owner");
+            let pins = paths::runtime_promotion_dir()
+                .expect("runtime promotion directory")
+                .join(PIN_DIR);
+            assert_eq!(fs::read_dir(pins).expect("list dispatched pins").count(), 1);
             drop(pin);
         });
     }
@@ -2729,7 +2566,7 @@ mod tests {
 
     fn duplicate_cook_admission_owner() -> std::process::Child {
         let executable = std::env::current_exe().expect("resolve test executable");
-        let child = Command::new(executable)
+        let mut child = Command::new(executable)
             .args([
                 "--ignored",
                 "--exact",
@@ -2740,13 +2577,14 @@ mod tests {
         let ready = paths::runtime_promotion_dir()
             .expect("runtime promotion directory")
             .join("duplicate-wait-ready");
-        for _ in 0..100 {
-            if ready.exists() {
-                return child;
-            }
+        while !ready.exists() {
+            assert!(
+                child.try_wait().expect("inspect admission owner").is_none(),
+                "duplicate admission owner exited before acquiring the lease"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
-        panic!("duplicate admission owner did not acquire the lease");
+        child
     }
 
     #[test]
@@ -2767,77 +2605,6 @@ mod tests {
         while !release.exists() {
             std::thread::sleep(Duration::from_millis(10));
         }
-    }
-
-    #[test]
-    fn binary_replacement_drain_is_bounded_and_reports_foreign_generation_pins() {
-        crate::test_support::with_isolated_home(|_| {
-            let mut foreign_owner = Command::new("sleep")
-                .arg("30")
-                .spawn()
-                .expect("start foreign generation owner");
-            let root = paths::runtime_promotion_dir().expect("runtime promotion directory");
-            let pins = root.join(PIN_DIR);
-            fs::create_dir_all(&pins).expect("create pin directory");
-            fs::write(
-                pins.join("foreign.json"),
-                serde_json::to_vec_pretty(&RuntimeGenerationPin {
-                    pid: foreign_owner.id(),
-                    cook_id: "foreign-cook".to_string(),
-                    generation: "previous-generation".to_string(),
-                    started_at: now(),
-                    linux_starttime_ticks: None,
-                    process_start_identity: None,
-                    transaction: None,
-                })
-                .expect("serialize foreign pin"),
-            )
-            .expect("write foreign pin");
-            let events = std::sync::Mutex::new(Vec::new());
-
-            let error = acquire_waiting_for_target_with_status(
-                "controller upgrade",
-                "active controller",
-                RuntimePromotionOwnerStatus {
-                    operation_id: "upgrade-contender".to_string(),
-                    status_command: "homeboy self status upgrade-contender".to_string(),
-                },
-                Duration::from_millis(250),
-                |event| events.lock().expect("collect admission events").push(event),
-            )
-            .and_then(|lease| {
-                // One heartbeat per 100ms drain poll: a deadline of a few polls
-                // left one slow pin scan room for a single heartbeat (#17410).
-                lease.drain_for_binary_replacement(Duration::from_secs(1), |event| {
-                    events.lock().expect("collect drain events").push(event)
-                })
-            })
-            .expect_err("foreign pins consume the bounded drain deadline");
-
-            foreign_owner.kill().expect("stop foreign owner");
-            foreign_owner.wait().expect("reap foreign owner");
-            assert_eq!(error.code, ErrorCode::RuntimePromotionWaitTimeout);
-            assert_eq!(error.details["wait_stage"], "foreign_generation_pins");
-            assert_eq!(error.details["holder_pid"], foreign_owner.id());
-            assert_eq!(error.details["holder_operation"], "runtime generation pin");
-            assert_eq!(error.details["target"], "foreign-cook");
-            assert_eq!(error.details["holder_generation"], "previous-generation");
-            let events = events.into_inner().expect("events are not poisoned");
-            assert!(events.len() >= 2, "pin draining emits progress heartbeats");
-            assert!(events
-                .iter()
-                .all(|event| event.wait_stage == "foreign_generation_pins"));
-            assert!(events.iter().all(|event| {
-                event.owner_pid == foreign_owner.id()
-                    && event.owner_operation == "runtime generation pin"
-                    && event.target == "foreign-cook"
-                    && event.owner_generation == "previous-generation"
-            }));
-            assert!(
-                !root.join(LEASE_DIR).exists(),
-                "timed-out owner lease is removed"
-            );
-        });
     }
 
     #[test]
@@ -2913,35 +2680,6 @@ mod tests {
             "candidate-a",
             CompatibleOwnerPolicy::SameGeneration,
         ));
-    }
-
-    fn compatible_wait_owner() -> std::process::Child {
-        let executable = std::env::current_exe().expect("resolve test executable");
-        let child = Command::new(executable)
-            .args([
-                "--ignored",
-                "--exact",
-                "runtime_promotion::tests::compatible_wait_owner_child",
-            ])
-            .spawn()
-            .expect("start compatible wait owner");
-        let lock = paths::runtime_promotion_dir()
-            .expect("runtime promotion directory")
-            .join(LEASE_DIR);
-        for _ in 0..50 {
-            if read_record(&lock).is_ok_and(|record| record.pid == child.id()) {
-                return child;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("compatible wait owner did not acquire the lease");
-    }
-
-    #[test]
-    #[ignore = "invoked by compatible promotion wait tests"]
-    fn compatible_wait_owner_child() {
-        let _lease = acquire("child owner", "lab").expect("child acquires lease");
-        std::thread::sleep(Duration::from_millis(250));
     }
 
     fn lease_record() -> RuntimePromotionLeaseRecord {
@@ -3144,6 +2882,7 @@ mod tests {
                     std::io::ErrorKind::NotFound,
                 )))
             },
+            None,
         )
         .expect("the second acquisition succeeds after the former owner removes its lease");
         assert!(result.is_none());
@@ -3163,10 +2902,41 @@ mod tests {
                     Some("parse runtime promotion lease".to_string()),
                 )))
             },
+            None,
         )
         .expect_err("a malformed or unreadable lease remains an error");
         assert_eq!(error.code, ErrorCode::InternalIoError);
         assert_eq!((create_calls, read_calls), (1, 1));
+    }
+
+    #[test]
+    fn only_a_waiting_acquisition_outlasts_a_slow_lease_publication() {
+        let acquire = |wait: Option<&AdmissionWait<'_>>| {
+            let mut unpublished_reads = ACQUIRE_DISAPPEARED_LEASE_RETRIES + 1;
+            acquire_lease_dir_with_retry(
+                || Err(std::io::ErrorKind::AlreadyExists.into()),
+                || {
+                    if unpublished_reads == 0 {
+                        return Ok(lease_record());
+                    }
+                    unpublished_reads -= 1;
+                    Err(LeaseRecordReadError::Disappeared(
+                        std::io::ErrorKind::NotFound.into(),
+                    ))
+                },
+                wait,
+            )
+        };
+        let mut ignore = |_| {};
+        let mut wait = AdmissionWait::new(None, &mut ignore);
+        let owner = acquire(Some(&wait)).expect("a waiter keeps waiting for the owner record");
+        assert_eq!(owner.expect("owner is reported").pid, lease_record().pid);
+
+        wait.timeout = Some(Duration::ZERO);
+        for wait in [None, Some(&wait)] {
+            let error = acquire(wait).expect_err("no wait left for the record");
+            assert_eq!(error.code, ErrorCode::InternalIoError);
+        }
     }
 
     #[test]
@@ -3228,9 +2998,8 @@ mod tests {
                     .expect("start live foreign pin owner"),
             );
             let owner_pipe = foreign_owner.stdin.take().expect("foreign owner pipe");
-            let pins = paths::runtime_promotion_dir()
-                .expect("runtime promotion directory")
-                .join(PIN_DIR);
+            let root = paths::runtime_promotion_dir().expect("runtime promotion directory");
+            let pins = root.join(PIN_DIR);
             fs::create_dir_all(&pins).expect("create pin directory");
             fs::write(
                 pins.join("foreign-cook.json"),
@@ -3255,6 +3024,7 @@ mod tests {
             )
             .expect("runner reconnect must not drain live Cook pins");
             drop(reconnect);
+            let mut events = Vec::new();
             let error = acquire_waiting_for_target_with_status(
                 "controller upgrade",
                 "active controller",
@@ -3265,10 +3035,30 @@ mod tests {
                 Duration::ZERO,
                 |_| {},
             )
-            .and_then(|lease| lease.drain_for_binary_replacement(Duration::ZERO, |_| {}))
+            .and_then(|lease| {
+                lease.drain_for_binary_replacement(Duration::from_millis(25), |event| {
+                    events.push(event)
+                })
+            })
             .expect_err("binary replacement must drain live Cook pins");
             assert_eq!(error.code, ErrorCode::RuntimePromotionWaitTimeout);
             assert_eq!(error.details["wait_stage"], "foreign_generation_pins");
+            assert_eq!(error.details["holder_pid"], foreign_owner.id());
+            assert_eq!(error.details["holder_operation"], "runtime generation pin");
+            assert_eq!(error.details["target"], "foreign-cook");
+            assert_eq!(error.details["holder_generation"], "existing-generation");
+            assert!(!events.is_empty(), "pin draining reports its owner");
+            assert!(events.iter().all(|event| {
+                event.wait_stage == "foreign_generation_pins"
+                    && event.owner_pid == foreign_owner.id()
+                    && event.owner_operation == "runtime generation pin"
+                    && event.target == "foreign-cook"
+                    && event.owner_generation == "existing-generation"
+            }));
+            assert!(
+                !root.join(LEASE_DIR).exists(),
+                "timed-out owner lease is removed"
+            );
 
             let rotation = acquire("runner rotation", "lab")
                 .expect("generation-preserving rotation can acquire the writer lease");
@@ -3307,13 +3097,16 @@ mod tests {
             )
             .expect("write existing pin");
 
+            let (draining, draining_result) = std::sync::mpsc::channel();
             let (promotion_ready, promotion_ready_result) = std::sync::mpsc::channel();
             let (release_promotion, release_promotion_result) = std::sync::mpsc::channel();
             let promotion = std::thread::spawn(move || {
                 let lease = acquire("controller replacement", "controller")
                     .expect("promotion acquires writer lease");
                 lease
-                    .drain_for_binary_replacement(Duration::from_secs(10), |_| {})
+                    .drain_for_binary_replacement(Duration::from_secs(10), |_| {
+                        let _ = draining.send(());
+                    })
                     .expect("promotion waits for existing pin");
                 promotion_ready
                     .send(())
@@ -3324,45 +3117,48 @@ mod tests {
                 drop(lease);
             });
 
-            let admission = paths::runtime_promotion_dir()
-                .expect("runtime promotion directory")
-                .join(ADMISSION_LOCK_FILE);
-            for _ in 0..40 {
-                if admission.exists() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            assert!(
-                admission.exists(),
-                "promotion reserves cook admission before draining"
-            );
+            draining_result
+                .recv()
+                .expect("promotion reserves cook admission before draining");
 
+            let (new_cook_queued, new_cook_queued_result) = std::sync::mpsc::channel();
             let (new_cook_admitted, new_cook_admitted_result) = std::sync::mpsc::channel();
             let new_cooks = (0..3)
                 .map(|attempt| {
+                    let new_cook_queued = new_cook_queued.clone();
                     let new_cook_admitted = new_cook_admitted.clone();
                     std::thread::spawn(move || {
-                        let _pin = pin_cook_generation(&format!("new-attempt-{attempt}"))
-                            .expect("queue new cook pin");
+                        let cook = format!("new-attempt-{attempt}");
+                        let mut queued = Some(new_cook_queued);
+                        let _pin = pin_cook_generation_while_owner_live(
+                            &cook,
+                            || false,
+                            |_| {
+                                if let Some(queued) = queued.take() {
+                                    queued.send(()).expect("report queued cook");
+                                }
+                            },
+                        )
+                        .expect("queue new cook pin");
                         new_cook_admitted
                             .send(())
                             .expect("report new cook admission");
                     })
                 })
                 .collect::<Vec<_>>();
-            drop(new_cook_admitted);
+            drop((new_cook_queued, new_cook_admitted));
+            for _ in 0..3 {
+                new_cook_queued_result.recv().expect("new cook queues");
+            }
             assert!(
-                new_cook_admitted_result
-                    .recv_timeout(Duration::from_millis(250))
-                    .is_err(),
+                new_cook_admitted_result.try_recv().is_err(),
                 "continuous new cook admission stays queued behind the pending promotion"
             );
 
             existing_owner.kill().expect("stop existing cook owner");
             existing_owner.wait().expect("reap existing cook owner");
             promotion_ready_result
-                .recv_timeout(Duration::from_secs(5))
+                .recv()
                 .expect("promotion proceeds after old-generation work drains");
             assert!(
                 new_cook_admitted_result.try_recv().is_err(),
@@ -3375,7 +3171,7 @@ mod tests {
             promotion.join().expect("promotion exits");
             for _ in 0..3 {
                 new_cook_admitted_result
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv()
                     .expect("queued cook admits after promotion");
             }
             for new_cook in new_cooks {

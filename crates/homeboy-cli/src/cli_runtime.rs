@@ -108,25 +108,7 @@ impl CookStartupAdmission {
             )?
         };
         if let Some(workspace) = caller_workspace {
-            record = match store.mutate_record(&cook_id, |current| {
-                if current.state().is_terminal() || !current.metadata["caller_workspace"].is_null()
-                {
-                    return false;
-                }
-                current.metadata["caller_workspace"] = workspace.clone();
-                true
-            })? {
-                Some(updated) => updated,
-                None => store.read_record_bounded(&cook_id)?,
-            };
-            if !record.state().is_terminal() && record.metadata["caller_workspace"] != workspace {
-                return Err(homeboy::core::Error::validation_invalid_argument(
-                    "caller_workspace",
-                    "Cook admission checkout differs from its original caller ownership",
-                    Some(cook_id),
-                    None,
-                ));
-            }
+            record = store.bind_caller_workspace(&cook_id, &workspace)?;
         }
         std::env::set_var(COOK_STARTUP_LAUNCHER_ID_ENV, &launcher_id);
         let Some(handoff) = record.detached_handoff() else {
@@ -7199,14 +7181,12 @@ mod tests {
             crate::runner::RUNNER_HOSTED_EXEC_ENV,
             crate::runner::RUNNER_PLACEMENT_RESOLVED_ENV,
             crate::runner::RUNNER_ID_ENV,
-            "HOMEBOY_LAB_RUNNER_ID",
             homeboy::core::lab_contract::LAB_EXECUTION_RUNNER_ID_ENV,
         ]
         .map(|name| (name, std::env::var(name).ok()));
         std::env::set_var(crate::runner::RUNNER_HOSTED_EXEC_ENV, "1");
         std::env::set_var(crate::runner::RUNNER_PLACEMENT_RESOLVED_ENV, "1");
         std::env::set_var(crate::runner::RUNNER_ID_ENV, "homeboy-lab");
-        std::env::set_var("HOMEBOY_LAB_RUNNER_ID", "homeboy-lab");
         std::env::set_var(
             homeboy::core::lab_contract::LAB_EXECUTION_RUNNER_ID_ENV,
             "homeboy-lab",
@@ -7227,7 +7207,6 @@ mod tests {
             "run_command must not inherit managed placement markers"
         );
         assert!(!resource_policy::is_managed_runner_placement_context());
-        assert!(std::env::var_os("HOMEBOY_LAB_RUNNER_ID").is_none());
         assert_eq!(
             std::env::var_os(homeboy::core::lab_contract::LAB_EXECUTION_RUNNER_ID_ENV),
             Some("homeboy-lab".into()),

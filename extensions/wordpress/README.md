@@ -515,7 +515,24 @@ still exclude root `/dist/`. Git is required to detect checkouts; a standalone s
 export without Git metadata still uses exclude-only staging.
 
 `.buildignore` replaces the default rsync exclusions and can remove tracked
-files that are only needed for development. Production builds exclude arbitrary
+files that are only needed for development. Its rules follow rsync semantics: they
+apply in order, the first match wins, and a line starting with `+ ` includes
+instead of excluding. rsync never looks inside an excluded directory, so include
+each parent directory too. This ships the tracked user docs and no other Markdown:
+
+```
++ /docs
++ /docs/user
++ /docs/user/*.md
+docs/
+*.md
+```
+
+A `+ ` rule only keeps files that are already part of the package; in a Git
+checkout it does not add untracked ones. Release packaging fails when a tracked
+file that a `+ ` rule re-includes is missing from the ZIP.
+
+Production builds exclude arbitrary
 nested `*.zip` files by default to avoid
 shipping stale release artifacts. Components that intentionally need ZIP package
 artifacts inside the deployed plugin or theme can declare explicit include globs:
@@ -543,7 +560,8 @@ after the default rsync excludes, and reported with SHA-256 values in the build
 output.
 
 `package_excludes` adds rsync exclusions without replacing `.buildignore`, the
-defaults, or the Git-tracked source selection. Use component-root rsync
+defaults, or the Git-tracked source selection. These exclusions win over `+ `
+rules in `.buildignore`. Use component-root rsync
 patterns such as `/playground-runtime/` to exclude a root directory. Exclude
 patterns are strings and cannot traverse outside the component.
 

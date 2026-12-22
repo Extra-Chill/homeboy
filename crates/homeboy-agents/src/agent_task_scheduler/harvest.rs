@@ -1028,6 +1028,8 @@ pub(super) fn committed_harvest_preflight_outcome(task_id: String) -> AgentTaskO
         follow_up: None,
         metadata: serde_json::Value::Null,
         candidate: None,
+        provider_readiness_routing: None,
+        provider_readiness_exhaustion: None,
     }
 }
 
@@ -1339,6 +1341,7 @@ mod committed_harvest_tests {
             output_declarations: Vec::new(),
             runtime_tools: Vec::new(),
             metadata: serde_json::json!({ "cook_loop": { "kind": "deterministic-gate-feedback" }}),
+            provider_readiness_routing: None,
         }
     }
 
@@ -2050,6 +2053,7 @@ mod committed_harvest_tests {
             output_declarations: Vec::new(),
             runtime_tools: Vec::new(),
             metadata: serde_json::Value::Null,
+            provider_readiness_routing: None,
         };
         let running = RunningTask {
             task_id: "task-1".to_string(),
@@ -2145,6 +2149,7 @@ mod committed_harvest_tests {
             output_declarations: Vec::new(),
             runtime_tools: Vec::new(),
             metadata: serde_json::Value::Null,
+            provider_readiness_routing: None,
         };
 
         let preflight =
@@ -2213,6 +2218,7 @@ mod committed_harvest_tests {
             output_declarations: Vec::new(),
             runtime_tools: Vec::new(),
             metadata: serde_json::Value::Null,
+            provider_readiness_routing: None,
         };
 
         let preflight =
@@ -2262,6 +2268,7 @@ mod committed_harvest_tests {
             output_declarations: Vec::new(),
             runtime_tools: Vec::new(),
             metadata: serde_json::Value::Null,
+            provider_readiness_routing: None,
         };
         let running = RunningTask {
             task_id: "reaped-task".to_string(),
@@ -2430,12 +2437,10 @@ mod committed_harvest_tests {
             let head = git(&workspace, &["rev-parse", "HEAD"]);
             let mut running =
                 committed_harvest_running_task(temp.path(), &workspace, None, base.clone());
-            running.request.metadata = serde_json::json!({
-                "cook_workspace_base_snapshot": {
-                    "resolved_base": base,
-                    "destination_head": head,
-                },
-            });
+            crate::agent_task::WorkspaceEvidence::BaseSnapshot.set(
+                &mut running.request.metadata,
+                serde_json::json!({"resolved_base": base, "destination_head": head}),
+            );
             let preflight = prepare_committed_harvest(
                 &running.request,
                 None,

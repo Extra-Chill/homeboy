@@ -13,6 +13,8 @@ mod matrix;
 mod outcome;
 mod policy;
 mod request;
+mod workspace_evidence;
+pub use workspace_evidence::WorkspaceEvidence;
 mod runtime_tools;
 mod schema;
 mod supervision_policy;
@@ -59,7 +61,8 @@ pub use request::{
     AgentTaskArtifactsPathProvenance, AgentTaskComponentContract, AgentTaskExecutionHandle,
     AgentTaskExecutionHandleKind, AgentTaskExecutorCapabilities, AgentTaskExecutorRequest,
     AgentTaskOutputDeclaration, AgentTaskOutputEvidenceRelationship, AgentTaskPreparedWorkspace,
-    AgentTaskRequest, AgentTaskStart,
+    AgentTaskProviderReadinessExhaustion, AgentTaskProviderReadinessRouting, AgentTaskRequest,
+    AgentTaskStart,
 };
 pub use runtime_tools::{
     AgentTaskRuntimeTool, AgentTaskRuntimeToolLifecycle, AgentTaskRuntimeToolReadiness,

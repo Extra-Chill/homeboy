@@ -35,7 +35,8 @@ pub(crate) fn should_validate_package_completeness(skip_build_validation: bool) 
 }
 
 /// Confirm that the durable artifacts produced by the final package step
-/// include every tracked runtime file in scope that is not excluded by `.buildignore`.
+/// include every tracked runtime file in scope that is not excluded by `.buildignore`,
+/// and every tracked file in scope that a `.buildignore` `+ ` rule re-includes.
 pub(crate) fn validate_package_completeness(
     component: &Component,
     component_path: &Path,
@@ -250,10 +251,20 @@ fn tracked_runtime_files(component: &Component, component_path: &Path) -> Result
         .filter(|raw| !raw.is_empty())
         .filter_map(|raw| String::from_utf8(raw.to_vec()).ok())
         .map(|path| normalize_archive_path(&path))
-        .filter(|path| runtime_candidate(path))
-        .filter(|path| !homeboy_owned_metadata(path) || explicitly_included(path, &scope))
+        .filter(|path| {
+            // The runtime heuristics only guess what ships. A `+ ` rule states
+            // it, whatever the file's type or directory. Submodules are listed
+            // as directories and are not files to look for.
+            (build_ignore.re_includes(path) && !is_directory(&component_path.join(path)))
+                || (runtime_candidate(path)
+                    && (!homeboy_owned_metadata(path) || explicitly_included(path, &scope)))
+        })
         .filter(|path| scope_allows(path, &scope) && !build_ignore.excludes(path))
         .collect())
+}
+
+fn is_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
 
 fn release_scope(component: &Component) -> CommandScopeConfig {
@@ -510,6 +521,52 @@ mod tests {
         let error = validate_package_completeness(&component, repo.path(), &artifacts)
             .expect_err("unexcluded CSS still requires coverage even when built assets ship");
         assert!(error.message.contains("src/ContactForm.css"));
+    }
+
+    #[test]
+    fn package_completeness_requires_files_buildignore_re_includes() {
+        let repo = tempfile::tempdir().expect("repo");
+        for (path, contents) in [
+            (
+                ".buildignore",
+                "+ /docs\n+ /docs/guide\n+ /docs/guide/*.md\ndocs/\n*.md\n",
+            ),
+            ("plugin.php", "<?php\n"),
+            ("README.md", "readme\n"),
+            ("docs/internal.md", "internal\n"),
+            ("docs/guide/a.md", "guide\n"),
+        ] {
+            let file = repo.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).expect("fixture dir");
+            std::fs::write(file, contents).expect("fixture file");
+        }
+        run_git(repo.path(), &["init"]);
+        run_git(repo.path(), &["add", "."]);
+        std::fs::write(repo.path().join("docs/guide/untracked.md"), "draft\n").expect("untracked");
+        let artifact_path = repo.path().join("package.zip");
+        let artifacts = zip_artifacts("package.zip");
+        let component = test_component(repo.path());
+
+        write_zip(&artifact_path, &[("plugin/plugin.php", "<?php\n")]);
+        let error = validate_package_completeness(&component, repo.path(), &artifacts)
+            .expect_err("a re-included tracked file must be in the ZIP");
+        assert!(
+            error
+                .message
+                .ends_with("missing 1 tracked runtime file(s): docs/guide/a.md"),
+            "{}",
+            error.message
+        );
+
+        write_zip(
+            &artifact_path,
+            &[
+                ("plugin/plugin.php", "<?php\n"),
+                ("plugin/docs/guide/a.md", "guide\n"),
+            ],
+        );
+        validate_package_completeness(&component, repo.path(), &artifacts)
+            .expect("excluded and untracked files are not required");
     }
 
     #[test]

@@ -135,10 +135,14 @@ pub(crate) use lifecycle_store::records_decoded_during_for_test;
 pub use lifecycle_store::{cook_index_from_observations, AgentTaskLifecycleStore, RecordMutation};
 #[cfg(any(test, feature = "test-support"))]
 pub use lifecycle_store::{observation_opens_for_test, record_reads_for_test};
-pub(crate) use lifecycle_store::{snapshot_from_run, AgentTaskRecordPageRecord, SealedWrite};
+pub(crate) use lifecycle_store::{
+    run_state_from_observations, snapshot_from_run, AgentTaskRecordPageRecord, SealedWrite,
+};
 pub use lifecycle_transport_proxy::*;
 pub use logs_projection::*;
 pub use private_attachment::*;
+mod cook_workspace_binding;
+pub use cook_workspace_binding::*;
 pub use promotion_state::{PromotionProgress, PromotionProgressFrame};
 pub(crate) use promotion_state::{
     ReplacementGateExecution, ReplacementGateFence, ReplacementGateFenceSupersession,

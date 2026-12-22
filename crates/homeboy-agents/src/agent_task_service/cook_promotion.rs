@@ -529,18 +529,18 @@ fn cook_candidate_base_sha(
     if let Some(base) = record.delivery_repair_base() {
         return Some(base.sha.clone());
     }
-    options
-        .identity
-        .initial_plan
-        .metadata
-        .get("cook_workspace_base_snapshot")
-        .filter(|snapshot| {
-            snapshot.get("mode").and_then(Value::as_str) == Some("isolated_attempt_snapshot")
+    record
+        .cook_workspace_binding()
+        .and_then(|binding| binding.base_snapshot.as_ref())
+        .map(|snapshot| snapshot.resolved_base.clone())
+        .or_else(|| {
+            record
+                .cook_workspace_binding()?
+                .pinned_base
+                .as_ref()
+                .map(|base| base.sha.clone())
         })
-        .and_then(|snapshot| snapshot.get("resolved_base"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| options.workspace.task_base_sha.clone())
+        .or_else(|| super::cook_workspace::pinned_cook_base_sha(options))
 }
 
 pub(crate) fn promote_attempt_in_store(
@@ -548,8 +548,9 @@ pub(crate) fn promote_attempt_in_store(
     options: &CookRequest,
     run_id: &str,
 ) -> Result<AgentTaskPromotionReport> {
-    let source = promotion_source_in_store(lifecycle_store, run_id)?;
     let record = lifecycle_store.read_record_bounded(run_id)?;
+    agent_task_lifecycle::reject_retired_run_workspace_evidence(&record.metadata, run_id)?;
+    let source = promotion_source_in_store(lifecycle_store, run_id)?;
     let selected_task_id = selected_candidate_task_id_in_store(lifecycle_store, run_id)?;
     let artifact_id = None;
     let repository_integrity_evidence =
@@ -2837,10 +2838,20 @@ fn cook_finalization_options_with_receipt(
         receipt,
     )?;
     review_dossier.overrides = overrides;
+    let record = lifecycle_store.read_record(successful_run_id).ok();
+    let partial_source = RecoveryPublicationReceipt::get(
+        receipt,
+        record
+            .as_ref()
+            .map_or(&Value::Null, |record| &record.metadata),
+        "partial_delivery",
+    )
+    .and_then(|partial| partial["source"].as_str());
     review_dossier.source_relationships = cook_task_issue_relationships(
         &options.workspace.source_refs,
         &options.identity.initial_plan,
         Path::new(&path),
+        partial_source,
     );
     let targeted_checks_run = review_dossier
         .verified_commands
@@ -2880,9 +2891,8 @@ fn cook_finalization_options_with_receipt(
         title_policy,
     )?;
     // Passing regression gates is not proof that the task was completed. Only
-    // a Cook that proved its task authorizes a new ready PR, from the same
-    // predicate that defaults to `Closes` over `Refs` (#18931). An explicit
-    // closing directive changes the wording, not the draft state.
+    // a Cook that proved its task authorizes a new ready PR (#18931). `Closes`
+    // wording needs only a completed task and does not change the draft state.
     let draft_pr = options.finalization.draft_pr
         || gap.is_some()
         || !crate::agent_task_finalization::cook_proved_task(&review_dossier);
@@ -2994,10 +3004,11 @@ fn cook_published_head(
 /// in the requester's instructions. A task issue body closes only what it
 /// lists on an explicit `Cook-Closes:` marker line; closing phrases in its
 /// prose describe context, not this publication (#20433).
-fn cook_task_issue_relationships(
+pub(super) fn cook_task_issue_relationships(
     source_refs: &[String],
     plan: &crate::agent_task_schedule::AgentTaskPlan,
     worktree: &Path,
+    partial_source: Option<&str>,
 ) -> Vec<crate::agent_task_review_dossier::AgentTaskReviewIssueRelationship> {
     use crate::agent_task_review_dossier::{
         explicit_task_closures, marked_task_closures, task_issue_relationship,
@@ -3036,6 +3047,17 @@ fn cook_task_issue_relationships(
             .any(|existing| existing.reference == relationship.reference)
         {
             relationships.push(relationship);
+        }
+    }
+    // A partial delivery leaves its remaining scope on the source issue, so a
+    // closing directive in the task must not close that issue when it merges.
+    if let Some(source) =
+        partial_source.and_then(|source| task_issue_relationship(source, destination))
+    {
+        for relationship in &mut relationships {
+            if relationship.reference == source.reference {
+                relationship.explicit_close = false;
+            }
         }
     }
     relationships
@@ -4127,7 +4149,7 @@ fn cook_review_dossier_with_stores_and_review_form(
                 "Partial delivery. Remaining scope: {}",
                 terminal_form.incomplete_reason
             ),
-            url: partial["follow_up_url"].as_str().map(str::to_string),
+            url: partial["source"].as_str().map(str::to_string),
         });
     }
     // Form-only continuations may substitute the implementation promotion for
@@ -5309,11 +5331,13 @@ fn provider_route_notes_for_run(
         return Vec::new();
     };
     let mut notes = crate::agent_task_route_notes::provider_route_notes(&record, Some(&plan));
-    if let Some(evidence) = record.metadata.get("superseded_candidate") {
+    if let Some(evidence) = record
+        .cook_workspace_binding()
+        .and_then(|binding| binding.superseded_candidate.as_ref())
+    {
         notes.push(format!(
             "Superseded candidate of {}; preserved in Git stash {}.",
-            evidence["superseded_run_id"].as_str().unwrap_or("unknown"),
-            evidence["stash_oid"].as_str().unwrap_or("unknown"),
+            evidence.superseded_run_id, evidence.stash_oid,
         ));
     }
     notes
@@ -5487,7 +5511,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
         .unwrap_or_else(|| RECIPE_ONLY_LIFECYCLE_STATE.to_string());
     let recovery_legal = record
         .as_ref()
-        .is_some_and(|record| record.metadata.get("superseded_by_run_id").is_none());
+        .is_some_and(|record| record.superseded_by_run_id().is_none());
     let promotion_claim = lifecycle_store
         .operation_claim(record_run_id, &format!("promote:{record_run_id}"))
         .ok()
@@ -5549,10 +5573,6 @@ pub(crate) fn cook_failure_context_with_probe_policy(
         .as_ref()
         .and_then(|record| record.metadata.pointer("/cook_progress/phase"))
         .and_then(Value::as_str);
-    let continuation_admission = record
-        .as_ref()
-        .and_then(|record| record.metadata.get("cook_continuation_admission"))
-        .cloned();
     let post_agent_failure = record
         .as_ref()
         .filter(|record| record.has_cook_agent_progress())
@@ -5808,14 +5828,9 @@ pub(crate) fn cook_failure_context_with_probe_policy(
             let settlement = record
                 .as_ref()
                 .and_then(|record| cook_settlement(record, cook_id).ok());
-            let continuation_admitted = continuation_action_admitted(
-                record
-                    .as_ref()
-                    .and_then(|record| record.metadata.get("cook_continuation_admission")),
-                retry_admitted
-                    || (cook_status.is_some_and(|status| status.is_gate_failure())
-                        && settlement.as_ref().is_some_and(|s| s.pending())),
-            );
+            let continuation_admitted = retry_admitted
+                || (cook_status.is_some_and(|status| status.is_gate_failure())
+                    && settlement.as_ref().is_some_and(|s| s.pending()));
             let involuntary_cancellation_retry_admitted = retry_admitted
                 && record
                     .as_ref()
@@ -5964,7 +5979,6 @@ pub(crate) fn cook_failure_context_with_probe_policy(
         phase,
         reason_code,
         diagnostic,
-        continuation_admission,
         blocking_claim,
         provider_budget_consumed: provider_executions_consumed > 0,
         provider_executions_consumed,
@@ -6152,12 +6166,6 @@ fn cancelled_without_operator_request(record: &agent_task_lifecycle::AgentTaskRu
             .and_then(|c| c.provenance.as_ref()?.get("cause"))
             .and_then(Value::as_str)
             .is_some_and(|cause| cause != "operator_requested")
-}
-
-fn continuation_action_admitted(admission: Option<&Value>, fallback: bool) -> bool {
-    admission
-        .map(|admission| admission["first_authoritative_denial"].is_null())
-        .unwrap_or(fallback)
 }
 
 /// A persisted failure is normally not trusted to manufacture shell commands.
@@ -7111,24 +7119,6 @@ mod recovery_action_tests {
                 "details": { "recovery": { "action": "resume" } },
             })
         )));
-    }
-
-    #[test]
-    fn denied_continuation_admission_withholds_resume_even_when_retry_is_admitted() {
-        let admission = serde_json::json!({
-            "schema": "homeboy/cook-continuation-admission/v1",
-            "first_authoritative_denial": "live_owner_in_progress"
-        });
-
-        assert!(!continuation_action_admitted(Some(&admission), true));
-        assert!(continuation_action_admitted(
-            Some(&serde_json::json!({
-                "schema": "homeboy/cook-continuation-admission/v1",
-                "first_authoritative_denial": null
-            })),
-            false
-        ));
-        assert!(continuation_action_admitted(None, true));
     }
 
     /// #19592: a gate-green, unpublished candidate always has a legal forward

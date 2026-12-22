@@ -113,8 +113,10 @@ pub enum AgentTaskAdvance {
     ExpireLabHandoff,
     /// Change the Cook continuation without changing run state.
     CookContinuation,
-    /// Adopt a placement decision or record its Lab preacceptance receipt
-    /// without changing run state.
+    /// Bind workspace evidence without changing execution state or custody.
+    CookWorkspace,
+    /// Adopt a placement decision, or record its outcome, admission wait or Lab
+    /// preacceptance receipt, without changing run state.
     ExecutionPlacement,
     /// Hand promotion custody to this process with its progress.
     PromotionProgress,
@@ -152,6 +154,7 @@ impl AgentTaskAdvance {
             Self::ReleaseLabHandoff => "release_lab_handoff",
             Self::ExpireLabHandoff => "expire_lab_handoff",
             Self::CookContinuation => "cook_continuation",
+            Self::CookWorkspace => "cook_workspace",
             Self::ExecutionPlacement => "execution_placement",
             Self::PromotionProgress => "promotion_progress",
             Self::ProviderExecution => "provider_execution",
@@ -212,6 +215,31 @@ impl AgentTaskAdvance {
         {
             return Some("this transition cannot change the admission-wait takeover");
         }
+        if (
+            prepared.execution_placement_decision(),
+            prepared.execution_placement_outcome(),
+            prepared.execution_placement_transition(),
+        ) != (
+            stored.execution_placement_decision(),
+            stored.execution_placement_outcome(),
+            stored.execution_placement_transition(),
+        ) && !matches!(self, Self::Submit | Self::ExecutionPlacement)
+        {
+            return Some("this transition cannot change the execution placement");
+        }
+        if prepared.execution_placement_invalidation() != stored.execution_placement_invalidation()
+            && self != Self::Submit
+        {
+            return Some("the placement invalidation is fixed at submission");
+        }
+        if prepared.admission_wait() != stored.admission_wait()
+            && !matches!(
+                self,
+                Self::Submit | Self::ExecutionPlacement | Self::AdmissionWaitTakeover
+            )
+        {
+            return Some("this transition cannot change the admission wait");
+        }
         if prepared.gate_replacement() != stored.gate_replacement() && self != Self::GateReplacement
         {
             return Some("this transition cannot change the gate replacement");
@@ -220,6 +248,14 @@ impl AgentTaskAdvance {
             && self != Self::CookContinuation
         {
             return Some("this transition cannot change the Cook continuation");
+        }
+        if prepared.cook_workspace_binding() != stored.cook_workspace_binding()
+            && !matches!(
+                self,
+                Self::CookWorkspace | Self::Submit | Self::DetachedHandoff
+            )
+        {
+            return Some("this transition cannot change the Cook workspace binding");
         }
         if prepared.delivery_repair_base() != stored.delivery_repair_base() {
             return Some("the delivery repair base is fixed at submission");
@@ -290,6 +326,7 @@ impl AgentTaskAdvance {
                 || handoff_state(prepared) != Some(AgentTaskLabHandoffState::Expired))
             .then_some("only a cancelled run's Lab handoff can expire"),
             Self::CookContinuation
+            | Self::CookWorkspace
             | Self::ExecutionPlacement
             | Self::PromotionProgress
             | Self::ProviderExecution

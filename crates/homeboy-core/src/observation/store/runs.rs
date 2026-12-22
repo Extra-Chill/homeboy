@@ -27,57 +27,30 @@ pub const MAX_RUN_PAGE_LIMIT: i64 = 1000;
 /// answer. A wrong answer is worse than a loud one.
 pub const MAX_EXHAUSTIVE_RUN_ROWS: i64 = 100_000;
 
-// Each branch names a predicate shared by the existing and fresh partial
-// indexes. A single OR with a subset of the old predicates does not imply
-// the old index predicate to SQLite's query planner.
-macro_rules! active_task_scope_branch {
-    ($predicate:literal) => {
-        concat!(r#"
+// Use the existing status index so looking up caller scope or a pending
+// admission never scans the terminal history. The original scope index is
+// left in the frozen observation schema; its JSON keys are no longer written.
+const ACTIVE_TASK_SCOPE_QUERY: &str = r#"
     SELECT id,
-           COALESCE(
-               json_extract(metadata_json, '$.agent_task_run.metadata.caller_workspace.repository'),
-               json_extract(metadata_json, '$.agent_task_run.detached_handoff.unmaterialized.binding.caller_workspace.repository')
-           ),
-           COALESCE(
-               json_extract(metadata_json, '$.agent_task_run.metadata.caller_workspace.working_directory'),
-               json_extract(metadata_json, '$.agent_task_run.detached_handoff.unmaterialized.binding.caller_workspace.working_directory')
-           )
-    FROM runs INDEXED BY idx_agent_task_active_scope
-    WHERE kind = 'agent-task'
+           json_extract(metadata_json, '$.agent_task_run.cook_workspace_binding.caller_workspace.repository'),
+           json_extract(metadata_json, '$.agent_task_run.cook_workspace_binding.caller_workspace.working_directory')
+    FROM runs INDEXED BY idx_runs_status_started_at_desc
+    WHERE status = 'running' AND kind = 'agent-task'
       AND json_extract(metadata_json, '$.agent_task_run.state') IN ('queued', 'running')
       AND json_extract(metadata_json, '$.agent_task_run.metadata.client_context.caller_context') = ?1
-      AND "#, $predicate)
-    };
-}
-
-const ACTIVE_TASK_SCOPE_QUERY: &str = concat!(
-    active_task_scope_branch!(
-        "json_type(metadata_json, '$.agent_task_run.metadata.caller_workspace') IS NOT NULL"
-    ),
-    " UNION ALL ",
-    active_task_scope_branch!(
-        "json_type(metadata_json, '$.agent_task_run.metadata.cook_id') = 'text'
-        AND json_type(metadata_json, '$.agent_task_run.metadata.caller_workspace') IS NULL"
-    ),
-    " LIMIT 33",
-);
+      AND (json_type(metadata_json, '$.agent_task_run.cook_workspace_binding.caller_workspace') = 'object'
+           OR json_extract(metadata_json, '$.agent_task_run.cook_workspace_binding.caller_checkout_pending') = 1
+           OR json_type(metadata_json, '$.agent_task_run.detached_handoff') = 'object'
+           OR json_type(metadata_json, '$.agent_task_run.metadata.cook_id') = 'text')
+    LIMIT 33
+"#;
 
 /// Whether any live agent-task record holds an unmaterialized Cook admission.
-///
-/// A detached root always publishes a caller workspace slot, so that term
-/// selects the active-scope partial index in both existing and fresh stores.
-///
-/// `INDEXED BY` is load-bearing. Without statistics the planner prefers the
-/// `kind = 'agent-task'` equality search, which decodes the metadata of every
-/// historical agent-task row; the daemon lifetime monitor runs this every
-/// second, so that walk re-read the whole run history continuously (#17673).
-/// The partial index holds only live rows, so the cost tracks active work.
 const PENDING_UNMATERIALIZED_COOK_ADMISSION_QUERY: &str = r#"
     SELECT EXISTS (
-        SELECT 1 FROM runs INDEXED BY idx_agent_task_active_scope
-        WHERE kind = 'agent-task'
+        SELECT 1 FROM runs INDEXED BY idx_runs_status_started_at_desc
+        WHERE status = 'running' AND kind = 'agent-task'
           AND json_extract(metadata_json, '$.agent_task_run.state') IN ('queued', 'running')
-          AND json_type(metadata_json, '$.agent_task_run.metadata.caller_workspace') IS NOT NULL
           AND json_type(metadata_json, '$.agent_task_run.detached_handoff.unmaterialized') = 'object'
     )
 "#;
@@ -153,6 +126,24 @@ pub struct AgentTaskOrchestrationCandidates<'a> {
     pub continuation_states: &'a [&'a str],
     /// Rows with an active promotion.
     pub active_promotion: bool,
+}
+
+/// One agent-task run's state facts by its primary key.
+const AGENT_TASK_RUN_STATE_QUERY: &str = "
+    SELECT json_extract(metadata_json, '$.agent_task_run.schema'),
+           json_extract(metadata_json, '$.agent_task_run.lifecycle.execution.state'),
+           COALESCE(json_type(metadata_json, '$.agent_task_aggregate'), 'null') <> 'null'
+    FROM runs
+    WHERE id = ?1
+";
+
+/// The scalar state facts of one agent-task run row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentTaskRunStateRow {
+    pub schema: Option<String>,
+    pub state: Option<String>,
+    /// Whether the row holds an aggregate result, inline or externalized.
+    pub has_aggregate: bool,
 }
 
 /// One run by its primary key.
@@ -1701,6 +1692,26 @@ impl ObservationStore {
         result.map_err(|error| self.read_error("check run metadata", error))
     }
 
+    /// Read an agent-task run's state from its row without decoding the record
+    /// or its aggregate.
+    pub fn agent_task_run_state(&self, run_id: &str) -> Result<Option<AgentTaskRunStateRow>> {
+        validate_required("run_id", run_id)?;
+        self.connection
+            .prepare_cached(AGENT_TASK_RUN_STATE_QUERY)
+            .and_then(|mut query| {
+                query
+                    .query_row([run_id], |row| {
+                        Ok(AgentTaskRunStateRow {
+                            schema: row.get(0)?,
+                            state: row.get(1)?,
+                            has_aggregate: row.get(2)?,
+                        })
+                    })
+                    .optional()
+            })
+            .map_err(|error| self.read_error("read agent-task run state", error))
+    }
+
     /// Follow a durable resource alias and read its run in one query.
     pub fn get_run_by_alias(&self, id: &str, resource_type: &str) -> Result<Option<RunRecord>> {
         validate_required("run_id", id)?;
@@ -2948,10 +2959,11 @@ mod tests {
         );
         run.metadata_json = serde_json::json!({ "agent_task_run": {
             "state": state,
-            "metadata": {
-                "client_context": { "caller_context": caller },
+            "cook_workspace_binding": {
                 "caller_workspace": repo.map(|repo| serde_json::json!({ "repository": repo, "working_directory": format!("/fixtures/{repo}") })),
-            }
+                "caller_checkout_pending": repo.is_none(),
+            },
+            "metadata": { "client_context": { "caller_context": caller } }
         }});
         run
     }
@@ -2987,7 +2999,7 @@ mod tests {
                 .collect::<Vec<_>>();
             assert!(
                 details.iter().any(|detail| detail.contains("SEARCH")
-                    && detail.contains("idx_agent_task_active_scope")),
+                    && detail.contains("idx_runs_status_started_at_desc")),
                 "{details:?}"
             );
             store
@@ -3165,7 +3177,7 @@ mod tests {
                 "pending Cook admission",
                 PENDING_UNMATERIALIZED_COOK_ADMISSION_QUERY,
                 vec![],
-                "idx_agent_task_active_scope",
+                "idx_runs_status_started_at_desc",
             ),
             (
                 "running runs",
@@ -3336,10 +3348,10 @@ mod tests {
             for number in 0..100 {
                 let mut maintenance =
                     scoped_run(&format!("maintenance-{number}"), "caller", "queued", None);
-                maintenance.metadata_json["agent_task_run"]["metadata"]
+                maintenance.metadata_json["agent_task_run"]
                     .as_object_mut()
                     .unwrap()
-                    .remove("caller_workspace");
+                    .remove("cook_workspace_binding");
                 store.upsert_imported_run(&maintenance).unwrap();
             }
             store
@@ -3351,12 +3363,9 @@ mod tests {
                 scope["workspaces"][0]["run_ids"],
                 serde_json::json!(["owner"])
             );
-            let mut pending_cook = scoped_run("pending-cook", "caller", "queued", None);
-            // A detached root publishes a caller workspace slot even while its
-            // checkout is not known, so its active scope is reported as pending.
-            pending_cook.metadata_json["agent_task_run"]["metadata"]["caller_workspace"] =
-                serde_json::Value::Null;
-            store.upsert_imported_run(&pending_cook).unwrap();
+            store
+                .upsert_imported_run(&scoped_run("pending-cook", "caller", "queued", None))
+                .unwrap();
             assert_eq!(
                 store.active_task_scope("caller").unwrap()["pending_run_ids"],
                 serde_json::json!(["pending-cook"])
@@ -3365,7 +3374,7 @@ mod tests {
     }
 
     #[test]
-    fn active_scope_resolves_admission_binding_workspace_or_reports_pending() {
+    fn active_scope_resolves_sealed_workspace_or_reports_pending() {
         with_isolated_home(|_| {
             let store = ObservationStore::open_initialized().unwrap();
             let cases = [
@@ -3378,11 +3387,12 @@ mod tests {
                 ("admitted-unbound", None),
             ];
             for (id, workspace) in cases {
-                // The root's caller workspace slot is null until its checkout
-                // is known; the admission binding supplies it meanwhile.
+                // A detached admission can be pending without a checkout.
                 let mut run = scoped_run(id, "caller", "queued", None);
                 run.metadata_json["agent_task_run"]["detached_handoff"]["unmaterialized"] =
-                    serde_json::json!({"binding": {"caller_workspace": workspace}});
+                    serde_json::json!({});
+                run.metadata_json["agent_task_run"]["cook_workspace_binding"]["caller_workspace"] =
+                    serde_json::json!(workspace);
                 store.upsert_imported_run(&run).unwrap();
             }
 

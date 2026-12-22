@@ -118,7 +118,6 @@ fn resource_guard_stop_becomes_the_cook_result_blocker() {
         phase: "provider".to_string(),
         reason_code: "failed".to_string(),
         diagnostic: None,
-        continuation_admission: None,
         blocking_claim: None,
         provider_budget_consumed: false,
         provider_executions_consumed: 0,

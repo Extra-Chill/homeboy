@@ -664,8 +664,10 @@ fn attestation_refuses_the_whole_set_before_persisting() {
         .with_daemon_lease("lease-dead".to_string());
     let pidless = dead.create("runner.exec");
     dead.start(pidless.id).expect("start pid-less job");
-    let with_child = dead.create("runner.exec");
-    record_test_local_child(&dead, with_child.id, 4242);
+    // This process is alive, but its start identity cannot be verified.
+    let unverifiable = dead.create("runner.exec");
+    dead.start_with_child_identity(unverifiable.id, std::process::id(), String::new())
+        .expect("record unverifiable child");
     let live = JobStore::open_without_reconciliation(&path)
         .expect("store")
         .with_daemon_lease("lease-live".to_string());
@@ -674,7 +676,7 @@ fn attestation_refuses_the_whole_set_before_persisting() {
     let before = super::durable_snapshot(&path);
 
     for (refused, reason) in [
-        (with_child.id, "recorded child identity"),
+        (unverifiable.id, "is unverifiable"),
         (live_job.id, "live daemon generation"),
         (uuid::Uuid::new_v4(), "does not exist"),
     ] {
@@ -705,6 +707,52 @@ fn attestation_refuses_the_whole_set_before_persisting() {
         .expect_err("a replay names a job that is no longer active")
         .message
         .contains("is not active"));
+}
+
+/// A recorded identity decides the attestation by its state: proven gone is
+/// accepted, live is refused with the pid and state found (#20974).
+#[cfg(target_os = "linux")]
+#[test]
+fn attestation_accepts_a_proven_dead_identity_and_refuses_a_live_one() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let path = temp.path().join(crate::paths::OBSERVATION_DB_FILENAME);
+    let store = JobStore::open_without_reconciliation(&path)
+        .expect("store")
+        .with_daemon_lease("lease-dead".to_string());
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn child");
+    let pid = child.id();
+    let job = store.create("runner.exec");
+    store
+        .reserve_local_child_at_with_runner_capacity(job.id, crate::api_jobs::timestamp_ms(), None)
+        .expect("reserve child");
+    let identity = crate::process::process_start_identity(pid)
+        .expect("read identity")
+        .expect("child identity");
+    store
+        .start_with_reserved_child_identity(job.id, pid, None, identity.into())
+        .expect("record child");
+
+    let refused = store
+        .attest_dead_generation_jobs_absent(None, &[job.id])
+        .expect_err("live child");
+    child.kill().expect("kill child");
+    child.wait().expect("reap child");
+    assert!(
+        refused.message.contains(&format!("pid {pid} is live")),
+        "{}",
+        refused.message
+    );
+
+    assert_eq!(
+        store
+            .attest_dead_generation_jobs_absent(None, &[job.id])
+            .expect("proven-dead child"),
+        vec![job.id]
+    );
+    assert_eq!(store.get(job.id).unwrap().status, JobStatus::Failed);
 }
 
 #[test]

@@ -449,12 +449,14 @@ fn diagnose_names_the_admission_queue_a_queued_run_waits_in() {
             .unwrap()
             .expect("start identity");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["lab_admission_wait"] = json!({
-                "status": "pending_resource_admission",
-                "started_at": (chrono::Utc::now() - chrono::Duration::minutes(75)).to_rfc3339(),
-                "blocker": "runner homeboy-lab cannot accept jobs (capacity_reached)",
-                "owner": {"pid": owner, "start_identity": identity},
-            });
+            record.set_admission_wait_for_test(Some(agent_task_lifecycle::AdmissionWait {
+                started_at: (chrono::Utc::now() - chrono::Duration::minutes(75)).to_rfc3339(),
+                blocker: Some(
+                    "runner homeboy-lab cannot accept jobs (capacity_reached)".to_string(),
+                ),
+                owner: serde_json::from_value(json!({"pid": owner, "start_identity": identity}))
+                    .expect("owner"),
+            }));
         })
         .expect("record admission wait");
 
@@ -5537,8 +5539,18 @@ fn queued_diagnosis_and_recovery_agree_on_driver_ownership() {
                 record.metadata["cook_id"] = json!(cook_id);
                 if lab {
                     record.set_runner_binding_for_test(Some("homeboy-lab"), None);
-                    record.set_runner_execution_for_test(homeboy_core::runner_execution_envelope::RunnerExecutionRecord::planned(run_id, "homeboy-lab", "daemon"));
-                    record.metadata["lab_admission_wait"] = json!({"started_at": "2026-11-10T00:00:00Z", "blocker": "runner at capacity"});
+                    record.set_runner_execution_for_test(
+                        homeboy_core::runner_execution_envelope::RunnerExecutionRecord::planned(
+                            run_id,
+                            "homeboy-lab",
+                            "daemon",
+                        ),
+                    );
+                    record.set_admission_wait_for_test(Some(agent_task_lifecycle::AdmissionWait {
+                        started_at: "2026-11-10T00:00:00Z".to_string(),
+                        blocker: Some("runner at capacity".to_string()),
+                        owner: None,
+                    }));
                     record.metadata["cook_progress"] = json!({"phase": "provider_start"});
                 } else {
                     record.metadata["cook_progress"] = json!({"phase": "durable_identity"});
@@ -6236,6 +6248,7 @@ fn submit_run_status_reports_terminal_state() {
                 output_declarations: Vec::new(),
                 runtime_tools: Vec::new(),
                 metadata: Value::Null,
+                provider_readiness_routing: None,
             }],
         );
         let plan_file = tempfile::NamedTempFile::new().expect("plan file");

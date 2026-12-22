@@ -244,13 +244,29 @@ pub enum CookTerminalOutcome {
         error_code: String,
     },
     SupersededByActiveCook {
-        owner: Value,
+        owner: super::ActiveCookWorkspaceOwner,
     },
     /// The task was resolved outside the Cook; `reason` names the evidence
     /// (#20209).
     ResolvedExternally {
         reason: String,
     },
+}
+
+/// The operator's explicit local continuation after a pre-provider failure
+/// (#11897). It authorizes one new transport admission under the replacement
+/// decision; the replacement run does not inherit it, so it is one-shot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalContinuationTransition {
+    pub prior_decision_id: String,
+    pub replacement_decision_id: String,
+}
+
+/// The placement evidence a resubmission keeps beside the stored decision.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct KeptPlacementEvidence {
+    pub outcome: bool,
+    pub transition: bool,
 }
 
 /// One `agent-task ship` decision recorded on a published Cook run.
@@ -349,6 +365,8 @@ pub struct AgentTaskRunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery_repair_base: Option<Box<crate::agent_task_schedule::DeliveryRepairBase>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    cook_workspace_binding: Option<Box<super::CookWorkspaceBinding>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     promotion_progress: Option<Box<super::PromotionProgress>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     promotion_progress_frames: Vec<super::PromotionProgressFrame>,
@@ -362,6 +380,19 @@ pub struct AgentTaskRunRecord {
     /// [`AgentTaskRunRecord::adopt_execution_placement`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     execution_placement_decision: Option<homeboy_lab_contract::ExecutionPlacementDecision>,
+    /// Where the run verifiably executed, checked against the decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    execution_placement_outcome: Option<homeboy_lab_contract::ExecutionPlacementOutcome>,
+    /// The one explicit local continuation of a failed pre-provider route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    execution_placement_transition: Option<LocalContinuationTransition>,
+    /// Why this attempt's plan replaced an earlier routed decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    execution_placement_invalidation:
+        Option<Box<homeboy_lab_contract::ExecutionPlacementInvalidation>>,
+    /// The Lab admission this queued attempt waits in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission_wait: Option<Box<super::AdmissionWait>>,
     /// Cook-owned Lab preacceptance receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lab_preacceptance: Option<LabPreacceptanceReceipt>,
@@ -894,9 +925,14 @@ impl AgentTaskRunRecord {
             promotion_progress: None,
             promotion_progress_frames: Vec::new(),
             replacement_gate_execution: Default::default(),
+            cook_workspace_binding: None,
             cook_continuation_deadline_seconds: None,
             cook_declaration: None,
             execution_placement_decision: None,
+            execution_placement_outcome: None,
+            execution_placement_transition: None,
+            execution_placement_invalidation: None,
+            admission_wait: None,
             lab_preacceptance: None,
             admission_wait_takeover: None,
             gate_replacement: None,
@@ -961,7 +997,10 @@ impl AgentTaskRunRecord {
                 })
         });
         Some(
-            if let Some(owner) = self.metadata.get("superseded_by_active_cook") {
+            if let Some(owner) = self
+                .cook_workspace_binding()
+                .and_then(|binding| binding.superseded_by_active_cook.as_ref())
+            {
                 CookTerminalOutcome::SupersededByActiveCook {
                     owner: owner.clone(),
                 }
@@ -1226,6 +1265,10 @@ impl AgentTaskRunRecord {
         self.detached_handoff.as_mut()?.unmaterialized.as_mut()
     }
 
+    pub(super) fn detached_handoff_mut(&mut self, _: &SealedWrite) -> Option<&mut DetachedHandoff> {
+        self.detached_handoff.as_mut()
+    }
+
     pub(crate) fn set_detached_handoff(
         &mut self,
         _: &SealedWrite,
@@ -1345,11 +1388,8 @@ impl AgentTaskRunRecord {
         if current.decision_id == candidate.decision_id {
             return false;
         }
-        let frozen = self
-            .metadata
-            .get("execution_placement_outcome")
-            .is_some_and(|outcome| !outcome.is_null())
-            || self.metadata["execution_placement_transition"].is_object();
+        let frozen = self.execution_placement_outcome.is_some()
+            || self.execution_placement_transition.is_some();
         let current_lab = current.selected == EffectiveExecutionPlacement::Lab
             || current.required == ExecutionPlacementRequirement::Lab;
         let allowed = match source {
@@ -1370,6 +1410,113 @@ impl AgentTaskRunRecord {
             self.execution_placement_decision = Some(candidate);
         }
         allowed
+    }
+
+    pub fn execution_placement_outcome(
+        &self,
+    ) -> Option<&homeboy_lab_contract::ExecutionPlacementOutcome> {
+        self.execution_placement_outcome.as_ref()
+    }
+
+    pub(crate) fn set_execution_placement_outcome(
+        &mut self,
+        _: &SealedWrite,
+        outcome: homeboy_lab_contract::ExecutionPlacementOutcome,
+    ) {
+        self.execution_placement_outcome = Some(outcome);
+    }
+
+    /// Record that the run executed on its Lab runner, before a terminal
+    /// projection commits this record. The outcome is derived only from the
+    /// sealed decision and runner binding, so no caller supplies it.
+    pub(super) fn verify_lab_placement_outcome(&mut self) -> Result<()> {
+        let refusal = |problem: &str| {
+            Error::validation_invalid_argument(
+                "execution_placement_outcome",
+                problem,
+                Some(self.run_id.clone()),
+                None,
+            )
+        };
+        // A submission stamp is a placeholder authored in the absence of
+        // routing. Reconciliation holds no routing decision to supersede it
+        // with, and verifying a Lab result against a placeholder that says
+        // "local" would manufacture a contradiction out of missing evidence.
+        let Some(decision) = self
+            .execution_placement_decision
+            .as_ref()
+            .filter(|decision| !decision.is_submission_stamp())
+        else {
+            return Ok(());
+        };
+        let runner_id = self
+            .runner_id()
+            .ok_or_else(|| refusal("terminal Lab runner result has no runner identity"))?;
+        let outcome = decision
+            .outcome(
+                homeboy_lab_contract::EffectiveExecutionPlacement::Lab,
+                Some(runner_id.to_string()),
+            )
+            .ok_or_else(|| {
+                refusal("terminal Lab runner result contradicts the canonical placement decision")
+            })?;
+        self.execution_placement_outcome = Some(outcome);
+        Ok(())
+    }
+
+    pub fn execution_placement_transition(&self) -> Option<&LocalContinuationTransition> {
+        self.execution_placement_transition.as_ref()
+    }
+
+    /// Move the attempt onto the controller once. Any verified outcome
+    /// belonged to the replaced decision.
+    pub(crate) fn continue_execution_locally(
+        &mut self,
+        write: &SealedWrite,
+        prior_decision_id: String,
+        replacement: homeboy_lab_contract::ExecutionPlacementDecision,
+    ) {
+        self.execution_placement_transition = Some(LocalContinuationTransition {
+            prior_decision_id,
+            replacement_decision_id: replacement.decision_id.clone(),
+        });
+        self.execution_placement_outcome = None;
+        self.adopt_execution_placement(
+            write,
+            replacement,
+            ExecutionPlacementSource::LocalContinuation,
+        );
+    }
+
+    pub fn execution_placement_invalidation(
+        &self,
+    ) -> Option<&homeboy_lab_contract::ExecutionPlacementInvalidation> {
+        self.execution_placement_invalidation.as_deref()
+    }
+
+    pub(crate) fn bind_execution_placement_invalidation(
+        &mut self,
+        _: &SealedWrite,
+        invalidation: Option<&homeboy_lab_contract::ExecutionPlacementInvalidation>,
+    ) {
+        self.execution_placement_invalidation = invalidation.cloned().map(Box::new);
+    }
+
+    pub fn admission_wait(&self) -> Option<&super::AdmissionWait> {
+        self.admission_wait.as_deref()
+    }
+
+    pub(crate) fn set_admission_wait(
+        &mut self,
+        _: &SealedWrite,
+        wait: Option<super::AdmissionWait>,
+    ) {
+        self.admission_wait = wait.map(Box::new);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_admission_wait_for_test(&mut self, wait: Option<super::AdmissionWait>) {
+        self.set_admission_wait(&SealedWrite::for_test(), wait);
     }
 
     pub fn lab_preacceptance(&self) -> Option<&LabPreacceptanceReceipt> {
@@ -1565,6 +1712,8 @@ impl AgentTaskRunRecord {
     /// changes those, so a replacement that is not one carries them forward.
     pub(crate) fn keep_sealed_state_from(&mut self, write: &SealedWrite, stored: Option<&Self>) {
         self.runner_binding = stored.and_then(|stored| stored.runner_binding.clone());
+        self.cook_workspace_binding =
+            stored.and_then(|stored| stored.cook_workspace_binding.clone());
         self.execution_custody = stored.and_then(|stored| stored.execution_custody.clone());
         self.detached_handoff = stored.and_then(|stored| stored.detached_handoff.clone());
         self.cook_continuation = stored.and_then(|stored| stored.cook_continuation.clone());
@@ -1594,6 +1743,7 @@ impl AgentTaskRunRecord {
         write: &SealedWrite,
         existing: &Self,
         keep_lab_handoff: bool,
+        keep_placement: KeptPlacementEvidence,
     ) {
         if let Some(supervisor) = existing.execution_supervisor() {
             self.execution_custody_mut(write).supervisor = Some(supervisor.clone());
@@ -1605,12 +1755,60 @@ impl AgentTaskRunRecord {
             self.lab_preacceptance = existing.lab_preacceptance.clone();
         }
         self.execution_placement_decision = existing.execution_placement_decision.clone();
+        if keep_placement.outcome {
+            self.execution_placement_outcome = existing.execution_placement_outcome.clone();
+        }
+        if keep_placement.transition {
+            self.execution_placement_transition = existing.execution_placement_transition.clone();
+        }
         self.delivery_repair_base = existing.delivery_repair_base.clone();
         self.cancellation = existing.cancellation.clone();
         self.keep_promotion_state_from(write, Some(existing));
+        self.cook_workspace_binding = existing.cook_workspace_binding.clone();
         if keep_lab_handoff {
             self.lab_handoff = existing.lab_handoff.clone();
         }
+    }
+
+    pub fn cook_workspace_binding(&self) -> Option<&super::CookWorkspaceBinding> {
+        self.cook_workspace_binding.as_deref()
+    }
+
+    pub fn caller_workspace(&self) -> Option<&super::CallerWorkspace> {
+        self.cook_workspace_binding()?.caller_workspace.as_ref()
+    }
+
+    pub(crate) fn superseded_by_run_id(&self) -> Option<&str> {
+        self.cook_workspace_binding()?
+            .superseded_by_run_id
+            .as_deref()
+    }
+
+    pub(crate) fn active_cook_workspace_owner(&self) -> Option<&super::ActiveCookWorkspaceOwner> {
+        self.cook_workspace_binding()?
+            .superseded_by_active_cook
+            .as_ref()
+    }
+
+    pub(crate) fn set_cook_workspace_binding(
+        &mut self,
+        _: &SealedWrite,
+        binding: Option<super::CookWorkspaceBinding>,
+    ) {
+        self.cook_workspace_binding = binding.map(Box::new);
+    }
+
+    pub(crate) fn cook_workspace_binding_mut(
+        &mut self,
+        _: &SealedWrite,
+    ) -> &mut super::CookWorkspaceBinding {
+        self.cook_workspace_binding
+            .get_or_insert_with(Default::default)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn cook_workspace_binding_for_test(&mut self) -> &mut super::CookWorkspaceBinding {
+        self.cook_workspace_binding_mut(&SealedWrite::for_test())
     }
 
     pub(crate) fn execution_custody_mut(&mut self, _: &SealedWrite) -> &mut ExecutionCustody {

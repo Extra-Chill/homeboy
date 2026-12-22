@@ -5179,18 +5179,12 @@ pub(crate) fn placement(record: &AgentTaskRunRecord) -> Option<ControlPlaneRunPl
             .ok();
         }
     }
-    let outcome = record
-        .metadata
-        .get("execution_placement_outcome")
-        .and_then(|value| serde_json::from_value(value.clone()).ok())
-        .filter(
-            |outcome: &homeboy_lab_contract::ExecutionPlacementOutcome| {
-                decision
-                    .outcome(outcome.effective, outcome.runner_id.clone())
-                    .as_ref()
-                    == Some(outcome)
-            },
-        );
+    let outcome = record.execution_placement_outcome().filter(|outcome| {
+        decision
+            .outcome(outcome.effective, outcome.runner_id.clone())
+            .as_ref()
+            == Some(*outcome)
+    });
     let local_fallback = decision.selected == EffectiveExecutionPlacement::Lab
         && outcome
             .as_ref()
@@ -5747,13 +5741,12 @@ fn cancellation_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlock
         Some(actor) => format!("cancelled by {actor}: {}", reason.replace('_', " ")),
         None => format!("cancelled: {}", reason.replace('_', " ")),
     };
-    let superseded = &record.metadata["superseded_by_active_cook"];
-    if let Some(cook_id) = superseded["cook_id"].as_str() {
-        message.push_str(&format!(" (active Cook `{cook_id}`"));
-        if let Some(worktree) = superseded["worktree"].as_str() {
-            message.push_str(&format!(" owns `{worktree}`"));
-        }
-        message.push(')');
+    let superseded = record.active_cook_workspace_owner();
+    if let Some(owner) = superseded {
+        message.push_str(&format!(
+            " (active Cook `{}` owns `{}`)",
+            owner.cook_id, owner.worktree
+        ));
     }
     Some(ControlPlaneBlocker {
         details: Some(serde_json::json!({
@@ -8225,10 +8218,15 @@ mod tests {
                 })),
                 ..Default::default()
             });
-        snapshot.record.metadata["superseded_by_active_cook"] = json!({
-            "cook_id": "cook-2",
-            "worktree": "repo@branch",
-        });
+        snapshot
+            .record
+            .cook_workspace_binding_for_test()
+            .superseded_by_active_cook =
+            Some(crate::agent_task_lifecycle::ActiveCookWorkspaceOwner {
+                cook_id: "cook-2".into(),
+                worktree: "repo@branch".into(),
+                path: "/repo".into(),
+            });
         let blocker = project_snapshot(&snapshot, false).unwrap().blocker.unwrap();
         assert_eq!(
             blocker.code.as_deref(),
@@ -10664,14 +10662,14 @@ mod tests {
         ];
         for (case, decision, outcome, admission, expected) in cases {
             let mut record = record(AGENT_TASK_RUN);
+            let mut value = to_value(&record);
             if let Some(decision) = decision {
-                let mut value = to_value(&record);
                 value["execution_placement_decision"] = decision;
-                record = serde_json::from_value(value).expect("record with placement decision");
             }
             if let Some(outcome) = outcome {
-                record.metadata["execution_placement_outcome"] = outcome;
+                value["execution_placement_outcome"] = outcome;
             }
+            record = serde_json::from_value(value).expect("record with placement evidence");
             if let Some(admission) = admission {
                 record.set_unmaterialized_admission_for_test(
                     crate::agent_task_lifecycle::UnmaterializedAdmissionState::Queued,

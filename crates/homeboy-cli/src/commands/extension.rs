@@ -1428,7 +1428,8 @@ fn run_extension(
     step: Option<String>,
     skip: Option<String>,
 ) -> CmdResult<ExtensionOutput> {
-    use homeboy_core::extension::invoke::{ExtensionExecutionMode, ExtensionStepFilter};
+    use homeboy_core::extension::invoke::ExtensionExecutionMode;
+    use homeboy_extension_contract::runner_contract::RunnerStepFilter;
 
     let mode = if no_stream {
         ExtensionExecutionMode::Captured
@@ -1438,7 +1439,7 @@ fn run_extension(
         ExtensionExecutionMode::Captured
     };
 
-    let filter = ExtensionStepFilter { step, skip };
+    let filter = RunnerStepFilter { step, skip };
     let result = execute_response_result(execute_api(&execute_run_request(
         extension_id,
         project.as_deref(),

@@ -44,7 +44,8 @@ impl Drop for LifecycleLockGuard {
 
 /// Write access to a run record's sealed fields: its Lab handoff, execution
 /// custody, detached handoff, cancellation, run owners, Cook continuation,
-/// placement decision and Lab preacceptance (#19768). Only this store mints one, and
+/// placement decision with its evidence, admission wait and Lab
+/// preacceptance (#19768). Only this store mints one, and
 /// only for the closures of typed transitions
 /// ([`AgentTaskLifecycleStore::transition_when`],
 /// [`AgentTaskLifecycleStore::advance_record`],
@@ -209,7 +210,6 @@ impl AgentTaskLifecycleStore {
             Some(run_id),
             None,
             None,
-            None,
             admit_runtime,
         )
     }
@@ -234,7 +234,6 @@ impl AgentTaskLifecycleStore {
             Some(run_id),
             super::lifecycle_ops::execution_runner_id(),
             submission_metadata,
-            None,
             |_| Ok(homeboy_core::controller_runtime::current()),
         )
     }
@@ -1308,6 +1307,69 @@ impl AgentTaskLifecycleStore {
         })
     }
 
+    /// Bind workspace facts through a revision-fenced lifecycle advance.
+    pub(crate) fn advance_cook_workspace(
+        &self,
+        run_id: &str,
+        mut update: impl FnMut(&mut super::CookWorkspaceBinding),
+    ) -> Result<Option<AgentTaskRunRecord>> {
+        self.advance_when(run_id, AgentTaskAdvance::CookWorkspace, |record, write| {
+            update(record.cook_workspace_binding_mut(write));
+            true
+        })
+    }
+
+    /// Set the original caller checkout on a live admission, never replacing it.
+    pub fn bind_caller_workspace(
+        &self,
+        run_id: &str,
+        workspace: &super::CallerWorkspace,
+    ) -> Result<AgentTaskRunRecord> {
+        let updated =
+            self.advance_when(run_id, AgentTaskAdvance::CookWorkspace, |record, write| {
+                if record.state().is_terminal() || record.caller_workspace().is_some() {
+                    return false;
+                }
+                let binding = record.cook_workspace_binding_mut(write);
+                binding.caller_workspace = Some(workspace.clone());
+                binding.caller_checkout_pending = false;
+                true
+            })?;
+        let record = match updated {
+            Some(record) => record,
+            None => self.read_record_bounded(run_id)?,
+        };
+        if !record.state().is_terminal() && record.caller_workspace() != Some(workspace) {
+            return Err(Error::validation_invalid_argument(
+                "caller_workspace",
+                "Cook admission checkout differs from its original caller ownership",
+                Some(run_id.to_owned()),
+                None,
+            ));
+        }
+        Ok(record)
+    }
+
+    /// Record or clear the Lab admission one queued attempt waits in.
+    pub fn record_admission_wait(
+        &self,
+        run_id: &str,
+        wait: Option<super::AdmissionWait>,
+    ) -> Result<()> {
+        self.advance_when(
+            run_id,
+            AgentTaskAdvance::ExecutionPlacement,
+            |record, write| {
+                if record.admission_wait() == wait.as_ref() {
+                    return false;
+                }
+                record.set_admission_wait(write, wait.clone());
+                true
+            },
+        )
+        .map(|_| ())
+    }
+
     /// Persist the Cook's Lab preacceptance receipt for one attempt.
     pub(crate) fn record_lab_preacceptance(
         &self,
@@ -1412,25 +1474,10 @@ impl AgentTaskLifecycleStore {
         snapshot_from_run(&run)
     }
 
-    /// Read only a run's execution state. The state lives in the record's typed
-    /// lifecycle fields, which content-addressing leaves inline, so this skips
-    /// resolving payloads (promotion reports, diffs) that state probes never
-    /// read. Polled on every daemon health refresh for each active job; a
-    /// record that only decodes once resolved still reads correctly.
+    /// Read only a run's execution state.
     pub fn read_run_state(&self, run_id: &str) -> Result<RunExecutionState> {
-        let store = self.open_observation_readonly()?;
-        let run = store.get_run(run_id)?.ok_or_else(|| {
-            Error::validation_invalid_argument(
-                "run_id",
-                format!("agent-task run record not found: {run_id}"),
-                Some(run_id.to_string()),
-                None,
-            )
-        })?;
-        match snapshot_from_run(&run) {
-            Ok(record) => Ok(record.state()),
-            Err(_) => Ok(snapshot_from_run(&resolve_run_payloads(&store, run)?)?.state()),
-        }
+        run_state_from_observations(&self.open_observation_readonly()?, run_id)
+            .map(|(state, _)| state)
     }
 
     /// Read one record and its mirrored aggregate from the same read-only
@@ -1701,6 +1748,7 @@ impl AgentTaskLifecycleStore {
         let record = self.with_store_lock(|| {
             let mut record = self.read_record(run_id)?;
             let guard = RecordWriteGuard::annotation(&record);
+            let workspace = record.cook_workspace_binding().cloned();
             let cancellation = record.cancellation().cloned();
             let mutation = mutate(&mut record).into();
             if !matches!(mutation, RecordMutation::Skip)
@@ -1726,6 +1774,7 @@ impl AgentTaskLifecycleStore {
                     )?;
                 }
             }
+            record.set_cook_workspace_binding(&SealedWrite(()), workspace);
             write_record_fenced(
                 self,
                 &record,
@@ -2439,13 +2488,6 @@ fn prepare_record_write(
             record.metadata["client_context"] = json!({});
         }
         record.metadata["client_context"]["caller_context"] = owner.clone();
-        if record.metadata["caller_workspace"].is_null() {
-            if let Some(workspace) =
-                existing_metadata.pointer("/agent_task_run/metadata/caller_workspace")
-            {
-                record.metadata["caller_workspace"] = workspace.clone();
-            }
-        }
     }
     if let Some(requester) =
         existing_metadata.pointer("/agent_task_run/metadata/client_context/requester")
@@ -2916,6 +2958,40 @@ pub fn cook_index_from_observations(
         ));
     }
     Ok(Some(index))
+}
+
+/// Read a run's execution state, and whether it has an aggregate, using an
+/// already-open observation store. The state lives in the record's typed
+/// lifecycle fields, which content-addressing leaves inline, so SQLite extracts
+/// it without decoding the record. Polled on every daemon health refresh for
+/// each active job. A row whose state is not readable that way is decoded, so
+/// it still reads correctly or reports why it cannot.
+pub(crate) fn run_state_from_observations(
+    store: &ObservationStore,
+    run_id: &str,
+) -> Result<(RunExecutionState, bool)> {
+    let not_found = || {
+        Error::validation_invalid_argument(
+            "run_id",
+            format!("agent-task run record not found: {run_id}"),
+            Some(run_id.to_string()),
+            None,
+        )
+    };
+    let row = store.agent_task_run_state(run_id)?.ok_or_else(not_found)?;
+    if row.schema.as_deref() == Some(super::records::schemas::RUN) {
+        if let Some(state) = row.state {
+            let state = serde_json::from_value(Value::String(state))
+                .map_err(|error| Error::internal_json(error.to_string(), None))?;
+            return Ok((state, row.has_aggregate));
+        }
+    }
+    let run = store.get_run(run_id)?.ok_or_else(not_found)?;
+    let record = match snapshot_from_run(&run) {
+        Ok(record) => record,
+        Err(_) => snapshot_from_run(&resolve_run_payloads(store, run)?)?,
+    };
+    Ok((record.state(), row.has_aggregate))
 }
 
 /// Claim within one explicitly rooted store. `cook_dir` as a free
