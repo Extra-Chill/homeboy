@@ -1,6 +1,7 @@
 #![cfg(test)]
 
 use super::*;
+use homeboy::agents::agent_task::WorkspaceEvidence;
 
 #[test]
 fn runner_readiness_query_dispatches_once_to_selected_runner_without_global_flags() {
@@ -1558,9 +1559,12 @@ fn cook_lab_source_uses_the_recorded_execution_worktree_not_controller_context()
             }))
             .expect("materialized ordinary workspace")],
         );
-        plan.tasks[0].metadata["cook_continuation_workspace"] = serde_json::json!({
-            "candidate_source_root": execution_workspace.path(),
-        });
+        WorkspaceEvidence::Continuation.set(
+            &mut plan.tasks[0].metadata,
+            serde_json::json!({
+                "candidate_source_root": execution_workspace.path(),
+            }),
+        );
         let dispatcher = LabCookAttemptDispatcher {
             runner_id: "missing-homeboy-lab".to_string(),
             placement_decision: fixture_preflight_decision(
@@ -2864,7 +2868,9 @@ fn retry_handoff_restores_distinct_cook_candidate_source_after_baseline_cleanup(
             Some(source.path().to_str().expect("source path"))
         );
         assert_eq!(
-            handoff.plan.tasks[0].metadata["cook_continuation_workspace"]["task_workspace"]["root"],
+            WorkspaceEvidence::Continuation
+                .get(&handoff.plan.tasks[0].metadata)
+                .unwrap_or(&serde_json::Value::Null)["task_workspace"]["root"],
             serde_json::json!(managed.path())
         );
     });

@@ -3,6 +3,7 @@
 //! and the shared `AgentTaskRunResult` envelope. Pure move out of the former
 //! `agent_task_service.rs` god-file.
 
+use crate::agent_task::WorkspaceEvidence;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -573,7 +574,8 @@ fn run_loaded_plan_with_derived_cook_baseline_in_optional_store(
 /// plan is persisted or executed; the predecessor remains audit provenance.
 pub fn bind_runner_snapshot_workspace_attestations(plan: &mut AgentTaskPlan) -> Result<()> {
     for task in &mut plan.tasks {
-        let Some(current_identity) = task.metadata.get("cook_workspace_identity").cloned() else {
+        let Some(current_identity) = WorkspaceEvidence::Identity.get(&task.metadata).cloned()
+        else {
             continue;
         };
         let root = task.workspace.root.as_deref().ok_or_else(|| {
@@ -586,13 +588,9 @@ pub fn bind_runner_snapshot_workspace_attestations(plan: &mut AgentTaskPlan) -> 
         })?;
         let runner_identity =
             crate::agent_task_workspace_identity::attest_workspace(std::path::Path::new(root))?;
-        task.metadata["cook_workspace_identity"] = runner_identity;
-        if task
-            .metadata
-            .get("cook_workspace_identity_predecessor")
-            .is_none()
-        {
-            task.metadata["cook_workspace_identity_predecessor"] = current_identity;
+        WorkspaceEvidence::Identity.set(&mut task.metadata, runner_identity);
+        if WorkspaceEvidence::Predecessor.get(&task.metadata).is_none() {
+            WorkspaceEvidence::Predecessor.set(&mut task.metadata, current_identity);
         }
     }
     Ok(())
@@ -2385,6 +2383,7 @@ fn retryable_cook_attempt(
     let Some(cook_id) = source.metadata["cook_id"].as_str() else {
         return Ok(None);
     };
+    agent_task_lifecycle::reject_retired_run_workspace_evidence(&source.metadata, &source.run_id)?;
     super::cook::ensure_cook_attempt_admitted(lifecycle_store, cook_id)?;
     let Some(source_attempt) = source.metadata["cook_attempt"].as_u64() else {
         return Ok(None);
@@ -2413,6 +2412,10 @@ fn retryable_cook_attempt(
             )]),
         ));
     };
+    agent_task_lifecycle::reject_retired_plan_workspace_evidence(
+        &source_recipe_attempt.plan.metadata,
+        &source.run_id,
+    )?;
     // A failure before any provider execution holds no candidate, so the
     // durable recipe replays it as the same attempt whatever its transient
     // classification (#16441).
@@ -2779,10 +2782,8 @@ pub(super) fn cook_retry_plans_match(expected: &AgentTaskPlan, observed: &AgentT
     normalized.workspace_lifecycle_revision = expected.workspace_lifecycle_revision;
     // Base capture pins the Cook's base onto its bound attempt once, after the
     // preparation froze. The pin is execution evidence, not work.
-    if expected.metadata.get("cook_workspace_base").is_none() {
-        if let Some(metadata) = normalized.metadata.as_object_mut() {
-            metadata.remove("cook_workspace_base");
-        }
+    if expected.cook_workspace_base.is_none() {
+        normalized.cook_workspace_base = None;
     }
     match (
         expected.metadata.get("client_context"),
@@ -2815,28 +2816,20 @@ pub(super) fn cook_retry_plans_match(expected: &AgentTaskPlan, observed: &AgentT
     for (expected_task, observed_task) in expected.tasks.iter().zip(&mut normalized.tasks) {
         normalize_dispatch_workspace_rebinding(expected_task, observed_task);
         normalize_handed_off_feedback(expected_task, observed_task);
-        let expected_identity = expected_task.metadata.get("cook_workspace_identity");
-        if observed_task.metadata.get("cook_workspace_identity") == expected_identity {
+        let expected_identity = WorkspaceEvidence::Identity.get(&expected_task.metadata);
+        if WorkspaceEvidence::Identity.get(&observed_task.metadata) == expected_identity {
             continue;
         }
-        if observed_task
-            .metadata
-            .get("cook_workspace_identity_predecessor")
-            != expected_identity
-        {
+        if WorkspaceEvidence::Predecessor.get(&observed_task.metadata) != expected_identity {
             return false;
         }
         let Some(expected_identity) = expected_identity else {
             return false;
         };
-        let Some(metadata) = observed_task.metadata.as_object_mut() else {
-            return false;
-        };
-        metadata.insert(
-            "cook_workspace_identity".to_string(),
-            expected_identity.clone(),
-        );
-        metadata.remove("cook_workspace_identity_predecessor");
+        WorkspaceEvidence::Identity.set(&mut observed_task.metadata, expected_identity.clone());
+        if let Some(fields) = observed_task.metadata.as_object_mut() {
+            WorkspaceEvidence::Predecessor.remove(fields);
+        }
     }
     serde_json::to_value(&normalized)
         .ok()
@@ -2846,14 +2839,6 @@ pub(super) fn cook_retry_plans_match(expected: &AgentTaskPlan, observed: &AgentT
 
 /// Plan metadata Lab routing records after a Cook recipe froze the attempt.
 const PLACEMENT_EVIDENCE_METADATA: [&str; 1] = ["execution_placement_invalidated"];
-
-/// Task metadata a dispatch adds when it moves an attempt into a
-/// controller-owned baseline workspace.
-const DISPATCH_WORKSPACE_EVIDENCE_METADATA: [&str; 3] = [
-    "cook_continuation_workspace",
-    "cook_initial_candidate_baseline",
-    "cook_workspace_base_snapshot",
-];
 
 /// Undo the workspace rebinding a dispatch performs after the recipe froze
 /// the attempt: the task root moves into a controller-owned baseline and the
@@ -2867,18 +2852,21 @@ fn normalize_dispatch_workspace_rebinding(
     expected: &AgentTaskRequest,
     observed: &mut AgentTaskRequest,
 ) {
-    if expected.metadata.get("cook_workspace_identity").is_some() {
+    if WorkspaceEvidence::Identity
+        .get(&expected.metadata)
+        .is_some()
+    {
         return;
     }
-    let attests_observed_root = observed
-        .metadata
-        .pointer("/cook_workspace_identity/canonical_path")
+    let attests_observed_root = WorkspaceEvidence::Identity
+        .get(&observed.metadata)
+        .and_then(|identity| identity.get("canonical_path"))
         .and_then(Value::as_str)
         .is_some_and(|path| Some(path) == observed.workspace.root.as_deref());
     if !attests_observed_root {
         return;
     }
-    if let Some(continuation) = observed.metadata.get("cook_continuation_workspace") {
+    if let Some(continuation) = WorkspaceEvidence::Continuation.get(&observed.metadata) {
         if continuation
             .pointer("/task_workspace/root")
             .and_then(Value::as_str)
@@ -2891,11 +2879,21 @@ fn normalize_dispatch_workspace_rebinding(
     let Some(metadata) = observed.metadata.as_object_mut() else {
         return;
     };
-    metadata.remove("cook_workspace_identity");
-    for key in DISPATCH_WORKSPACE_EVIDENCE_METADATA {
-        if expected.metadata.get(key).is_none() {
-            metadata.remove(key);
+    WorkspaceEvidence::Identity.remove(metadata);
+    for evidence in [
+        WorkspaceEvidence::Continuation,
+        WorkspaceEvidence::BaseSnapshot,
+    ] {
+        if evidence.get(&expected.metadata).is_none() {
+            evidence.remove(metadata);
         }
+    }
+    if expected
+        .metadata
+        .get("cook_initial_candidate_baseline")
+        .is_none()
+    {
+        metadata.remove("cook_initial_candidate_baseline");
     }
     if metadata.is_empty() && expected.metadata.is_null() {
         observed.metadata = Value::Null;
@@ -3301,7 +3299,8 @@ fn normalize_component_worktree_workspace(request: &mut AgentTaskRequest) -> Res
     // path. Keep the submitted branch as durable logical scope for lifecycle
     // discovery after that replacement.
     if let Some(branch) = request.workspace.branch.as_deref() {
-        request.metadata["logical_workspace_branch"] = Value::String(branch.to_string());
+        WorkspaceEvidence::LogicalBranch
+            .set(&mut request.metadata, Value::String(branch.to_string()));
     }
     request.workspace.kind = None;
     request.workspace.mode = AgentTaskWorkspaceMode::Existing;
@@ -3356,7 +3355,7 @@ fn prepare_component_worktree_workspace(
     // Worktree materialization replaces the declarative branch with an
     // execution path. Preserve the submitted logical scope for lifecycle
     // discovery before that replacement.
-    request.metadata["logical_workspace_branch"] = Value::String(branch.clone());
+    WorkspaceEvidence::LogicalBranch.set(&mut request.metadata, Value::String(branch.clone()));
     let cleanup_policy = cleanup_policy_for_workspace(request.workspace.cleanup.as_deref());
     let task_url = request.workspace.task_url.clone().or_else(|| {
         request
@@ -4162,7 +4161,12 @@ mod tests {
                 .iter_mut()
                 .find(|attempt| attempt.run_id == reserved.run_id)
                 .unwrap();
-            bound.plan.metadata["cook_workspace_base"] = serde_json::json!({"sha": "abc123"});
+            bound.plan.cook_workspace_base = Some(crate::agent_task_lifecycle::CookWorkspaceBase {
+                base: "main".into(),
+                sha: "abc123".into(),
+                provenance: "fixture".into(),
+                remote_freshness: "fixture".into(),
+            });
             recipe_store.persist_recipe(&recipe).unwrap();
             prepare_reserved_cook_retry(&store, &reserved.run_id, &preparation).unwrap();
             assert!(prepare_reserved_cook_retry(&store, &reserved.run_id, &conflicting).is_err());
@@ -4285,10 +4289,13 @@ mod tests {
         let baseline_root = baseline.path().display().to_string();
         let mut dispatched = recipe_plan.clone();
         dispatched.tasks[0].workspace.root = Some(baseline_root.clone());
-        dispatched.tasks[0].metadata["cook_workspace_identity"] = json!({
-            "canonical_path": baseline_root,
-            "git_representation": "file",
-        });
+        WorkspaceEvidence::Identity.set(
+            &mut dispatched.tasks[0].metadata,
+            json!({
+                "canonical_path": baseline_root,
+                "git_representation": "file",
+            }),
+        );
         if !dispatched.metadata.is_object() {
             dispatched.metadata = json!({});
         }
@@ -4298,9 +4305,12 @@ mod tests {
 
         // A first-attempt style dispatch also records where it came from.
         let mut first_attempt_style = dispatched.clone();
-        first_attempt_style.tasks[0].metadata["cook_continuation_workspace"] = json!({
-            "task_workspace": { "root": recipe_plan.tasks[0].workspace.root },
-        });
+        WorkspaceEvidence::Continuation.set(
+            &mut first_attempt_style.tasks[0].metadata,
+            json!({
+                "task_workspace": { "root": recipe_plan.tasks[0].workspace.root },
+            }),
+        );
         first_attempt_style.tasks[0].metadata["cook_initial_candidate_baseline"] =
             json!({ "commit": "abc" });
         assert!(cook_retry_plans_match(&recipe_plan, &first_attempt_style));
@@ -4308,12 +4318,16 @@ mod tests {
         // A root move without an attestation of that exact root is still
         // different work.
         let mut unattested = dispatched.clone();
-        unattested.tasks[0].metadata["cook_workspace_identity"]["canonical_path"] =
-            json!("/somewhere/else");
+        WorkspaceEvidence::Identity.set(
+            &mut unattested.tasks[0].metadata,
+            json!({"canonical_path": "/somewhere/else", "git_representation": "file"}),
+        );
         assert!(!cook_retry_plans_match(&recipe_plan, &unattested));
         let mut continued_elsewhere = first_attempt_style.clone();
-        continued_elsewhere.tasks[0].metadata["cook_continuation_workspace"]["task_workspace"]
-            ["root"] = json!("/another/source");
+        WorkspaceEvidence::Continuation.set(
+            &mut continued_elsewhere.tasks[0].metadata,
+            json!({"task_workspace": {"root": "/another/source"}}),
+        );
         assert!(!cook_retry_plans_match(&recipe_plan, &continued_elsewhere));
 
         // Real work changes are still detected underneath the evidence.
