@@ -101,7 +101,15 @@ fn doctor_version_skew_observes_daemon_and_reobserves_after_alignment() {
         std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
         std::fs::write(&path, serde_json::to_vec(&session).unwrap()).unwrap();
 
-        let observe = || run("skew-runner").unwrap().0;
+        // Build identity is checked in every scope; this one skips the tool,
+        // browser and hardware probes, each of which is its own SSH command.
+        let observe = || {
+            let options = RunnerDoctorOptions {
+                scope: RunnerDoctorScope::LabOffload,
+                ..Default::default()
+            };
+            run_with_options("skew-runner", options).unwrap().0
+        };
         let report = observe();
         let pair = |id: &str| {
             report

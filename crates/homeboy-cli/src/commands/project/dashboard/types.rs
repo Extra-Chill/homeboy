@@ -439,6 +439,8 @@ pub struct ProjectDashboardOutput {
 
 pub(super) struct StatusBudget {
     deadline: Instant,
+    /// Longest any one local Git probe may run.
+    pub(super) local_git_timeout: Duration,
 }
 
 impl StatusBudget {
@@ -446,6 +448,7 @@ impl StatusBudget {
         let budget = Duration::from_secs(30);
         Self {
             deadline: Instant::now() + budget,
+            local_git_timeout: Duration::from_secs(5),
         }
     }
 
@@ -471,9 +474,10 @@ impl StatusBudget {
     }
 
     #[cfg(test)]
-    pub(super) fn with_budget(budget: Duration) -> Self {
+    pub(super) fn with_budget(budget: Duration, local_git_timeout: Duration) -> Self {
         Self {
             deadline: Instant::now() + budget,
+            local_git_timeout,
         }
     }
 }
