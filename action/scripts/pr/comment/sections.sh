@@ -6,63 +6,9 @@ source "${GITHUB_ACTION_PATH}/scripts/scope/context.sh"
 source "${GITHUB_ACTION_PATH}/scripts/pr/comment/lib.sh"
 source "${GITHUB_ACTION_PATH}/scripts/pr/comment/timeout-triage.sh"
 
-commands_use_review_report() {
-  local normalized
-  normalized="$(canonicalize_commands "${COMMANDS}")"
-
-  local setup_file="${HOMEBOY_SETUP_RESULT_FILE:-${OUTPUT_DIR:+${OUTPUT_DIR}/setup.json}}"
-  [ ! -f "${OUTPUT_DIR:-}/differential-comment.json" ] && [ "${normalized}" = "review lint,review test" ] && [ -z "${EXTRA_ARGS:-}" ] && { [ -z "${setup_file}" ] || [ ! -f "${setup_file}" ]; }
-}
-
-add_review_banner() {
-  local key="$1"
-  local value="$2"
-
-  [ -n "${value}" ] || return 0
-  REVIEW_CMD+=(--banner "${key}=${value}")
-}
-
-append_review_banner_args() {
-  if [ "${BINARY_SOURCE:-source}" = "fallback" ]; then
-    add_review_banner "binary-source" "fallback release binary (source build failed)"
-  fi
-}
-
-append_review_report_section() {
-  if ! commands_use_review_report; then
-    append_split_command_sections
-    return 0
-  fi
-
-  local review_md review_exit review_cmd
-  local -a REVIEW_CMD
-  review_cmd="$(build_review_report_command "${COMP_ID}" "${WORKSPACE}")"
-  # Command fragments are generated internally from action inputs.
-  # shellcheck disable=SC2206
-  REVIEW_CMD=(${review_cmd})
-
-  append_review_banner_args
-
-  set +e
-  review_md="$("${REVIEW_CMD[@]}" 2>/dev/null)"
-  review_exit=$?
-  set -e
-
-  if [ -z "${review_md}" ]; then
-    SECTION_BODY+="> :warning: \`homeboy review --report=pr-comment\` produced no output. Check the action logs for details."$'\n\n'
-    return 0
-  fi
-
-  SECTION_BODY+="${review_md}"$'\n\n'
-
-  # Exit code 1 means the review found issues, which is exactly when the PR
-  # comment is most useful. Exit code >=2 is an execution problem; keep the
-  # rendered diagnostics if core emitted any, but surface a workflow warning.
-  if [ "${review_exit}" -ge 2 ]; then
-    echo "::warning::homeboy review report command exited ${review_exit}; posted rendered diagnostics."
-  fi
-
-  return 0
+append_binary_source_warning() {
+  [ "${BINARY_SOURCE:-source}" = "fallback" ] || return 0
+  SECTION_BODY+="> :warning: **binary-source:** fallback release binary (source build failed)"$'\n\n'
 }
 
 status_icon() {
@@ -113,7 +59,7 @@ append_json_hints() {
   local json_file="$1"
   local hints
 
-  hints="$(jq -r '(.data.hints // .hints // [])[]?' "${json_file}" 2>/dev/null || true)"
+  hints="$(jq -r '(.data.hints // .hints // [])[]? | gsub("@"; "@\u200b")' "${json_file}" 2>/dev/null || true)"
   [ -n "${hints}" ] || return 0
 
   while IFS= read -r hint; do
@@ -122,24 +68,27 @@ append_json_hints() {
   done <<< "${hints}"
 }
 
+# Findings come from `data.findings`, the field Homeboy writes. Older pinned
+# binaries wrote `lint_findings` and `failed_tests`.
 append_lint_details() {
   local json_file="$1"
-  local details total
+  local details
 
   details="$(jq -r '
-    (.data.lint_findings // .lint_findings // [])
-    | group_by(.category // "lint")
-    | sort_by(-length)
-    | .[:10][]?
-    | "- `" + (.[0].category // "lint") + "` — " + (length|tostring) + " finding(s)"
+    def safe: tostring | gsub("@"; "@\u200b") | gsub("[`\r\n]"; " ");
+    (if (.data | type) == "object" then .data else . end)
+    | ((.formatting_findings.files // []) as $files
+       | ($files[:10][] | "- `" + safe + "` needs formatting"),
+         (if ($files | length) > 10 then "- _… \($files | length - 10) more file(s) need formatting_" else empty end)),
+      ((.findings // .lint_findings // []) as $findings
+       | ($findings | group_by(.category // .tool // "lint") | sort_by(-length)) as $groups
+       | ($groups[:10][] | "- `" + (.[0] | .category // .tool // "lint" | safe) + "` — \(length) finding(s)"),
+         (if ($groups | length) > 10 then "- _… \($groups | length - 10) more categories_" else empty end),
+         (if ($findings | length) > 0 then "- _Total: \($findings | length) finding(s)_" else empty end))
   ' "${json_file}" 2>/dev/null || true)"
-  total="$(jq -r '(.data.lint_findings // .lint_findings // []) | length' "${json_file}" 2>/dev/null || printf '0')"
 
   if [ -n "${details}" ]; then
     SECTION_BODY+="${details}"$'\n'
-  fi
-  if [ "${total}" != "0" ] && [ "${total}" != "null" ]; then
-    SECTION_BODY+="- _Total: ${total} finding(s)_"$'\n'
   fi
 }
 
@@ -163,7 +112,17 @@ append_test_details() {
     fi
   fi
 
-  details="$(jq -r '(.data.failed_tests // .failed_tests // [])[:10][]? | "- `" + (.name // .test // .case // "test") + "`"' "${json_file}" 2>/dev/null || true)"
+  details="$(jq -r '
+    def safe: tostring | gsub("@"; "@\u200b") | gsub("[`\r\n]"; " ");
+    (if (.data | type) == "object" then .data else . end)
+    | (.findings // .failed_tests // []) as $tests
+    | ($tests[:10][]
+       | (.metadata.test_name // .name // .test // .case // .message // "test") as $name
+       | "- `" + ($name | safe) + "`"
+         + (if .message and .message != $name then " — `" + (.message | safe | .[:300]) + "`" else "" end)
+         + (if .file then " (`" + (.file | safe) + (if .line then ":\(.line)" else "" end) + "`)" else "" end)),
+      (if ($tests | length) > 10 then "- _… \($tests | length - 10) more failed test(s)_" else empty end)
+  ' "${json_file}" 2>/dev/null || true)"
   if [ -n "${details}" ]; then
     SECTION_BODY+="${details}"$'\n'
   fi
@@ -306,11 +265,12 @@ append_observation_artifact_guidance() {
 
 build_section_body() {
   SECTION_BODY="### ${SECTION_TITLE}"$'\n\n'
+  append_binary_source_warning
   local setup_file="${HOMEBOY_SETUP_RESULT_FILE:-${OUTPUT_DIR:+${OUTPUT_DIR}/setup.json}}"
   if [ -n "${setup_file}" ] && [ -f "${setup_file}" ] && jq -e '.schema == "homeboy/action-setup-result/v1" and (.status == "failed" or .status == "timeout")' "${setup_file}" >/dev/null 2>&1; then
     SECTION_BODY+="$(jq -r '"`:x:` **Setup failed - " + .owner + "**\n\n- Step: `" + .step + "`\n- Diagnostic: " + (if .diagnostic == "" then "Inspect the retained setup log." else .diagnostic end) + "\n- Replay: `" + .replay_command + "`\n"' "${setup_file}")"$'\n'
   fi
-  append_review_report_section
+  append_split_command_sections
   append_observation_artifact_guidance
 }
 
