@@ -18,7 +18,8 @@ pub(crate) enum ReplacementTarget<'a> {
     /// The runner host's service daemon, repointed and restarted without a
     /// connected session. Carries the daemon's own active-job count.
     UnconnectedService(std::result::Result<usize, String>),
-    /// Nothing running is stopped: the next start runs the promoted binary.
+    /// Nothing running is stopped: the service daemon already runs the selected
+    /// binary, or the next start runs the promoted one.
     NoRestart,
 }
 
