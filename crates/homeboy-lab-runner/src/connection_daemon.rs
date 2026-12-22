@@ -1393,19 +1393,27 @@ mod tests {
         })
         .to_string();
         let server = std::thread::spawn(move || {
-            for _ in 0..4 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0; 1024];
-                stream.read(&mut request).unwrap();
-                std::thread::sleep(Duration::from_millis(2200));
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                )
-                .unwrap();
-            }
+            std::thread::scope(|scope| {
+                for request_index in 0..4 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let body = &body;
+                    scope.spawn(move || {
+                        let mut request = [0; 1024];
+                        stream.read(&mut request).unwrap();
+                        // The last request repeats the durability observation.
+                        if request_index < 3 {
+                            std::thread::sleep(Duration::from_millis(2200));
+                        }
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .unwrap();
+                    });
+                }
+            });
         });
         let daemon = RemoteDaemon {
             address: address.to_string(),
@@ -1417,8 +1425,12 @@ mod tests {
             adopted_replaced_lease: None,
         };
         let url = format!("http://{address}");
-        assert!(probe_daemon_health_until_durable(&url, &daemon, None, None).is_ok());
-        let observation = crate::connection::probe_verified_direct_daemon_health(&url).unwrap();
+        let observation = std::thread::scope(|scope| {
+            let admission =
+                scope.spawn(|| crate::connection::probe_verified_direct_daemon_health(&url));
+            assert!(probe_daemon_health_until_durable(&url, &daemon, None, None).is_ok());
+            admission.join().unwrap().unwrap()
+        });
         assert!(observation.freshness.fresh);
         assert!(health_identity_matches(&observation, &daemon));
         server.join().unwrap();
