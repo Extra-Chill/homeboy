@@ -201,7 +201,7 @@ pub(super) fn execute_extension_runtime(
     payload: Option<&serde_json::Value>,
     working_dir: Option<&str>,
     mode: ExtensionExecutionMode,
-    filter: &ExtensionStepFilter,
+    filter: &RunnerStepFilter,
 ) -> Result<ExtensionExecutionOutcome> {
     // Shell execution is required for extension runtime commands by design:
     // - Runtime commands execute bash scripts (set -euo pipefail, arrays, jq)

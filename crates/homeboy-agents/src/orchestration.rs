@@ -5179,18 +5179,12 @@ pub(crate) fn placement(record: &AgentTaskRunRecord) -> Option<ControlPlaneRunPl
             .ok();
         }
     }
-    let outcome = record
-        .metadata
-        .get("execution_placement_outcome")
-        .and_then(|value| serde_json::from_value(value.clone()).ok())
-        .filter(
-            |outcome: &homeboy_lab_contract::ExecutionPlacementOutcome| {
-                decision
-                    .outcome(outcome.effective, outcome.runner_id.clone())
-                    .as_ref()
-                    == Some(outcome)
-            },
-        );
+    let outcome = record.execution_placement_outcome().filter(|outcome| {
+        decision
+            .outcome(outcome.effective, outcome.runner_id.clone())
+            .as_ref()
+            == Some(*outcome)
+    });
     let local_fallback = decision.selected == EffectiveExecutionPlacement::Lab
         && outcome
             .as_ref()
@@ -10668,14 +10662,14 @@ mod tests {
         ];
         for (case, decision, outcome, admission, expected) in cases {
             let mut record = record(AGENT_TASK_RUN);
+            let mut value = to_value(&record);
             if let Some(decision) = decision {
-                let mut value = to_value(&record);
                 value["execution_placement_decision"] = decision;
-                record = serde_json::from_value(value).expect("record with placement decision");
             }
             if let Some(outcome) = outcome {
-                record.metadata["execution_placement_outcome"] = outcome;
+                value["execution_placement_outcome"] = outcome;
             }
+            record = serde_json::from_value(value).expect("record with placement evidence");
             if let Some(admission) = admission {
                 record.set_unmaterialized_admission_for_test(
                     crate::agent_task_lifecycle::UnmaterializedAdmissionState::Queued,

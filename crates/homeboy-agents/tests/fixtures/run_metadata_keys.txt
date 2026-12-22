@@ -127,11 +127,9 @@ decisional capability_requirements
 decisional component
 decisional control_plane
 decisional control_plane_submission
-decisional controller_admission
 decisional controller_identity
 decisional cook_admission_key
 decisional cook_attempt
-decisional cook_continuation_admission
 decisional cook_delivery
 decisional cook_dispatch_acceptance_receipts
 decisional cook_id
@@ -142,7 +140,6 @@ decisional cook_operation_claims
 decisional cook_prepared_base_sha
 decisional cook_prior_attempt_candidate_preservation
 decisional cook_progress
-decisional cook_provider_auth_blocked
 decisional cook_provider_route_overrides
 decisional cook_repository_identity
 decisional cook_repro_base
@@ -152,9 +149,6 @@ decisional cook_retry_recipe_recovery
 decisional cook_timeout_overrides
 decisional current_phase
 decisional detached_cook_handoff_cancellation
-decisional execution_placement_invalidated
-decisional execution_placement_outcome
-decisional execution_placement_transition
 decisional execution_provider
 decisional executor
 decisional executor_artifact_finalized
@@ -178,7 +172,6 @@ decisional intentional_no_change_verified
 decisional interrupted_owner
 decisional kind
 decisional lab
-decisional lab_admission_wait
 decisional lab_pre_execution_circuit
 decisional lab_priority
 decisional local_command
@@ -201,7 +194,6 @@ decisional partial_delivery
 decisional pending_operator_feedback
 decisional phase
 decisional phase_started_at
-decisional placement_update
 decisional plan_id
 decisional pre_execution_failure
 decisional pre_execution_recovery
@@ -211,8 +203,6 @@ decisional provider
 decisional provider_budget_consumed
 decisional provider_handle
 decisional provider_handles
-decisional provider_readiness_exhaustion
-decisional provider_readiness_routing
 decisional provider_rotation
 decisional provider_run_id
 decisional provider_run_ids
@@ -252,7 +242,6 @@ decisional terminal_failure_classification
 decisional terminal_phase
 decisional terminal_transport_recovery
 decisional timeout_recovery
-decisional transport_admission_reset
 decisional transport_follow_up_failure
 decisional transport_recovery
 decisional verified_cook_baseline

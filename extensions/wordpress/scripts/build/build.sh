@@ -817,8 +817,10 @@ create_rsync_excludes() {
     local exclude_file="$1"
 
     if [ -f ".buildignore" ]; then
-        # Convert .buildignore to rsync exclude format (preserve leading slash for root-only patterns)
-        sed 's|/$||; /^#/d; /^$/d' .buildignore > "$exclude_file"
+        # Convert .buildignore to rsync exclude format (preserve leading slash for root-only patterns).
+        # Exclusions lose their trailing slash so they also cover symlinks. Includes keep
+        # it: '+ */' admits directories only, while '+ *' would admit every file.
+        sed '/^+ /!s|/$||; /^#/d; /^$/d' .buildignore > "$exclude_file"
     else
         # Default excludes if no .buildignore file
         # Note: /build/ is intentionally NOT excluded — @wordpress/scripts outputs
@@ -873,7 +875,7 @@ if ( ! is_array( $patterns ) ) {
 	exit( 1 );
 }
 
-$exclude_file = getenv( 'HOMEBOY_WORDPRESS_PACKAGE_EXCLUDES_FILE' );
+$exclusions = [];
 foreach ( $patterns as $pattern ) {
 	if ( ! is_string( $pattern ) || '' === trim( $pattern ) ) {
 		fwrite( STDERR, "extensions.wordpress.package_excludes entries must be non-empty strings.\n" );
@@ -887,8 +889,18 @@ foreach ( $patterns as $pattern ) {
 	}
 
 	// A single leading slash is an rsync root anchor, relative to the component.
-	file_put_contents( $exclude_file, $normalized . "\n", FILE_APPEND );
+	// The explicit prefix keeps every entry an exclusion, whatever it starts with.
+	$exclusions[] = '- ' . $normalized;
 }
+
+// The first matching rule wins, so package_excludes go ahead of the other rules:
+// a '+ ' include cannot bring back what they exclude. A '!' line clears all rules
+// before it, so they go after the last one.
+$exclude_file = getenv( 'HOMEBOY_WORDPRESS_PACKAGE_EXCLUDES_FILE' );
+$rules        = preg_split( '/[\r\n]+/', file_get_contents( $exclude_file ), -1, PREG_SPLIT_NO_EMPTY );
+$resets       = array_keys( $rules, '!', true );
+array_splice( $rules, $resets ? end( $resets ) + 1 : 0, 0, $exclusions );
+file_put_contents( $exclude_file, implode( "\n", $rules ) . "\n" );
 PHP
 
 }
@@ -1334,26 +1346,22 @@ package_source_path() {
     [ "$PACKAGE_FROM_GIT" = "0" ] || git --literal-pathspecs ls-files --error-unmatch -- "$1" >/dev/null 2>&1
 }
 
-# Turn literal candidate paths into rooted rsync include rules, including just
-# the parent directories rsync needs to traverse. Keep the list NUL-delimited.
-create_rsync_includes() {
+# List the candidates that exist as files or symlinks, NUL-delimited, for rsync
+# --files-from. Paths below a symlinked directory are not part of the checkout.
+# The ./ prefix keeps rsync from reading '#' and ';' names as comments.
+list_existing_package_files() {
     # shellcheck disable=SC2016
     "$WORDPRESS_TOOLING_PHP_BIN" -r '
-        $rules = [];
-        foreach ( explode( "\0", stream_get_contents( STDIN ) ) as $path ) {
+        foreach ( array_unique( explode( "\0", stream_get_contents( STDIN ) ) ) as $path ) {
             if ( ! is_file( $path ) && ! is_link( $path ) ) {
                 continue;
             }
-            $rules[ "/" . $path ] = true;
-            while ( "." !== ( $path = dirname( $path ) ) ) {
-                $rules[ "/" . $path . "/" ] = true;
+            for ( $parent = dirname( $path ); "." !== $parent; $parent = dirname( $parent ) ) {
+                if ( is_link( $parent ) ) {
+                    continue 2;
+                }
             }
-        }
-        foreach ( array_keys( $rules ) as $rule ) {
-            if ( false !== strpbrk( $rule, "*?[" ) ) {
-                $rule = strtr( $rule, [ "\\" => "\\\\", "*" => "[*]", "?" => "[?]", "[" => "[[]" ] );
-            }
-            echo $rule, "\0";
+            echo "./", $path, "\0";
         }
     ' < "$PACKAGE_FILES"
 }
@@ -1384,13 +1392,13 @@ copy_project_files() {
         if [ "$PRODUCTION_DEPS_INSTALLED" = "1" ] && [ -d vendor ] && [ ! -L vendor ]; then
             find vendor -name .git -prune -o \( -type f -o -type l \) -print0 >> "$PACKAGE_FILES"
         fi
-        local include_file="${STAGING_ROOT}/rsync-includes"
-        create_rsync_includes > "$include_file"
-        tr '\n' '\0' < "$exclude_file" > "${exclude_file}.nul"
-        # Treat exclusion lines as patterns only, so a leading '+ ' cannot
-        # act as an include rule ahead of the Git-derived allowlist.
-        rsync -am --quiet --from0 --filter="merge,- ${exclude_file}.nul" \
-            --include-from="$include_file" --exclude='*' ./ "$staging_dir/"
+        # Copy the Git-derived allowlist first and apply the ordered rules to
+        # that copy, so a '+ ' rule cannot admit a file outside the allowlist.
+        local candidates_dir="${STAGING_ROOT}/package-candidates"
+        mkdir -p "$candidates_dir"
+        list_existing_package_files > "${PACKAGE_FILES}.existing"
+        rsync -a --quiet --from0 --files-from="${PACKAGE_FILES}.existing" ./ "$candidates_dir/"
+        rsync -am --quiet --exclude-from="$exclude_file" "$candidates_dir/" "$staging_dir/"
     else
         rsync -a --quiet --exclude-from="$exclude_file" ./ "$staging_dir/"
     fi

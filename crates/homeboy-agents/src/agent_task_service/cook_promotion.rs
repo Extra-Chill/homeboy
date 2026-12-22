@@ -5552,10 +5552,6 @@ pub(crate) fn cook_failure_context_with_probe_policy(
         .as_ref()
         .and_then(|record| record.metadata.pointer("/cook_progress/phase"))
         .and_then(Value::as_str);
-    let continuation_admission = record
-        .as_ref()
-        .and_then(|record| record.metadata.get("cook_continuation_admission"))
-        .cloned();
     let post_agent_failure = record
         .as_ref()
         .filter(|record| record.has_cook_agent_progress())
@@ -5811,14 +5807,9 @@ pub(crate) fn cook_failure_context_with_probe_policy(
             let settlement = record
                 .as_ref()
                 .and_then(|record| cook_settlement(record, cook_id).ok());
-            let continuation_admitted = continuation_action_admitted(
-                record
-                    .as_ref()
-                    .and_then(|record| record.metadata.get("cook_continuation_admission")),
-                retry_admitted
-                    || (cook_status.is_some_and(|status| status.is_gate_failure())
-                        && settlement.as_ref().is_some_and(|s| s.pending())),
-            );
+            let continuation_admitted = retry_admitted
+                || (cook_status.is_some_and(|status| status.is_gate_failure())
+                    && settlement.as_ref().is_some_and(|s| s.pending()));
             let involuntary_cancellation_retry_admitted = retry_admitted
                 && record
                     .as_ref()
@@ -5967,7 +5958,6 @@ pub(crate) fn cook_failure_context_with_probe_policy(
         phase,
         reason_code,
         diagnostic,
-        continuation_admission,
         blocking_claim,
         provider_budget_consumed: provider_executions_consumed > 0,
         provider_executions_consumed,
@@ -6155,12 +6145,6 @@ fn cancelled_without_operator_request(record: &agent_task_lifecycle::AgentTaskRu
             .and_then(|c| c.provenance.as_ref()?.get("cause"))
             .and_then(Value::as_str)
             .is_some_and(|cause| cause != "operator_requested")
-}
-
-fn continuation_action_admitted(admission: Option<&Value>, fallback: bool) -> bool {
-    admission
-        .map(|admission| admission["first_authoritative_denial"].is_null())
-        .unwrap_or(fallback)
 }
 
 /// A persisted failure is normally not trusted to manufacture shell commands.
@@ -7114,24 +7098,6 @@ mod recovery_action_tests {
                 "details": { "recovery": { "action": "resume" } },
             })
         )));
-    }
-
-    #[test]
-    fn denied_continuation_admission_withholds_resume_even_when_retry_is_admitted() {
-        let admission = serde_json::json!({
-            "schema": "homeboy/cook-continuation-admission/v1",
-            "first_authoritative_denial": "live_owner_in_progress"
-        });
-
-        assert!(!continuation_action_admitted(Some(&admission), true));
-        assert!(continuation_action_admitted(
-            Some(&serde_json::json!({
-                "schema": "homeboy/cook-continuation-admission/v1",
-                "first_authoritative_denial": null
-            })),
-            false
-        ));
-        assert!(continuation_action_admitted(None, true));
     }
 
     /// #19592: a gate-green, unpublished candidate always has a legal forward

@@ -2988,10 +2988,6 @@ fn decide_cook_attempt(
                 .iter()
                 .any(crate::agent_task_provider::credentials_rejected);
         if credentials_rejected {
-            lifecycle_store.mutate_record(&run_id, |record| {
-                record.metadata["cook_provider_auth_blocked"] = Value::Bool(true);
-                true
-            })?;
             return Ok(ControlFlow::Break(stores.report(CookReportInput {
                 status: CookStatus::BlockedEnvironment,
                 disposition: CookDisposition::Terminal,

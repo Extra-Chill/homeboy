@@ -1780,7 +1780,6 @@ mod tests {
                             Some(run_id),
                             None,
                             None,
-                            None,
                             |_| Ok(serde_json::json!({ "build": "test" })),
                         )
                         .expect("submit supervised local Cook");

@@ -429,6 +429,8 @@ pub(super) fn exercise_real_git_base_advance(conflicting: bool, rewritten: bool)
                     follow_up: None,
                     metadata: serde_json::json!({ "model": "fixture-model" }),
                     candidate: None,
+                    provider_readiness_routing: None,
+                    provider_readiness_exhaustion: None,
                 }],
                 events: Vec::new(),
                 artifact_lineage: Vec::new(),

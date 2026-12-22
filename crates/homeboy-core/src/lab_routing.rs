@@ -32,9 +32,9 @@ pub const DEFAULT_LAB_PROVIDER_DISCOVERY_DISPATCH_TIMEOUT_SECS: u64 = 90;
 pub const LAB_PROVIDER_DISCOVERY_DISPATCH_TIMEOUT_ENV: &str =
     "HOMEBOY_LAB_PROVIDER_DISCOVERY_DISPATCH_TIMEOUT_SECS";
 
-/// Compatibility constructor for callers restoring plans written before the
-/// canonical decision existed. New controller routing must provide its actual
-/// repository/workspace/task identity instead.
+/// Placement decision with a placeholder identity, for test requests only.
+/// Controller routing provides its actual repository/workspace/task identity.
+#[cfg(any(test, feature = "test-support"))]
 pub fn compatibility_placement_decision(
     placement: homeboy_lab_contract::Placement,
     runner_id: Option<&str>,

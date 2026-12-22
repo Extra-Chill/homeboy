@@ -360,6 +360,8 @@ impl ControllerJobHarness {
 #[derive(Clone)]
 pub enum AgentTaskTerminalRunFixture {
     Terminal(crate::api_jobs::JobStatus),
+    /// Terminal, but no result was ever persisted.
+    TerminalWithoutResult,
     Active,
     /// An active run whose lookup first runs `probe`, so a test can observe
     /// what the caller holds while it resolves linked runs.
@@ -374,6 +376,7 @@ pub enum AgentTaskTerminalRunFixture {
 /// parallel tests cannot observe each other's resolutions.
 pub struct AgentTaskTerminalRunFixtures {
     runs: Mutex<std::collections::HashMap<String, AgentTaskTerminalRunFixture>>,
+    result_loads: Mutex<std::collections::HashMap<String, usize>>,
 }
 
 impl AgentTaskTerminalRunFixtures {
@@ -386,6 +389,7 @@ impl AgentTaskTerminalRunFixtures {
             );
             AgentTaskTerminalRunFixtures {
                 runs: Mutex::new(std::collections::HashMap::new()),
+                result_loads: Mutex::new(std::collections::HashMap::new()),
             }
         })
     }
@@ -399,6 +403,27 @@ impl AgentTaskTerminalRunFixtures {
                 run_id.to_string(),
                 AgentTaskTerminalRunFixture::Terminal(status),
             );
+    }
+
+    /// Program `run_id` as a terminal run whose result was never persisted.
+    pub fn terminal_run_without_result(&self, run_id: &str) {
+        self.runs
+            .lock()
+            .expect("terminal-run fixtures lock")
+            .insert(
+                run_id.to_string(),
+                AgentTaskTerminalRunFixture::TerminalWithoutResult,
+            );
+    }
+
+    /// How many times the provider was asked to load `run_id`'s result.
+    pub fn result_loads(&self, run_id: &str) -> usize {
+        self.result_loads
+            .lock()
+            .expect("result loads lock")
+            .get(run_id)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Program `run_id` as a live (non-terminal) agent-task run.
@@ -446,9 +471,14 @@ impl crate::api_jobs::agent_task_terminal_recovery::AgentTaskTerminalRecoveryPro
         &self,
         run_id: &str,
     ) -> Option<crate::api_jobs::RecoveredTerminalJob> {
-        let AgentTaskTerminalRunFixture::Terminal(status) =
-            AgentTaskTerminalRunFixtures::install().get(run_id)?
-        else {
+        let fixtures = AgentTaskTerminalRunFixtures::install();
+        *fixtures
+            .result_loads
+            .lock()
+            .expect("result loads lock")
+            .entry(run_id.to_string())
+            .or_default() += 1;
+        let AgentTaskTerminalRunFixture::Terminal(status) = fixtures.get(run_id)? else {
             return None;
         };
         Some(crate::api_jobs::RecoveredTerminalJob::new(
@@ -463,22 +493,36 @@ impl crate::api_jobs::agent_task_terminal_recovery::AgentTaskTerminalRecoveryPro
         ))
     }
 
-    fn linked_durable_run_state(
+    fn linked_durable_runs(
         &self,
-        run_id: &str,
-    ) -> Option<crate::api_jobs::DaemonLinkedDurableRunState> {
-        match AgentTaskTerminalRunFixtures::install().get(run_id)? {
-            AgentTaskTerminalRunFixture::Terminal(_) => {
-                Some(crate::api_jobs::DaemonLinkedDurableRunState::Terminal)
-            }
-            AgentTaskTerminalRunFixture::Active => {
-                Some(crate::api_jobs::DaemonLinkedDurableRunState::Active)
-            }
-            AgentTaskTerminalRunFixture::Probe(probe) => {
-                probe();
-                Some(crate::api_jobs::DaemonLinkedDurableRunState::Active)
-            }
-        }
+        run_ids: &[&str],
+    ) -> std::collections::HashMap<
+        String,
+        crate::api_jobs::agent_task_terminal_recovery::LinkedDurableRun,
+    > {
+        use crate::api_jobs::DaemonLinkedDurableRunState::{Active, Terminal};
+        run_ids
+            .iter()
+            .filter_map(|run_id| {
+                let (state, has_terminal_result) =
+                    match AgentTaskTerminalRunFixtures::install().get(run_id)? {
+                        AgentTaskTerminalRunFixture::Terminal(_) => (Terminal, true),
+                        AgentTaskTerminalRunFixture::TerminalWithoutResult => (Terminal, false),
+                        AgentTaskTerminalRunFixture::Active => (Active, false),
+                        AgentTaskTerminalRunFixture::Probe(probe) => {
+                            probe();
+                            (Active, false)
+                        }
+                    };
+                Some((
+                    run_id.to_string(),
+                    crate::api_jobs::agent_task_terminal_recovery::LinkedDurableRun {
+                        state,
+                        has_terminal_result,
+                    },
+                ))
+            })
+            .collect()
     }
 }
 

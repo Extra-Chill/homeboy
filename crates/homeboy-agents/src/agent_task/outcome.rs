@@ -5,6 +5,7 @@ use super::schema::outcome_schema;
 use super::schema::workflow_schema;
 use super::{
     AgentTaskArtifact, AgentTaskDiagnostic, AgentTaskEvidenceRef, AgentTaskFollowUp,
+    AgentTaskProviderReadinessExhaustion, AgentTaskProviderReadinessRouting,
     AgentTaskTypedArtifact,
 };
 
@@ -95,6 +96,12 @@ pub struct AgentTaskOutcome {
     pub follow_up: Option<AgentTaskFollowUp>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub metadata: Value,
+    /// Provider routes Homeboy skipped as unready before this attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_readiness_routing: Option<AgentTaskProviderReadinessRouting>,
+    /// Set when no configured provider route was ready to dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_readiness_exhaustion: Option<AgentTaskProviderReadinessExhaustion>,
     /// Homeboy-harvested candidate commit; providers cannot assert it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<AgentTaskCandidate>,
@@ -123,6 +130,8 @@ impl Default for AgentTaskOutcome {
             workflow: None,
             follow_up: None,
             metadata: Value::Null,
+            provider_readiness_routing: None,
+            provider_readiness_exhaustion: None,
             candidate: None,
         }
     }

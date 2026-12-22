@@ -6,10 +6,14 @@
 //! block over the same type; `use super::*` inherits the parent module's local
 //! helper types/functions and its private `JobStore` fields remain reachable.
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
 
 use uuid::Uuid;
 
+use super::super::agent_task_terminal_recovery::{
+    linked_durable_runs, recovered_terminal_agent_task_job,
+};
 use super::super::persistence::{
     apply_event_retention, stale_after_restart_classification, timestamp_ms,
 };
@@ -17,12 +21,22 @@ use super::super::types::{
     DaemonActiveJobRecoveryDisposition, DaemonActiveJobRecoveryEvidence, DaemonLeaseJobDiagnostics,
     Job, JobEvent, JobEventKind, JobStatus,
 };
-use super::restart_disposition::DeadGenerationRecovery;
+use super::restart_disposition::{DeadGenerationRecovery, RestartDisposition};
 use super::JobStore;
 use super::*;
-#[cfg(test)]
 use crate::api_jobs::types::DaemonLinkedDurableRunState;
 use crate::error::{Error, Result};
+
+/// One active job's recovery verdict. `R` is what the caller reads from a
+/// linked run's persisted terminal result.
+struct ActiveJobRecovery<R> {
+    stored: StoredJob,
+    restart: RestartDisposition,
+    linked_run_id: Option<String>,
+    linked_run_state: Option<DaemonLinkedDurableRunState>,
+    linked_result: Option<R>,
+    disposition: DaemonActiveJobRecoveryDisposition,
+}
 
 impl JobStore {
     /// Settle durable cancellation requests only when driver ownership is proven dead.
@@ -158,9 +172,58 @@ impl JobStore {
         &self,
         current_lease_id: Option<&str>,
     ) -> Vec<DaemonActiveJobRecoveryEvidence> {
-        // Copy the active in-scope jobs and release the store before hydrating
-        // linked durable runs: that hydration reads other stores and is slow,
-        // and holding the store across it stalls every request (#18197).
+        let mut evidence = self
+            .active_job_recoveries(current_lease_id, |run_id| {
+                recovered_terminal_agent_task_job(run_id).map(|recovered| recovered.status)
+            })
+            .into_iter()
+            .map(|recovery| {
+                let job = recovery.stored.job;
+                DaemonActiveJobRecoveryEvidence {
+                    job_id: job.id,
+                    operation: job.operation,
+                    status: job.status,
+                    daemon_lease_id: job.daemon_lease_id,
+                    created_at_ms: job.created_at_ms,
+                    updated_at_ms: job.updated_at_ms,
+                    started_at_ms: job.started_at_ms,
+                    terminal_evidence: recovery.restart.terminal_evidence(recovery.linked_result),
+                    child_pid: recovery.restart.child_pid(),
+                    child_started_at: None,
+                    controller_owned: recovery.stored.controller_job.is_some(),
+                    linked_durable_run_id: recovery.linked_run_id,
+                    linked_durable_run_state: recovery.linked_run_state,
+                    linked_durable_run_terminal_status: recovery.linked_result,
+                    disposition: recovery.disposition,
+                }
+            })
+            .collect::<Vec<_>>();
+        evidence.sort_by_key(|job| (job.created_at_ms, job.job_id));
+        evidence
+    }
+
+    /// How many active jobs protect this daemon from being replaced: the
+    /// [`Self::active_daemon_job_recovery_evidence`] dispositions, counted from
+    /// linked run states alone. Daemon health polls this, so it never loads a
+    /// linked run's result.
+    pub(crate) fn jobs_blocking_daemon_replacement(&self, current_lease_id: Option<&str>) -> usize {
+        self.active_job_recoveries(current_lease_id, |_| Some(()))
+            .iter()
+            .filter(|recovery| recovery.disposition.blocks_daemon_replacement())
+            .count()
+    }
+
+    /// Classify every active job this store's daemon answers for. Linked run
+    /// states are read together, once per run; `read_result` is asked once for
+    /// each run whose terminal result is persisted, and for no other.
+    fn active_job_recoveries<R: Copy>(
+        &self,
+        current_lease_id: Option<&str>,
+        read_result: impl Fn(&str) -> Option<R>,
+    ) -> Vec<ActiveJobRecovery<R>> {
+        // Copy the active in-scope jobs and release the store before reading
+        // linked durable runs: that reads other stores and is slow, and
+        // holding the store across it stalls every request (#18197).
         let active: Vec<StoredJob> = {
             let inner = self.inner.lock().expect("job store mutex poisoned");
             inner
@@ -181,57 +244,56 @@ impl JobStore {
                 .cloned()
                 .collect()
         };
-        let mut evidence = active
+        let linked_run_ids: BTreeSet<String> = active
             .iter()
+            .filter_map(stored_job_durable_run_id)
+            .collect();
+        let linked_run_ids: Vec<&str> = linked_run_ids.iter().map(String::as_str).collect();
+        let linked_runs: HashMap<String, (DaemonLinkedDurableRunState, Option<R>)> =
+            linked_durable_runs(&linked_run_ids)
+                .into_iter()
+                .map(|(run_id, run)| {
+                    let result = run
+                        .has_terminal_result
+                        .then(|| read_result(&run_id))
+                        .flatten();
+                    (run_id, (run.state, result))
+                })
+                .collect();
+        active
+            .into_iter()
             .filter_map(|stored| {
-                let job = &stored.job;
-                let restart = self.restart_disposition(stored);
-                let linked_durable_run_id = stored_job_durable_run_id(stored);
-                let linked_terminal = linked_durable_run_id.as_deref().and_then(
-                    super::super::agent_task_terminal_recovery::recovered_terminal_agent_task_job,
-                );
-                let linked_durable_run_state = linked_durable_run_id
-                    .as_deref()
-                    .and_then(super::super::agent_task_terminal_recovery::linked_durable_run_state);
-                let terminal_evidence = restart
-                    .terminal_evidence(linked_terminal.as_ref().map(|recovered| recovered.status));
+                let restart = self.restart_disposition(&stored);
+                let linked_run_id = stored_job_durable_run_id(&stored);
+                let linked = linked_run_id
+                    .as_ref()
+                    .and_then(|run_id| linked_runs.get(run_id));
+                let linked_run_state = linked.map(|(state, _)| *state);
+                let linked_result = linked.and_then(|(_, result)| *result);
+                let lease_id = stored.job.daemon_lease_id.as_deref();
                 let disposition = restart.active_recovery_evidence(
-                    current_lease_id.is_some()
-                        && job.daemon_lease_id.as_deref() == current_lease_id,
-                    self.owns(stored),
-                    terminal_evidence,
-                    linked_durable_run_state,
+                    current_lease_id.is_some() && lease_id == current_lease_id,
+                    self.owns(&stored),
+                    linked_result.is_some(),
+                    linked_run_state,
                 );
                 // A dead generation's in-scope job awaiting attestation is
                 // this scope's to attest whatever its lease (#17429).
                 if disposition != DaemonActiveJobRecoveryDisposition::NeedsAttestation
-                    && !self.answers_for(job.daemon_lease_id.as_deref())
+                    && !self.answers_for(lease_id)
                 {
                     return None;
                 }
-                Some(DaemonActiveJobRecoveryEvidence {
-                    job_id: job.id,
-                    operation: job.operation.clone(),
-                    status: job.status,
-                    daemon_lease_id: job.daemon_lease_id.clone(),
-                    created_at_ms: job.created_at_ms,
-                    updated_at_ms: job.updated_at_ms,
-                    started_at_ms: job.started_at_ms,
-                    terminal_evidence,
-                    child_pid: restart.child_pid(),
-                    child_started_at: None,
-                    controller_owned: stored.controller_job.is_some(),
-                    linked_durable_run_id,
-                    linked_durable_run_state,
-                    linked_durable_run_terminal_status: linked_terminal
-                        .as_ref()
-                        .map(|recovered| recovered.status),
+                Some(ActiveJobRecovery {
+                    stored,
+                    restart,
+                    linked_run_id,
+                    linked_run_state,
+                    linked_result,
                     disposition,
                 })
             })
-            .collect::<Vec<_>>();
-        evidence.sort_by_key(|job| (job.created_at_ms, job.job_id));
-        evidence
+            .collect()
     }
 
     #[cfg(test)]

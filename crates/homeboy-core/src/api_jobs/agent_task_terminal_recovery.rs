@@ -10,8 +10,20 @@
 //! With no provider registered (no agent-task subsystem present) the no-op
 //! recovers nothing.
 
+use std::collections::HashMap;
+
 use super::store::RecoveredTerminalJob;
 use super::types::DaemonLinkedDurableRunState;
+
+/// What a linked durable run's stored state says, without loading its result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkedDurableRun {
+    pub state: DaemonLinkedDurableRunState,
+    /// The run is terminal and its result is persisted, so
+    /// [`AgentTaskTerminalRecoveryProvider::recovered_terminal_agent_task_job`]
+    /// has something to load. A run can be terminal without a result.
+    pub has_terminal_result: bool,
+}
 
 /// Resolves a durable agent-task run's terminal outcome into a recovered job.
 pub trait AgentTaskTerminalRecoveryProvider: Send + Sync {
@@ -25,12 +37,10 @@ pub trait AgentTaskTerminalRecoveryProvider: Send + Sync {
         false
     }
 
-    /// Classify a linked durable run for replacement evidence. `None` means
-    /// the run cannot be resolved at all, which stays fail-closed.
-    fn linked_durable_run_state(&self, run_id: &str) -> Option<DaemonLinkedDurableRunState> {
-        (self.recovered_terminal_agent_task_job(run_id).is_some())
-            .then_some(DaemonLinkedDurableRunState::Terminal)
-    }
+    /// Classify linked durable runs from their stored states, never loading a
+    /// result. A run missing from the answer cannot be resolved at all, which
+    /// stays fail-closed.
+    fn linked_durable_runs(&self, run_ids: &[&str]) -> HashMap<String, LinkedDurableRun>;
 }
 
 struct NoopProvider;
@@ -40,8 +50,8 @@ impl AgentTaskTerminalRecoveryProvider for NoopProvider {
         None
     }
 
-    fn linked_durable_run_state(&self, _run_id: &str) -> Option<DaemonLinkedDurableRunState> {
-        None
+    fn linked_durable_runs(&self, _run_ids: &[&str]) -> HashMap<String, LinkedDurableRun> {
+        HashMap::new()
     }
 }
 
@@ -62,10 +72,20 @@ pub(crate) fn recovered_terminal_agent_task_job(run_id: &str) -> Option<Recovere
     with_provider(|p| p.recovered_terminal_agent_task_job(run_id))
 }
 
+/// Classify linked durable runs together via the registered provider.
+pub(crate) fn linked_durable_runs(run_ids: &[&str]) -> HashMap<String, LinkedDurableRun> {
+    if run_ids.is_empty() {
+        return HashMap::new();
+    }
+    with_provider(|p| p.linked_durable_runs(run_ids))
+}
+
 /// Classify a linked durable run via the registered provider, or `None` when
 /// no provider can resolve the run.
 pub(crate) fn linked_durable_run_state(run_id: &str) -> Option<DaemonLinkedDurableRunState> {
-    with_provider(|p| p.linked_durable_run_state(run_id))
+    linked_durable_runs(&[run_id])
+        .get(run_id)
+        .map(|run| run.state)
 }
 
 /// Read canonical controller cancellation without requiring an aggregate result.

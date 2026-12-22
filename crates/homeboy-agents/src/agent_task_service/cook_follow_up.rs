@@ -396,21 +396,16 @@ pub(crate) fn dispatch_cook_follow_up(
             &policy.entries[*entry_index],
             policy,
         );
-        if !follow_up_request.metadata.is_object() {
-            follow_up_request.metadata = serde_json::json!({});
-        }
-        follow_up_request.metadata["provider_readiness_routing"] = serde_json::json!({
-            "next_rotation_index": entry_index + 1,
-            "provider_rotations_used": 1,
-        });
-        if let Some(skipped) = plan
-            .tasks
-            .first()
-            .and_then(|task| task.metadata.pointer("/provider_readiness_routing/skipped"))
-            .cloned()
-        {
-            follow_up_request.metadata["provider_readiness_routing"]["skipped"] = skipped;
-        }
+        follow_up_request.provider_readiness_routing =
+            Some(crate::agent_task::AgentTaskProviderReadinessRouting {
+                skipped: plan
+                    .tasks
+                    .first()
+                    .map(|task| task.readiness_skipped_routes().to_vec())
+                    .unwrap_or_default(),
+                next_rotation_index: Some(entry_index + 1),
+                provider_rotations_used: Some(1),
+            });
     }
     if let Some(bound) = recipe.attempts.iter().rev().find(|bound| {
         bound.attempt > attempt

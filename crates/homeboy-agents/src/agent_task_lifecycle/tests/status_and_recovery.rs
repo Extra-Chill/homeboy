@@ -1035,7 +1035,6 @@ fn retry_uses_controller_plan_when_runner_projection_replaces_plan_path() {
         Some("runner-projected-retry-local"),
         false,
         false,
-        None,
         |_| Ok(json!({})),
     )
     .expect("local retry uses controller plan");
@@ -1051,7 +1050,6 @@ fn retry_uses_controller_plan_when_runner_projection_replaces_plan_path() {
         Some("missing-controller-plan"),
         false,
         false,
-        None,
         |_| Ok(json!({})),
     )
     .expect_err("missing controller plan fails closed");
@@ -2038,7 +2036,6 @@ fn retry_submits_new_run_from_existing_plan() {
         Some("run-retry"),
         false,
         false,
-        None,
         |_| Ok(json!({})),
     )
     .expect("retry submitted");
