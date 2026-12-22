@@ -45,6 +45,19 @@ const ACTIVE_TASK_SCOPE_QUERY: &str = r#"
     LIMIT 33
 "#;
 
+/// Retry successors of one run. The attempt-shaped run id prefix bounds a range
+/// on the primary key. The original `retry_of` index is left in the frozen
+/// observation schema; its JSON key is no longer written.
+const RETRY_SUCCESSORS_QUERY: &str = r#"
+    SELECT id, kind, component_id, started_at, finished_at, status, command, cwd,
+           homeboy_version, git_sha, rig_id, metadata_json
+    FROM runs INDEXED BY sqlite_autoindex_runs_1
+    WHERE id >= ?3 AND id < ?4 AND kind = ?1
+      AND json_extract(metadata_json, '$.agent_task_run.retry_lineage.retry_of') = ?2
+    ORDER BY started_at DESC, id DESC
+    LIMIT ?5
+"#;
+
 /// Whether any live agent-task record holds an unmaterialized Cook admission.
 const PENDING_UNMATERIALIZED_COOK_ADMISSION_QUERY: &str = r#"
     SELECT EXISTS (
@@ -2066,21 +2079,6 @@ impl ObservationStore {
         }
     }
 
-    /// Return a bounded set of runs linked to the given retry predecessor.
-    /// The literal JSON path matches the `idx_runs_metadata_retry_of` index.
-    ///
-    /// Truncation is invisible in the returned `Vec`. A caller reasoning about
-    /// retry *lineage* — where a missing sibling is a wrong answer, not a slow
-    /// one — must use [`ObservationStore::list_runs_by_retry_of_page`] (#11177).
-    pub fn list_runs_by_retry_of(
-        &self,
-        kind: &str,
-        retry_of: &str,
-        limit: usize,
-    ) -> Result<Vec<RunRecord>> {
-        Ok(self.list_runs_by_retry_of_page(kind, retry_of, limit)?.runs)
-    }
-
     /// Install the optional orchestration index before daemon recovery ticks
     /// start. Replace the index for the retired metadata layout, if present.
     pub(crate) fn prepare_orchestration_work_index(path: &Path) -> Result<()> {
@@ -2134,34 +2132,31 @@ impl ObservationStore {
         collect_rows(rows, "collect agent-task orchestration candidates")
     }
 
-    /// Retry-lineage siblings with an explicit truncation signal.
+    /// Runs that retry `retry_of` and whose id starts with `id_prefix`, with an
+    /// explicit truncation signal: in a retry lineage a missing sibling is a
+    /// wrong answer, not a slow one (#11177).
     pub fn list_runs_by_retry_of_page(
         &self,
         kind: &str,
         retry_of: &str,
+        id_prefix: &str,
         limit: usize,
     ) -> Result<RunPage> {
         let limit = i64::try_from(limit.clamp(1, MAX_RUN_PAGE_LIMIT as usize))
             .expect("bounded run query limit");
         let probe = limit + 1;
+        let id_end = format!("{id_prefix}{}", char::MAX);
         let mut statement = self
             .connection
-            .prepare(
-                r#"
-                SELECT id, kind, component_id, started_at, finished_at, status, command, cwd,
-                       homeboy_version, git_sha, rig_id, metadata_json
-                FROM runs
-                WHERE kind = ?1
-                  AND json_extract(metadata_json, '$.agent_task_run.metadata.retry_of') = ?2
-                ORDER BY started_at DESC, id DESC
-                LIMIT ?3
-                "#,
-            )
-            .map_err(sqlite_error("prepare metadata-indexed run query"))?;
+            .prepare(RETRY_SUCCESSORS_QUERY)
+            .map_err(sqlite_error("prepare retry successor query"))?;
         let rows = statement
-            .query_map(params![kind, retry_of, probe], row_to_run_record)
-            .map_err(sqlite_error("query metadata-indexed run records"))?;
-        let runs = collect_rows(rows, "collect metadata-indexed run records")?;
+            .query_map(
+                params![kind, retry_of, id_prefix, id_end, probe],
+                row_to_run_record,
+            )
+            .map_err(sqlite_error("query retry successors"))?;
+        let runs = collect_rows(rows, "collect retry successors")?;
         Ok(run_page_from_probe(runs, limit, 0))
     }
 
@@ -4183,7 +4178,7 @@ mod tests {
     ) {
         let metadata_json = match retry_of {
             Some(retry_of) => serde_json::json!({
-                "agent_task_run": { "metadata": { "retry_of": retry_of } }
+                "agent_task_run": { "retry_lineage": { "retry_of": retry_of } }
             }),
             None => serde_json::json!({}),
         };
@@ -4377,17 +4372,39 @@ mod tests {
             }
 
             let cut = store
-                .list_runs_by_retry_of_page("agent-task", "source-run", 2)
+                .list_runs_by_retry_of_page("agent-task", "source-run", "retry-", 2)
                 .expect("lineage page");
             assert_eq!(cut.runs.len(), 2);
             assert!(cut.truncated);
             assert_eq!(cut.applied_limit, 2);
 
             let complete = store
-                .list_runs_by_retry_of_page("agent-task", "source-run", 8)
+                .list_runs_by_retry_of_page("agent-task", "source-run", "retry-", 8)
                 .expect("lineage page");
             assert_eq!(complete.runs.len(), 3);
             assert!(!complete.truncated);
+
+            let other_attempt = store
+                .list_runs_by_retry_of_page("agent-task", "source-run", "retry-001", 8)
+                .expect("lineage page");
+            assert_eq!(ids(&other_attempt.runs), ["retry-001"]);
+
+            let plan = store
+                .connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {RETRY_SUCCESSORS_QUERY}"))
+                .unwrap()
+                .query_map(
+                    params!["agent-task", "source-run", "retry-", "retry.", 2],
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("; ");
+            assert!(
+                plan.contains("SEARCH runs USING INDEX sqlite_autoindex_runs_1 (id>? AND id<?)"),
+                "{plan}"
+            );
         });
     }
 

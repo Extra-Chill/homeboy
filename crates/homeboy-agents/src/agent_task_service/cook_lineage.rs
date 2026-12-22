@@ -9,7 +9,6 @@
 //! lineage edge when its recipe record is absent.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::agent_task_lifecycle::AgentTaskLifecycleStore;
 use crate::agent_task_scheduler::AgentTaskPlan;
@@ -132,12 +131,9 @@ pub(crate) fn lifecycle_retry_parent_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
 ) -> Result<Option<String>> {
-    let record = lifecycle_store.read_record(run_id)?;
-    Ok(record
-        .metadata
-        .get("retry_of")
-        .and_then(Value::as_str)
-        .filter(|source| !source.is_empty())
+    Ok(lifecycle_store
+        .read_record(run_id)?
+        .retry_of()
         .map(str::to_string))
 }
 
@@ -147,7 +143,7 @@ mod tests {
     use crate::agent_task::AgentTaskRequest;
     use serde_json::json;
 
-    fn plan_with(cook_loop: Value) -> AgentTaskPlan {
+    fn plan_with(cook_loop: serde_json::Value) -> AgentTaskPlan {
         let mut task: AgentTaskRequest = serde_json::from_value(json!({
             "schema": "homeboy/agent-task-request/v1",
             "task_id": "cook-x-gate-fix-2",

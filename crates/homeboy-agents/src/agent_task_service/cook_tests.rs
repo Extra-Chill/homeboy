@@ -5415,9 +5415,10 @@ fn cook_persists_controller_admission_timeout_before_provider_execution() {
             record.runner_phase().failure()["phase"],
             "controller_admission"
         );
-        assert_eq!(retry.metadata["retry_of"], successor);
+        assert_eq!(retry.retry_of(), Some(successor.as_str()));
         assert_eq!(
-            retry.metadata["retry_origin"]["pre_execution_failure"]["phase"],
+            retry.retry_lineage().unwrap().origin.as_ref().unwrap()["pre_execution_failure"]
+                ["phase"],
             "controller_admission"
         );
     });
@@ -6185,7 +6186,7 @@ fn admission_refused_lifecycle_retry_dispatches_through_its_cook() {
         let retry = agent_task_lifecycle::retry(first_run_id, None).unwrap();
         assert_ne!(retry.run_id, *first_run_id);
         assert_eq!(retry.metadata["cook_id"], cook_id);
-        assert_eq!(retry.metadata["retry_of"], *first_run_id);
+        assert_eq!(retry.retry_of(), Some(first_run_id.as_str()));
         let intent = current_intent(&test_lifecycle_store(), &retry.run_id);
         assert!(matches!(
             intent.mode,
@@ -7404,7 +7405,7 @@ esac
         assert_eq!(report["result"]["record"]["run_id"], successor);
         assert_eq!(report["status"], "queued");
         let record = test_lifecycle_store().read_record(successor).unwrap();
-        assert_eq!(record.metadata["retry_of"], source.as_str());
+        assert_eq!(record.retry_of(), Some(source.as_str()));
     });
     recover_published_cook_from_feedback(false);
     // #20663: ship feedback must dispatch from the PR head after reaping.
@@ -7510,7 +7511,7 @@ fn recover_failed_published_feedback_successor() {
         let replacement = report["run_id"].as_str().unwrap();
         assert_ne!(replacement, failed);
         let record = store.read_record(replacement).unwrap();
-        assert_eq!(record.metadata["retry_of"], failed);
+        assert_eq!(record.retry_of(), Some(failed.as_str()));
         assert_eq!(record.metadata["cook_attempt"], 2);
         let plan = store.read_controller_plan(replacement).unwrap();
         let task = &plan.tasks[0];
@@ -7901,7 +7902,7 @@ fn repeated_zero_execution_replacements_keep_one_semantic_attempt_and_unique_lin
         assert_ne!(first.record.run_id, second.record.run_id);
         assert_eq!(first.record.metadata["cook_attempt"], 1);
         assert_eq!(second.record.metadata["cook_attempt"], 1);
-        assert_eq!(second.record.metadata["retry_of"], first.record.run_id);
+        assert_eq!(second.record.retry_of(), Some(first.record.run_id.as_str()));
         let recipe =
             super::super::load_recipe(&options.identity.cook_id).expect("replacement lineage");
         assert_eq!(recipe.attempts.len(), 3);
@@ -8054,7 +8055,8 @@ fn zero_execution_pre_execution_failure_recovers_by_retrying_its_recipe() {
             assert_eq!(retry.record.metadata["cook_id"], options.identity.cook_id);
             assert_eq!(retry.record.metadata["cook_attempt"], 1);
             assert_eq!(
-                retry.record.metadata["retry_of"], options.identity.initial_run_id,
+                retry.record.retry_of(),
+                Some(options.identity.initial_run_id.as_str()),
                 "{case}"
             );
         });
@@ -8138,8 +8140,8 @@ fn lab_pre_execution_retry_preserves_admitted_placement_and_accepts_projected_st
         let reserved = store.read_record(successor).unwrap();
         assert_eq!(reserved.execution_placement_decision(), Some(&decision));
         assert_eq!(
-            reserved.metadata["retry_of"],
-            options.identity.initial_run_id
+            reserved.retry_of(),
+            Some(options.identity.initial_run_id.as_str())
         );
         let intent = crate::agent_task_service::current_execution_intent(&store, &reserved)
             .unwrap()
@@ -8150,8 +8152,8 @@ fn lab_pre_execution_retry_preserves_admitted_placement_and_accepts_projected_st
             Some("homeboy-lab")
         );
         assert_eq!(
-            reserved.metadata["cook_retry_placement"],
-            recipe.promotion_transport["attempt_dispatch"]
+            reserved.retry_lineage().unwrap().cook_placement.as_ref(),
+            Some(&recipe.promotion_transport["attempt_dispatch"])
         );
     });
 }
@@ -8307,8 +8309,12 @@ fn retryable_pre_provider_retry_materializes_orphaned_recipe_attempt() {
             assert!(recovered.run, "{kind:?}");
             assert_eq!(recovered.record.metadata["cook_attempt"], 2, "{kind:?}");
             assert_eq!(
-                recovered.record.metadata["cook_retry_recipe_recovery"]["status"],
-                "materialized_orphaned_replacement",
+                recovered
+                    .record
+                    .retry_lineage()
+                    .unwrap()
+                    .recipe_recovered_from,
+                recovered.record.retry_of().map(str::to_string),
                 "{kind:?}"
             );
         });
@@ -14449,8 +14455,8 @@ fn assert_unavailable_gate_recovery(case: &str, unavailable_runs: usize, follow_
                 .record
                 .run_id;
             assert_eq!(
-                store.read_record(&successor).unwrap().metadata["retry_of"],
-                first
+                store.read_record(&successor).unwrap().retry_of(),
+                Some(first.as_str())
             );
             let plan = store.read_controller_plan(&successor).unwrap();
             store

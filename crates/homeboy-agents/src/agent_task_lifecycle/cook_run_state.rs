@@ -329,9 +329,7 @@ pub(crate) fn classify_liveness(
 
 fn durable_queued_retry_is_live(record: &AgentTaskRunRecord) -> bool {
     record.state() == homeboy_lifecycle_contract::RunExecutionState::Queued
-        && record.metadata["retry_of"]
-            .as_str()
-            .is_some_and(|run_id| !run_id.is_empty())
+        && record.retry_of().is_some()
 }
 
 /// Where one Cook run is in its lifecycle.

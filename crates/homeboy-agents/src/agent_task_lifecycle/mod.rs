@@ -146,6 +146,7 @@ pub use private_attachment::*;
 mod cook_baseline;
 pub use cook_baseline::{CookBaseline, PriorAttemptCandidate};
 mod cook_workspace_binding;
+mod retry_lineage;
 pub use cook_workspace_binding::*;
 pub use promotion_state::{PromotionProgress, PromotionProgressFrame};
 pub(crate) use promotion_state::{
@@ -153,6 +154,7 @@ pub(crate) use promotion_state::{
     ReplacementGateJob, ReplacementGateJobAdoption,
 };
 pub use records::*;
+pub use retry_lineage::RetryLineage;
 pub use run_cancellation::*;
 pub use run_owner::{DaemonJobOwner, ProcessOwner, RunOwnerRole, StoredRunOwner};
 #[cfg(any(test, feature = "test-support"))]

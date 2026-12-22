@@ -2046,7 +2046,7 @@ fn retry_submits_new_run_from_existing_plan() {
 
     assert_eq!(record.run_id, "run-retry");
     assert_eq!(record.state(), RunExecutionState::Queued);
-    assert_eq!(record.metadata["retry_of"], json!("run-original"));
+    assert_eq!(record.retry_of(), Some("run-original"));
     assert_eq!(
         record.metadata["notification_route"]["route"],
         "opaque-origin"

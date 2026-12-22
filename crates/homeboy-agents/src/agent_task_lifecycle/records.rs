@@ -371,6 +371,8 @@ pub struct AgentTaskRunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cook_baseline: Option<Box<super::CookBaseline>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_lineage: Option<Box<super::RetryLineage>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     promotion_progress: Option<Box<super::PromotionProgress>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     promotion_progress_frames: Vec<super::PromotionProgressFrame>,
@@ -932,6 +934,7 @@ impl AgentTaskRunRecord {
             replacement_gate_execution: Default::default(),
             cook_workspace_binding: None,
             cook_baseline: None,
+            retry_lineage: None,
             cook_continuation_deadline_seconds: None,
             cook_declaration: None,
             execution_placement_decision: None,
@@ -1754,6 +1757,7 @@ impl AgentTaskRunRecord {
         self.cook_workspace_binding =
             stored.and_then(|stored| stored.cook_workspace_binding.clone());
         self.cook_baseline = stored.and_then(|stored| stored.cook_baseline.clone());
+        self.retry_lineage = stored.and_then(|stored| stored.retry_lineage.clone());
         self.execution_custody = stored.and_then(|stored| stored.execution_custody.clone());
         self.detached_handoff = stored.and_then(|stored| stored.detached_handoff.clone());
         self.cook_continuation = stored.and_then(|stored| stored.cook_continuation.clone());
@@ -1806,6 +1810,9 @@ impl AgentTaskRunRecord {
         self.keep_promotion_state_from(write, Some(existing));
         self.cook_workspace_binding = existing.cook_workspace_binding.clone();
         self.cook_baseline = existing.cook_baseline.clone();
+        if existing.retry_lineage.is_some() {
+            self.retry_lineage = existing.retry_lineage.clone();
+        }
         if keep_lab_handoff {
             self.lab_handoff = existing.lab_handoff.clone();
         }
@@ -1830,6 +1837,28 @@ impl AgentTaskRunRecord {
     #[cfg(test)]
     pub(crate) fn set_cook_baseline_for_test(&mut self, baseline: Option<super::CookBaseline>) {
         self.cook_baseline = baseline.map(Box::new);
+    }
+
+    pub fn retry_lineage(&self) -> Option<&super::RetryLineage> {
+        self.retry_lineage.as_deref()
+    }
+
+    /// The run this one retries.
+    pub fn retry_of(&self) -> Option<&str> {
+        self.retry_lineage()?.retry_of.as_deref()
+    }
+
+    pub(crate) fn set_retry_lineage(
+        &mut self,
+        _: &SealedWrite,
+        lineage: Option<super::RetryLineage>,
+    ) {
+        self.retry_lineage = lineage.map(Box::new);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_retry_lineage_for_test(&mut self, lineage: Option<super::RetryLineage>) {
+        self.set_retry_lineage(&SealedWrite::for_test(), lineage);
     }
 
     pub fn caller_workspace(&self) -> Option<&super::CallerWorkspace> {

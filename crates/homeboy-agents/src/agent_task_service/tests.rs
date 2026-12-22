@@ -292,7 +292,7 @@ fn execution_step_ordinary_retry_is_atomic_and_exact_executor_is_once_and_stale_
             &|_| Ok(()),
         )
         .unwrap();
-        assert_eq!(retry.metadata["retry_of"], "step-source");
+        assert_eq!(retry.retry_of(), Some("step-source"));
         let initial = current_intent(&store, &retry.run_id);
         let revision = store.read_record(&retry.run_id).unwrap().revision;
         let frozen_plan = store.read_controller_plan(&retry.run_id).unwrap();

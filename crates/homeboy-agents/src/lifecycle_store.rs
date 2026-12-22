@@ -1002,16 +1002,18 @@ impl AgentTaskLifecycleStore {
         Ok(records_with_health(observation_runs_bounded_in_store(self, 1000)?)?.0)
     }
 
-    /// Read every retry successor of `source_run_id` from this store's own
-    /// observation database.
+    /// Read every retry successor of `source_run_id` whose run id starts with
+    /// `run_id_prefix` from this store's own observation database.
     pub(crate) fn read_retry_successors(
         &self,
         source_run_id: &str,
+        run_id_prefix: &str,
     ) -> Result<Vec<AgentTaskRunRecord>> {
         let observation = self.open_observation_initialized()?;
         let page = observation.list_runs_by_retry_of_page(
             "agent-task",
             source_run_id,
+            run_id_prefix,
             RETRY_SUCCESSOR_SCAN_LIMIT,
         )?;
         if page.truncated {
@@ -1331,6 +1333,21 @@ impl AgentTaskLifecycleStore {
             let mut baseline = record.cook_baseline().cloned().unwrap_or_default();
             update(&mut baseline);
             record.set_cook_baseline(write, Some(baseline));
+            record.updated_at = Some(super::now_timestamp());
+            true
+        })
+    }
+
+    /// Record retry lineage through a revision-fenced lifecycle advance.
+    pub(crate) fn advance_retry_lineage(
+        &self,
+        run_id: &str,
+        update: impl Fn(&mut super::RetryLineage),
+    ) -> Result<Option<AgentTaskRunRecord>> {
+        self.advance_when(run_id, AgentTaskAdvance::RetryLineage, |record, write| {
+            let mut lineage = record.retry_lineage().cloned().unwrap_or_default();
+            update(&mut lineage);
+            record.set_retry_lineage(write, Some(lineage));
             record.updated_at = Some(super::now_timestamp());
             true
         })
@@ -1821,6 +1838,7 @@ impl AgentTaskLifecycleStore {
             let guard = RecordWriteGuard::annotation(&record);
             let workspace = record.cook_workspace_binding().cloned();
             let baseline = record.cook_baseline().cloned();
+            let retry_lineage = record.retry_lineage().cloned();
             let cancellation = record.cancellation().cloned();
             let runner_phase = record.runner_phase().clone();
             let mutation = mutate(&mut record).into();
@@ -1858,6 +1876,7 @@ impl AgentTaskLifecycleStore {
             }
             record.set_cook_workspace_binding(&SealedWrite(()), workspace);
             record.set_cook_baseline(&SealedWrite(()), baseline);
+            record.set_retry_lineage(&SealedWrite(()), retry_lineage);
             write_record_fenced(
                 self,
                 &record,
@@ -3213,8 +3232,11 @@ const RETRY_SUCCESSOR_SCAN_LIMIT: usize = 256;
 /// retry. The page is therefore read with an explicit truncation signal and a
 /// truncated lineage fails loudly rather than answering wrongly (#11177).
 #[cfg(test)]
-pub(super) fn read_retry_successors(source_run_id: &str) -> Result<Vec<AgentTaskRunRecord>> {
-    AgentTaskLifecycleStore::from_environment()?.read_retry_successors(source_run_id)
+pub(super) fn read_retry_successors(
+    source_run_id: &str,
+    run_id_prefix: &str,
+) -> Result<Vec<AgentTaskRunRecord>> {
+    AgentTaskLifecycleStore::from_environment()?.read_retry_successors(source_run_id, run_id_prefix)
 }
 
 fn records_with_health(

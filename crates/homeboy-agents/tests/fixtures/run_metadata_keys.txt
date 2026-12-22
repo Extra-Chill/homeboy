@@ -125,8 +125,6 @@ decisional cook_index
 decisional cook_operation_claims
 decisional cook_progress
 decisional cook_repository_identity
-decisional cook_retry_placement
-decisional cook_retry_recipe_recovery
 decisional current_phase
 decisional detached_cook_handoff_cancellation
 decisional exit_code
@@ -156,11 +154,6 @@ decisional recovered_controller_disconnect
 decisional recovery_review_form
 decisional remote_plan_path
 decisional repo
-decisional retried_from
-decisional retries
-decisional retry_of
-decisional retry_origin
-decisional retry_root
 decisional runner_availability
 decisional runner_execution_context
 decisional runner_execution_runtime

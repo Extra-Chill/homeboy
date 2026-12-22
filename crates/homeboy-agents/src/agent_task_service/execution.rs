@@ -873,7 +873,7 @@ fn execute_claimed_queue_record(
     queue_admission: AgentTaskQueueAdmission,
 ) -> Result<AgentTaskRunNextResult> {
     if record.metadata["cook_id"].is_string()
-        && (record.metadata["retry_of"].is_string()
+        && (record.retry_of().is_some()
             || record
                 .execution_scheduling()
                 .is_some_and(|scheduling| scheduling.runtime_deferred))
@@ -984,7 +984,7 @@ pub(super) fn prepare_reserved_cook_retry(
     preparation: &super::RetryPreparation,
 ) -> Result<()> {
     let record = lifecycle_store.read_record(run_id)?;
-    if record.metadata["retry_of"].as_str() != Some(preparation.source_run_id.as_str())
+    if record.retry_of() != Some(preparation.source_run_id.as_str())
         || record.metadata["cook_id"].as_str() != Some(preparation.cook_id.as_str())
     {
         return Err(Error::validation_invalid_argument(
@@ -1096,15 +1096,14 @@ fn retry_reservation(
         plan: retry.plan.clone(),
     };
     let recipe = recipes.load_recipe(&retry.cook_id)?;
-    let metadata = serde_json::Map::from_iter([
-        ("cook_id".into(), json!(retry.cook_id)),
-        (
-            "cook_retry_placement".into(),
-            recipe.promotion_transport["attempt_dispatch"].clone(),
-        ),
-    ]);
+    let metadata = serde_json::Map::from_iter([("cook_id".into(), json!(retry.cook_id))]);
     Ok(agent_task_lifecycle::RetryReservation {
         metadata,
+        cook_placement: recipe
+            .promotion_transport
+            .get("attempt_dispatch")
+            .filter(|dispatch| !dispatch.is_null())
+            .cloned(),
         preparation,
     })
 }
@@ -1678,14 +1677,9 @@ pub fn retry(
                 &preflight,
             )?;
             prepare_reserved_cook_retry(&lifecycle_store, retry_run_id, &preparation)?;
-            lifecycle_store.record_metadata_value(
-                retry_run_id,
-                "cook_retry_recipe_recovery",
-                json!({
-                    "schema": "homeboy/cook-retry-recipe-recovery/v1", "status": "materialized_orphaned_replacement",
-                    "source_run_id": source.run_id, "recovered_run_id": retry_run_id,
-                }),
-            )?;
+            lifecycle_store.advance_retry_lineage(retry_run_id, |lineage| {
+                lineage.recipe_recovered_from = Some(source.run_id.clone());
+            })?;
         }
         Ok(Some(
             agent_task_lifecycle::reconcile_status_in_store(
@@ -2740,7 +2734,7 @@ fn is_exact_retry_reservation(
     run_id: &str,
 ) -> Result<bool> {
     let record = agent_task_lifecycle::exact_record_in_store(lifecycle_store, run_id)?;
-    Ok(record.metadata["retry_of"] == source.run_id
+    Ok(record.retry_of() == Some(source.run_id.as_str())
         && cook_retry_plans_match(
             plan,
             &agent_task_lifecycle::load_plan_in_store(lifecycle_store, run_id)?,
@@ -2759,7 +2753,7 @@ fn is_pending_local_cook_retry_reservation(
         return Ok(false);
     };
     Ok(intent.authorizes(&record)
-        && record.metadata["retry_of"] == source.run_id
+        && record.retry_of() == Some(source.run_id.as_str())
         && matches!(intent.mode, super::ExecutionStepMode::QueuedRun { retry_preparation: Some(ref preparation) }
             if preparation.source_run_id == source.run_id))
 }
@@ -4162,6 +4156,12 @@ mod tests {
             recipe_store.persist_recipe(&recipe).unwrap();
             prepare_reserved_cook_retry(&store, &reserved.run_id, &preparation).unwrap();
             assert!(prepare_reserved_cook_retry(&store, &reserved.run_id, &conflicting).is_err());
+            // A record written before retry lineage was typed is refused.
+            let mut untyped = store.read_record(&reserved.run_id).unwrap();
+            untyped.set_retry_lineage_for_test(None);
+            untyped.metadata["retry_of"] = json!(preparation.source_run_id);
+            store.write_record(&untyped).unwrap();
+            assert!(prepare_reserved_cook_retry(&store, &reserved.run_id, &preparation).is_err());
         });
     }
 

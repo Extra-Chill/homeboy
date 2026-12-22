@@ -470,7 +470,7 @@ fn exercise_historical_runtime_retry(compatible_binary: &str, expected_identity_
         String::from_utf8_lossy(&compatible.stderr),
     );
     let successor = store.read_record(&retry_id).expect("recovered successor");
-    assert_eq!(successor.metadata["retry_of"], run_id);
+    assert_eq!(successor.retry_of(), Some(run_id.as_str()));
     assert!(
         successor
             .metadata

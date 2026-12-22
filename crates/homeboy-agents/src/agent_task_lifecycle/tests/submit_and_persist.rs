@@ -479,53 +479,6 @@ fn queued_cook_placement_update_preserves_binding_identity_and_refuses_execution
 }
 
 #[test]
-fn unmaterialized_admission_initial_submission_includes_retry_lineage_metadata() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let store = AgentTaskLifecycleStore::new(context.path_roots());
-    let source_run_id = "unmaterialized-lineage-source";
-    let binding = json!({
-        "schema": "homeboy/unmaterialized-cook-binding/v1",
-        "request_ref": "sha256:request",
-        "worktree_ref": "repo@branch",
-        "admission_inputs": { "cook_id": source_run_id, "argv": ["cook"] },
-    });
-    record_unmaterialized_cook_admission_in_store(
-        &store,
-        source_run_id,
-        binding.clone(),
-        "queued",
-        "source admission",
-    )
-    .expect("persist source admission");
-
-    let record = record_unmaterialized_cook_admission_with_metadata_in_store(
-        &store,
-        "unmaterialized-lineage-child",
-        binding,
-        "queued",
-        "retry admission",
-        serde_json::Map::from_iter([
-            ("retry_of".to_string(), json!(source_run_id)),
-            ("retried_from".to_string(), json!(source_run_id)),
-            ("retry_root".to_string(), json!(source_run_id)),
-            (
-                "retry_requested_at".to_string(),
-                json!("2026-09-02T00:00:00Z"),
-            ),
-        ]),
-    )
-    .expect("persist retry admission");
-
-    assert_eq!(record.metadata["retry_of"], source_run_id);
-    assert_eq!(record.metadata["retried_from"], source_run_id);
-    assert_eq!(record.metadata["retry_root"], source_run_id);
-    assert_eq!(
-        record.metadata["retry_requested_at"],
-        "2026-09-02T00:00:00Z"
-    );
-}
-
-#[test]
 fn unmaterialized_cook_admission_refuses_identity_rebinding_and_cancels_without_a_child() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let store = AgentTaskLifecycleStore::new(context.path_roots());
@@ -962,22 +915,23 @@ fn retry_first_visible_record_always_has_indexed_predecessor_identity() {
         submit_plan(&test_plan(), Some(source_id)).expect("submit source");
 
         // The former implementation had a durable submitted record at this
-        // point, then wrote `retry_of` separately. The first record write now
+        // point, then wrote its lineage separately. The first record write now
         // includes retry provenance, so an interruption leaves no successor
         // visible to the indexed lookup at all.
         store::fail_next_record_write_for_test();
         assert!(retry(source_id, Some(retry_id)).is_err());
         assert!(!run_record_exists(retry_id).expect("retry remains absent"));
-        assert!(store::read_retry_successors(source_id)
+        assert!(store::read_retry_successors(source_id, retry_id)
             .expect("indexed retry lookup")
             .is_empty());
 
         let retry = retry(source_id, Some(retry_id)).expect("retry after failed first write");
-        let successors = store::read_retry_successors(source_id).expect("indexed retry lookup");
+        let successors =
+            store::read_retry_successors(source_id, retry_id).expect("indexed retry lookup");
         assert_eq!(successors.len(), 1);
         assert_eq!(successors[0].run_id, retry_id);
-        assert_eq!(successors[0].metadata["retry_of"], source_id);
-        assert_eq!(retry.metadata["retry_of"], source_id);
+        assert_eq!(successors[0].retry_of(), Some(source_id));
+        assert_eq!(retry.retry_of(), Some(source_id));
     });
 }
 
@@ -1042,8 +996,11 @@ fn retry_lineage_refuses_an_active_successor_and_requires_force_after_terminal_s
     let forced_active = reserve(source_id, first_id, true)
         .expect("force creates a distinct successor beside the active retry");
     assert_ne!(forced_active.run_id, first.run_id);
-    assert_eq!(forced_active.metadata["retried_from"], source_id);
-    assert_eq!(forced_active.metadata["retry_root"], source_id);
+    assert_eq!(forced_active.retry_of(), Some(source_id));
+    assert_eq!(
+        forced_active.retry_lineage().unwrap().retry_root.as_deref(),
+        Some(source_id)
+    );
 
     cancel_run_in_store(
         &lifecycle_store,
@@ -1063,12 +1020,15 @@ fn retry_lineage_refuses_an_active_successor_and_requires_force_after_terminal_s
 
     let forced =
         reserve(source_id, "retry-lineage-second", true).expect("force creates next retry");
-    assert_eq!(forced.metadata["retried_from"], source_id);
-    assert_eq!(forced.metadata["retry_root"], source_id);
+    assert_eq!(forced.retry_of(), Some(source_id));
+    assert_eq!(
+        forced.retry_lineage().unwrap().retry_root.as_deref(),
+        Some(source_id)
+    );
     let source = exact_record_in_store(&lifecycle_store, source_id).expect("source record");
     assert_eq!(
-        source.metadata["retries"],
-        json!([first_id, forced_active.run_id, "retry-lineage-second"])
+        source.retry_lineage().unwrap().retries,
+        [first_id, &forced_active.run_id, "retry-lineage-second"]
     );
 }
 
@@ -1133,7 +1093,7 @@ fn retry_lineage_does_not_require_force_after_continuation_only_cook_successors(
         |_| Ok(json!({})),
     )
     .expect("retrying the newest attempt needs no --force");
-    assert_eq!(next.metadata["retry_of"], substantive.run_id);
+    assert_eq!(next.retry_of(), Some(substantive.run_id.as_str()));
 }
 
 /// The exact intent claim preserves the reserved run's complete lineage in
@@ -1194,15 +1154,22 @@ fn execution_step_claim_preserves_existing_retry_lineage_metadata() {
         .unwrap()
         .expect("exact intent claims the reserved retry");
 
-    assert_eq!(resubmitted.metadata["retried_from"], source_id);
-    assert_eq!(resubmitted.metadata["retry_root"], source_id);
-    assert_eq!(resubmitted.metadata["retries"], json!([second_retry_id]));
-    assert_eq!(resubmitted.metadata["retry_of"], source_id);
+    assert_eq!(
+        resubmitted.retry_lineage().unwrap().retry_root.as_deref(),
+        Some(source_id)
+    );
+    assert_eq!(
+        resubmitted.retry_lineage().unwrap().retries,
+        [second_retry_id]
+    );
+    assert_eq!(resubmitted.retry_of(), Some(source_id));
     assert_eq!(
         exact_record_in_store(&lifecycle_store, first_retry_id)
             .expect("persisted resubmitted retry")
-            .metadata["retries"],
-        json!([second_retry_id])
+            .retry_lineage()
+            .unwrap()
+            .retries,
+        [second_retry_id]
     );
 }
 

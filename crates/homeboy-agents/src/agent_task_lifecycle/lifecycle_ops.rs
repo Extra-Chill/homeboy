@@ -2229,7 +2229,7 @@ fn submit_plan_with_runtime_admission_in_store_optional<F>(
     mission_placement: Option<&homeboy_lab_contract::ExecutionPlacementDecision>,
     admit_runtime: Option<F>,
     detached_handoff: Option<DetachedHandoff>,
-    retry_preparation: Option<crate::agent_task_service::RetryPreparation>,
+    retry: Option<RetrySubmission>,
 ) -> Result<AgentTaskRunRecord>
 where
     F: FnOnce(&str) -> Result<Value>,
@@ -2514,19 +2514,8 @@ where
             // explicit local recovery decision (#11897).
             transition: pre_execution_recovery,
         };
-        // A runner re-submitting a retry must not erase its lineage. It is
-        // durable authority, not plan state.
-        for key in [
-            "retry_of",
-            "retried_from",
-            "retry_root",
-            "retries",
-            "retry_requested_at",
-            "retry_origin",
-        ] {
-            if let Some(value) = existing.metadata.get(key) {
-                record.metadata[key] = value.clone();
-            }
+        if let Some(requested_at) = existing.metadata.get("retry_requested_at") {
+            record.metadata["retry_requested_at"] = requested_at.clone();
         }
         if execution_runner_id.as_deref().is_some_and(|runner_id| {
             existing
@@ -2572,7 +2561,12 @@ where
         if let Some(supervisor) = env_supervisor.clone() {
             record.execution_custody_mut(write).supervisor = Some(supervisor);
         }
+        if let Some(retry) = &retry {
+            record.set_retry_lineage(write, Some(retry.lineage.clone()));
+        }
         if let Some(existing) = &existing {
+            // A runner re-submitting a retry must not erase its lineage. It is
+            // durable authority, not plan state.
             record.resubmit_sealed_state_from(write, existing, keeps_lab_handoff, keep_placement);
         } else {
             record.bind_delivery_repair_base(write, plan.delivery_repair_base.as_ref());
@@ -2609,12 +2603,12 @@ where
             // `mark_running`.
             record.record_runner_metadata(write, false);
         }
-        if let Some(preparation) = retry_preparation.clone() {
+        if let Some(preparation) = retry.as_ref().and_then(|retry| retry.preparation.clone()) {
             record.execution_step_mut(write).retry_preparation = Some(preparation);
         }
         // Retry intents derive their runner from the adopted placement.
         if record.execution_scheduling().is_none()
-            && (is_unmaterialized_cook_admission(record) || record.metadata["retry_of"].is_string())
+            && (is_unmaterialized_cook_admission(record) || record.retry_of().is_some())
         {
             crate::agent_task_service::prepare_execution_intent(
                 lifecycle_store,
@@ -5515,7 +5509,7 @@ pub fn retry(run_id: &str, requested_run_id: Option<&str>) -> Result<AgentTaskRu
 
 /// Refuse retries that have no executable plan or admission owner. A Cook
 /// with recorded admission inputs is relaunched by `recover`, not `retry`.
-pub fn unmaterialized_cook_retry_error(source: &AgentTaskRunRecord) -> Error {
+pub(crate) fn unmaterialized_cook_retry_error(source: &AgentTaskRunRecord) -> Error {
     let message = if unmaterialized_cook_admission_inputs(source).is_some() {
         format!(
             "Cook '{id}' has no replayable materialization identity; relaunch it from its recorded admission inputs with: homeboy agent-task recover {id}",
@@ -5787,10 +5781,18 @@ pub(crate) fn retry_with_force_in_store(
     )
 }
 
-/// A recipe-owned retry's reservation: the successor's submission metadata and
-/// the preparation frozen against its source attempt.
+/// What a retry submission seals on its successor.
+struct RetrySubmission {
+    lineage: super::RetryLineage,
+    preparation: Option<crate::agent_task_service::RetryPreparation>,
+}
+
+/// A recipe-owned retry's reservation: the successor's submission metadata, the
+/// recipe dispatch it inherits, and the preparation frozen against its source
+/// attempt.
 pub(crate) struct RetryReservation {
     pub metadata: serde_json::Map<String, Value>,
+    pub cook_placement: Option<Value>,
     pub preparation: crate::agent_task_service::RetryPreparation,
 }
 
@@ -5981,10 +5983,9 @@ where
             return Err(terminal_retry_successor_error(&source.run_id, &root_run_id));
         }
     }
-    let (reservation_metadata, retry_preparation) = reservation
-        .map(|reservation| (reservation.metadata, reservation.preparation))
-        .unzip();
-    let frozen_preparation = retry_preparation.as_ref();
+    let frozen_preparation = reservation
+        .as_ref()
+        .map(|reservation| &reservation.preparation);
     let mut plan = match frozen_preparation {
         Some(preparation) => preparation.plan.clone(),
         None => load_controller_plan_in_store(lifecycle_store, &source.run_id)?,
@@ -6070,18 +6071,18 @@ where
     {
         details.remove("runner_status");
     }
-    if !retry_origin.is_empty() {
-        metadata.insert("retry_origin".to_string(), Value::Object(retry_origin));
-    }
-    metadata.insert("retry_of".to_string(), json!(source.run_id));
-    if enforce_lineage_reservation {
-        metadata.insert("retried_from".to_string(), json!(source.run_id));
-        metadata.insert("retry_root".to_string(), json!(root_run_id));
-    }
+    let mut lineage = super::RetryLineage {
+        retry_of: Some(source.run_id.clone()),
+        retry_root: enforce_lineage_reservation.then(|| root_run_id.clone()),
+        origin: (!retry_origin.is_empty()).then_some(Value::Object(retry_origin)),
+        ..Default::default()
+    };
     metadata.insert("retry_requested_at".to_string(), json!(now_timestamp()));
-    if let Some(reservation_metadata) = reservation_metadata {
-        metadata.extend(reservation_metadata);
-    }
+    let preparation = reservation.map(|reservation| {
+        metadata.extend(reservation.metadata);
+        lineage.cook_placement = reservation.cook_placement;
+        reservation.preparation
+    });
     // A Cook retry inherits its mission's routed decision (#19181).
     let mission_placement = source.metadata["cook_id"]
         .as_str()
@@ -6101,7 +6102,10 @@ where
         mission_placement.as_ref(),
         Some(admit_runtime),
         None,
-        retry_preparation,
+        Some(RetrySubmission {
+            lineage,
+            preparation,
+        }),
     )?;
     if let Some(mut acceptance) = source.acceptance.clone() {
         // A repair is a new candidate, but it retains the rejected verdict and
@@ -6154,8 +6158,6 @@ pub(crate) fn restore_retry_plan_workspace_in_store(
         &lifecycle_store.artifact_root(),
     )
 }
-
-const RETRY_LINEAGE_LIMIT: usize = 16;
 
 struct RetryLineageLock {
     _file: File,
@@ -6211,8 +6213,8 @@ pub(crate) fn retry_root_run_id_in_store(
     record: &AgentTaskRunRecord,
 ) -> Result<String> {
     let mut current = record.clone();
-    for _ in 0..RETRY_LINEAGE_LIMIT {
-        let Some(parent) = current.metadata.get("retry_of").and_then(Value::as_str) else {
+    for _ in 0..super::retry_lineage::RETRY_LINEAGE_LIMIT {
+        let Some(parent) = current.retry_of() else {
             return Ok(current.run_id);
         };
         current = lifecycle_store.read_record(&sanitize_run_id(parent))?;
@@ -6234,9 +6236,9 @@ fn retry_chain_in_store(
 ) -> Result<std::collections::HashSet<String>> {
     let mut chain = std::collections::HashSet::new();
     let mut current = record.clone();
-    for _ in 0..RETRY_LINEAGE_LIMIT {
+    for _ in 0..super::retry_lineage::RETRY_LINEAGE_LIMIT {
         chain.insert(current.run_id.clone());
-        let Some(parent) = current.metadata.get("retry_of").and_then(Value::as_str) else {
+        let Some(parent) = current.retry_of() else {
             return Ok(chain);
         };
         current = lifecycle_store.read_record(&sanitize_run_id(parent))?;
@@ -6306,24 +6308,8 @@ fn persist_retry_lineage_in_store(
         targets.push(root_run_id.clone());
     }
     for run_id in targets {
-        lifecycle_store.mutate_record(&run_id, |record| {
-            let metadata = record.ensure_metadata_object();
-            let lineage = metadata
-                .entry("retries".to_string())
-                .or_insert_with(|| json!([]));
-            if !lineage.is_array() {
-                *lineage = json!([]);
-            }
-            let retries = lineage.as_array_mut().expect("retry lineage is an array");
-            if !retries.iter().any(|entry| entry == child_run_id) {
-                retries.push(json!(child_run_id));
-                if retries.len() > RETRY_LINEAGE_LIMIT {
-                    retries.drain(..retries.len() - RETRY_LINEAGE_LIMIT);
-                }
-            }
-            metadata.insert("retry_root".to_string(), json!(root_run_id));
-            record.updated_at = Some(now_timestamp());
-            true
+        lifecycle_store.advance_retry_lineage(&run_id, |lineage| {
+            lineage.add_successor(child_run_id, &root_run_id)
         })?;
     }
     Ok(())
@@ -6332,9 +6318,8 @@ fn persist_retry_lineage_in_store(
 /// Find the one lifecycle-first Cook retry reservation that can be bound to an
 /// unbound recipe attempt, inside an explicitly rooted store.
 ///
-/// The `retry_of` lookup is backed by the observation metadata index; the plan
-/// and attempt-shaped run id prevent adoption of an unrelated retry from the
-/// same source.
+/// The attempt-shaped run id prefix bounds the lookup on the primary key; it
+/// and the plan prevent adoption of an unrelated retry from the same source.
 ///
 /// The caller treats `None` as authority to create a reservation, so this read
 /// has to come from the store the reservation was made in. Answered ambiently it
@@ -6350,9 +6335,8 @@ pub(crate) fn find_unbound_cook_retry_successor_in_store(
 ) -> Result<Option<AgentTaskRunRecord>> {
     let prefix = format!("{}-attempt-{attempt}-", sanitize_run_id(cook_id));
     let mut matches = lifecycle_store
-        .read_retry_successors(&sanitize_run_id(source_run_id))?
+        .read_retry_successors(&sanitize_run_id(source_run_id), &prefix)?
         .into_iter()
-        .filter(|record| record.run_id.starts_with(&prefix))
         .filter(|record| record.plan_id == plan.plan_id)
         .collect::<Vec<_>>();
     matches.sort_by(|left, right| left.run_id.cmp(&right.run_id));

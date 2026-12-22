@@ -2206,14 +2206,18 @@ fn detached_retry_materializes_failed_plan_and_persists_bounded_preacceptance_fa
         assert!(remote_cli.detach_after_handoff());
         let replacement =
             agent_task_lifecycle::reconcile_status(&handoff.run_id).expect("replacement");
-        assert_eq!(replacement.metadata["retry_of"], "failed-run");
-        assert_eq!(replacement.metadata["retried_from"], "failed-run");
-        assert_eq!(replacement.metadata["retry_root"], "failed-run");
+        assert_eq!(replacement.retry_of(), Some("failed-run"));
+        assert_eq!(
+            replacement.retry_lineage().unwrap().retry_root.as_deref(),
+            Some("failed-run")
+        );
         assert_eq!(
             agent_task_lifecycle::reconcile_status("failed-run")
                 .expect("source retry lineage")
-                .metadata["retries"],
-            serde_json::json!(["failed-run-retry-on-lab"])
+                .retry_lineage()
+                .unwrap()
+                .retries,
+            ["failed-run-retry-on-lab"]
         );
 
         // A manual consumer cannot replace the canonical execution intent or
@@ -2223,14 +2227,18 @@ fn detached_retry_materializes_failed_plan_and_persists_bounded_preacceptance_fa
         assert!(error.message.contains("execution intent owns this run"));
         let resubmitted = agent_task_lifecycle::reconcile_status(&handoff.run_id)
             .expect("resubmitted replacement");
-        assert_eq!(resubmitted.metadata["retry_of"], "failed-run");
-        assert_eq!(resubmitted.metadata["retried_from"], "failed-run");
-        assert_eq!(resubmitted.metadata["retry_root"], "failed-run");
+        assert_eq!(resubmitted.retry_of(), Some("failed-run"));
+        assert_eq!(
+            resubmitted.retry_lineage().unwrap().retry_root.as_deref(),
+            Some("failed-run")
+        );
         assert_eq!(
             agent_task_lifecycle::reconcile_status("failed-run")
                 .expect("source retry lineage remains idempotent")
-                .metadata["retries"],
-            serde_json::json!(["failed-run-retry-on-lab"])
+                .retry_lineage()
+                .unwrap()
+                .retries,
+            ["failed-run-retry-on-lab"]
         );
 
         stage_retry_lab_handoff_before_preacceptance(Some(&handoff), Some("homeboy-lab"))

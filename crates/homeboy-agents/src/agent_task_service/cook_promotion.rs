@@ -3661,7 +3661,7 @@ fn cook_recipe_for_retry_lineage(
             Err(_) if current == run_id => return Ok(None),
             Err(error) => return Err(error),
         };
-        let Some(parent) = record.metadata.get("retry_of").and_then(Value::as_str) else {
+        let Some(parent) = record.retry_of() else {
             return Ok(None);
         };
         if let Some(recipe) = super::cook_recipe::load_recipe_for_attempt(parent, None)? {

@@ -2984,7 +2984,7 @@ fn recover_interrupted_action_acknowledgement(
                 let successor = store
                     .read_record(&retry_run_id)
                     .map_err(map_lifecycle_error)?;
-                if successor.metadata["retry_of"] == original.run_id {
+                if successor.retry_of() == Some(original.run_id.as_str()) {
                     (
                         ControlPlaneActionOutcome::AlreadySatisfied,
                         project_in_store(store, &successor)?,
@@ -10156,7 +10156,12 @@ mod tests {
             };
             let _operation_key = interrupt_action_after_effect(&service, &run, &request, || {
                 let mut successor = record(retry_run_id);
-                successor.metadata["retry_of"] = json!(AGENT_TASK_RUN);
+                successor.set_retry_lineage_for_test(Some(
+                    crate::agent_task_lifecycle::RetryLineage {
+                        retry_of: Some(AGENT_TASK_RUN.into()),
+                        ..Default::default()
+                    },
+                ));
                 store.write_record(&successor).expect("durable successor");
             });
 
