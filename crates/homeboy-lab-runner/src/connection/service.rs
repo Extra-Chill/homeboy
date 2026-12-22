@@ -358,30 +358,83 @@ fn wait_for_service_daemon(
     .map_err(|error| with_unit_evidence(client, error.message))?;
     poll_until_ready(
         Instant::now() + SERVICE_READY_TIMEOUT,
-        || match remote_daemon_status(client, homeboy, runner_id) {
-            Ok(status) => match status.daemon {
-                Some(daemon)
-                    if status.fresh
-                        && status.reachable
-                        && daemon.pid.is_some()
-                        && daemon.lease_id.as_deref().is_some_and(|id| !id.is_empty())
-                        && parse_loopback_daemon_addr(&daemon.address).is_ok() =>
-                {
-                    Ok(daemon)
-                }
-                Some(_) => Err(format!(
-                    "service daemon lease is not ready (fresh: {}, reachable: {}, stale reason: {})",
-                    status.fresh,
-                    status.reachable,
-                    status.stale_reason.as_deref().unwrap_or("none"),
-                )),
-                None => Err("service daemon has not published a lease".to_string()),
-            },
-            Err(error) => Err(error),
-        },
+        || ready_service_daemon(client, homeboy, runner_id),
         || std::thread::sleep(SERVICE_READY_POLL_INTERVAL),
     )
     .map_err(|last| with_unit_evidence(client, format!("{last}.")))
+}
+
+/// The service daemon when it holds a fresh, reachable, loopback lease now.
+fn ready_service_daemon(
+    client: &SshClient,
+    homeboy: &str,
+    runner_id: &str,
+) -> std::result::Result<RemoteDaemon, String> {
+    let status = remote_daemon_status(client, homeboy, runner_id)?;
+    match status.daemon {
+        Some(daemon)
+            if status.fresh
+                && status.reachable
+                && daemon.pid.is_some()
+                && daemon.lease_id.as_deref().is_some_and(|id| !id.is_empty())
+                && parse_loopback_daemon_addr(&daemon.address).is_ok() =>
+        {
+            Ok(daemon)
+        }
+        Some(_) => Err(format!(
+            "service daemon lease is not ready (fresh: {}, reachable: {}, stale reason: {})",
+            status.fresh,
+            status.reachable,
+            status.stale_reason.as_deref().unwrap_or("none"),
+        )),
+        None => Err("service daemon has not published a lease".to_string()),
+    }
+}
+
+/// Whether restarting the service onto `binary` would change nothing, so a
+/// refresh can leave the daemon every controller shares alone (#21100).
+///
+/// The runner answers from the live process, never from a version: the ready
+/// daemon is the unit's main process, its executable has the same bytes as
+/// `binary` (which sits at another path when another controller published it),
+/// the unit's link still names that executable, and its environment already
+/// carries this runner's policy. Anything unproven answers `false`.
+pub(crate) fn service_already_runs(runner_id: &str, binary: &str) -> bool {
+    let Ok(target) = service_target(runner_id) else {
+        return false;
+    };
+    let Some(pid) = ready_service_daemon(&target.client, binary, runner_id)
+        .ok()
+        .and_then(|daemon| daemon.pid)
+    else {
+        return false;
+    };
+    let script = service_already_runs_script(binary, pid, &daemon_policy_env(&target.runner.env));
+    target
+        .client
+        .execute_with_timeout(&script, SERVICE_SSH_TIMEOUT)
+        .success
+}
+
+fn service_already_runs_script(binary: &str, pid: u32, daemon_env: &[(String, String)]) -> String {
+    let policy: String = daemon_env
+        .iter()
+        .map(|(key, value)| {
+            format!(
+                "\ntr '\\0' '\\n' < /proc/{pid}/environ | grep -qxF {}",
+                posix_quote_arg(&format!("{key}={value}"))
+            )
+        })
+        .collect();
+    format!(
+        r#"set -e
+[ "$(systemctl --user show --property=MainPID --value {unit})" = {pid} ]
+[ "$HOME/{link}" -ef /proc/{pid}/exe ]
+cmp -s {binary} /proc/{pid}/exe{policy}"#,
+        unit = service_unit_name(),
+        link = service_binary_link(),
+        binary = posix_quote_arg(binary),
+    )
 }
 
 /// Probe until `probe` succeeds or `deadline` passes, pausing with `pause`
