@@ -2,11 +2,10 @@
 
 use super::*;
 use fs4::fs_std::FileExt;
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc, Arc,
+    Arc,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -172,216 +171,165 @@ fn reconcile_terminal_runner_exec_runs_with_owner(
     // they must address the injected roots rather than an ambient store (#7505).
     let lifecycle_store =
         homeboy_agents::agent_task_lifecycle::AgentTaskLifecycleStore::new(roots.clone());
-    let mut reconciled = 0;
-    let mut deferred = 0;
-    let mut unavailable_endpoints = BTreeSet::new();
-    let deadline = worker.deadline;
-    let mut sessions = BTreeMap::new();
     let candidates =
         store.list_runner_exec_recovery_candidates(Some((source_run_id, &worker.token)), 1)?;
-    for (index, run) in candidates.iter().enumerate() {
-        if Instant::now() >= deadline {
-            deferred += candidates.len() - index;
-            break;
-        }
-        let (Some(runner_id), Some(job_id), Some(cwd)) = (
-            run.metadata_json.get("runner_id").and_then(Value::as_str),
-            run.metadata_json
-                .get("runner_job_id")
-                .and_then(Value::as_str),
-            run.cwd.as_deref(),
-        ) else {
-            continue;
-        };
-        if worker.deadline <= Instant::now() {
-            deferred += candidates.len() - index;
-            break;
-        }
-        // Resolve a persisted session under the owner deadline, then cache by
-        // its daemon identity. Runner aliases can name the same endpoint.
-        let session = {
-            if Instant::now() >= deadline {
-                Err(Error::validation_invalid_argument(
-                    "recovery_budget",
-                    "runner-exec recovery owner deadline expired before session resolution",
+    let Some(run) = candidates.first() else {
+        return Ok((0, 0, None));
+    };
+    let required = "recovery candidate query requires runner_id, runner_job_id, and cwd";
+    let runner_id = run.metadata_json["runner_id"].as_str().expect(required);
+    let job_id = run.metadata_json["runner_job_id"].as_str().expect(required);
+    let cwd = run.cwd.as_deref().expect(required);
+    let snapshot = match crate::persisted_status_until(runner_id, worker.deadline)
+        .and_then(|status| {
+            status.session.ok_or_else(|| {
+                Error::validation_invalid_argument(
+                    "runner",
+                    "runner has no persisted daemon session for recovery",
+                    Some(runner_id.to_string()),
                     None,
-                    None,
-                ))
-            } else {
-                crate::persisted_status_until(runner_id, deadline).and_then(|status| {
-                    status.session.ok_or_else(|| {
-                        Error::validation_invalid_argument(
-                            "runner",
-                            "runner has no persisted daemon session for recovery",
-                            Some(runner_id.to_string()),
-                            None,
-                        )
-                    })
-                })
-            }
-        };
-        let endpoint = session
-            .as_ref()
-            .map(endpoint_identity)
-            .unwrap_or_else(|_| runner_id.to_string());
-        if unavailable_endpoints.contains(&endpoint) {
-            deferred += 1;
-            continue;
-        }
-        // Cache both healthy sessions and their failures by resolved endpoint,
-        // never by an arbitrary runner alias.
-        let session = sessions.entry(endpoint.clone()).or_insert(session);
-        let snapshot = match session.as_ref().map_err(Clone::clone).and_then(|session| {
-            crate::evidence::runner_job_log_snapshot_for_session_until(session, job_id, deadline)
+                )
+            })
+        })
+        .and_then(|session| {
+            crate::evidence::runner_job_log_snapshot_for_session_until(
+                &session,
+                job_id,
+                worker.deadline,
+            )
         }) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                worker.renew(&store)?;
-                record_evicted_evidence_loss(&store, run, &error, &worker.token, job_id)?;
-                if store
-                    .get_run(&run.id)?
-                    .is_some_and(|source| source.status != RunStatus::Running.as_str())
-                {
-                    return Ok((
-                        reconciled,
-                        deferred,
-                        Some(recovery_diagnostic(run, &error.message)),
-                    ));
-                }
-                // A 404 is a durable per-job result. Other failures describe the
-                // endpoint, so avoid amplifying one unavailable daemon into N probes.
-                if error.details.get("http_status").and_then(Value::as_u64) != Some(404) {
-                    unavailable_endpoints.insert(endpoint);
-                }
-                if let Some(diagnostic) = defer_recovery_source(&store, run, &worker.token, &error)?
-                {
-                    return Ok((reconciled, deferred, Some(diagnostic)));
-                } else {
-                    deferred += 1;
-                }
-                continue;
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            worker.renew(&store)?;
+            record_evicted_evidence_loss(&store, run, &error, &worker.token, job_id)?;
+            if store
+                .get_run(&run.id)?
+                .is_some_and(|source| source.status != RunStatus::Running.as_str())
+            {
+                return Ok((0, 0, Some(recovery_diagnostic(run, &error.message))));
             }
-        };
-        if !snapshot.job.status.is_terminal() {
+            let diagnostic = defer_recovery_source(&store, run, &worker.token, &error)?;
+            return Ok((0, usize::from(diagnostic.is_none()), diagnostic));
+        }
+    };
+    if !snapshot.job.status.is_terminal() {
+        return Ok((0, 0, None));
+    }
+    worker.renew(&store)?;
+    homeboy_agents::agent_task_lifecycle::record_runner_exec_terminal_checkpoint_in_store(
+        &lifecycle_store,
+        &run.id,
+        &snapshot,
+    )?;
+    let declarations = run
+        .metadata_json
+        .get("runner_exec_artifact_declarations")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let strings = |key: &str| -> Vec<String> {
+        declarations
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    let output = recovered_output(run, &snapshot, cwd);
+    let mut artifacts = Vec::new();
+    for declaration in strings("artifacts") {
+        if homeboy_agents::agent_task_lifecycle::runner_exec_declaration_is_promoted(
+            run,
+            "artifact",
+            &declaration,
+        ) {
             continue;
         }
         worker.renew(&store)?;
-        homeboy_agents::agent_task_lifecycle::record_runner_exec_terminal_checkpoint_in_store(
+        let promoted = promote_runner_exec_artifacts_in_store(
             &lifecycle_store,
             &run.id,
-            &snapshot,
+            &output,
+            std::slice::from_ref(&declaration),
         )?;
-        let declarations = run
-            .metadata_json
-            .get("runner_exec_artifact_declarations")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let strings = |key: &str| -> Vec<String> {
-            declarations
-                .get(key)
-                .and_then(Value::as_array)
-                .map(|values| {
-                    values
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        };
-        let output = recovered_output(run, &snapshot, cwd);
-        let mut artifacts = Vec::new();
-        for declaration in strings("artifacts") {
-            if homeboy_agents::agent_task_lifecycle::runner_exec_declaration_is_promoted(
-                run,
-                "artifact",
-                &declaration,
-            ) {
-                continue;
-            }
-            worker.renew(&store)?;
-            let promoted = promote_runner_exec_artifacts_in_store(
-                &lifecycle_store,
-                &run.id,
-                &output,
-                std::slice::from_ref(&declaration),
-            )?;
-            homeboy_agents::agent_task_lifecycle::record_runner_exec_declaration_promotion_in_store(
-                &lifecycle_store,
-                &run.id,
-                "artifact",
-                &declaration,
-                &promoted,
-            )?;
-            artifacts.extend(promoted);
-        }
-        let mut directories = Vec::new();
-        for declaration in strings("artifact_dirs") {
-            if homeboy_agents::agent_task_lifecycle::runner_exec_declaration_is_promoted(
-                run,
-                "artifact_dir",
-                &declaration,
-            ) {
-                continue;
-            }
-            worker.renew(&store)?;
-            let promoted = promote_runner_exec_artifact_dirs_in_store(
-                &lifecycle_store,
-                &run.id,
-                &output,
-                std::slice::from_ref(&declaration),
-            )?;
-            homeboy_agents::agent_task_lifecycle::record_runner_exec_declaration_promotion_in_store(
-                &lifecycle_store,
-                &run.id,
-                "artifact_dir",
-                &declaration,
-                &promoted,
-            )?;
-            directories.extend(promoted);
-        }
-        let mut summaries = Vec::new();
-        for declaration in strings("summaries") {
-            if homeboy_agents::agent_task_lifecycle::runner_exec_declaration_is_promoted(
-                run,
-                "summary",
-                &declaration,
-            ) {
-                continue;
-            }
-            worker.renew(&store)?;
-            let promoted = promote_runner_exec_summaries_in_store(
-                &lifecycle_store,
-                &run.id,
-                &output,
-                std::slice::from_ref(&declaration),
-            )?;
-            homeboy_agents::agent_task_lifecycle::record_runner_exec_declaration_promotion_in_store(
-                &lifecycle_store,
-                &run.id,
-                "summary",
-                &declaration,
-                &promoted,
-            )?;
-            summaries.extend(promoted);
-        }
-        let retained = artifacts
-            .iter()
-            .chain(directories.iter())
-            .chain(summaries.iter())
-            .cloned()
-            .collect::<Vec<_>>();
-        worker.renew(&store)?;
-        homeboy_agents::agent_task_lifecycle::record_runner_exec_artifact_refs_in_store(
+        homeboy_agents::agent_task_lifecycle::record_runner_exec_declaration_promotion_in_store(
             &lifecycle_store,
             &run.id,
-            &retained,
+            "artifact",
+            &declaration,
+            &promoted,
         )?;
-        worker.renew(&store)?;
-        homeboy_agents::agent_task_lifecycle::project_terminal_runner_result(&run.id, &snapshot)?;
-        reconciled += 1;
+        artifacts.extend(promoted);
     }
-    Ok((reconciled, deferred, None))
+    let mut directories = Vec::new();
+    for declaration in strings("artifact_dirs") {
+        if homeboy_agents::agent_task_lifecycle::runner_exec_declaration_is_promoted(
+            run,
+            "artifact_dir",
+            &declaration,
+        ) {
+            continue;
+        }
+        worker.renew(&store)?;
+        let promoted = promote_runner_exec_artifact_dirs_in_store(
+            &lifecycle_store,
+            &run.id,
+            &output,
+            std::slice::from_ref(&declaration),
+        )?;
+        homeboy_agents::agent_task_lifecycle::record_runner_exec_declaration_promotion_in_store(
+            &lifecycle_store,
+            &run.id,
+            "artifact_dir",
+            &declaration,
+            &promoted,
+        )?;
+        directories.extend(promoted);
+    }
+    let mut summaries = Vec::new();
+    for declaration in strings("summaries") {
+        if homeboy_agents::agent_task_lifecycle::runner_exec_declaration_is_promoted(
+            run,
+            "summary",
+            &declaration,
+        ) {
+            continue;
+        }
+        worker.renew(&store)?;
+        let promoted = promote_runner_exec_summaries_in_store(
+            &lifecycle_store,
+            &run.id,
+            &output,
+            std::slice::from_ref(&declaration),
+        )?;
+        homeboy_agents::agent_task_lifecycle::record_runner_exec_declaration_promotion_in_store(
+            &lifecycle_store,
+            &run.id,
+            "summary",
+            &declaration,
+            &promoted,
+        )?;
+        summaries.extend(promoted);
+    }
+    let retained = artifacts
+        .iter()
+        .chain(directories.iter())
+        .chain(summaries.iter())
+        .cloned()
+        .collect::<Vec<_>>();
+    worker.renew(&store)?;
+    homeboy_agents::agent_task_lifecycle::record_runner_exec_artifact_refs_in_store(
+        &lifecycle_store,
+        &run.id,
+        &retained,
+    )?;
+    worker.renew(&store)?;
+    homeboy_agents::agent_task_lifecycle::project_terminal_runner_result(&run.id, &snapshot)?;
+    Ok((1, 0, None))
 }
 
 fn recovery_diagnostic(
@@ -431,23 +379,6 @@ fn defer_recovery_source(
     Ok(None)
 }
 
-fn endpoint_identity(session: &crate::RunnerSession) -> String {
-    session
-        .remote_daemon_address
-        .clone()
-        .or_else(|| session.broker_url.clone())
-        .unwrap_or_else(|| {
-            format!(
-                "{:?}:{}",
-                session.mode,
-                session
-                    .remote_daemon_lease_id
-                    .as_deref()
-                    .unwrap_or_default()
-            )
-        })
-}
-
 /// The five-second owner only admits children. It never contacts a runner or
 /// mutates source evidence: each source record gets an independently leased
 /// worker that can safely outlive this startup budget.
@@ -477,41 +408,7 @@ pub fn run_scheduled_terminal_runner_exec_recovery(
         token: owner_token.to_string(),
         deadline: Instant::now() + STARTUP_RUNNER_EXEC_RECOVERY_BUDGET,
     };
-    let stop_heartbeat = Arc::new(AtomicBool::new(false));
-    let heartbeat_stop = Arc::clone(&stop_heartbeat);
-    let heartbeat_owner = owner_context.clone();
-    let (heartbeat_done, heartbeat_stop_signal) = mpsc::channel();
-    let heartbeat = thread::spawn(move || {
-        while !heartbeat_stop.load(Ordering::Acquire) {
-            if heartbeat_stop_signal
-                .recv_timeout(RECOVERY_LEASE_HEARTBEAT)
-                .is_ok()
-            {
-                break;
-            }
-            if heartbeat_stop.load(Ordering::Acquire) {
-                break;
-            }
-            let Ok(store) = ObservationStore::open_scheduler_writer() else {
-                break;
-            };
-            let Ok(owned) = store.renew_running_run_lease(
-                &heartbeat_owner.id,
-                &heartbeat_owner.token,
-                chrono::Utc::now().timestamp_millis() + RECOVERY_OWNER_LEASE.as_millis() as i64,
-            ) else {
-                break;
-            };
-            if !owned {
-                break;
-            }
-        }
-    });
-    let result = schedule_recovery_children(&store, &owner_context);
-    stop_heartbeat.store(true, Ordering::Release);
-    let _ = heartbeat_done.send(());
-    let _ = heartbeat.join();
-    let (children, deferred_count) = match result {
+    let (children, deferred_count) = match schedule_recovery_children(&store, &owner_context) {
         Ok(result) => result,
         Err(error) => {
             if error.details["ownership_lost"].as_bool() == Some(true) {
@@ -610,10 +507,9 @@ fn schedule_recovery_children(
             continue;
         }
         owner.renew(store)?;
-        let Some(runner_job_id) = run.metadata_json["runner_job_id"].as_str() else {
-            deferred += 1;
-            continue;
-        };
+        let runner_job_id = run.metadata_json["runner_job_id"]
+            .as_str()
+            .expect("recovery candidate query requires runner_job_id");
         let child_id = format!(
             "runner-exec-recovery-child:{}",
             Uuid::new_v5(&Uuid::NAMESPACE_OID, run.id.as_bytes())
@@ -697,19 +593,10 @@ pub fn run_scheduled_terminal_runner_exec_recovery_child(
     {
         return Ok(None);
     }
-    let source_run_id = match child.metadata_json["source_run_id"].as_str() {
-        Some(id) => id.to_string(),
-        None => {
-            terminalize_child_error(
-                &store,
-                child_id,
-                child_token,
-                &child,
-                "missing source run identity",
-            )?;
-            return Ok(None);
-        }
-    };
+    let source_run_id = child.metadata_json["source_run_id"]
+        .as_str()
+        .expect("recovery child is created with its source run ID")
+        .to_string();
     let Some(_lock) = try_acquire_child_lock_in_roots(roots.config(), child_id)? else {
         let mut metadata = child.metadata_json;
         metadata["phase"] = json!("deferred_live_worker");
@@ -961,6 +848,7 @@ mod tests {
     use super::*;
     use crate::test_support::with_isolated_home;
     use homeboy_core::{Error, ErrorCode};
+    use std::collections::BTreeSet;
     use std::sync::{Arc, Barrier};
 
     /// These cases already run inside `with_isolated_home`, so reading the
@@ -1416,10 +1304,15 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let child_id = "runner-exec-recovery-child:broken";
             let token = "child-token";
+            let source = store
+                .start_run(
+                    homeboy_core::observation::NewRunRecordBuilder::new("runner_execution").build(),
+                )
+                .expect("source");
             store
                 .claim_expiring_singleton_run(
                     homeboy_core::observation::NewRunRecordBuilder::new(RECOVERY_CHILD_KIND)
-                        .metadata(json!({ "phase": "scheduled" }))
+                        .metadata(json!({ "phase": "scheduled", "source_run_id": source.id }))
                         .build(),
                     child_id.to_string(),
                     token,
@@ -1427,8 +1320,20 @@ mod tests {
                 )
                 .expect("claim child")
                 .expect("new child");
+            let path = homeboy_core::observation::store::database_path().expect("database path");
+            let connection = rusqlite::Connection::open(path).expect("open database");
+            connection
+                .execute("DROP INDEX idx_runs_metadata_retry_of", [])
+                .expect("drop metadata expression index");
+            connection
+                .execute(
+                    "UPDATE runs SET metadata_json = 'invalid-json' WHERE id = ?1",
+                    [&source.id],
+                )
+                .expect("corrupt source payload");
+            drop(connection);
             run_scheduled_terminal_runner_exec_recovery_child(child_id, token)
-                .expect("terminalize malformed child");
+                .expect("terminalize failed child");
             let child = store.get_run(child_id).expect("read").expect("child");
             assert_eq!(child.status, RunStatus::Error.as_str());
             assert_eq!(child.metadata_json["failure"]["retryable"], true);
