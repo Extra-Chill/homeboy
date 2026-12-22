@@ -115,7 +115,7 @@ pub fn resolve_cook_feedback(
     }
     let latest = delivery_candidate(&record)
         .ok_or_else(|| refusal(cook_id, "its latest attempt has no candidate"))?;
-    if candidate.len() < 7 || !latest.starts_with(candidate) {
+    if latest != candidate && (candidate.len() < 7 || !latest.starts_with(candidate)) {
         return Err(refusal(
             cook_id,
             &format!("`{candidate}` is not its latest candidate `{latest}`"),
