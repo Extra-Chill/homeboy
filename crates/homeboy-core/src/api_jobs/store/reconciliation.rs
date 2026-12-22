@@ -985,7 +985,7 @@ impl JobStore {
         let now = timestamp_ms();
         let inner = self.inner.lock().expect("job store mutex poisoned");
         let entries = self
-            .jobs_with_history(&inner, super::sql_store::TerminalJobs::Stale)
+            .jobs_with_history(&inner, super::sql_store::TerminalJobs::StaleRunner)
             .unwrap_or_else(|_| inner.jobs.clone());
         let mut jobs: Vec<super::super::types::ActiveRunnerJobSummary> = entries
             .values()

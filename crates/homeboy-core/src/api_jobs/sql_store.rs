@@ -377,6 +377,62 @@ fn retention_poll_skips_ineligible_terminal_history() {
     assert!(retention_due(&connection, &path, 1, 1, 86_400_000, &Default::default()).unwrap());
 }
 
+/// Both lookups run on request paths, so they must not visit unrelated
+/// terminal rows, including on a store created before their indexes existed.
+#[cfg(test)]
+#[test]
+fn terminal_lookups_use_partial_indexes_on_an_upgraded_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("upgraded.sqlite");
+    let old = open_ledger(&path).unwrap();
+    old.execute_batch(
+        r#"INSERT INTO daemon_jobs VALUES
+           ('stale', 'failed', 0, 0, 0, '{"job":{"stale_reason":"lost"},"remote_runner":{}}'),
+           ('stale-succeeded', 'succeeded', 0, 0, 0, '{"job":{"stale_reason":"lost"},"remote_runner":{}}'),
+           ('stale-local', 'failed', 0, 0, 0, '{"job":{"stale_reason":"lost"}}'),
+           ('failed-runner', 'failed', 0, 0, 0, '{"job":{},"remote_runner":{}}'),
+           ('child', 'succeeded', 0, 0, 0, '{"controller_job":{"job_type":"workflow","request":{"parent":"p"}}}'),
+           ('other-child', 'succeeded', 0, 0, 0, '{"controller_job":{"job_type":"workflow","request":{"parent":"q"}}}'),
+           ('root', 'succeeded', 0, 0, 0, '{"controller_job":{"job_type":"workflow","request":{"parent":null}}}'),
+           ('other-type', 'succeeded', 0, 0, 0, '{"controller_job":{"job_type":"step","request":{"parent":"p"}}}');"#,
+    )
+    .unwrap();
+    drop(old);
+    let connection = open_sql_store(&path).unwrap();
+
+    for (query, params, index, expected) in [
+        (
+            STALE_RUNNER_QUERY,
+            vec![],
+            "daemon_jobs_stale_runner",
+            "stale",
+        ),
+        (
+            WORKFLOW_CHILDREN_QUERY,
+            vec!["p"],
+            "daemon_jobs_terminal_workflow_parent",
+            "child",
+        ),
+    ] {
+        let column = |sql: &str, column: usize| {
+            connection
+                .prepare(sql)
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(&params), |row| row.get(column))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<String>>>()
+                .unwrap()
+        };
+        let plan = column(&format!("EXPLAIN QUERY PLAN {query}"), 3);
+        assert!(
+            plan.len() == 1 && plan[0].contains(index),
+            "must use {index}: {plan:?}"
+        );
+        let ids = column(&query.replacen("SELECT body", "SELECT job_id", 1), 0);
+        assert_eq!(ids, [expected], "{index}");
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn terminal_retention_totals_backfill_and_follow_peer_transactions() {
@@ -865,15 +921,24 @@ pub(super) enum TerminalJobs<'a> {
         job_type: &'a str,
         omit: &'a [&'a str],
     },
-    /// Controller jobs of one type whose request has `field == value`.
-    ControllerRequest {
-        job_type: &'a str,
-        field: &'a str,
-        value: &'a str,
+    /// Workflow jobs admitted by the instance `parent`.
+    WorkflowChildren {
+        parent: &'a str,
     },
     WorkspaceOwnerLease,
-    Stale,
+    /// Failed remote-runner jobs that carry a stale reason.
+    StaleRunner,
 }
+
+// SQLite uses a partial or expression index only for a query that repeats the
+// indexed expressions literally, so these must match `job_retention.sql`.
+const WORKFLOW_CHILDREN_QUERY: &str = "SELECT body FROM daemon_jobs
+    WHERE active = 0 AND json_extract(body, '$.controller_job.job_type') = 'workflow'
+      AND json_extract(body, '$.controller_job.request.parent') = ?1";
+
+const STALE_RUNNER_QUERY: &str = "SELECT body FROM daemon_jobs
+    WHERE active = 0 AND status = 'failed' AND json_extract(body, '$.job.stale_reason') IS NOT NULL
+      AND json_extract(body, '$.remote_runner') IS NOT NULL";
 
 /// Terminal job bodies (without events) that the live mirror no longer holds.
 pub(super) fn read_terminal_jobs_readonly(
@@ -900,28 +965,16 @@ pub(super) fn read_terminal_jobs_readonly(
                 rusqlite::params_from_iter(std::iter::once(&job_type).chain(omit)),
             )
         }
-        TerminalJobs::ControllerRequest {
-            job_type,
-            field,
-            value,
-        } => read_job_bodies(
-            &connection,
-            path,
-            "SELECT body FROM daemon_jobs WHERE active = 0 AND json_extract(body, '$.controller_job.job_type') = ?1 AND json_extract(body, ?2) = ?3",
-            [job_type, &format!("$.controller_job.request.{field}"), value],
-        ),
+        TerminalJobs::WorkflowChildren { parent } => {
+            read_job_bodies(&connection, path, WORKFLOW_CHILDREN_QUERY, [parent])
+        }
         TerminalJobs::WorkspaceOwnerLease => read_job_bodies(
             &connection,
             path,
             "SELECT body FROM daemon_jobs WHERE active = 0 AND json_extract(body, '$.local_runner.workspace_owner_lease') IS NOT NULL",
             [],
         ),
-        TerminalJobs::Stale => read_job_bodies(
-            &connection,
-            path,
-            "SELECT body FROM daemon_jobs WHERE active = 0 AND json_extract(body, '$.job.stale_reason') IS NOT NULL",
-            [],
-        ),
+        TerminalJobs::StaleRunner => read_job_bodies(&connection, path, STALE_RUNNER_QUERY, []),
     }
 }
 
