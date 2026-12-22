@@ -20519,7 +20519,7 @@ fn declared_base_admission_requeues_until_origin_recovers_or_budget_exhausts() {
         );
         let _real_git = EnvVarGuard::set("COOK_TEST_REAL_GIT", real_git);
         let _outage = EnvVarGuard::set("COOK_TEST_OUTAGE", &outage);
-        let _timeout = EnvVarGuard::set("HOMEBOY_GIT_BASE_PREFLIGHT_TIMEOUT_SECS", "1");
+        let _no_retry = without_in_place_base_retries();
         let store = test_lifecycle_store();
         let observation = store.open_observation_initialized().unwrap();
         // Exhaustion first so the successful Cook's workspace ownership cannot
@@ -20612,6 +20612,7 @@ fn cook_base_pin_requires_reachable_origin_even_with_cached_ref() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let temp = tempfile::tempdir().expect("temporary repository");
         let (repository, _) = unreachable_origin_repository(temp.path(), true);
+        let _no_retry = without_in_place_base_retries();
 
         let mut options = batch_cook_options(
             "cook-base-transport-fallback",
@@ -20653,6 +20654,16 @@ fn cook_base_pin_keeps_checkout_boundary_when_no_origin_is_configured() {
             assert!(options.identity.initial_plan.cook_workspace_base.is_none());
         }
     });
+}
+
+/// A base preflight retries a refused connection in place for 90 seconds.
+/// `declared_base_rides_out_a_resolver_outage` covers those retries; admission
+/// tests only need the failure that follows them.
+fn without_in_place_base_retries() -> homeboy_core::test_support::EnvVarGuard {
+    homeboy_core::test_support::EnvVarGuard::set(
+        crate::agent_task_promotion::TEST_DECLARED_BASE_RETRY_WINDOW_MS_ENV,
+        "0",
+    )
 }
 
 /// Build a checkout whose `origin` is unreachable, optionally retaining the

@@ -23,13 +23,31 @@ fn environ_matches(bytes: &[u8], run: &str) -> bool {
         .any(|entry| entry == expected.as_bytes())
 }
 
+#[cfg(target_os = "linux")]
+fn environ_attributed(pid: u32, run: &str) -> bool {
+    std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|bytes| environ_matches(&bytes, run))
+}
+
+/// Whether any process carries the run's marker. Every write to a terminal
+/// record releases the run, almost always with nothing left to release, so
+/// this answers without spawning `ps`. An unreadable `/proc` means "maybe".
+#[cfg(target_os = "linux")]
+fn any_attributed(run: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return true;
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .any(|pid| environ_attributed(pid, run))
+}
+
 fn observed(
     row: homeboy_engine_primitives::process_table::ProcessRow,
     run: &str,
 ) -> Option<Process> {
     #[cfg(target_os = "linux")]
-    let attributed = std::fs::read(format!("/proc/{}/environ", row.pid))
-        .is_ok_and(|bytes| environ_matches(&bytes, run));
+    let attributed = environ_attributed(row.pid, run);
     #[cfg(not(target_os = "linux"))]
     let attributed = row
         .command
@@ -152,6 +170,10 @@ pub(super) fn release(run: &str) {
     if run.is_empty() {
         return;
     }
+    #[cfg(target_os = "linux")]
+    if !any_attributed(run) {
+        return;
+    }
     let uid = unsafe { libc::geteuid() };
     let all = snapshot(run);
     let mut protected = daemon_pids();
@@ -204,6 +226,28 @@ mod tests {
         assert!(environ_matches(b"X=1\0HOMEBOY_RUN_ID=run\0", "run"));
         assert!(!environ_matches(b"HOMEBOY_RUN_ID=run-extra\0", "run"));
         assert!(!environ_matches(b"X=HOMEBOY_RUN_ID=run\0", "run"));
+    }
+
+    /// The cheap check that lets `release` skip the process table must see
+    /// every process the full snapshot attributes to the run.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_marked_process_is_found_without_the_process_table() {
+        let run = format!("marked-process-{}", uuid::Uuid::new_v4());
+        assert!(!any_attributed(&run));
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .env("HOMEBOY_RUN_ID", &run)
+            .spawn()
+            .unwrap();
+        let found = any_attributed(&run);
+        let listed = snapshot(&run)
+            .get(&child.id())
+            .is_some_and(|process| process.attributed);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(found);
+        assert!(listed);
     }
 
     #[test]

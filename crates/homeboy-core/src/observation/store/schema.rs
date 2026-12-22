@@ -662,7 +662,10 @@ pub(crate) fn open_initialized_connection(path: &Path) -> Result<Connection> {
     // SCHEMA_VERSION, so reopening it costs no schema query. A newer schema
     // lives in a differently named store file, never in place under this path.
     if initialized.contains(&canonical) {
-        return open_connection(path);
+        let connection = open_connection(path)?;
+        #[cfg(any(test, feature = "test-support"))]
+        skip_disk_sync(&connection)?;
+        return Ok(connection);
     }
     let connection = with_initialization_lock(path, || {
         let connection = open_connection(path)?;
@@ -762,6 +765,15 @@ pub(crate) fn open_connection(path: &Path) -> Result<Connection> {
     super::install_control_plane_busy_wait(&connection)?;
     enforce_foreign_keys(&connection)?;
     Ok(connection)
+}
+
+/// Test stores live in throwaway directories. Tests kill processes but never
+/// the machine, so waiting for the disk on every commit proves nothing.
+#[cfg(any(test, feature = "test-support"))]
+fn skip_disk_sync(connection: &Connection) -> Result<()> {
+    connection
+        .pragma_update(None, "synchronous", "OFF")
+        .map_err(sqlite_error("set test observation store synchronous mode"))
 }
 
 /// Request incremental auto-vacuum so retention can return freed pages to the
