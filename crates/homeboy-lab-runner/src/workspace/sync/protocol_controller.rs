@@ -186,9 +186,12 @@ fn sync_workspace_batch_once(
             "controller",
         )?
     } else {
-        tempfile::tempdir().materialization(
+        // A missing inherited temp parent is its own diagnosis, not a generic
+        // IO error at the first allocation under it.
+        let temp_parent = homeboy_core::engine::temp::process_temp_dir()?;
+        tempfile::tempdir_in(&temp_parent).materialization(
             "create tempdir",
-            &std::env::temp_dir(),
+            &temp_parent,
             "controller",
         )?
     };
