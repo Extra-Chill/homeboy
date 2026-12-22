@@ -597,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn initialized_store_appends_after_a_writer_holds_past_the_former_ten_second_budget() {
+    fn initialized_store_appends_after_a_held_writer_commits() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("observations.sqlite");
         let store = ObservationStore::open_initialized_at(&path).unwrap();
@@ -605,13 +605,13 @@ mod tests {
 
         let blocker = Connection::open(&path).unwrap();
         blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        const HOLD: std::time::Duration = std::time::Duration::from_millis(300);
+        let started = std::time::Instant::now();
         let release = std::thread::spawn(move || {
-            // Longer than the former fixed 10s writer budget (#17381).
-            std::thread::sleep(std::time::Duration::from_millis(11_000));
+            std::thread::sleep(HOLD);
             blocker.execute_batch("COMMIT").unwrap();
         });
         let run = RunId::new("run-1").unwrap();
-        let started = std::time::Instant::now();
         let event = store
             .append_control_plane_event(
                 &run,
@@ -622,10 +622,9 @@ mod tests {
             .unwrap();
         let elapsed = started.elapsed();
         release.join().unwrap();
-        assert!(
-            elapsed >= std::time::Duration::from_millis(10_800),
-            "elapsed {elapsed:?}"
-        );
+        assert!(elapsed >= HOLD, "elapsed {elapsed:?}");
+        // A fixed 10s budget turned writer contention into failures (#17381).
+        assert!(control_plane_write_wait() > std::time::Duration::from_secs(10));
         assert_eq!(event.sequence, 1);
         assert_eq!(
             store

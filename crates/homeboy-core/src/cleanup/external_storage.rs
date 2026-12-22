@@ -664,17 +664,12 @@ mod tests {
 
     #[test]
     fn plan_uses_the_serialized_reclaim_prefix_including_opaque_tokens() {
-        let mut inventory = (0..MAX_EXTERNAL_STORAGE_RECLAIM_TARGETS + 1)
-            .map(|index| {
-                item(
-                    &format!("item-{index}"),
-                    ExternalStorageResourceClass::Scratch,
-                )
-            })
-            .collect::<Vec<_>>();
-        for item in &mut inventory {
-            item.reclaim_token = "x".repeat(300);
-        }
+        // Two of these tokens fit in one request; ids alone would admit all three.
+        let inventory = ["first", "second", "third"].map(|id| {
+            let mut item = item(id, ExternalStorageResourceClass::Scratch);
+            item.reclaim_token = "x".repeat(MAX_EXTERNAL_STORAGE_REQUEST_BYTES * 2 / 5);
+            item
+        });
         let planned = plan(
             &inventory,
             &HashSet::new(),
@@ -683,7 +678,7 @@ mod tests {
             usize::MAX,
             "generation",
         );
-        assert!(planned.len() < MAX_EXTERNAL_STORAGE_RECLAIM_TARGETS);
+        assert_eq!(planned, [&inventory[0], &inventory[1]]);
         assert!(reclaim_request_fits(
             "generation",
             planned.iter().map(|item| ExternalStorageReclaimTarget {
