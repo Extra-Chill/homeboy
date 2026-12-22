@@ -51,7 +51,7 @@ conflict depends on its checks:
 A head that needs an update with no update budget left is blocked with a reason
 starting `stale_base:`. A required check from a workflow the base gained after
 the branch point does not run until the head is updated; while it is missing,
-Ship waits with the reason `required check missing`, so update such a branch
+Ship waits with the reason `required check missing: <name>`, so update such a branch
 yourself.
 
 The lifetime `--max-updates` budget defaults to the
@@ -63,8 +63,10 @@ child did not merge.
 
 The same argument vector can be used as a workflow `homeboy` step after
 publication. `--admin` explicitly permits administrator merges; it is off by
-default. All reported checks must finish successfully (including neutral or
-skipped conclusions); named required checks must exist. Empty rollups never
+default. Every check must finish successfully (including neutral or skipped
+conclusions). A check, identified by workflow and name or by status context, is
+judged by its latest run on the head: a cancelled run that a newer run replaced
+is ignored, and a newer failing or pending run overrides an older pass. Named required checks must exist. Empty rollups never
 merge. Merges are pinned to the checked head SHA. Landing deletes only the remote
 head branch, so a local worktree holding the branch cannot fail a merge. Landing uses the selected
 Cook's verified remote publication SHA, not its pre-publication candidate.
@@ -80,8 +82,10 @@ observation deadline for its publication and for GitHub to report the matching
 head. Once the attempt is terminal, a missing publication and gated candidate,
 or a head that fails the lineage rules above, blocks the child.
 
-Every observation that waits records a durable `waiting` event with its reason,
-including pending checks, missing required checks and previously queued repairs.
+A wait records a durable `waiting` event with its reason, including pending
+checks, missing required checks and previously queued repairs. While Ship waits
+on GitHub it also prints the reason, naming the outstanding checks, to stderr.
+Both happen once per change, not on every poll.
 New publication proofs record `publication_sha` from the post-push remote read-back;
 older receipts use their verified remote tracking or binding SHA.
 

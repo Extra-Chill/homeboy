@@ -85,7 +85,7 @@ pub use github::{
     PrMergeReadiness, PrMergeabilityReconcileOptions, PrMergeabilityReconcileOutput,
     PrReadinessBlocker, PrState,
 };
-pub use github::{parse_pr_view, publication_repository, PrViewRecord};
+pub use github::{latest_checks, parse_pr_view, publication_repository, PrViewRecord};
 pub use github_pr_comments::{pr_comment, repo_comment, PrCommentMode, PrCommentOptions};
 pub use github_types::{
     GithubPrCheckRollup, GithubPrFleetItem, GithubPrFleetOutput, GithubPrFleetSummary,
