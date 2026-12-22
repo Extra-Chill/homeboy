@@ -29,6 +29,11 @@ pub use caller_cargo_targets::{
     caller_cargo_target_roots, cleanup_caller_cargo_targets, CallerCargoTarget,
     CallerCargoTargetCleanupOptions, CallerCargoTargetCleanupOutput,
 };
+mod checkout_trees;
+pub use checkout_trees::{
+    checkout_trees, inspect_checkout_tree, remove_checkout_tree, CheckoutTree,
+    CheckoutTreeInspection, CheckoutTreeRemoval, CheckoutTrees, RetainedCheckoutTree,
+};
 mod automatic_retention;
 pub use automatic_retention::{
     begin_automatic_retention_pass, run_automatic_cargo_retention,
