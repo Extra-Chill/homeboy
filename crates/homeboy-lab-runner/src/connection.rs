@@ -57,8 +57,6 @@ use connection_daemon::{
 
 #[path = "connection_stop_transport_recovery.rs"]
 mod stop_transport_recovery;
-#[cfg(test)]
-use stop_transport_recovery::disconnect_with_session;
 pub(crate) use stop_transport_recovery::recorded_session;
 
 #[path = "connection_dead_lease_attestation.rs"]
@@ -2924,11 +2922,8 @@ pub fn statuses_indexed() -> Result<Vec<RunnerActiveJobsSnapshot>> {
     Ok(snapshots)
 }
 
-pub fn disconnect(runner_id: &str) -> Result<RunnerDisconnectReport> {
-    stop_transport_recovery::disconnect_with_force(runner_id, false)
-}
 pub(crate) use connection_daemon::daemon_http_lab_handoff_capabilities;
-pub use stop_transport_recovery::disconnect_local_recovery;
+pub use stop_transport_recovery::{disconnect, disconnect_local_recovery};
 
 #[cfg(test)]
 mod status_read_purity_tests {

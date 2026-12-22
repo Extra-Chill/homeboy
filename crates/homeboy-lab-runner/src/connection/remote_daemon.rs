@@ -789,16 +789,13 @@ pub(super) fn authority_snapshot(status: &RemoteDaemonStatus) -> RemoteDaemonAut
     }
 }
 
-/// Return the one live lease that may replace a ledger containing only stale
-/// leases. The remote daemon status and typed jobs endpoint are authoritative;
-/// a persisted lease is never used to stop a different daemon.
-pub(super) fn authoritative_idle_lease_for_stale_generations(
+/// Return the one live lease that may replace a stale recorded lease. The
+/// remote daemon status and typed jobs endpoint are authoritative; a persisted
+/// lease is never used to stop a different daemon.
+pub(super) fn authoritative_idle_lease_for_stale_generation(
     status: &RemoteDaemonStatus,
-    persisted_leases: &[String],
+    persisted_lease: &str,
 ) -> std::result::Result<Option<String>, String> {
-    if persisted_leases.is_empty() {
-        return Ok(None);
-    }
     let snapshot = authority_snapshot(status);
     if status.daemon.is_none() {
         return Err(
@@ -809,10 +806,7 @@ pub(super) fn authoritative_idle_lease_for_stale_generations(
     let lease_id = snapshot.active_lease_id.as_deref().ok_or_else(|| {
         "authoritative daemon reconciliation cannot prove the live daemon lease".to_string()
     })?;
-    if persisted_leases
-        .iter()
-        .any(|persisted| persisted == lease_id)
-    {
+    if persisted_lease == lease_id {
         return Ok(None);
     }
     if !snapshot.safe_to_rotate {
@@ -824,24 +818,21 @@ pub(super) fn authoritative_idle_lease_for_stale_generations(
     Ok(Some(lease_id.to_string()))
 }
 
-/// A stale generation registry may be retired only after the remote authority
+/// A stale recorded session may be retired only after the remote authority
 /// proves there is no process left that could own its recorded work. A missing
 /// lease is sufficient only when the authoritative jobs view is also zero. A
-/// PID-dead result is specific to one lease, so it cannot retire an inventory
-/// containing any other lease.
-pub(super) fn authoritative_stale_generations_are_dead(
+/// PID-dead result is specific to one lease, so it cannot retire any other.
+pub(super) fn authoritative_stale_generation_is_dead(
     status: &RemoteDaemonStatus,
-    persisted_leases: &[String],
+    persisted_lease: &str,
 ) -> bool {
-    if persisted_leases.is_empty() || status.reachable || status.active_jobs != 0 {
+    if status.reachable || status.active_jobs != 0 {
         return false;
     }
     match status.daemon.as_ref() {
         Some(daemon) => {
             status.stale_reason_code == Some(DaemonStaleReasonCode::PidDead)
-                && daemon.lease_id.as_deref().is_some_and(|lease| {
-                    persisted_leases.iter().all(|persisted| persisted == lease)
-                })
+                && daemon.lease_id.as_deref() == Some(persisted_lease)
                 && daemon.pid.is_some()
         }
         None => status.stale_reason_code == Some(DaemonStaleReasonCode::LeaseMissing),
