@@ -281,8 +281,8 @@ pub struct AgentTaskReviewAiAssistance {
 #[serde(rename_all = "snake_case")]
 pub enum AgentTaskReviewIssueRelationshipKind {
     Closes,
-    /// A same-repository issue the publication works on but has not proved
-    /// done; renders `Refs #N` so merging leaves the issue open (#18931).
+    /// A same-repository issue the publication works on but did not complete;
+    /// renders `Refs #N` so merging leaves the issue open (#18931).
     Refs,
     RelatesTo,
 }
