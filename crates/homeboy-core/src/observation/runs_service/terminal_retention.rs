@@ -239,6 +239,11 @@ pub fn retain_terminal_runs(
         "checkpoint_path": output.checkpoint_path,
         "resume_command": options.apply.then(|| command(RESUME_CURSOR, true)),
     }));
+    if options.apply {
+        // A finished run whose worktree record was never finalized would
+        // otherwise be held forever (#20267).
+        crate::worktree::settle_terminal_task_worktrees_in_root(&data_root, options.deadline)?;
+    }
     let worktree_owners = crate::worktree::run_ids_owning_active_worktrees_in_root(&data_root)?;
     let artifact_root = store.artifact_root()?;
     let eligible: Vec<_> = output

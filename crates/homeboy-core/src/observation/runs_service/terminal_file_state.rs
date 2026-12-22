@@ -27,6 +27,7 @@ use super::persisted_cleanup::symlink_metadata_if_exists;
 use super::remove_persisted_artifact_bytes;
 use crate::cleanup::path_usage::{measure_path, PathUsageOptions};
 use crate::observation::{ObservationStore, RunRecord};
+use crate::worktree_provider::WorktreeTerminalDisposition;
 use crate::Result;
 
 pub(super) const RUN_STATE_ROOT: &str = "agent-task-runs";
@@ -38,6 +39,11 @@ pub trait CookRetentionProvider: Send + Sync {
     /// every attempt it declares is gone from the store and nothing live
     /// (an active run, a claimed continuation, a held driver lock) owns it.
     fn cook_settled(&self, data_root: &Path, cook_id: &str) -> Result<bool>;
+
+    /// Whether `run` recorded an outcome and nothing live (another attempt, a
+    /// pending continuation, a held driver lock) still carries its Cook. Asks
+    /// no network service.
+    fn run_ended(&self, data_root: &Path, run: &RunRecord) -> bool;
 
     /// Whether Cook, recovery or publication still owns a terminal run.
     fn retains_run(&self, data_root: &Path, run: &RunRecord, walk: &mut CookRetentionWalk) -> bool;
@@ -77,14 +83,18 @@ impl CookRetentionProvider for NoopCookRetentionProvider {
         Ok(false)
     }
 
+    fn run_ended(&self, _data_root: &Path, run: &RunRecord) -> bool {
+        // Without a lifecycle reader, ownership of real agent-task runs is unknown.
+        run.metadata_json.get("agent_task_run").is_none()
+    }
+
     fn retains_run(
         &self,
-        _data_root: &Path,
+        data_root: &Path,
         run: &RunRecord,
         _walk: &mut CookRetentionWalk,
     ) -> bool {
-        // Without a lifecycle reader, ownership of real agent-task runs is unknown.
-        run.metadata_json.get("agent_task_run").is_some()
+        !self.run_ended(data_root, run)
     }
 }
 
@@ -109,6 +119,40 @@ pub(super) fn cook_retains_run(
     Ok(with_cook_retention_provider(|provider| {
         provider.retains_run(data_root, &run, walk)
     }))
+}
+
+/// How each of `run_ids` ended, for the runs that did. A live, unknown or
+/// missing run has no entry. Statuses are read first, so only a run that
+/// already recorded an outcome is loaded to ask the Cook layer about it.
+///
+/// A spent `deadline` stops the walk once it has found one ended run; a later
+/// pass continues, because settled records are not asked about again.
+pub(crate) fn ended_run_dispositions(
+    data_root: &Path,
+    run_ids: &[String],
+    deadline: Option<SystemTime>,
+) -> Result<HashMap<String, WorktreeTerminalDisposition>> {
+    let mut ended = HashMap::new();
+    let database = crate::paths::observation_db_in_root(data_root);
+    if run_ids.is_empty() || !database.exists() {
+        return Ok(ended);
+    }
+    let store = ObservationStore::open_initialized_at(database)?;
+    for (run_id, status) in store.run_statuses(run_ids)? {
+        if !ended.is_empty() && deadline.is_some_and(|deadline| SystemTime::now() >= deadline) {
+            break;
+        }
+        let Some(disposition) = WorktreeTerminalDisposition::from_run_status(status) else {
+            continue;
+        };
+        let Some(run) = store.get_run(&run_id)? else {
+            continue;
+        };
+        if with_cook_retention_provider(|provider| provider.run_ended(data_root, &run)) {
+            ended.insert(run_id, disposition);
+        }
+    }
+    Ok(ended)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

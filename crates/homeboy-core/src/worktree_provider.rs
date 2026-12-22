@@ -76,6 +76,21 @@ pub enum WorktreeTerminalDisposition {
 }
 
 impl WorktreeTerminalDisposition {
+    /// The disposition a run's recorded status settles its worktree with.
+    /// `None` while the run is live, and for a handoff, whose outcome belongs
+    /// to a remote run.
+    pub(crate) fn from_run_status(status: crate::observation::RunStatus) -> Option<Self> {
+        use crate::observation::RunStatus;
+        match status {
+            RunStatus::Running | RunStatus::HandedOff => None,
+            RunStatus::Pass => Some(Self::Succeeded),
+            RunStatus::Fail | RunStatus::Error => Some(Self::Failed),
+            // A cancelled agent task is stored as a skipped row.
+            RunStatus::Skipped => Some(Self::Cancelled),
+            RunStatus::Stale => Some(Self::Interrupted),
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Succeeded => "succeeded",

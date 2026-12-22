@@ -49,6 +49,11 @@ impl CookRetentionProvider for CookSettlementVerdict {
         cook_settled_in_store(&lifecycle_in_root(data_root), cook_id)
     }
 
+    fn run_ended(&self, data_root: &Path, run: &RunRecord) -> bool {
+        run.metadata_json.get("agent_task_run").is_none()
+            || snapshot_from_run(run).is_ok_and(|record| attempt_ended(data_root, &record))
+    }
+
     fn retains_run(&self, data_root: &Path, run: &RunRecord, walk: &mut CookRetentionWalk) -> bool {
         if run.metadata_json.get("agent_task_run").is_none() {
             return false;
@@ -56,33 +61,40 @@ impl CookRetentionProvider for CookSettlementVerdict {
         let Ok(record) = snapshot_from_run(run) else {
             return true;
         };
-        let state = record.state();
-        if !state.is_terminal() || state == RunExecutionState::Unknown {
+        if !attempt_ended(data_root, &record) {
             return true;
-        }
-        if let Some(cook_id) = record.metadata.get("cook_id").and_then(|id| id.as_str()) {
-            let lifecycle = lifecycle_in_root(data_root);
-            let recipes = CookRecipeStore::for_lifecycle_store(&lifecycle);
-            if !matches!(
-                observe_continuation_state(&record, cook_id),
-                Ok(CookContinuationState::Absent
-                    | CookContinuationState::Failed
-                    | CookContinuationState::Completed)
-            ) || !matches!(recipes.cook_driver_held(cook_id), Ok(false))
-                || super::cook::cook_live_run_in_store(&lifecycle, cook_id).is_some()
-            {
-                return true;
-            }
         }
         let delivery = CookDelivery::from_run_metadata(&record.metadata);
         let Some((delivery, pr)) = delivery
             .as_ref()
             .and_then(|delivery| Some((delivery, delivery.pr_url()?)))
         else {
-            return state == RunExecutionState::CandidateRecoverable;
+            return record.state() == RunExecutionState::CandidateRecoverable;
         };
         !publication_carries_candidate(&record, delivery) || !publication_settled(pr, walk)
     }
+}
+
+/// Whether `record` reached a known terminal state and no continuation, driver
+/// or live attempt still carries its Cook. Anything unreadable answers no.
+fn attempt_ended(data_root: &Path, record: &AgentTaskRunRecord) -> bool {
+    let state = record.state();
+    if !state.is_terminal() || state == RunExecutionState::Unknown {
+        return false;
+    }
+    let Some(cook_id) = record.metadata.get("cook_id").and_then(|id| id.as_str()) else {
+        return true;
+    };
+    let lifecycle = lifecycle_in_root(data_root);
+    matches!(
+        observe_continuation_state(record, cook_id),
+        Ok(CookContinuationState::Absent
+            | CookContinuationState::Failed
+            | CookContinuationState::Completed)
+    ) && matches!(
+        CookRecipeStore::for_lifecycle_store(&lifecycle).cook_driver_held(cook_id),
+        Ok(false)
+    ) && super::cook::cook_live_run_in_store(&lifecycle, cook_id).is_none()
 }
 
 fn lifecycle_in_root(data_root: &Path) -> AgentTaskLifecycleStore {
@@ -265,6 +277,12 @@ mod tests {
                         true
                     })
                     .unwrap();
+                // An unfinalized worktree record never holds an ended run.
+                homeboy_core::worktree::record_active_for_run_at_for_test(
+                    &id,
+                    &home.path().join("gone").join(&id),
+                    &id,
+                );
                 if keep { &mut kept } else { &mut released }.insert(id);
             };
             let metadata = super::super::cook_delivery_metadata_for_test;

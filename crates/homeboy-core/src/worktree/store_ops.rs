@@ -1,5 +1,6 @@
 use super::reaping;
 use super::*;
+use crate::worktree_provider::WorktreeTerminalDisposition;
 use base64::Engine;
 use homeboy_engine_primitives::shell::shell_arg;
 use serde::{Deserialize, Serialize};
@@ -254,19 +255,25 @@ pub(super) fn cleanup_with_store_page(
     let options = page.cleanup.clone();
     if !options.dry_run {
         retire_residue_with_store(store)?;
-        with_task_worktree_registry_write_lock(|| settle_terminal_records_unlocked(store))?;
     }
+    let settled = if options.dry_run {
+        plan_terminal_records(store)?
+    } else {
+        settle_terminal_records(store, None)?
+    };
     let mut candidates = Vec::new();
     let mut removed = Vec::new();
     let mut skipped = Vec::new();
     let mut reclaimed_bytes = 0u64;
     // A cursor into the unrecorded phase means every record was already
     // processed by an earlier page.
-    let mut records = scan_registry(store)?.0.into_iter().filter(|record| {
-        page.cursor.as_ref().is_none_or(|cursor| {
-            !cursor.starts_with(unrecorded::UNRECORDED_CURSOR_PREFIX) && record.id > *cursor
-        })
-    });
+    let mut records = scan_with_settled(store, &settled)?
+        .into_iter()
+        .filter(|record| {
+            page.cursor.as_ref().is_none_or(|cursor| {
+                !cursor.starts_with(unrecorded::UNRECORDED_CURSOR_PREFIX) && record.id > *cursor
+            })
+        });
     let concurrency = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(8)
@@ -308,7 +315,11 @@ pub(super) fn cleanup_with_store_page(
     let mut last_id = None;
     let mut inspected = 0usize;
     for (record, probe) in records.by_ref() {
-        if task_worktree_liveness(&record, false).residue() {
+        // A record this pass just settled still gets the audited missing-path
+        // retirement below.
+        if task_worktree_liveness(&record, false).residue()
+            && !settled.iter().any(|settled| settled.id == record.id)
+        {
             last_id = Some(record.id.clone());
             continue;
         }
@@ -1809,41 +1820,158 @@ pub(super) fn registry_active(
         .unwrap_or(true)
 }
 
-/// Move a finished, unowned record out of `active` (#19830). Returns whether
-/// the record changed; the caller persists it under the registry write lock.
-/// Settling completes the finalization transition that already advanced the
-/// lifecycle revision, so the revision is left unchanged. A record whose
-/// checkout is already gone keeps the audited missing-path retirement.
-pub(super) fn settle_terminal_record(
+/// Bind `disposition` to a record its owner is done with. Only a successful
+/// worktree becomes removable; every other one is preserved.
+pub(super) fn record_terminal_disposition(
     record: &mut TaskWorktreeRecord,
-    claims: &crate::workspace_claim::WorkspaceClaimStore,
-) -> bool {
-    if record.state != TaskWorktreeState::Active
-        || !Path::new(&record.worktree_path).exists()
-        || registry_active(record, claims)
-    {
-        return false;
-    }
-    record.state = TaskWorktreeState::Terminal;
-    true
+    disposition: WorktreeTerminalDisposition,
+) -> Result<()> {
+    let revision = record.lifecycle_revision.checked_add(1).ok_or_else(|| {
+        Error::validation_invalid_argument(
+            "lifecycle_revision",
+            "task worktree lifecycle revision overflowed during finalization",
+            Some(record.id.clone()),
+            None,
+        )
+    })?;
+    record.lifecycle_revision = revision;
+    record.cleanup_policy = if disposition == WorktreeTerminalDisposition::Succeeded {
+        CleanupPolicy::RemoveWhenSafe
+    } else {
+        CleanupPolicy::PreserveOnFailure
+    };
+    record.terminal_disposition = Some(disposition.as_str().to_string());
+    record.terminal_workspace_authority = None;
+    Ok(())
 }
 
-/// Settle every active record whose owner already finalized it and that no
-/// live run, lease or claim owns, so records finished before the owner could
-/// settle them converge on the next cleanup pass.
-pub(super) fn settle_terminal_records_unlocked(store_dir: &Path) -> Result<Vec<String>> {
-    if !store_dir.exists() {
+/// Move a finished, unowned record out of `active` (#19830). Returns whether
+/// the record changed; the caller persists it under the registry write lock.
+///
+/// A record its owner never finalized takes `run_outcome`, the disposition its
+/// ended run recorded (#20267); without one it stays active. A record that
+/// already has a disposition keeps it and its lifecycle revision. A settled
+/// record whose checkout is gone is residue, which holds nothing.
+pub(super) fn settle_terminal_record(
+    record: &mut TaskWorktreeRecord,
+    run_outcome: Option<WorktreeTerminalDisposition>,
+    claims: &crate::workspace_claim::WorkspaceClaimStore,
+) -> Result<bool> {
+    if record.state != TaskWorktreeState::Active {
+        return Ok(false);
+    }
+    let mut settled = record.clone();
+    if let (None, Some(outcome)) = (&settled.terminal_disposition, run_outcome) {
+        record_terminal_disposition(&mut settled, outcome)?;
+    }
+    if registry_active(&settled, claims) {
+        return Ok(false);
+    }
+    settled.state = TaskWorktreeState::Terminal;
+    *record = settled;
+    Ok(true)
+}
+
+/// Settle every active record that finished and that no live run, lease or
+/// claim owns, and return the settled records. This is how a record whose
+/// owner died, errored out or never finalized leaves `active`.
+///
+/// Run outcomes are read before the write lock is taken, so a pass with
+/// nothing to settle never blocks registry writers.
+pub(super) fn settle_terminal_records(
+    store_dir: &Path,
+    deadline: Option<std::time::SystemTime>,
+) -> Result<Vec<TaskWorktreeRecord>> {
+    let finished = finished_records(store_dir, deadline)?;
+    if finished.is_empty() {
         return Ok(Vec::new());
     }
+    with_task_worktree_registry_write_lock_at(store_dir, || {
+        let claims = workspace_claim_store_for_worktrees(store_dir)?;
+        let mut settled = Vec::new();
+        for (observed, outcome) in finished {
+            // A record that changed since it was judged waits for the next pass.
+            let path = record_path(store_dir, &observed.id);
+            let Some(mut record) = read_record_path(&path)
+                .ok()
+                .filter(|record| *record == observed)
+            else {
+                continue;
+            };
+            if settle_terminal_record(&mut record, outcome, &claims)? {
+                write_record_unlocked(store_dir, &record)?;
+                settled.push(record);
+            }
+        }
+        Ok(settled)
+    })
+}
+
+/// The records [`settle_terminal_records`] would settle, without writing them.
+pub(super) fn plan_terminal_records(store_dir: &Path) -> Result<Vec<TaskWorktreeRecord>> {
     let claims = workspace_claim_store_for_worktrees(store_dir)?;
-    let mut settled = Vec::new();
-    for mut record in scan_registry(store_dir)?.0 {
-        if settle_terminal_record(&mut record, &claims) {
-            write_record_unlocked(store_dir, &record)?;
-            settled.push(record.id);
+    let mut planned = Vec::new();
+    for (mut record, outcome) in finished_records(store_dir, None)? {
+        if settle_terminal_record(&mut record, outcome, &claims)? {
+            planned.push(record);
         }
     }
-    Ok(settled)
+    Ok(planned)
+}
+
+/// The registry as it reads once `settled` is written, so a preview judges
+/// the same records an apply does.
+fn scan_with_settled(
+    store_dir: &Path,
+    settled: &[TaskWorktreeRecord],
+) -> Result<Vec<TaskWorktreeRecord>> {
+    let mut records = scan_registry(store_dir)?.0;
+    for record in &mut records {
+        if let Some(settled) = settled.iter().find(|settled| settled.id == record.id) {
+            *record = settled.clone();
+        }
+    }
+    Ok(records)
+}
+
+/// Active records that are finalized, or whose run ended with the returned
+/// outcome. Outcomes that cannot be read are unknown, so their records are
+/// left alone.
+fn finished_records(
+    store_dir: &Path,
+    deadline: Option<std::time::SystemTime>,
+) -> Result<Vec<(TaskWorktreeRecord, Option<WorktreeTerminalDisposition>)>> {
+    let mut active = scan_registry(store_dir)?.0;
+    active.retain(|record| record.state == TaskWorktreeState::Active);
+    let run_ids: std::collections::BTreeSet<_> = active
+        .iter()
+        .filter(|record| record.terminal_disposition.is_none())
+        .filter_map(|record| record.run_id.clone())
+        .collect();
+    let run_ids: Vec<_> = run_ids.into_iter().collect();
+    let data_root = store_dir.parent().unwrap_or(store_dir);
+    let outcomes =
+        crate::observation::runs_service::ended_run_dispositions(data_root, &run_ids, deadline)
+            .unwrap_or_else(|error| {
+                crate::log_status!(
+                    "worktree",
+                    "Task worktree run outcomes unavailable: {}",
+                    error
+                );
+                Default::default()
+            });
+    Ok(active
+        .into_iter()
+        .filter_map(|record| {
+            let outcome = record
+                .run_id
+                .as_ref()
+                .and_then(|run_id| outcomes.get(run_id))
+                .copied();
+            (record.terminal_disposition.is_some() || outcome.is_some())
+                .then_some((record, outcome))
+        })
+        .collect())
 }
 
 /// Paths of the records that are registry-active right now.

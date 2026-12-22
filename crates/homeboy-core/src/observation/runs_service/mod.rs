@@ -132,6 +132,7 @@ pub use runner_evidence::{
     register_runner_evidence_provider, RemoteArtifactDownloadInfo, RunnerConnectionInfo,
     RunnerEvidenceProvider, StaleRunnerJobInfo,
 };
+pub(crate) use terminal_file_state::ended_run_dispositions;
 pub use terminal_file_state::{
     register_cook_retention_provider, CookRetentionProvider, CookRetentionWalk,
     TerminalRunFileStateSummary,

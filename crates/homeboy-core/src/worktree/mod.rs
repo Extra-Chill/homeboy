@@ -377,28 +377,14 @@ pub fn finalize_provider_lifecycle_with_effect_fence(
             }
             return Ok(record);
         }
-        record.cleanup_policy =
-            if disposition == crate::worktree_provider::WorktreeTerminalDisposition::Succeeded {
-                CleanupPolicy::RemoveWhenSafe
-            } else {
-                CleanupPolicy::PreserveOnFailure
-            };
-        record.terminal_disposition = Some(disposition.as_str().to_string());
-        record.lifecycle_revision = record.lifecycle_revision.checked_add(1).ok_or_else(|| {
-            Error::validation_invalid_argument(
-                "lifecycle_revision",
-                "task worktree lifecycle revision overflowed during finalization",
-                Some(id.to_string()),
-                None,
-            )
-        })?;
-        record.terminal_workspace_authority = None;
+        store_ops::record_terminal_disposition(&mut record, disposition)?;
         // The disposition is recorded; leave `active` now unless a live run,
         // lease or claim still owns the workspace. Cleanup settles the rest.
         store_ops::settle_terminal_record(
             &mut record,
+            None,
             &store_ops::workspace_claim_store_for_worktrees(&store)?,
-        );
+        )?;
         before_effect()?;
         store_ops::write_record_unlocked(&store, &record)?;
         Ok(record)
@@ -419,11 +405,8 @@ pub(crate) fn registry_active_paths_unlocked() -> Result<Vec<String>> {
 }
 
 /// Move every finished, unowned task-worktree record out of `active`.
-pub(crate) fn settle_terminal_task_worktrees() -> Result<Vec<String>> {
-    let store = metadata_dir()?;
-    with_task_worktree_registry_write_lock_at(&store, || {
-        store_ops::settle_terminal_records_unlocked(&store)
-    })
+pub(crate) fn settle_terminal_task_worktrees() -> Result<()> {
+    store_ops::settle_terminal_records(&metadata_dir()?, None).map(drop)
 }
 
 /// Checkout paths of registry-active task worktrees under `data_root`.
@@ -432,12 +415,12 @@ pub(crate) fn registry_active_paths_unlocked_in_root(data_root: &Path) -> Result
 }
 
 /// Move every finished, unowned task-worktree record under `data_root` out of
-/// `active`, returning the settled handles.
-pub(crate) fn settle_terminal_task_worktrees_in_root(data_root: &Path) -> Result<Vec<String>> {
-    let store = metadata_dir_in_root(data_root);
-    with_task_worktree_registry_write_lock_at(&store, || {
-        store_ops::settle_terminal_records_unlocked(&store)
-    })
+/// `active`. A spent `deadline` leaves the rest to a later pass.
+pub(crate) fn settle_terminal_task_worktrees_in_root(
+    data_root: &Path,
+    deadline: Option<std::time::SystemTime>,
+) -> Result<()> {
+    store_ops::settle_terminal_records(&metadata_dir_in_root(data_root), deadline).map(drop)
 }
 
 /// Evidence retained when a malformed task-worktree record is removed from the
