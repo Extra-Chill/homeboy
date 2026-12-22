@@ -16,6 +16,9 @@ use crate::test_support::with_isolated_home;
 mod notification_queue_tests;
 #[path = "workflow_notify_tests.rs"]
 mod notification_tests;
+#[cfg(target_os = "linux")]
+#[path = "scope_adoption_tests.rs"]
+mod scope_adoption_tests;
 
 #[test]
 fn workflow_job_stall_watchdog_reports_and_only_settles_proven_runs() {
