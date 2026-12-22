@@ -3351,7 +3351,7 @@ fn recover_detach_returns_before_blocking_gate_and_records_daemon_result() {
                         assert!(!release.exists());
                         assert!(started.exists(), "gate is blocked while recover returns");
                         assert!(report["admission"]["job_id"].is_string());
-                        // #20475: `--detach` carries the `cook --detach` receipt.
+                        // #20475: `--detach` carries the durable run receipt.
                         assert_eq!(report["run_id"], run_id);
                         assert_eq!(
                             report["status_command"],

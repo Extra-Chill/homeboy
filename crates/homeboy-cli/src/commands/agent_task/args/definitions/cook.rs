@@ -2114,9 +2114,6 @@ pub struct AgentTaskCookArgs {
     /// required. Prints JSON with replay arguments; `--human` for a summary.
     #[arg(long)]
     pub preview: bool,
-    /// Print Cook ID and status command.
-    #[arg(long, conflicts_with_all = ["preview", "cook_id"])]
-    pub detach: bool,
     /// One-line statement of what a successful cook must achieve. Recorded as
     /// framing metadata for the provider task and used for review. Without
     /// --prompt, it supplies the one provider task.

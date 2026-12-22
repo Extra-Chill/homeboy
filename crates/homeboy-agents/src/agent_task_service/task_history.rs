@@ -277,7 +277,7 @@ pub enum TaskCookAdmissionDecision {
 ///
 /// Admissions for one task URL serialize on its reservation lock, and an
 /// admitted Cook records its slice identity before the lock is released, so a
-/// launch that races a `--detach` sibling with no history record yet still
+/// launch that races a detached sibling with no history record yet still
 /// sees it (#20565).
 pub fn admit_task_cook(request: TaskCookAdmission<'_>) -> Result<TaskCookAdmissionDecision> {
     let query = request.task_url.trim();
@@ -942,7 +942,7 @@ mod tests {
         });
     }
 
-    /// `--detach` returns before the Cook writes any history record. A second
+    /// A launch returns before the Cook writes any history record. A second
     /// launch for the task URL in that window still sees the first Cook's
     /// reservation and takes its own slice head; once the first Cook is
     /// terminal its reservation no longer holds the task URL (#20565).

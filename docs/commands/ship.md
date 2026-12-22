@@ -35,13 +35,25 @@ command once every child has a published PR.
 
 By default, whichever child goes green first can merge. With `--ordered`, only
 the first unmerged child in input order can merge. Later children still get
-stale-base updates and repair feedback while waiting their turn. In both modes
-Ship compares each PR head to the current base tip and updates stale branches
-even if their checks are green, then waits for checks on the new head; it never
-merges on checks earned against a stale base. A stale head with no update budget
-left is blocked with a reason starting `stale_base:`.
-Updating the head also runs any workflow the base gained after the branch
-point.
+repair feedback while waiting their turn.
+
+In both modes Ship compares each PR head to the current base tip. Updating a
+head restarts its CI, so what happens to a head that is behind and has no
+conflict depends on its checks:
+
+| Checks on the current head | Action |
+|---|---|
+| pending, or a required check not reported yet | Wait, without spending the update budget. |
+| green, not its turn to merge | Wait. |
+| green, its turn | Merge as is when the base does not require up-to-date branches, the merge is clean and the base changed none of the head's files. Otherwise update and wait for checks on the new head. |
+| failed, none pending | Update, since the base may hold the fix. |
+
+A head that needs an update with no update budget left is blocked with a reason
+starting `stale_base:`. A required check from a workflow the base gained after
+the branch point does not run until the head is updated; while it is missing,
+Ship waits with the reason `required check missing`, so update such a branch
+yourself.
+
 The lifetime `--max-updates` budget defaults to the
 number of children in ordered
 mode (one otherwise); set it explicitly to override that limit. A blocked child
