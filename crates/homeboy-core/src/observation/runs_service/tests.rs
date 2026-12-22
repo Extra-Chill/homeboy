@@ -205,46 +205,49 @@ fn terminal_retention_counts_only_the_runs_it_actually_deleted() {
     });
 }
 
+/// A run that ended settles the worktree record that still names it (#20267),
+/// so the run ages out. The checkout itself is never touched.
 #[test]
-fn terminal_retention_keeps_runs_that_own_an_active_task_worktree() {
-    with_isolated_home(|_home| {
+fn terminal_retention_settles_the_worktree_records_of_ended_runs() {
+    use crate::worktree::{CleanupPolicy, TaskWorktreeState};
+    with_isolated_home(|home| {
         let _xdg = homeboy_core::test_support::EnvVarGuard::unset("XDG_DATA_HOME");
         let store = ObservationStore::open_initialized().expect("store");
-        let owner = store.start_run(sample_run("agent-task")).expect("owner");
-        let released = store.start_run(sample_run("agent-task")).expect("released");
-        for run in [&owner, &released] {
-            store
-                .finish_run(&run.id, RunStatus::Pass, None)
-                .expect("finish run");
+        let db = rusqlite::Connection::open(store.status().expect("status").path).expect("raw db");
+        // Run state, its stored status, and the disposition it settles.
+        let states = [
+            ("succeeded", Some("pass"), Some("succeeded")),
+            ("failed", Some("fail"), Some("failed")),
+            ("cancelled", Some("skipped"), Some("cancelled")),
+            ("live", Some("running"), None),
+            ("missing", None, None),
+        ];
+        let mut cases = Vec::new();
+        for (state, status, disposition) in states {
+            for present in [true, false] {
+                let id = format!("{state}-{}", if present { "present" } else { "gone" });
+                let checkout = home.path().join("checkouts").join(&id);
+                if present {
+                    fs::create_dir_all(&checkout).expect("checkout");
+                    fs::write(checkout.join("uncommitted.txt"), "work").expect("work");
+                }
+                if let Some(status) = status {
+                    db.execute(
+                        "INSERT INTO runs(id, kind, started_at, finished_at, status) VALUES (?1, 'agent-task', '2000-01-01', CASE ?2 WHEN 'running' THEN NULL ELSE '2000-01-01' END, ?2)",
+                        [id.as_str(), status],
+                    )
+                    .expect("seed run");
+                }
+                crate::worktree::record_active_for_run_at_for_test(&id, &checkout, &id);
+                cases.push((id, checkout, present, status, disposition));
+            }
         }
-        // The owner's worktree is still active; the other run's was removed.
-        crate::worktree::record_for_run_for_test(
-            "fixture@owned",
-            &owner.id,
-            crate::worktree::TaskWorktreeState::Active,
-        );
-        crate::worktree::record_for_run_for_test(
-            "fixture@released",
-            &released.id,
-            crate::worktree::TaskWorktreeState::Removed,
-        );
-        let path = store.status().expect("status").path;
-        drop(store);
-        let db = rusqlite::Connection::open(path).expect("raw db");
-        for id in [&owner.id, &released.id] {
-            db.execute(
-                "UPDATE runs SET finished_at = '2000-01-01T00:00:00Z' WHERE id = ?1",
-                [id],
-            )
-            .expect("age terminal run");
-        }
-        drop(db);
 
         let applied = retain_terminal_runs(
             TerminalRunRetentionOptions {
                 apply: true,
-                age_policy: TerminalRunAgePolicy::resolve(30, Some(1)),
-                limit: 10,
+                age_policy: TerminalRunAgePolicy::configured(30),
+                limit: 100,
                 cursor: None,
                 deadline: None,
             },
@@ -252,14 +255,31 @@ fn terminal_retention_keeps_runs_that_own_an_active_task_worktree() {
         )
         .expect("apply");
 
-        assert_eq!(applied.skipped_run_ids, vec![owner.id.clone()]);
-        assert_eq!(applied.removed_run_count, 1);
-        let store = ObservationStore::open_initialized().expect("reopen");
-        assert!(store.get_run(&owner.id).expect("owner read").is_some());
-        assert!(store
-            .get_run(&released.id)
-            .expect("released read")
-            .is_none());
+        assert_eq!(applied.skipped_run_ids, Vec::<String>::new());
+        for (id, checkout, present, status, disposition) in cases {
+            let record = crate::worktree::read_record_for_test(&id);
+            assert_eq!(record.terminal_disposition.as_deref(), disposition, "{id}");
+            assert_eq!(
+                record.state,
+                if disposition.is_some() {
+                    TaskWorktreeState::Terminal
+                } else {
+                    TaskWorktreeState::Active
+                },
+                "{id}"
+            );
+            assert_eq!(
+                record.cleanup_policy == CleanupPolicy::PreserveOnFailure,
+                matches!(disposition, Some("failed" | "cancelled")),
+                "{id}"
+            );
+            assert_eq!(checkout.join("uncommitted.txt").exists(), present, "{id}");
+            assert_eq!(
+                store.get_run(&id).expect("run lookup").is_some(),
+                status.is_some() && disposition.is_none(),
+                "{id}"
+            );
+        }
     });
 }
 
@@ -500,6 +520,7 @@ fn terminal_retention_replays_an_interrupted_page_and_advances_past_a_blocker() 
             "blocked",
             crate::worktree::TaskWorktreeState::Active,
         );
+        crate::worktree::register_live_owner_for_test("fixture@blocked", "blocked");
         let options = TerminalRunRetentionOptions {
             apply: true,
             age_policy: TerminalRunAgePolicy::configured(30),

@@ -752,8 +752,8 @@ fn run_automatic_artifact_retention_at(
         min_age_days: retention.reconstructable_artifact_days,
         reserve_bytes: retention.reconstructable_artifact_reserve_bytes,
     };
+    crate::worktree::settle_terminal_task_worktrees_in_root(data_root, None)?;
     crate::worktree::retire_residue_in_root(data_root)?;
-    crate::worktree::settle_terminal_task_worktrees_in_root(data_root)?;
     let registry_quarantines =
         crate::worktree::reconcile_malformed_task_worktree_records_in_root(true, data_root)?;
     crate::worktree::with_task_worktree_registry_read_lock_in_root(data_root, || {
@@ -1353,7 +1353,7 @@ pub fn cleanup_worktree_artifacts_in_root(
 ) -> Result<ArtifactCleanupOutput> {
     let registry_quarantines =
         crate::worktree::reconcile_malformed_task_worktree_records_in_root(true, data_root)?;
-    crate::worktree::settle_terminal_task_worktrees_in_root(data_root)?;
+    crate::worktree::settle_terminal_task_worktrees_in_root(data_root, None)?;
     crate::worktree::with_task_worktree_registry_read_lock_in_root(data_root, || {
         let root = git_root(worktree)?;
         let worktree = root.clone();

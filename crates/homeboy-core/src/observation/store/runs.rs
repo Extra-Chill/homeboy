@@ -2256,6 +2256,32 @@ impl ObservationStore {
         Ok(self.list_runs(filter)?.into_iter().next())
     }
 
+    /// The stored status of each of `ids` that has a row, without loading any
+    /// run metadata. Labels Homeboy does not own are omitted, not guessed.
+    pub(crate) fn run_statuses(&self, ids: &[String]) -> Result<Vec<(String, RunStatus)>> {
+        let mut statuses = Vec::new();
+        for batch in ids.chunks(MAX_RUN_PAGE_LIMIT as usize) {
+            let placeholders = vec!["?"; batch.len()].join(", ");
+            let mut statement = self
+                .connection
+                .prepare(&format!(
+                    "SELECT id, status FROM runs WHERE id IN ({placeholders})"
+                ))
+                .map_err(sqlite_error("prepare run statuses"))?;
+            let rows = statement
+                .query_map(params_from_iter(batch), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(sqlite_error("read run statuses"))?;
+            let rows: Vec<(String, String)> = collect_rows(rows, "collect run statuses")?;
+            statuses.extend(
+                rows.into_iter()
+                    .filter_map(|(id, label)| Some((id, RunStatus::from_label(&label)?))),
+            );
+        }
+        Ok(statuses)
+    }
+
     /// Return a bounded page of terminal rows older than their effective cutoff.
     /// Unknown statuses are retained rather than guessed terminal.
     pub(crate) fn terminal_run_page(
