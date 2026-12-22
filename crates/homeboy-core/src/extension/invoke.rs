@@ -246,9 +246,6 @@ fn persist_setup_runtime_env(extension: &ExtensionManifest, extension_id: &str) 
     }
 }
 
-/// Backward-compatible alias for existing command API usage.
-pub type ExtensionStepFilter = RunnerStepFilter;
-
 /// Execute a extension action (API call).
 pub fn run_action(
     extension_id: &str,
@@ -664,7 +661,7 @@ mod tests {
                 vec![],
                 vec![],
                 ExtensionExecutionMode::Captured,
-                &ExtensionStepFilter::default(),
+                &RunnerStepFilter::default(),
                 "test:project-attachment".to_string(),
             )))
             .expect("extension run");
@@ -704,7 +701,7 @@ mod tests {
                 vec![],
                 vec![],
                 ExtensionExecutionMode::Captured,
-                &ExtensionStepFilter::default(),
+                &RunnerStepFilter::default(),
                 "test:component-identity".to_string(),
             )))
             .expect("extension run");

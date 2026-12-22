@@ -1082,7 +1082,6 @@ impl JobStore {
             return Ok(serde_json::json!({
                 "jobs": { "count": 0, "bytes": 0, "active_count": 0, "terminal_count": 0 },
                 "live_submission_keys": { "count": 0, "bytes": 0 },
-                "legacy_expired_submission_keys": { "count": 0, "bytes": 0 },
                 "replay_tombstone_journal": { "count": 0, "bytes": 0, "resident": false },
             }));
         };
@@ -1109,20 +1108,11 @@ impl JobStore {
             + serde_json::to_vec(&durable.controller_submissions)
                 .unwrap_or_default()
                 .len();
-        let legacy_count =
-            durable.expired_submission_keys.len() + durable.expired_controller_submissions.len();
-        let legacy_bytes = serde_json::to_vec(&durable.expired_submission_keys)
-            .unwrap_or_default()
-            .len()
-            + serde_json::to_vec(&durable.expired_controller_submissions)
-                .unwrap_or_default()
-                .len();
         let (journal_count, journal_bytes) = tombstone_store_report(&path)?;
         let controller_completions = controller_completion::pending_completion_report(&path)?;
         Ok(serde_json::json!({
             "jobs": { "count": durable.jobs.len(), "bytes": job_bytes, "active_count": active_count, "terminal_count": terminal_count },
             "live_submission_keys": { "count": live_submission_keys, "bytes": live_submission_bytes },
-            "legacy_expired_submission_keys": { "count": legacy_count, "bytes": legacy_bytes },
             "replay_tombstone_journal": { "count": journal_count, "bytes": journal_bytes, "resident": false },
             "controller_completion_ledger": controller_completions,
         }))
