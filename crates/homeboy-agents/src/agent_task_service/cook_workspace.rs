@@ -1068,6 +1068,7 @@ pub(super) fn preflight_cook_workspace_resolved_base_ancestry(
         branch.trim(),
     )?;
     let mut error = homeboy_core::worktree::convergence::diverged_route(branch.trim(), task_url);
+    let next_action = error.details["destination_convergence"]["next_action"].clone();
     error.details["workspace_base_ancestry"] = serde_json::json!({
         "schema": "homeboy/cook-workspace-base-ancestry/v1",
         "base": base,
@@ -1076,7 +1077,7 @@ pub(super) fn preflight_cook_workspace_resolved_base_ancestry(
         "direction": direction,
         "base_only_commits": behind,
         "candidate_only_commits": ahead,
-        "next_action": "cook_pr_url",
+        "next_action": next_action,
     });
     // Divergence requires an operator merge/rebase; retrying without one can
     // never change the outcome, so it is deterministic and consumes no

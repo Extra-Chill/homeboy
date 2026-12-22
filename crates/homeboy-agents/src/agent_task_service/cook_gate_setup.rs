@@ -264,9 +264,7 @@ pub(super) fn recover_compatibility_cook_base(
         Ok(_) => return Ok(()),
         Err(error)
             if error.details["field"] == "base_ref"
-                && error
-                    .message
-                    .contains("was not found on origin before promotion gates") => {}
+                && error.details["reason"] == "origin_branch_missing" => {}
         Err(error) => return Err(error),
     }
     let Some(remote_ref) = homeboy_core::git::default_remote_branch_until(

@@ -547,7 +547,7 @@ fn read_agent_task_text_spec_to_inline(
     ))
 }
 
-fn agent_task_subcommand_is(args: &[String], subcommands: &[&str]) -> bool {
+pub(crate) fn agent_task_subcommand_is(args: &[String], subcommands: &[&str]) -> bool {
     subcommand_index(args, "agent-task")
         .and_then(|index| args.get(index + 1))
         .is_some_and(|arg| subcommands.iter().any(|subcommand| arg == subcommand))

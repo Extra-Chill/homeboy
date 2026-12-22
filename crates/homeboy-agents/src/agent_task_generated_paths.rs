@@ -40,7 +40,7 @@ fn git_with_input(
     Ok(output.stdout)
 }
 
-fn paths(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(super) fn paths(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     bytes
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
@@ -67,7 +67,7 @@ fn generated_in_index(root: &Path, index: &Path, paths: &[u8]) -> Result<Vec<Vec
         .collect())
 }
 
-fn changed_paths(root: &Path, base: &str, tree: &str, filter: &str) -> Result<Vec<u8>> {
+pub(super) fn changed_paths(root: &Path, base: &str, tree: &str, filter: &str) -> Result<Vec<u8>> {
     git_with_input(
         root,
         &[
@@ -85,7 +85,12 @@ fn changed_paths(root: &Path, base: &str, tree: &str, filter: &str) -> Result<Ve
     )
 }
 
-fn restore(root: &Path, source: &str, index: Option<&Path>, generated: &[Vec<u8>]) -> Result<()> {
+pub(super) fn restore(
+    root: &Path,
+    source: &str,
+    index: Option<&Path>,
+    generated: &[Vec<u8>],
+) -> Result<()> {
     let pathspecs: Vec<_> = generated
         .iter()
         .flat_map(|path| path.iter().copied().chain([0]))

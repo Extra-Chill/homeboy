@@ -55,9 +55,12 @@ With `agent-task cook --task-url <GitHub issue URL>`, Cook reworks the issue's
 single open linked PR on that PR's head branch and prints the resolution. Only
 an open PR in the issue's own repository that GitHub links as closing the issue
 qualifies; a PR that merely mentions the issue, or lives in another repository,
-is ignored. With no qualifying PR, it
-chooses a fresh issue-derived branch (adding `-2`, `-3`, … when an earlier
-attempt occupied the default name), rather than adopting closed or merged work.
+is ignored. With no qualifying PR, Cook chooses a fresh issue-derived branch
+(adding `-2`, `-3`, … when an earlier attempt occupied the default name). This
+also skips an unpushed branch left by an interrupted Cook in the registered
+checkout, without deleting or resetting it. If you explicitly select a
+branch with local-only commits ahead of base, Cook leaves those commits
+intact and asks for a fresh destination instead of a PR URL.
 Several open linked PRs are refused with their URLs; select one with
 `--task-url <PR URL>`. Cook checks a task PR at admission and again before
 provider dispatch. A merged or closed PR stops the Cook with `pr_already_merged`
@@ -71,6 +74,11 @@ origin, builds and gates the candidate on it, pushes to the PR head, and leaves
 the PR's base unchanged. Preview's route line names it, for example
 `Route: rework PR #42 on base slice/foo`. An explicit `--base` or `--head` that
 disagrees with the PR is refused, naming both branches.
+
+For a checkout with `origin`, preview and submission check that an explicit
+`--base` names a live branch on that remote before admitting any work. Use the
+branch name, such as `--base trunk`, rather than a remote-tracking name such as
+`upstream/trunk`, unless `upstream/trunk` is itself a branch on `origin`.
 
 When the task worktree for the PR head was already retired, a PR-URL Cook
 re-materializes a fresh checkout of the PR's current head on the same handle
@@ -176,7 +184,7 @@ is terminal, or after 15 minutes if the Cook never wrote a lifecycle record.
 `agent-task cook` accepts generic Homeboy workspace inputs and does not
 resolve product-specific workspace handles itself.
 
-Use `--cwd <PATH>` when the caller already knows the checkout or worktree path:
+Use `--cwd <PATH>` when the caller already knows the linked worktree path:
 
 ```bash
 homeboy agent-task cook \
@@ -186,6 +194,13 @@ homeboy agent-task cook \
   --verify "homeboy review test homeboy" \
   --prompt @task.txt
 ```
+
+If `--cwd` instead points to a primary checkout whose Git remote maps to a
+registered component, pass `--head <branch>` or a GitHub `--task-url`. Cook
+uses the checkout to identify the source and derives the same managed linked
+worktree as `--repo <component>` would. `--preview` shows the destination
+without creating it. If Cook cannot derive a branch, it refuses and shows a
+replacement command with a `<branch>` placeholder.
 
 Use `--workspace <ID_OR_PATH>` for a Homeboy-managed task worktree ID or an
 existing workspace path:
@@ -1840,7 +1855,7 @@ A recorded delivery conflict or a red re-verification on a moved publication tar
 
 If an older controller stopped a Lab Cook with `agent_task.committed_harvest_git_failed` because `controller_bundle` or `runner_origin_fetch` was reported as untrusted, upgrade Homeboy and run `homeboy agent-task recover <cook-id>`. For this pre-provider refusal, recovery stages a replacement of the same numbered attempt rather than trying to promote or re-gate a candidate that was never harvested.
 
-Lab Cook hydrates the workspace base on its placement runner before starting the provider. A deterministic install failure stops the Cook as `dependency_hydration_failed`; `diagnose` includes the package manager's error output. When dependency inputs and the runner toolchain match, the provider workspace and gates can reuse the installed outputs. If dependency setup fails deterministically during a gate, Cook stops automatic re-gating without judging the candidate. To verify the preserved candidate on a different environment, run `homeboy agent-task recover <run> --regate --placement local`.
+Lab Cook stages a clean source baseline and hydrates dependencies in the detached provider workspace on the runner. Capture compares Git-visible content before and after setup, then excludes unchanged setup output while keeping later provider edits, even within a dependency directory. The candidate's `excluded_dependency_paths` count appears in status and PR evidence when nonzero. Homeboy changed-since lint and test gates use the immutable candidate rather than adding gate setup output to their file lists. When dependency inputs and the runner toolchain match, the provider workspace and gates can reuse cached dependency outputs. If dependency setup fails deterministically during a gate, Cook stops automatic re-gating without judging the candidate. To verify the preserved candidate on a different environment, run `homeboy agent-task recover <run> --regate --placement local`.
 
 On Lab, source materialization and dependency hydration each have a one-hour budget, with a 15-minute no-progress limit for their commands. A setup timeout is reported as `dependency_setup_timeout` without a candidate verdict. The declared gate gets its full timeout from command spawn. Fresh gate workspaces can reuse runner-local package downloads and lockfile-keyed install outputs.
 

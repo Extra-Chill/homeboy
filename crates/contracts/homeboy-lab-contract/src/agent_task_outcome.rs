@@ -14,6 +14,13 @@ pub struct AgentTaskCandidate {
     pub base_sha: String,
     pub candidate_sha: String,
     pub tree_sha: String,
+    /// Setup-written paths restored to their pre-hydration content at harvest.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_dependency_paths: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

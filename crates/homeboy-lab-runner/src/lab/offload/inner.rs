@@ -2113,6 +2113,7 @@ pub(crate) fn run_lab_offload_inner(
     let recorded_dependency_hydration =
         hydrate_for_lab_workspace_exec_with_lifecycle_for_component(
             request.skip_deps_hydration,
+            cook_owns_dependency_setup(request.normalized_args, request.durable_agent_task_plan),
             runner_id,
             &synced.local_path,
             &remote_cwd,

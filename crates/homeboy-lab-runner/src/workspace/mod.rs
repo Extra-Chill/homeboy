@@ -22,7 +22,6 @@ pub(crate) use util::ssh_client_for_runner;
 
 pub use pull::{plan_workspace_pull, pull_workspace};
 pub(crate) use sync::require_runner_workspace_disk_headroom;
-pub(crate) use sync::save_prepared_source_cache;
 pub(crate) use sync::update_workspace_resource_lifecycle;
 #[cfg(test)]
 pub(crate) use sync::workspace_resource_lifecycle;
@@ -44,6 +43,7 @@ pub use sync::{
     materialization_commit, materialization_plan, prune_workspace_blobs, sync_workspace,
     update_workspace,
 };
+pub(crate) use sync::{save_prepared_source_cache, sync_workspace_with_prepared_source};
 pub use types::{
     ByteFileCounts, RunnerWorkspaceClassification, RunnerWorkspaceCurrentSummary,
     RunnerWorkspaceListEntry, RunnerWorkspaceListOutput, RunnerWorkspaceMaterializationContract,

@@ -28,6 +28,7 @@ pub(super) fn bind_candidate(
         git(root, &["commit", "-m", "candidate"]);
     }
     let candidate = AgentTaskCandidate {
+        excluded_dependency_paths: 0,
         base_sha: base.clone(),
         candidate_sha: git_head(root, "HEAD"),
         tree_sha: git_head(root, "HEAD^{tree}"),

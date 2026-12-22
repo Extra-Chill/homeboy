@@ -379,7 +379,7 @@ pub fn run(args: TestArgs) -> CmdResult<TestCommandOutput> {
                 ratchet: args.baseline_args.ratchet,
             },
             changed_since: args.changed.changed_since().map(str::to_string),
-            precomputed_changed_files: args.changed.resolve()?,
+            precomputed_changed_files: args.changed.resolve_for_source(&ctx.source_path)?,
             // Differential classification needs names even when compact output was not requested.
             json_summary: args.json_summary || args.differential,
             restore_checkout: args.restore_checkout,

@@ -184,7 +184,7 @@ fn agent_task_component_preflight_materializes_repository_not_invocation_cwd() {
 }
 
 /// #20440: an unregistered local checkout gates from that checkout, never
-/// from the invocation directory, and its replay (`--detach`, queued Lab
+/// from the invocation directory, and its replay (detached launch, queued Lab
 /// admission) re-resolves the same checkout instead of a bare repository name.
 #[test]
 fn unregistered_checkout_preflight_and_replay_gate_the_checkout_not_invocation_cwd() {

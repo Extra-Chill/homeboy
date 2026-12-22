@@ -444,6 +444,7 @@ mod tests {
             ],
         );
         AgentTaskCandidate {
+            excluded_dependency_paths: 0,
             base_sha: base.to_string(),
             candidate_sha,
             tree_sha,

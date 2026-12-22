@@ -316,7 +316,7 @@ pub fn run(args: LintArgs) -> CmdResult<LintCommandOutput> {
             glob: args.glob.clone(),
             changed_only: args.changed.changed_only,
             changed_since: args.changed.changed_since().map(str::to_string),
-            precomputed_changed_files: args.changed.resolve()?,
+            precomputed_changed_files: args.changed.lab.resolve_for_source(&ctx.source_path)?,
             sniff_filters: args.sniff_filters.to_lint_sniff_filters(),
             category: args.category.clone(),
             ci_env: ci_profile::ci_job_env(ci_job.as_ref()),
