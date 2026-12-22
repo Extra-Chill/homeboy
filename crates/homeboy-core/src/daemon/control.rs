@@ -196,17 +196,53 @@ pub fn ensure_running(addr: &str) -> Result<DaemonStartResult> {
 /// Return a daemon running this client's exact build, for callers that hand
 /// it typed payloads only that build reads. A different build is replaced
 /// without waiting for jobs; the successor recovers them from the ledger.
+///
+/// A client whose own executable was replaced on disk cannot start its build
+/// again, so it gets `daemon.stale_capability` and the daemon keeps serving.
 pub fn ensure_running_current_build(addr: &str) -> Result<DaemonStartResult> {
-    ensure_running_current_build_with(|| ensure_running(addr), read_status, restart_in_place)
+    let client = super::lifetime::running_executable().map_err(|error| {
+        Error::internal_io(
+            error.to_string(),
+            Some("resolve current executable".to_string()),
+        )
+    })?;
+    ensure_running_current_build_with(
+        client,
+        || ensure_running(addr),
+        read_status,
+        restart_in_place,
+    )
 }
 
 pub(super) fn ensure_running_current_build_with(
+    client: &super::ExecutableIdentity,
     mut ensure: impl FnMut() -> Result<DaemonStartResult>,
     mut read_status: impl FnMut() -> Result<super::DaemonStatus>,
     mut stop: impl FnMut(&str) -> Result<()>,
 ) -> Result<DaemonStartResult> {
     let expected = crate::build_identity::current().display;
+    // Restarting a daemon that already runs the installed file only starts that
+    // file again, so a replaced client can never reach its own build that way.
+    let refuse_replaced_client = |status: &super::DaemonStatus| match status.state.as_ref() {
+        Some(state)
+            if status.running
+                && state.build_identity.display != expected
+                && !state.executable.replaced()
+                && client.replaced() =>
+        {
+            Err(super::stale_capability::replaced_submitter_error(
+                &state.build_identity.display,
+                &expected,
+                &client.path,
+            ))
+        }
+        _ => Ok(()),
+    };
     for _ in 0..2 {
+        // Checked before `ensure` too: it restarts an incompatible daemon.
+        if client.replaced() {
+            refuse_replaced_client(&read_status()?)?;
+        }
         let daemon = ensure()?;
         let status = read_status()?;
         let Some(state) = status.state.as_ref() else {
@@ -220,6 +256,7 @@ pub(super) fn ensure_running_current_build_with(
         if state.lease_id != daemon.lease_id {
             continue;
         }
+        refuse_replaced_client(&status)?;
         if state.service_manager.is_some() {
             return restart_service_managed(&state.lease_id, |replacement| {
                 replacement.admits_work()
@@ -249,10 +286,17 @@ pub enum StaleDaemonAction<'a> {
 /// compatible or does not run the submitting CLI's build. This local lifecycle
 /// decision does not change Lab runner contract compatibility.
 pub fn stale_daemon_action(status: &super::DaemonStatus) -> Option<StaleDaemonAction<'_>> {
+    stale_daemon_action_with(status, controller_build_differs)
+}
+
+fn stale_daemon_action_with(
+    status: &super::DaemonStatus,
+    build_differs: impl FnOnce(&super::DaemonStatus) -> bool,
+) -> Option<StaleDaemonAction<'_>> {
     let state = status
         .state
         .as_ref()
-        .filter(|_| status.running && (!status.fresh || controller_build_differs(status)))?;
+        .filter(|_| status.running && (!status.fresh || build_differs(status)))?;
     Some(if state.service_manager.is_some() {
         StaleDaemonAction::RestartServiceManaged(&state.lease_id)
     } else {
@@ -260,23 +304,33 @@ pub fn stale_daemon_action(status: &super::DaemonStatus) -> Option<StaleDaemonAc
     })
 }
 
+fn controller_build_differs(status: &super::DaemonStatus) -> bool {
+    super::lifetime::running_executable()
+        .is_ok_and(|client| controller_build_differs_from(client, status))
+}
+
 /// Only a CLI started from the daemon's own executable path speaks for the
 /// installed build. A development binary elsewhere must not restart (or
 /// downgrade) the shared controller daemon.
-fn controller_build_differs(status: &super::DaemonStatus) -> bool {
+///
+/// Nor does a client whose own file was replaced on disk: it still runs the
+/// build from before an upgrade, so a build difference says nothing about the
+/// daemon. It may still replace a daemon whose file was replaced, because the
+/// successor starts from the installed file.
+fn controller_build_differs_from(
+    client: &super::ExecutableIdentity,
+    status: &super::DaemonStatus,
+) -> bool {
     status.state.as_ref().is_some_and(|state| {
-        submitted_from_daemon_executable(&state.executable.path)
+        same_executable_path(&client.path, &state.executable.path)
             && (state.executable.replaced()
-                || state.build_identity != crate::build_identity::current())
+                || (state.build_identity != crate::build_identity::current() && !client.replaced()))
     })
 }
 
-fn submitted_from_daemon_executable(daemon_executable: &std::path::Path) -> bool {
-    let canonical = |path: &std::path::Path| std::fs::canonicalize(path).ok();
-    std::env::current_exe()
-        .ok()
-        .and_then(|current| canonical(&current))
-        .is_some_and(|current| canonical(daemon_executable) == Some(current))
+fn same_executable_path(left: &Path, right: &Path) -> bool {
+    std::fs::canonicalize(left)
+        .is_ok_and(|left| std::fs::canonicalize(right).is_ok_and(|right| left == right))
 }
 
 const SERVICE_MANAGED_RESTART_POLL: Duration = Duration::from_millis(250);
@@ -1800,6 +1854,71 @@ mod termination_tests {
                     observed, expected,
                     "different_build={different_build}, same_executable={same_executable}, active_jobs={active_jobs}"
                 );
+            }
+        });
+    }
+
+    /// A client from before an upgrade never restarts the upgraded daemon over
+    /// the build difference; a daemon from before it is always replaced (#20997).
+    #[cfg(unix)]
+    #[test]
+    fn only_a_replaced_daemon_or_an_installed_client_restarts_over_a_build() {
+        crate::test_support::with_isolated_home(|home| {
+            let installed = home.path().join("homeboy");
+            std::fs::write(&installed, b"old build").unwrap();
+            let old = super::super::ExecutableIdentity::of(&installed).unwrap();
+            let staged = home.path().join("homeboy.new");
+            std::fs::write(&staged, b"new build").unwrap();
+            std::fs::rename(&staged, &installed).unwrap();
+            let new = super::super::ExecutableIdentity::of(&installed).unwrap();
+
+            for (client_replaced, daemon_replaced, builds_equal, restarts) in [
+                (false, false, true, false),
+                (false, false, false, true),
+                (false, true, true, true),
+                (false, true, false, true),
+                (true, false, true, false),
+                // Old client, current daemon.
+                (true, false, false, false),
+                (true, true, true, true),
+                (true, true, false, true),
+            ] {
+                let case = format!(
+                    "client_replaced={client_replaced}, daemon_replaced={daemon_replaced}, builds_equal={builds_equal}"
+                );
+                let identity = |replaced| if replaced { &old } else { &new };
+                let client = identity(client_replaced);
+                let mut status = ready_status();
+                let state = status.state.as_mut().unwrap();
+                state.executable = identity(daemon_replaced).clone();
+                if !builds_equal {
+                    state.build_identity.display = "other build".into();
+                }
+                let action = stale_daemon_action_with(&status, |status| {
+                    controller_build_differs_from(client, status)
+                });
+                let expected = restarts.then_some(StaleDaemonAction::RestartInPlace("test-lease"));
+                assert_eq!(action, expected, "{case}");
+            }
+
+            // The exact-build path refuses too, whether or not the current
+            // daemon is compatible, and leaves it serving.
+            for fresh in [true, false] {
+                let mut status = ready_status();
+                status.fresh = fresh;
+                let state = status.state.as_mut().unwrap();
+                state.executable = new.clone();
+                state.build_identity.display = "other build".into();
+                let error = ensure_running_current_build_with(
+                    &old,
+                    || panic!("must not ensure over the current daemon"),
+                    || Ok(status.clone()),
+                    |_| panic!("must not stop the current daemon"),
+                )
+                .unwrap_err();
+                assert_eq!(error.code, crate::error::ErrorCode::DaemonStaleCapability);
+                assert_eq!(error.details["daemon_version"], "other build");
+                assert!(!error.hints.is_empty());
             }
         });
     }

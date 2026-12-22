@@ -81,6 +81,10 @@ spawns another daemon beside it:
   manager's replacement lease to report the expected build. If no replacement
   appears, the command fails instead of starting one. The unit must restart on
   exit (for example `Restart=always`).
+- A process still running the build from before an upgrade does not restart a
+  compatible daemon over the build difference, managed or not. A command that
+  needs the daemon to run its exact build fails with `daemon.stale_capability`
+  and leaves the daemon running; run it again to use the installed build.
 - `daemon status` and `daemon plan` name the owning manager. If another
   `daemon serve` lost the owner lock to the current holder, status reports it
   as `competing_serve` (the contender, its manager, and the holder that
