@@ -1533,6 +1533,7 @@ mod tests {
             output_declarations: Vec::new(),
             runtime_tools: Vec::new(),
             metadata: serde_json::Value::Null,
+            provider_readiness_routing: None,
         };
         let plan = AgentTaskPlan::new("cook-plan", vec![task]);
         let args = [

@@ -185,11 +185,6 @@ assert_equals \
   "$(build_run_command "review lint --baseline" "${COMPONENT}" "${WORKSPACE}")" \
   "GitHub Actions baseline update selects local placement"
 
-assert_equals \
-  "homeboy --placement local review data-machine --path /tmp/workspace --report=pr-comment --changed-since origin/main" \
-  "$(build_review_report_command "${COMPONENT}" "${WORKSPACE}")" \
-  "GitHub Actions report retry selects local placement"
-
 unset GITHUB_ACTIONS HOMEBOY_ACTION_PLACEMENT_MODE
 
 assert_equals \
@@ -231,11 +226,6 @@ assert_equals \
   "differential review lint keeps changed scope"
 
 unset HOMEBOY_DIFFERENTIAL_GATING
-
-assert_equals \
-  "homeboy review data-machine --path /tmp/workspace --report=pr-comment --changed-since origin/main" \
-  "$(build_review_report_command "${COMPONENT}" "${WORKSPACE}")" \
-  "review report keeps path with changed-since"
 
 assert_equals \
   "review lint,review test" \
@@ -297,11 +287,6 @@ EXTRA_ARGS="--format json"
 
 unset SCOPE_MODE SCOPE_BASE_REF EXTRA_ARGS || true
 SCOPE_MODE="full"
-
-assert_equals \
-  "homeboy review data-machine --path /tmp/workspace --report=pr-comment" \
-  "$(build_review_report_command "${COMPONENT}" "${WORKSPACE}")" \
-  "review report keeps workspace path"
 
 assert_equals \
   "homeboy runs export --since 24h --output /tmp/workspace/homeboy-observations" \

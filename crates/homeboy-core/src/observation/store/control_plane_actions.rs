@@ -78,32 +78,14 @@ pub fn is_control_plane_lease_conflict_message(message: &str) -> bool {
 }
 
 impl ObservationStore {
-    /// Repair the pre-release migration state where an already-recorded schema
-    /// version omitted the resource authority tables. Normal initialization
-    /// creates them in migration 24; this guard makes an interrupted or skewed
-    /// historical database recover before it serves an action decision.
-    fn ensure_control_plane_resource_authority(&self) -> Result<()> {
-        self.connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS control_plane_resources (resource_type TEXT NOT NULL, resource_id TEXT NOT NULL, version TEXT NOT NULL, state TEXT NOT NULL, eligibility_json TEXT NOT NULL DEFAULT '{}', provenance_json TEXT NOT NULL DEFAULT '{}', PRIMARY KEY(resource_type, resource_id));
-             CREATE TABLE IF NOT EXISTS control_plane_resource_aliases (resource_type TEXT NOT NULL, alias TEXT NOT NULL, resource_id TEXT NOT NULL, PRIMARY KEY(resource_type, alias), FOREIGN KEY(resource_type, resource_id) REFERENCES control_plane_resources(resource_type, resource_id));
-             CREATE INDEX IF NOT EXISTS idx_control_plane_resource_aliases_target ON control_plane_resource_aliases(resource_type, resource_id);"
-        ).map_err(sqlite_error("ensure control-plane resource authority"))
-    }
-
     /// Whether resource projections can be read from this store.
     ///
-    /// A writable store creates the projection tables on demand. A read-only
-    /// store must not: `CREATE TABLE IF NOT EXISTS` has to read the schema,
-    /// so against a contended database it spends the whole read-only busy
-    /// budget and then fails as an unclassified internal error. Callers that
-    /// treat "busy" as "stop" (for example Cook-alias resolution in front of
-    /// a durable record read) then could not see it was busy, fell through,
-    /// and paid a second busy budget on the next read (#14832). A read-only
-    /// probe of `sqlite_master` instead reports contention as
-    /// `observation_store.busy` and an absent table as "no projection".
+    /// Every writable open has the projection tables from the baseline schema.
+    /// A read-only open of a missing store has none, so probe `sqlite_master`:
+    /// contention reports as `observation_store.busy` and an absent table as
+    /// "no projection" (#14832).
     pub(super) fn control_plane_resource_authority_readable(&self) -> Result<bool> {
         if !self.readonly {
-            self.ensure_control_plane_resource_authority()?;
             return Ok(true);
         }
         let tables: i64 = self
@@ -124,7 +106,6 @@ impl ObservationStore {
         &self,
         projections: &[ControlPlaneResourceProjection],
     ) -> Result<()> {
-        self.ensure_control_plane_resource_authority()?;
         self.connection
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(sqlite_error(
@@ -175,7 +156,6 @@ impl ObservationStore {
         &self,
         projection: &ControlPlaneResourceProjection,
     ) -> Result<()> {
-        self.ensure_control_plane_resource_authority()?;
         self.connection
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(sqlite_error("begin control-plane resource projection"))?;
@@ -372,7 +352,6 @@ impl ObservationStore {
             Option<&RunRecord>,
         ) -> Result<ControlPlaneActionFence>,
     ) -> Result<ControlPlaneEffectAdmission> {
-        self.ensure_control_plane_resource_authority()?;
         let transaction = begin_control_plane_write(
             &self.connection,
             "begin control-plane action intent admission",

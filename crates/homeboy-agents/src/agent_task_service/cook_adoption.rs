@@ -878,8 +878,8 @@ fn project_execution_placement(
     if let Some(decision) = record.execution_placement_decision() {
         finalization["execution_placement_decision"] = serde_json::json!(decision);
     }
-    if let Some(outcome) = record.metadata.get("execution_placement_outcome") {
-        finalization["execution_placement_outcome"] = outcome.clone();
+    if let Some(outcome) = record.execution_placement_outcome() {
+        finalization["execution_placement_outcome"] = serde_json::json!(outcome);
     }
 }
 
@@ -1194,7 +1194,6 @@ fn materialize_adoption_attempt_in_stores(
             .recover_for_adoption_with_runtime(
                 &recipe.cook_id,
                 &attempt.run_id,
-                None,
                 agent_task_lifecycle::execution_runner_id(),
                 |_| Ok(homeboy_core::controller_runtime::current()),
                 |cook_id| {
@@ -1481,6 +1480,7 @@ mod reuse_tests {
                 output_declarations: Vec::new(),
                 runtime_tools: Vec::new(),
                 metadata: Value::Null,
+                provider_readiness_routing: None,
             }],
         )
     }

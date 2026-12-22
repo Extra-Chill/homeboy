@@ -169,14 +169,13 @@ pub(super) fn prepare_through_admission(
         || super::cook_spine::provider_lookup_cancelled(lifecycle, cook_id, run_id),
         |error, _| {
             waited = true;
-            let _ = lifecycle.mutate_record(run_id, |record| {
-                record.metadata["lab_admission_wait"] =
-                    crate::agent_task_lifecycle::pending_admission_wait(
-                        &started_at,
-                        &error.message,
-                    );
-                true
-            });
+            let _ = lifecycle.record_admission_wait(
+                run_id,
+                Some(agent_task_lifecycle::AdmissionWait::owned(
+                    &started_at,
+                    &error.message,
+                )),
+            );
             let _ = report_cook_progress(
                 lifecycle,
                 observer,
@@ -190,12 +189,7 @@ pub(super) fn prepare_through_admission(
         || dispatcher.prepare_for_cook(),
     );
     if waited {
-        let _ = lifecycle.mutate_record(run_id, |record| {
-            record
-                .metadata
-                .as_object_mut()
-                .is_some_and(|metadata| metadata.remove("lab_admission_wait").is_some())
-        });
+        let _ = lifecycle.record_admission_wait(run_id, None);
     }
     match result {
         Ok(()) => Ok(ControlFlow::Continue(())),

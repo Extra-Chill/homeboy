@@ -15,9 +15,6 @@ This document defines the core primitives introduced for:
   - `HOMEBOY_STEP`
   - `HOMEBOY_SKIP`
 
-`execution.rs` now aliases legacy `ExtensionStepFilter` to `RunnerStepFilter` to keep command API
-stable while moving behavior to a reusable core primitive.
-
 ## Output parse primitive (core)
 
 `crates/homeboy-engine-primitives/src/output_parse.rs` (re-exported from `homeboy-core` as `crate::engine::output_parse`)

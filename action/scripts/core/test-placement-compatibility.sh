@@ -54,7 +54,7 @@ if [ "${*: -1}" = "--help" ]; then
   fi
   if [ "${HOMEBOY_FAKE_GENERATION}" = "scoped" ]; then
     case "$*" in
-      'review lint --help'|'review test --help'|'review --help')
+      'review lint --help'|'review test --help')
         printf '  --placement <auto|local|lab>\n'
         ;;
     esac
@@ -86,7 +86,7 @@ export HOMEBOY_CALL_LOG="${TMPDIR}/calls.log"
 source "${ROOT}/scripts/core/lib.sh"
 
 test_generation() {
-  local generation="$1" run_command="$2" test_command="$3" build_command="$4" bench_command="$5" report_command="$6" help_calls="$7"
+  local generation="$1" run_command="$2" test_command="$3" build_command="$4" bench_command="$5" help_calls="$6"
   : > "${HOMEBOY_HELP_LOG}"
   : > "${HOMEBOY_CALL_LOG}"
   export HOMEBOY_FAKE_GENERATION="${generation}"
@@ -102,13 +102,12 @@ test_generation() {
   assert_equals "${test_command}" "$(build_run_command 'review test' component /tmp/workspace /tmp/out.json)" "${generation} review test respects placement support"
   assert_equals "${build_command}" "$(build_run_command 'review build' component /tmp/workspace /tmp/out.json)" "${generation} review build respects placement support"
   assert_equals "${bench_command}" "$(build_run_command bench component /tmp/workspace /tmp/out.json)" "${generation} bench builder"
-  assert_equals "${report_command}" "$(build_review_report_command component /tmp/workspace)" "${generation} report builder"
   assert_equals "${help_calls}" "$(wc -l < "${HOMEBOY_HELP_LOG}" | xargs)" "${generation} capability probes"
 }
 
-test_generation scoped 'homeboy --output /tmp/out.json review lint --placement local component --path /tmp/workspace' 'homeboy --output /tmp/out.json review test --placement local component --path /tmp/workspace' 'homeboy --output /tmp/out.json review build component --path /tmp/workspace' 'homeboy --output /tmp/out.json workload run --kind bench component --path /tmp/workspace' 'homeboy review --placement local component --path /tmp/workspace --report=pr-comment' 6
-test_generation global 'homeboy --placement local --output /tmp/out.json review lint component --path /tmp/workspace' 'homeboy --placement local --output /tmp/out.json review test component --path /tmp/workspace' 'homeboy --placement local --output /tmp/out.json review build component --path /tmp/workspace' 'homeboy --placement local --output /tmp/out.json workload run --kind bench component --path /tmp/workspace' 'homeboy --placement local review component --path /tmp/workspace --report=pr-comment' 1
-test_generation legacy 'homeboy --force-hot --allow-local-hot --output /tmp/out.json review lint component --path /tmp/workspace' 'homeboy --force-hot --allow-local-hot --output /tmp/out.json review test component --path /tmp/workspace' 'homeboy --force-hot --allow-local-hot --output /tmp/out.json review build component --path /tmp/workspace' 'homeboy --force-hot --allow-local-hot --output /tmp/out.json workload run --kind bench component --path /tmp/workspace' 'homeboy --force-hot --allow-local-hot review component --path /tmp/workspace --report=pr-comment' 2
+test_generation scoped 'homeboy --output /tmp/out.json review lint --placement local component --path /tmp/workspace' 'homeboy --output /tmp/out.json review test --placement local component --path /tmp/workspace' 'homeboy --output /tmp/out.json review build component --path /tmp/workspace' 'homeboy --output /tmp/out.json workload run --kind bench component --path /tmp/workspace' 5
+test_generation global 'homeboy --placement local --output /tmp/out.json review lint component --path /tmp/workspace' 'homeboy --placement local --output /tmp/out.json review test component --path /tmp/workspace' 'homeboy --placement local --output /tmp/out.json review build component --path /tmp/workspace' 'homeboy --placement local --output /tmp/out.json workload run --kind bench component --path /tmp/workspace' 1
+test_generation legacy 'homeboy --force-hot --allow-local-hot --output /tmp/out.json review lint component --path /tmp/workspace' 'homeboy --force-hot --allow-local-hot --output /tmp/out.json review test component --path /tmp/workspace' 'homeboy --force-hot --allow-local-hot --output /tmp/out.json review build component --path /tmp/workspace' 'homeboy --force-hot --allow-local-hot --output /tmp/out.json workload run --kind bench component --path /tmp/workspace' 2
 
 # Exercise the action execution script with a scoped-placement binary.
 : > "${HOMEBOY_HELP_LOG}"

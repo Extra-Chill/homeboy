@@ -50,8 +50,8 @@ pub use control_plane_events::{
     is_log_heartbeat, PreparedControlPlaneEventAppend, CONTROL_PLANE_EVENT_RETENTION_LIMIT,
 };
 pub use runs::{
-    AgentTaskOrchestrationCandidates, RunMetadataRevision, DEFAULT_RUN_PAGE_LIMIT,
-    MAX_EXHAUSTIVE_RUN_ROWS, MAX_RUN_PAGE_LIMIT,
+    AgentTaskOrchestrationCandidates, AgentTaskRunStateRow, RunMetadataRevision,
+    DEFAULT_RUN_PAGE_LIMIT, MAX_EXHAUSTIVE_RUN_ROWS, MAX_RUN_PAGE_LIMIT,
 };
 pub use work_intents::{WorkIntent, WorkIntentDeferral, WorkIntentRetry};
 
