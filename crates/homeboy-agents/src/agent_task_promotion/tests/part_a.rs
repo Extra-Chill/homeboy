@@ -617,13 +617,16 @@ fn explicit_candidate_parent_lineage_relationships() {
             _ => unreachable!(),
         };
         git(&repo, &["checkout", "--detach", &candidate]);
-        let result = adopted_commit(&adopted_commit_options(
-            &temp,
-            &repo,
-            base.clone(),
-            candidate.clone(),
-            VerifyGateOptions::default(),
-        ));
+        let result = adopted_commit(
+            &adopted_commit_options(
+                &temp,
+                &repo,
+                base.clone(),
+                candidate.clone(),
+                VerifyGateOptions::default(),
+            ),
+            None,
+        );
         if let Some(refusal) = refusal {
             let error = result.err().expect(relationship);
             assert!(error.message.contains(refusal), "{relationship}: {error}");

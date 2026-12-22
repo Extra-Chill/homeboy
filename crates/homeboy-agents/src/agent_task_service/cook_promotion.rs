@@ -549,7 +549,12 @@ pub(crate) fn promote_attempt_in_store(
     run_id: &str,
 ) -> Result<AgentTaskPromotionReport> {
     let record = lifecycle_store.read_record_bounded(run_id)?;
-    agent_task_lifecycle::reject_retired_run_workspace_evidence(&record.metadata, run_id)?;
+    agent_task_lifecycle::reject_retired_attempt_evidence(
+        lifecycle_store,
+        Some(&record),
+        None,
+        run_id,
+    )?;
     let source = promotion_source_in_store(lifecycle_store, run_id)?;
     let selected_task_id = selected_candidate_task_id_in_store(lifecycle_store, run_id)?;
     let artifact_id = None;

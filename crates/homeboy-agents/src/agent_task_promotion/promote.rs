@@ -858,17 +858,23 @@ fn promote_with_provider_and_checkpoint_internal(
         );
     }
 
+    let mut options = options;
+    let harvested_base = release_destination_for_own_candidate(&options, &outcome)?;
+    if harvested_base.is_some() {
+        options.task_base_sha.clone_from(&harvested_base);
+    }
     // Adoption supplies an immutable commit candidate. It intentionally bypasses
     // provider artifact selection, but still uses the ordinary promotion/gates
     // implementation and durable checkpoint.
-    let committed_patch = adopted_commit(&options)?.ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "candidate_ref",
-            "candidate revision contains no changes after the recorded task base",
-            options.candidate_ref.clone(),
-            None,
-        )
-    })?;
+    let committed_patch =
+        adopted_commit(&options, harvested_base.as_deref())?.ok_or_else(|| {
+            Error::validation_invalid_argument(
+                "candidate_ref",
+                "candidate revision contains no changes after the recorded task base",
+                options.candidate_ref.clone(),
+                None,
+            )
+        })?;
     promote_committed_changes(
         &options,
         checkpoint,
@@ -878,6 +884,29 @@ fn promote_with_provider_and_checkpoint_internal(
         None,
         committed_patch,
     )
+}
+
+/// The base of the adopted commit when this attempt itself harvested it. The
+/// outcome records that base, so adoption needs no other base evidence, and a
+/// superseded attempt's candidate still on the checkout is released exactly as
+/// ordinary promotion releases it. Any other commit is the operator's own.
+fn release_destination_for_own_candidate(
+    options: &AgentTaskPromotionRequest,
+    outcome: &AgentTaskOutcome,
+) -> Result<Option<String>> {
+    let (Some(candidate), Some(path)) = (
+        outcome.candidate.as_ref().filter(|candidate| {
+            options.candidate_ref.as_deref() == Some(candidate.candidate_sha.as_str())
+        }),
+        options.source_worktree_path.as_deref(),
+    ) else {
+        return Ok(None);
+    };
+    super::destination::check_run(path, options.source_run_id.as_deref())?;
+    if align_superseded_head(path, options, outcome, candidate, None)?.is_none() {
+        release_base_residue(path, options, outcome, candidate)?;
+    }
+    Ok(Some(candidate.base_sha.clone()))
 }
 
 fn promote_candidate(

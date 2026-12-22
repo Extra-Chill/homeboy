@@ -27,8 +27,12 @@ pub(crate) struct AdoptionMergeProof {
     pub(crate) resolved_base_tree: String,
 }
 
+/// `harvested_base` is the base recorded with a candidate Homeboy itself
+/// harvested: the whole delta since it is the candidate, however many commits
+/// or merged parents that took.
 pub(crate) fn adopted_commit(
     options: &AgentTaskPromotionRequest,
+    harvested_base: Option<&str>,
 ) -> Result<Option<AdoptionAdmission>> {
     let Some(worktree_path) = options.source_worktree_path.as_deref() else {
         return Ok(None);
@@ -80,7 +84,9 @@ pub(crate) fn adopted_commit(
         }
     }
 
-    let (base_ref, historical_task_base, adoption_merge) = if options.candidate_ref.is_some() {
+    let (base_ref, historical_task_base, adoption_merge) = if let Some(base) = harvested_base {
+        (base.to_string(), Some(base.to_string()), None)
+    } else if options.candidate_ref.is_some() {
         resolve_adoption_candidate_base(
             worktree_path,
             &candidate,
