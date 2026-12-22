@@ -4,6 +4,15 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.563.0] - 2026-12-22
+
+### Added
+- validate launches and return the run ID before admission
+
+### Fixed
+- let CI finish before updating a head that is behind its base
+- stop pre-upgrade processes from restarting the upgraded daemon
+
 ## [0.562.3] - 2026-12-22
 
 ### Fixed
