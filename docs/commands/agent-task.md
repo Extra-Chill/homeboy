@@ -675,12 +675,18 @@ durable record to converge and then reports one of:
 | --- | --- | --- |
 | `cancelled` | The run is durably cancelled. | `0` |
 | `terminal_without_cancellation` | The run reached another terminal state first; that result is authoritative. | `0` |
-| `deferred_for_terminal_provider` | A provider had already reserved a terminal result, so cancellation was deliberately not applied and the run stays joinable for that import. | `0` |
+| `deferred_for_terminal_provider` | A provider had already reserved a terminal result, so cancelling that one attempt was deliberately not applied and the run stays joinable for that import. | `0` |
 | `cancellation_requested` | Cancellation is durably accepted, but the run had not reached a terminal state when the bound expired. | `124` |
 
 `cancellation_requested` carries the run id, the wait accounting, and a
 `status_command` to check convergence. The bound means `cancel` always returns:
 it never prints a terminal-sounding word and then blocks.
+
+A cancellation that was accepted but has not settled acknowledges
+`accepted_pending`, and its message names what is still pending. `failed` (exit
+`1`) means the cancellation itself failed, and names the cause. Cancelling a
+whole Cook uses the same 15s to let a finished provider's result import, then
+stops the worker that imported it; the candidate is kept.
 
 ### Independent task plans
 
