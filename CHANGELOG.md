@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.3] - 2026-12-22
+
+### Changed
+- index the stale-job and workflow-child lookups
+
+### Fixed
+- stop the test wrapper hiding crashes and lost output, and leaking temp directories
+
 ## [0.565.2] - 2026-12-22
 
 ### Fixed
