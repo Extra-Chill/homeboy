@@ -185,6 +185,59 @@ if ! perl -0777 -ne 'exit(/HOMEBOY_TEST_STALL_SECONDS must be a positive integer
     exit 1
 fi
 
+# Slow reader (#21063): a list larger than the pipe buffers arrives whole when
+# the binary exits while the runner is blocked on stdout. The first write fills
+# the stdout pipe, so the runner is blocked with nothing of the second accepted
+# when the binary exits. `held` leaves a descendant holding the output pipe and
+# `nonblocking` gives the runner a non-blocking stdout.
+print_list='
+    printf "%s" "$TMPDIR" > "$1"
+    [ "$2" != held ] || sleep 30 &
+    exec perl -e "\$list = join q(), map { sprintf qq(%063d\\n), \$_ } 1 .. 2100;
+        syswrite STDOUT, \$list, 65536; select undef, undef, undef, 0.2;
+        syswrite STDOUT, \$list, length(\$list), 65536"
+'
+list_to_reader() {
+    name="$1" mode="$2" reader="$3"
+    {
+        set +e
+        if [ "$mode" = nonblocking ]; then
+            perl -MIO::Handle -e 'STDOUT->blocking(0) or die "blocking: $!\n"'
+        fi
+        run_bounded sh -c "$print_list" sh "$scratch/$name-tmp" "$mode" 2>"$scratch/$name.stderr"
+        echo "$?" >"$scratch/$name.status"
+    } | sh -c "$reader" >"$scratch/$name.stdout"
+}
+list_cases="blocking-1 blocking-2 blocking-3 blocking-4 held-1 nonblocking-1"
+for case in $list_cases; do
+    list_to_reader "$case" "${case%-*}" 'sleep 1; cat' &
+done
+(HOMEBOY_TEST_STALL_SECONDS=1 list_to_reader unread-stall blocking 'sleep 4') &
+(HOMEBOY_TEST_TIMEOUT_SECONDS=1 list_to_reader unread-deadline blocking 'sleep 4') &
+list_to_reader closed blocking 'exit 0' &
+wait
+for case in $list_cases; do
+    lines="$(wc -l < "$scratch/$case.stdout")"
+    if [ "$(cat "$scratch/$case.status")" -ne 0 ] || [ "$lines" -ne 2100 ]; then
+        echo "slow reader ($case) received $lines of 2100 lines, status $(cat "$scratch/$case.status")" >&2
+        exit 1
+    fi
+done
+# Both deadlines still stop a runner whose reader never reads, and a reader that
+# went away is a reported failure. Each one still removes the temp root.
+while read -r case expected message; do
+    if [ "$(cat "$scratch/$case.status")" -ne "$expected" ] ||
+        ! grep -q "$message" "$scratch/$case.stderr" ||
+        [ -e "$(cat "$scratch/$case-tmp")" ]; then
+        echo "$case: status $(cat "$scratch/$case.status"), expected $expected with \"$message\" and no temp root" >&2
+        exit 1
+    fi
+done <<'CASES'
+unread-stall 124 completed no test for 1s
+unread-deadline 124 exceeded suite deadline 1s
+closed 1 output could not be forwarded
+CASES
+
 # Linux only: the runner is a child subreaper, so orphaned descendants are
 # reparented to it. It must reap them while the test binary is still running;
 # otherwise they accumulate as zombies for the whole suite and a runner

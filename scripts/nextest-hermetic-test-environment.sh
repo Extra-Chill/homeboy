@@ -166,7 +166,7 @@ unset hermetic_git_system_config
 # (default 900). HOMEBOY_TEST_TIMEOUT_SECONDS (default 3600) is the generous
 # absolute backstop. HOMEBOY_TEST_ALLOW_UNBOUNDED=1 with
 # HOMEBOY_TEST_TIMEOUT_SECONDS=unbounded disables both.
-exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -MIO::Handle -e '
+exec perl -MPOSIX=setsid,WNOHANG,EAGAIN,EINTR,PIPE_BUF -MTime::HiRes=time -MIO::Handle -e '
     my $timeout_value = $ENV{HOMEBOY_TEST_TIMEOUT_SECONDS};
     my $unbounded = defined($timeout_value) && $timeout_value eq "unbounded"
         && ($ENV{HOMEBOY_TEST_ALLOW_UNBOUNDED} // "") eq "1";
@@ -196,6 +196,10 @@ exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -MIO::Handle -e '
     }
     close $output_writer;
     $output->blocking(0);
+    # A reader that went away must surface as a failed write, not kill this
+    # process before it cleans up. Set after the fork so the binary keeps the
+    # default.
+    $SIG{PIPE} = "IGNORE";
     my $discard_tmpdir = sub {
         return if $ENV{HOMEBOY_TEST_KEEP_TMPDIR};
         my $tmpdir = $ENV{TMPDIR};
@@ -285,18 +289,23 @@ exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -MIO::Handle -e '
     # second, which bounds that rare missed wake instead of leaving it to the
     # stall bound. The backstop is an alarm.
     my $binary = $ARGV[0] // "test binary";
+    my $abort = sub {
+        my ($status, $message) = @_;
+        alarm 0;
+        print STDERR "hermetic test environment: test binary $binary $message; terminating its process group\n";
+        $cleanup->();
+        $discard_tmpdir->();
+        exit $status;
+    };
     if (defined $timeout_seconds) {
-        $SIG{ALRM} = sub {
-            print STDERR "hermetic test environment: test binary $binary exceeded suite deadline ${timeout_seconds}s; terminating its process group\n";
-            $cleanup->();
-            $discard_tmpdir->();
-            exit 124;
-        };
+        $SIG{ALRM} = sub { $abort->(124, "exceeded suite deadline ${timeout_seconds}s") };
         alarm $timeout_seconds;
     }
     pipe(my $wake, my $waker) or die "pipe: $!\n";
     $_->blocking(0) for $wake, $waker;
-    $SIG{CHLD} = sub { syswrite $waker, "x" };
+    # A full wake pipe already holds a wake, so a failed write here is harmless,
+    # but it must not replace the errno of the call this signal interrupted.
+    $SIG{CHLD} = sub { local $!; syswrite $waker, "x" };
     # A test completed when libtest reports a result: a pretty `... ok`
     # line, a JSON test event, or under `-q` a `.`, `F` or `i` mark that
     # extends a line made only of marks (with its ` N/M` count). The current
@@ -304,16 +313,35 @@ exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -MIO::Handle -e '
     my $result = qr/\.\.\. (?:ok|FAILED|ignored)\b|"type": ?"test",.*"event": ?"(?:ok|failed|ignored)"/;
     my $quiet = qr/^[.Fi]+(?: \d+\/\d+)?$/;
     my ($last_completion, $line) = (time, "");
+    # Seconds the next wait may take; stops the binary once it has stalled.
+    my $wait_limit = sub {
+        return 1 unless defined $stall_seconds;
+        my $remaining = $last_completion + $stall_seconds - time;
+        $abort->(124, "completed no test for ${stall_seconds}s") if $remaining <= 0;
+        return $remaining < 1 ? $remaining : 1;
+    };
+    # Write all of a chunk to stdout, however slowly it is read. Stdout may be
+    # blocking, and its flags are shared with other processes, so wait until it
+    # is writable and then write no more than a writable pipe accepts whole.
+    # That keeps every wait inside select, where both deadlines apply.
+    my $write_all = sub {
+        my ($chunk) = @_;
+        for (my $offset = 0; $offset < length $chunk;) {
+            my $writable = "";
+            vec($writable, fileno(STDOUT), 1) = 1;
+            next unless select(undef, $writable, undef, $wait_limit->()) > 0;
+            my $written = syswrite(STDOUT, $chunk, PIPE_BUF, $offset);
+            if (defined $written) { $offset += $written; next; }
+            $abort->(1, "output could not be forwarded: $!") unless $! == EINTR || $! == EAGAIN;
+        }
+    };
     # Forward available output: 1 when some was forwarded, 0 at end of
     # output, undef when none is available yet.
     my $forward = sub {
-        my $read = sysread($output, my $chunk, 65536);
+        my ($read, $chunk);
+        do { $read = sysread($output, $chunk, 65536) } while !defined $read && $! == EINTR;
+        $abort->(1, "output could not be read: $!") unless defined $read || $! == EAGAIN;
         return $read unless $read;
-        for (my $offset = 0; $offset < $read;) {
-            my $written = syswrite(STDOUT, $chunk, $read - $offset, $offset);
-            last unless defined $written;
-            $offset += $written;
-        }
         my @parts = split /\n/, $chunk, -1;
         for my $index (0 .. $#parts) {
             my $current = $line . $parts[$index];
@@ -322,6 +350,7 @@ exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -MIO::Handle -e '
                 || ($parts[$index] =~ /[.Fi]/ && $current =~ $quiet);
             $line = $index < $#parts ? "" : substr($current, -4096);
         }
+        $write_all->($chunk);
         return 1;
     };
     my ($exit, $output_open) = (undef, 1);
@@ -335,29 +364,21 @@ exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -MIO::Handle -e '
             last if $reaped == 0;
             if ($reaped == $child || $reaped < 0) { $exit = $?; last WAIT; }
         }
-        my $remaining;
-        if (defined $stall_seconds) {
-            $remaining = $last_completion + $stall_seconds - time;
-            if ($remaining <= 0) {
-                print STDERR "hermetic test environment: test binary $binary completed no test for ${stall_seconds}s; terminating its process group\n";
-                $cleanup->();
-                $discard_tmpdir->();
-                exit 124;
-            }
-        }
-        $remaining = 1 if !defined $remaining || $remaining > 1;
         my $watched = "";
         vec($watched, fileno($wake), 1) = 1;
         vec($watched, fileno($output), 1) = 1 if $output_open;
-        next unless select(my $ready = $watched, undef, undef, $remaining) > 0;
+        next unless select(my $ready = $watched, undef, undef, $wait_limit->()) > 0;
         sysread($wake, my $drained, 4096) if vec($ready, fileno($wake), 1);
         if ($output_open && vec($ready, fileno($output), 1)) {
             my $forwarded = $forward->();
             $output_open = 0 if defined $forwarded && !$forwarded;
         }
     }
-    alarm 0;
+    # Everything the binary wrote is already in the pipe, so an empty pipe ends
+    # the drain even while a descendant holds it open. The deadlines still apply:
+    # the reader may be slow.
     1 while $output_open && $forward->();
+    alarm 0;
     $cleanup->();
     $discard_tmpdir->();
     exit($exit >> 8);
