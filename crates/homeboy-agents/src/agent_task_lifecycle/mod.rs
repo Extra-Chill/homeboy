@@ -46,6 +46,7 @@ mod cook_liveness;
 pub(crate) mod cook_run_state;
 mod cook_workspace_restore;
 pub use cook_baselines::live_cook_baseline_paths;
+pub(crate) use cook_baselines::{live_cook_use, LiveCookUse};
 mod detached_handoff;
 mod durable_progress;
 #[cfg(any(test, feature = "test-support"))]

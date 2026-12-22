@@ -229,6 +229,41 @@ fn live_identities() -> HashMap<u32, String> {
         .collect()
 }
 
+/// One reading of the process table, asked whether anything uses a directory.
+pub(crate) struct ProcessTable(Vec<ProcessInfo>);
+
+impl ProcessTable {
+    pub(crate) fn read() -> Self {
+        Self(snapshot(true))
+    }
+
+    /// The live process using `root`: its cwd is inside, or its command line
+    /// names it. `Err` when the table could not be read, because then nothing
+    /// proves `root` is unused.
+    pub(crate) fn using(&self, root: &Path) -> Result<Option<u32>, &'static str> {
+        if !self
+            .0
+            .iter()
+            .any(|process| process.pid == std::process::id())
+        {
+            return Err("the process table could not be read");
+        }
+        let name = root.to_string_lossy();
+        Ok(self
+            .0
+            .iter()
+            .find(|process| {
+                !process.zombie
+                    && (process.command.contains(name.as_ref())
+                        || process
+                            .cwd
+                            .as_ref()
+                            .is_some_and(|cwd| cwd.starts_with(root)))
+            })
+            .map(|process| process.pid))
+    }
+}
+
 enum Signal {
     Term,
     Kill,

@@ -75,6 +75,44 @@ pub fn live_cook_baseline_paths(store: &AgentTaskLifecycleStore) -> Result<HashS
     Ok(paths)
 }
 
+/// Runs and checkouts a live Cook can still act on.
+pub(crate) struct LiveCookUse {
+    pub(crate) runs: HashSet<String>,
+    pub(crate) paths: HashSet<PathBuf>,
+}
+
+/// Every attempt of a Cook that is running, promoting, or has a continuation
+/// waiting, plus each checkout a live Cook, gate or verification run names. An
+/// attempt can be terminal while its Cook still decides what to do with it.
+pub(crate) fn live_cook_use(store: &AgentTaskLifecycleStore) -> Result<LiveCookUse> {
+    let mut used = LiveCookUse {
+        runs: HashSet::new(),
+        paths: live_cook_baseline_paths(store)?,
+    };
+    if !store
+        .observation_db_path()
+        .try_exists()
+        .map_err(|error| Error::internal_io(error.to_string(), None))?
+    {
+        return Ok(used);
+    }
+    for record in store.read_live_cook_candidates()? {
+        let cook_id = record.metadata["cook_id"]
+            .as_str()
+            .unwrap_or(&record.run_id);
+        if let Some(index) = super::lifecycle_store::projected_cook_index_in_store(store, cook_id)?
+        {
+            used.runs
+                .extend(index.attempts.into_iter().map(|entry| entry.run_id));
+        }
+        used.runs.insert(record.run_id);
+    }
+    for run in &used.runs {
+        used.paths.extend(plan_workspaces(store, run)?);
+    }
+    Ok(used)
+}
+
 fn plan_workspaces(store: &AgentTaskLifecycleStore, run_id: &str) -> Result<Vec<PathBuf>> {
     let plan_path = store.controller_plan_path(run_id);
     if !plan_path.try_exists().map_err(|error| {

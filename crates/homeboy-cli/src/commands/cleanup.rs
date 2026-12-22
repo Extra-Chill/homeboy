@@ -3059,6 +3059,12 @@ fn run_cleanup_category(
                         // time to report, rather than being killed at the wall.
                         runtime_tmp_scan_deadline(deadline),
                     )?;
+                    // Trees inside retained workspaces are not candidates of their
+                    // own here, but the capacity they free is part of the total.
+                    let trees = &output.dependency_trees;
+                    let trees_complete = trees.complete;
+                    let estimated_inodes = output.estimated_inodes + trees.estimated_inodes;
+                    let reclaimed_inodes = output.reclaimed_inodes + trees.reclaimed_inodes;
                     category_from_output(
                         CONTROLLER_SCRATCH_METADATA,
                         apply,
@@ -3066,12 +3072,17 @@ fn run_cleanup_category(
                             candidate_count: output.candidate_count,
                             applied_count: output.applied_count,
                             skipped_count: output.skipped_count,
-                            estimated_bytes: output.estimated_bytes,
-                            reclaimed_bytes: output.reclaimed_bytes,
+                            estimated_bytes: output.estimated_bytes + trees.estimated_bytes,
+                            reclaimed_bytes: output.reclaimed_bytes + trees.reclaimed_bytes,
                         },
                         output,
                     )
                     .map(|mut category| {
+                        category.estimated_inodes = Some(estimated_inodes);
+                        category.reclaimed_inodes = Some(reclaimed_inodes);
+                        if !trees_complete {
+                            category.inventory_completeness = "partial".to_string();
+                        }
                         if let Some(next) =
                             category.output.get("next_command").and_then(Value::as_str)
                         {

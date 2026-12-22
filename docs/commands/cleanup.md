@@ -88,6 +88,33 @@ until the deadline, so `skipped_count`, retained byte estimates, and reason
 counts summarize the inspected page rather than just the JSON detail rows.
 A partial page carries `next_cursor` and an exact `next_command`.
 
+The recovery window keeps recoverable code, so dependency and build trees inside
+a retained workspace go earlier: once the owning run is terminal and its owner
+process is dead, a pass removes them even when the checkout is dirty or
+unpushed. Source, `.git`, untracked work, and recovery evidence stay for the
+full window.
+
+- The `repo-artifacts` declarations decide what is reconstructable, including
+  nested install scopes and a declared minimum age. A tree that contains tracked
+  files, untracked files Git does not ignore, or a nested Git checkout stays, and
+  so does a tree that is a symlink or is reached through one.
+- A workspace stays untouched while a process works in it or names it, or while a
+  live Cook, a waiting continuation, or a gate can use it. This is checked again
+  immediately before each tree is removed. Unreadable evidence also retains it.
+- `dependency_trees` in the category output reports these trees, their bytes and
+  inodes, and retention reasons apart from the whole-workspace counts. The
+  category's byte and inode totals include both.
+- The pass gives this work at most half of its remaining time. `complete: false`
+  means that it stopped early; the next apply resumes. A finished workspace is
+  not scanned again.
+
+When the scratch volume is below its free-byte or free-inode reserve
+(`retention.shared_store_reserve_bytes`, `retention.shared_store_reserve_inodes`),
+the recovery window of released workspaces shortens to one day, once they have no
+removable trees left. `dependency_trees.recovery_window` reports it. Only the
+window changes: run, owner, dirty/unpushed, and recovery-evidence checks still
+apply, and `--older-than-days` still takes precedence.
+
 Use `--full` (alias `--verbose`) on the original invocation to capture all detail rows for that
 page without expanding the scan. For a synchronous apply, pair
 it with `--output ./cleanup.json` to keep the evidence from that pass. For a
@@ -353,7 +380,7 @@ apply.
 | `runtime-tmp` | `homeboy self cleanup-runtime-tmp` | Orphaned Homeboy runtime temp entries | Owner id recorded in the entry | `retention.runtime_tmp_days` plus byte/count budgets; entries whose owner process is running are preserved |
 | `leaked-test-homes` | — (aggregate only) | Isolated test homes abandoned by killed test processes, under `$TMPDIR`, `/tmp`, `/var/tmp`, `/dev/shm` | `hb-test-<pid>-` filename marker directly under a scanned root, plus a liveness probe on that PID; the database is deliberately **not** consulted | Fixed 1h floor, not operator-overridable, plus a 2 GiB retained-byte ceiling that relaxes the floor for the oldest *abandoned* entries only. A running owner, an unrecorded owner, a symlink, and a non-directory are all unreachable |
 | `release-artifacts` | — (aggregate only) | Superseded durable release copies under `<artifact-root>/release/<repo>/<version>/` | Version directory under a repository directory in the release store; the database is deliberately **not** consulted. `orphaned-artifact-bytes` cannot reach these — they are referenced by durable release records and correctly inventory as zero orphans | `retention.release_artifact_max_count` (default 5) and `retention.release_artifact_max_bytes` (default 2 GiB), both per repository, stricter wins. The newest release of every repository is structurally unreachable, a fixed 1h floor covers an in-flight publication, and retention is monotone in age. Sizes are hardlink-corrected, so the numbered and canonical copies of one payload are billed once |
-| `controller-scratch` | — (aggregate only) | Released controller scratch resources, including ephemeral attempt Git worktrees | Scratch index ownership with pid liveness; a linked worktree is proved by Git's own two-way `.git`/`gitdir` pointers, never by a database join | Released leases use `retention.controller_scratch_recovery_days` (14); interrupted and orphaned leases retain their separate safety window. `--older-than-days` overrides lease age, not recovery artifact age. A linked attempt worktree is additionally retained unless every commit reachable from its HEAD is already reachable from a branch, tag, or remote-tracking ref in its source repository. Removal goes through `git worktree remove`; a worktree that cannot be unregistered is reported and retained, never deleted behind Git. A terminal attempt's checkout is preserved before removal as `commits.patch` plus tracked changes and untracked files up to 4 MiB in total (smallest first); untracked files over that bound are listed (paths and bytes) in the recovery record as `omitted_untracked`, the record and the `preserved_workspaces` entry are marked `partial`, and `partially_preserved_workspace_count` counts them. Once a run's last lease is removed, its empty `attempts/<run>/` directory is removed too Also owns `<artifact_root>/controller-scratch-recovery/<run>`: reclaimed once the run is terminal, none of its leases remain on disk, and it is older than `retention.controller_scratch_recovery_days` (14); `--older-than-days` does not apply to it |
+| `controller-scratch` | — (aggregate only) | Released controller scratch resources, including ephemeral attempt Git worktrees | Scratch index ownership with pid liveness; a linked worktree is proved by Git's own two-way `.git`/`gitdir` pointers, never by a database join | Released leases use `retention.controller_scratch_recovery_days` (14); interrupted and orphaned leases retain their separate safety window. `--older-than-days` overrides lease age, not recovery artifact age. A linked attempt worktree is additionally retained unless every commit reachable from its HEAD is already reachable from a branch, tag, or remote-tracking ref in its source repository. Removal goes through `git worktree remove`; a worktree that cannot be unregistered is reported and retained, never deleted behind Git. A terminal attempt's checkout is preserved before removal as `commits.patch` plus tracked changes and untracked files up to 4 MiB in total (smallest first); untracked files over that bound are listed (paths and bytes) in the recovery record as `omitted_untracked`, the record and the `preserved_workspaces` entry are marked `partial`, and `partially_preserved_workspace_count` counts them. Once a run's last lease is removed, its empty `attempts/<run>/` directory is removed too Also owns `<artifact_root>/controller-scratch-recovery/<run>`: reclaimed once the run is terminal, none of its leases remain on disk, and it is older than `retention.controller_scratch_recovery_days` (14); `--older-than-days` does not apply to it. Dependency and build trees inside a retained workspace do not wait for that window; see [Controller Scratch](#controller-scratch) |
 | `shared-cargo-targets` | — (aggregate only) | Shared Cargo target stores | Directories under the resolved shared Cargo target root | `retention.shared_store_days` and byte budget for lifecycle-backed stores; stores without a last-used record must pass the mtime idle floor. Active leases and locks protect stores |
 | `caller-cargo-targets` | — (aggregate only) | Cargo target directories Homeboy did not create, under the OS temp dir, the runtime temp root, controller scratch, and the parent directories of registered component checkouts (at most 4 levels deep), plus the XDG cache dir and `$HOME` (at most 2 levels deep, hidden entries skipped, `.rustc_info.json` required) | Cargo's `CACHEDIR.TAG` signature plus a Cargo layout (`debug/`, `release/`, or `.rustc_info.json`); targets inside a Git worktree (owned by `repo-artifacts`) and Homeboy-managed stores (owned by `shared-cargo-targets`) are never candidates | Fixed 24h idle floor over the newest top-level entry and `.fingerprint` mtime. A running process whose `CARGO_TARGET_DIR` names the target, a held `.cargo-lock`, and a registered caller-owned explicit target all retain. Not part of unattended retention |
 
