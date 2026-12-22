@@ -533,9 +533,7 @@ mod tests {
             let request = serde_json::from_value(serde_json::json!({"task_id":"task", "executor":{"backend":"fixture"}, "instructions":"edit", "workspace":{"root":f.controller}})).unwrap();
             let plan = AgentTaskPlan::new("timeout-plan", vec![request]);
             let mut record = lifecycle::submit_plan(&plan, Some("timeout-run")).unwrap();
-            record
-                .ensure_metadata_object()
-                .insert("runner_id".into(), serde_json::json!("lab"));
+            record.set_runner_binding_for_test(Some("lab"), None);
             let bytes = std::fs::read(&f.bundle).unwrap();
             use sha2::Digest;
             let checksum = format!("{:x}", sha2::Sha256::digest(&bytes));

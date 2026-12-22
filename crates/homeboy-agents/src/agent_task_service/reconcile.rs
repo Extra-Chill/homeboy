@@ -2350,6 +2350,9 @@ mod tests {
     fn fleet_reconcile_cancels_a_verifiably_gone_runner_job_with_reconciler_provenance() {
         with_isolated_home(|_| {
             register_orchestration_driver();
+            let _runner = agent_task_lifecycle::RunnerContinuationTestGuard::install(Box::new(
+                super::super::tests::RunnerAuthorityFixture::removed(),
+            ));
             let run_id = "reconcile-gone-runner-job";
             stale_runner_backed_run(run_id, &uuid::Uuid::new_v4().to_string());
 
@@ -2361,10 +2364,7 @@ mod tests {
                 cancelled.state(),
                 homeboy_lifecycle_contract::RunExecutionState::Cancelled
             );
-            assert_eq!(
-                cancelled.cancellation_reason(),
-                Some("runner_job_not_found")
-            );
+            assert_eq!(cancelled.cancellation_reason(), Some("runner_removed"));
             let provenance = cancelled
                 .cancellation()
                 .unwrap()
@@ -2373,14 +2373,14 @@ mod tests {
                 .unwrap();
             assert_eq!(provenance["actor"], "fleet-reconciler");
             assert_eq!(provenance["cause"], "reconcile");
-            assert_eq!(provenance["reason"], "runner_job_not_found");
+            assert_eq!(provenance["reason"], "runner_removed");
             assert_eq!(
                 provenance["evidence"]["runner_job"]["observation"],
-                "not_found"
+                "runner_removed"
             );
             assert_eq!(
                 provenance["evidence"]["runner_job"]["source"],
-                "local_job_store"
+                "runner_configuration"
             );
             assert_ne!(
                 provenance["reason"], "runner_job_unverified_after_daemon_restart",
@@ -2586,6 +2586,9 @@ mod tests {
             jobs.start(job.id).expect("runner job started");
             jobs.cancel(job.id, "runner job ended")
                 .expect("runner job terminal");
+            let _runner = agent_task_lifecycle::RunnerContinuationTestGuard::install(Box::new(
+                super::super::tests::RunnerAuthorityFixture::removed(),
+            ));
             let run_id = "reconcile-terminal-runner-job";
             stale_runner_backed_run(run_id, &job.id.to_string());
 
