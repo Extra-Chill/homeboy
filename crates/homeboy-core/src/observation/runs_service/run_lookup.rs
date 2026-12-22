@@ -66,14 +66,15 @@ fn canonicalize_lab_run_label_matches(matches: Vec<RunRecord>) -> Vec<RunRecord>
     dedupe_runner_execution_mirrors(matches).canonical
 }
 
-/// Durable Lab job lineage `(runner_id, job_id)` identifying the single logical
-/// execution behind a run record and its mirrors. A controller caller record
-/// and its `runner-exec` / `runner_execution` mirrors all resolve to the same
+/// Durable daemon job identity `(runner_id, job_id)`: the one answer to whether
+/// a run has a daemon job, and the single logical execution behind a run record
+/// and its mirrors. A controller caller record and its `runner-exec` / `runner_execution` mirrors all resolve to the same
 /// lineage, so this is the canonical key for collapsing mirror rows into one
 /// logical execution (`run_lookup` disambiguation; `runs list` dedup #9629).
-/// Returns `None` for local runs with no Lab lineage.
+/// Returns `None` for runs no daemon job was bound to. An execution record's
+/// `execution_id` is then only a run label, never a job to ask the daemon about.
 pub fn lab_run_lineage(run: &RunRecord) -> Option<(String, String)> {
-    let local = || {
+    let lab_identity = || {
         let lab = run.metadata_json.get("lab")?;
         let runner_id = lab
             .pointer("/runner/id")
@@ -83,11 +84,21 @@ pub fn lab_run_lineage(run: &RunRecord) -> Option<(String, String)> {
             .pointer("/remote_job/id")
             .or_else(|| lab.get("remote_job_id"))
             .and_then(Value::as_str)?;
-        Some((runner_id.to_string(), job_id.to_string()))
+        Some((runner_id, job_id))
     };
-    local().or_else(|| {
-        runner_evidence::with_runner_evidence(|provider| provider.mirrored_runner_job_identity(run))
-    })
+    let execution_identity = || {
+        let record = run.metadata_json.get("runner_execution_record")?;
+        let runner_id = record.get("runner_id").and_then(Value::as_str)?;
+        // A job is bound to the run before its planned record is replaced.
+        let job_id = record
+            .get("job_id")
+            .or_else(|| run.metadata_json.get("runner_job_id"))
+            .and_then(Value::as_str)?;
+        Some((runner_id, job_id))
+    };
+    lab_identity()
+        .or_else(execution_identity)
+        .map(|(runner_id, job_id)| (runner_id.to_string(), job_id.to_string()))
 }
 
 /// Outcome of collapsing a run list to one canonical row per logical execution.
@@ -314,8 +325,7 @@ pub fn refresh_selected_mirrored_daemon_evidence_best_effort(
 ) {
     if let Some(err) = refresh_selected_mirrored_daemon_evidence(store, run) {
         let (runner_id, job_id) =
-            runner_evidence::with_runner_evidence(|p| p.mirrored_runner_job_identity(run))
-                .expect("selected refresh errors only for mirrored runner jobs");
+            lab_run_lineage(run).expect("selected refresh errors only for mirrored runner jobs");
         eprintln!(
             "Warning: could not refresh mirrored Lab runner evidence for `{}` (runner `{runner_id}`, job `{job_id}`): {}. Inspect it with `homeboy runner job logs {runner_id} {job_id}`.",
             run.id, err.message,
@@ -327,9 +337,7 @@ pub fn refresh_selected_mirrored_daemon_evidence_best_effort(
 /// local observation store. A missing job is a reportable reconciliation
 /// outcome rather than a warning from an unrelated refresh sweep.
 pub fn selected_mirrored_daemon_job_status(run: &RunRecord) -> Result<Option<String>> {
-    let Some((runner_id, job_id)) =
-        runner_evidence::with_runner_evidence(|p| p.mirrored_runner_job_identity(run))
-    else {
+    let Some((runner_id, job_id)) = lab_run_lineage(run) else {
         return Ok(None);
     };
     match runner_evidence::with_runner_evidence(|p| {
@@ -364,7 +372,7 @@ pub fn refresh_selected_mirrored_daemon_evidence(
     store: &ObservationStore,
     run: &RunRecord,
 ) -> Option<Error> {
-    let _ = runner_evidence::with_runner_evidence(|p| p.mirrored_runner_job_identity(run))?;
+    lab_run_lineage(run)?;
 
     runner_evidence::with_runner_evidence(|p| p.refresh_run(store, run)).err()
 }
@@ -406,16 +414,9 @@ pub(crate) fn refresh_mirrored_runs_until(
     let mut running: std::collections::HashSet<String> =
         runs.iter().map(|run| run.id.clone()).collect();
     visit_until_shutdown(runs, shutdown, |run| {
-        let Some((runner_id, job_id)) =
-            runner_evidence::with_runner_evidence(|p| p.mirrored_runner_job_identity(&run))
-        else {
+        let Some((runner_id, job_id)) = lab_run_lineage(&run) else {
             return;
         };
-        // Labels such as `runner-exec:<runner>:daemon` or `…-lab-hydration-N`
-        // are not daemon job IDs; refreshing them can never succeed.
-        if !is_daemon_job_id(&job_id) {
-            return;
-        }
         let err = match runner_evidence::with_runner_evidence(|p| p.refresh_run(store, &run)) {
             Ok(refresh) => {
                 let settled = super::reconcile_owned_stale_running_run_with_snapshot(
@@ -472,11 +473,6 @@ fn visit_until_shutdown<T>(
     }
 }
 
-/// Whether a mirrored job identity names a daemon job (daemon job IDs are UUIDs).
-fn is_daemon_job_id(job_id: &str) -> bool {
-    uuid::Uuid::parse_str(job_id).is_ok()
-}
-
 /// Refresh failures that prove the mirrored job will never be found again.
 /// Anything else (transport, timeouts) is treated as transient.
 fn unrecoverable_refresh_reason(err: &crate::error::Error) -> Option<&'static str> {
@@ -523,12 +519,40 @@ mod completion_sweep_tests {
     }
 
     #[test]
-    fn non_daemon_job_labels_are_not_refreshed() {
-        assert!(!is_daemon_job_id("runner-exec:homeboy-lab:daemon"));
-        assert!(!is_daemon_job_id(
-            "cook-detached-aa665a74-dc82-4673-9bd4-aa8b74dde3cf-attempt-1-a77c6c0f-lab-hydration-0"
-        ));
-        assert!(is_daemon_job_id("74641d5e-dcb5-4b6a-b7ea-291841e5fc28"));
+    fn execution_records_name_a_daemon_job_only_once_one_is_bound() {
+        let job = "74641d5e-dcb5-4b6a-b7ea-291841e5fc28";
+        let planned = serde_json::json!({
+            "execution_id": "lab-gate-1", "runner_id": "lab", "status": "planned",
+        });
+        let mut accepted = planned.clone();
+        accepted["job_id"] = job.into();
+        for (metadata, expected) in [
+            (
+                serde_json::json!({ "runner_execution_record": planned }),
+                None,
+            ),
+            // The controller died between binding the job and replacing the
+            // planned record: the job may still be live, so it must be found.
+            (
+                serde_json::json!({ "runner_job_id": job, "runner_execution_record": planned }),
+                Some(job),
+            ),
+            (
+                serde_json::json!({ "runner_execution_record": accepted }),
+                Some(job),
+            ),
+        ] {
+            let run = RunRecord {
+                metadata_json: metadata,
+                ..Default::default()
+            };
+            assert_eq!(
+                lab_run_lineage(&run),
+                expected.map(|job| ("lab".to_string(), job.to_string())),
+                "{}",
+                run.metadata_json
+            );
+        }
     }
 
     #[test]

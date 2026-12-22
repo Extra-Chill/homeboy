@@ -896,6 +896,44 @@ mod tests {
         );
     }
 
+    /// A Lab gate that never reached a daemon has only its own label as an
+    /// `execution_id`. Asking a runner about that label can only fail, which
+    /// used to read as "runner unavailable" and keep the row running forever.
+    #[test]
+    fn run_without_a_daemon_job_settles_when_its_owner_is_dead() {
+        with_isolated_home(|_home| {
+            let _xdg = homeboy_core::test_support::EnvVarGuard::unset("XDG_DATA_HOME");
+            let store = ObservationStore::open_initialized().expect("store");
+            let mut run = ownerless_running_run("lab-gate-1", minutes_ago(1));
+            run.kind = "runner_execution".to_string();
+            run.metadata_json = serde_json::json!({
+                "kind": "runner_exec",
+                "runner_id": "homeboy-lab",
+                "homeboy_run_owner": { "pid": 4242 },
+                "runner_execution_record": {
+                    "execution_id": "lab-gate-1",
+                    "runner_id": "homeboy-lab",
+                    "transport": "pre_handoff",
+                    "status": "planned",
+                },
+            });
+            store.import_run(&run).expect("import gate run");
+            let reconcile = |owner_alive: bool| {
+                let running = running_runs(&store, 1000).expect("runs");
+                reconcile_orphaned_running_runs(&store, running, false, |_| owner_alive)
+                    .expect("reconcile")
+            };
+
+            assert!(reconcile(true).is_empty(), "a live owner keeps its run");
+            let reconciled = reconcile(false);
+
+            assert_eq!(reconciled.len(), 1);
+            assert_eq!(reconciled[0].reason, "owner_process_not_running");
+            let settled = store.get_run("lab-gate-1").expect("read").expect("run");
+            assert_eq!(settled.status, RunStatus::Stale.as_str());
+        });
+    }
+
     #[test]
     fn targeted_reconcile_preserves_a_terminal_refresh() {
         with_isolated_home(|_home| {
