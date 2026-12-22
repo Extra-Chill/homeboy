@@ -4,6 +4,18 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.564.0] - 2026-12-22
+
+### Added
+- reclaim dependency trees from finished controller-scratch workspaces and shorten retention under pressure
+
+### Changed
+- runner phase projection as a typed field
+
+### Fixed
+- keep isolated gate temp on disk and report storage failures honestly
+- run cleanup on the host whose worktrees it cleans
+
 ## [0.563.2] - 2026-12-22
 
 ### Changed
