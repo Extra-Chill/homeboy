@@ -528,12 +528,11 @@ pub(crate) fn recover_recipe_attempt_with_stores(
 pub(super) fn can_replace_pre_execution_attempt(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> bool {
-    record.metadata["pre_execution_failure"].is_object()
-        && record.provider_executions_consumed() == 0
+    record.runner_phase().failure().is_object() && record.provider_executions_consumed() == 0
 }
 
 pub fn retryable_pre_execution_failure(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
-    let failure = &record.metadata["pre_execution_failure"];
+    let failure = record.runner_phase().failure();
     !record.has_cook_agent_progress()
         && (failure["retryable"] == Value::Bool(true)
             || failure["phase"] == "local_retry_supervisor"
@@ -589,7 +588,7 @@ pub(crate) fn pre_execution_failure_details(
     record: Option<&agent_task_lifecycle::AgentTaskRunRecord>,
     error: &Error,
 ) -> PreExecutionFailureDetails {
-    let failure = record.and_then(|record| record.metadata.get("pre_execution_failure"));
+    let failure = record.and_then(|record| record.runner_phase().pre_execution_failure.as_ref());
     let retryable = failure
         .and_then(|failure| failure.get("retryable"))
         .and_then(Value::as_bool)
@@ -1231,9 +1230,13 @@ mod tests {
             let record = lifecycle
                 .record_pre_execution_failure(run_id, &plan, "transport_dispatch", &error)
                 .unwrap();
-            assert!(record.metadata.get("pre_execution_failure").is_none());
+            assert!(record.runner_phase().pre_execution_failure.is_none());
             assert_eq!(
-                record.metadata["transport_follow_up_failure"]["message"],
+                record
+                    .runner_phase()
+                    .transport_follow_up_failure
+                    .as_ref()
+                    .unwrap()["message"],
                 blocker
             );
             assert_eq!(record.provider_executions_consumed(), 1);
@@ -1887,10 +1890,10 @@ mod tests {
                 .read_aggregate(run_id)
                 .expect("read aggregate");
             assert_eq!(
-                record.metadata["pre_execution_failure"]["phase"],
+                record.runner_phase().failure()["phase"],
                 "transport_dispatcher_prepare"
             );
-            assert!(record.metadata["pre_execution_failure"]["message"]
+            assert!(record.runner_phase().failure()["message"]
                 .as_str()
                 .expect("recovery message")
                 .contains("recovered orphaned durable cook recipe"));

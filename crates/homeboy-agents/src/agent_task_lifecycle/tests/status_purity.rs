@@ -79,7 +79,11 @@ fn reconcile_apply_owns_the_transitions_status_does_not_perform() {
         let projected = store.read_record(runner).unwrap();
         assert_eq!(projected.state(), RunExecutionState::Succeeded);
         assert_eq!(
-            projected.metadata["terminal_transport_recovery"],
+            projected
+                .runner_phase()
+                .terminal_transport_recovery
+                .as_ref()
+                .unwrap(),
             "persisted_runner_job_events"
         );
         assert!(store.read_aggregate(runner).is_ok());

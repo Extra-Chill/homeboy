@@ -519,9 +519,10 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         attach_live_cook_observation(&mut value, &record);
         if value["phase"].is_null() {
             value["phase"] = record
-                .metadata
-                .get("phase")
-                .cloned()
+                .runner_phase()
+                .phase
+                .as_ref()
+                .map(|phase| json!(phase))
                 .unwrap_or_else(|| value["live_phase"]["phase"].clone());
         }
         value["elapsed_seconds"] = json!(agent_task_service::cook_elapsed_seconds(
@@ -1441,7 +1442,7 @@ pub(super) fn diagnosed_failures(aggregate: &AgentTaskAggregate) -> Vec<Diagnose
             task_id: outcome.task_id.clone(),
             classification,
             phase: outcome
-                .metadata
+                .outputs
                 .get("phase")
                 .and_then(Value::as_str)
                 .map(str::to_string),

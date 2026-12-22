@@ -405,7 +405,7 @@ fn diagnose_projects_causal_pre_execution_provider_evidence() {
         let run_id = "run-cli-diagnose-provider-pre-execution";
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("submit plan");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["pre_execution_failure"] = serde_json::json!({
+            record.runner_phase_for_test().pre_execution_failure = Some(serde_json::json!({
                 "phase": "worktree_provider_lookup",
                 "error_code": "validation.invalid_argument",
                 "message": "worktree provider `fixture` ensure command failed with exit code 1",
@@ -418,7 +418,7 @@ fn diagnose_projects_causal_pre_execution_provider_evidence() {
                         "stderr": "Error: Primary checkout for \"php-transformer\" does not exist. Clone it first.\nextra context",
                     },
                 },
-            });
+            }));
         })
         .expect("record provider failure");
 
@@ -496,7 +496,7 @@ fn diagnose_reads_a_finished_workflow_cook_item_as_its_cook() {
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("submit plan");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.metadata["cook_id"] = json!(run_id);
-            record.metadata["pre_execution_failure"] = json!({
+            record.runner_phase_for_test().pre_execution_failure = Some(json!({
                 "phase": "worktree_provider_lookup",
                 "error_code": "validation.invalid_argument",
                 "message": "worktree provider `fixture` ensure command failed with exit code 1",
@@ -508,7 +508,7 @@ fn diagnose_reads_a_finished_workflow_cook_item_as_its_cook() {
                         "stderr": "Error: Primary checkout does not exist.",
                     },
                 },
-            });
+            }));
         })
         .expect("record Cook failure");
 
@@ -647,12 +647,12 @@ fn continuation_lost_to_runner_build_skew_diagnoses_as_version_skew() {
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("submit plan");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.metadata["cook_id"] = json!("cook-build-skew");
-            record.metadata["pre_execution_failure"] = json!({
+            record.runner_phase_for_test().pre_execution_failure = Some(json!({
                 "phase": "pre_provider",
                 "error_code": "internal.unexpected",
                 "message": "terminal Cook continuation exited with status 1",
                 "details": {},
-            });
+            }));
             record.set_cook_continuation_for_test(Some(agent_task_lifecycle::CookContinuation {
                 work: Some(agent_task_lifecycle::CookContinuationWork {
                     cook_id: "cook-build-skew".into(),
@@ -854,7 +854,11 @@ fn historical_cook_snapshot_failure_projects_lifecycle_admission() {
         .expect("record snapshot failure");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.metadata["cook_id"] = serde_json::json!("cook-snapshot-parent");
-            record.metadata["pre_execution_failure"]["details"] = serde_json::json!({
+            record
+                .runner_phase_for_test()
+                .pre_execution_failure
+                .as_mut()
+                .unwrap()["details"] = serde_json::json!({
                 "classification": "snapshot_construction",
                 "recovery": {
                     "owner": "homeboy_snapshot_staging",
@@ -934,7 +938,7 @@ fn current_non_cook_snapshot_failure_keeps_admitted_lab_replay_actionable() {
         )
         .expect("record snapshot failure");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["pre_execution_failure"]["details"] = serde_json::json!({
+            record.runner_phase_for_test().pre_execution_failure.as_mut().unwrap()["details"] = serde_json::json!({
                 "classification": "snapshot_construction",
                 "recovery": {
                     "owner": "durable_lifecycle",
@@ -1220,15 +1224,15 @@ fn diagnose_preserves_controller_admission_hash_io_without_provider_replay() {
 
         let record = agent_task_lifecycle::reconcile_status(run_id).expect("load failed run");
         assert_eq!(
-            record.metadata["pre_execution_failure"]["phase"],
+            record.runner_phase().failure()["phase"],
             "controller_admission"
         );
         assert_eq!(
-            record.metadata["pre_execution_failure"]["error_code"],
+            record.runner_phase().failure()["error_code"],
             "internal.io_error"
         );
         assert_eq!(
-            record.metadata["pre_execution_failure"]["details"]["context"],
+            record.runner_phase().failure()["details"]["context"],
             "hash pinned controller executable"
         );
         assert_eq!(record.provider_executions_consumed(), 0);
@@ -1299,7 +1303,7 @@ fn lab_preacceptance_io_is_structured_in_diagnose_and_durable_evidence() {
         )
         .expect("persist Lab transport failure");
         assert_eq!(
-            persisted.metadata["pre_execution_failure"]["details"]["source_error"]["retryable"],
+            persisted.runner_phase().failure()["details"]["source_error"]["retryable"],
             true
         );
 
@@ -1313,7 +1317,7 @@ fn lab_preacceptance_io_is_structured_in_diagnose_and_durable_evidence() {
         assert!(record.provider_handles.is_empty());
         assert_eq!(record.provider_executions_consumed(), 0);
         assert_eq!(
-            record.metadata["pre_execution_failure"]["details"]["lab_transport_attempt_receipt"]
+            record.runner_phase().failure()["details"]["lab_transport_attempt_receipt"]
                 ["acceptance"],
             "no_job_accepted"
         );
@@ -1323,13 +1327,13 @@ fn lab_preacceptance_io_is_structured_in_diagnose_and_durable_evidence() {
             "not_found"
         );
         let persisted_receipt =
-            &record.metadata["pre_execution_failure"]["details"]["lab_transport_attempt_receipt"];
+            &record.runner_phase().failure()["details"]["lab_transport_attempt_receipt"];
         assert!(persisted_receipt["error"]["message"]
             .as_str()
             .is_some_and(
                 |message| message.contains("No such file") || message.contains("not found")
             ));
-        let source_error = &record.metadata["pre_execution_failure"]["details"]["source_error"];
+        let source_error = &record.runner_phase().failure()["details"]["source_error"];
         assert_eq!(source_error["code"], "internal.io_error");
         assert_eq!(source_error["retryable"], true);
         assert!(source_error["details"]["context"]
@@ -1478,7 +1482,7 @@ fn lab_preacceptance_io_is_structured_in_diagnose_and_durable_evidence() {
                 .as_str()
                 .expect("full source context")
         ));
-        let summary_message = record.metadata["pre_execution_failure"]["message"]
+        let summary_message = record.runner_phase().failure()["message"]
             .as_str()
             .expect("bounded durable failure summary");
         assert!(summary_message.chars().count() <= 512);
@@ -2813,14 +2817,11 @@ fn assert_cook_rearm_queue_ownership(block_capacity: bool) {
             assert_eq!(terminal.state(), RunExecutionState::Failed, "{terminal:#?}");
             assert_eq!(terminal.provider_executions_consumed(), 0);
             assert_eq!(
-                terminal.metadata["pre_execution_failure"]["error_code"],
+                terminal.runner_phase().failure()["error_code"],
                 "resource.capacity_reserve"
             );
-            assert_eq!(
-                terminal.metadata["pre_execution_failure"]["retryable"],
-                false
-            );
-            assert!(terminal.metadata["pre_execution_failure"]["message"]
+            assert_eq!(terminal.runner_phase().failure()["retryable"], false);
+            assert!(terminal.runner_phase().failure()["message"]
                 .as_str()
                 .expect("specific cause")
                 .contains("Filesystem reserve shortfall"));
@@ -5661,7 +5662,7 @@ fn diagnose_keeps_running_runner_ownership_as_observation_not_root_cause() {
             record.updated_at = Some(chrono::Utc::now().to_rfc3339());
             record.set_runner_binding_for_test(Some("homeboy-lab"), None);
             record.metadata["cook_progress"] = json!({ "phase": "provider_start" });
-            record.metadata["phase"] = json!("provider_execution");
+            record.runner_phase_for_test().phase = Some("provider_execution".into());
             record.provider_activity = Some(
                 serde_json::from_value(json!({
                     "sub_phase": "tool",
@@ -5976,8 +5977,8 @@ fn controller_proxy_run_uses_transport_recovery_without_provider_dispatch() {
         let record = agent_task_lifecycle::reconcile_status("run-cli-transport-proxy")
             .expect("proxy state preserved");
         assert_eq!(record.state(), RunExecutionState::Queued);
-        assert_eq!(record.metadata["retryable"], true);
-        assert_eq!(record.metadata["transport_recovery"], "required");
+        assert_eq!(record.runner_phase().retryable, Some(true));
+        assert!(record.runner_phase().transport_recovery_required);
     });
 }
 
@@ -7666,15 +7667,15 @@ fn run_plan_fails_fast_when_required_secret_env_is_missing() {
             .expect("pre-execution failure remains inspectable");
         assert_eq!(failed.state(), RunExecutionState::Failed);
         assert_eq!(
-            failed.metadata["pre_execution_failure"]["phase"],
+            failed.runner_phase().failure()["phase"],
             "prepare_plan_for_execution"
         );
         assert_eq!(
-            failed.metadata["pre_execution_failure"]["failure_code"],
+            failed.runner_phase().failure()["failure_code"],
             "secret_env"
         );
         assert_eq!(
-            failed.metadata["pre_execution_failure"]["provider_executions_consumed"],
+            failed.runner_phase().failure()["provider_executions_consumed"],
             0
         );
     });

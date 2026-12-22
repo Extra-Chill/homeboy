@@ -552,6 +552,11 @@ pub(super) fn provenance_build_skew_root_cause(
         })
         .or_else(|| ProvenanceBuildSkew::parse(&record.metadata.to_string()))
         .or_else(|| {
+            serde_json::to_string(record.runner_phase())
+                .ok()
+                .and_then(|phase| ProvenanceBuildSkew::parse(&phase))
+        })
+        .or_else(|| {
             serde_json::to_string(&record.cook_continuation())
                 .ok()
                 .and_then(|continuation| ProvenanceBuildSkew::parse(&continuation))
@@ -729,7 +734,7 @@ pub(super) fn persisted_cook_failure_diagnostic(
             data: diagnostic.get("details").cloned().unwrap_or(Value::Null),
         });
     }
-    if let Some(failure) = record.metadata.get("pre_execution_failure") {
+    if let Some(failure) = &record.runner_phase().pre_execution_failure {
         let details = failure.get("details")?;
         if let Some(receipt) = lab_transport_receipt_from_details(details) {
             return Some(CollectedDiagnostic {

@@ -123,7 +123,7 @@ pub(super) fn lab_admission_wait_exhausted(details: &Value) -> bool {
 pub(super) fn durable_transient_pre_execution_failure(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> bool {
-    let failure = &record.metadata["pre_execution_failure"];
+    let failure = record.runner_phase().failure();
     record.state() == homeboy_lifecycle_contract::RunExecutionState::Failed
         && !lab_admission_wait_exhausted(&failure["details"])
         && failure["retryable"] == true
@@ -145,7 +145,7 @@ pub(super) fn durable_transient_pre_execution_failure(
         // An operator-authorized placement transition already decided how
         // this attempt continues; it is not an automatic replacement.
         && record.execution_placement_transition().is_none()
-        && homeboy_runner_contract::find_resource_guard_stop(&record.metadata).is_none()
+        && record.resource_guard_stop().is_none()
 }
 
 /// Replace retryable runner-side and transport failures, not deterministic

@@ -701,10 +701,10 @@ esac
             attempt(&store, 2, "run-2");
             lifecycle::rewrite_record_for_test("run-2", |record| {
                 record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Failed);
-                record.metadata["pre_execution_failure"] = json!({
+                record.runner_phase_for_test().pre_execution_failure = Some(json!({
                     "phase": "transport_dispatcher_prepare",
                     "message": "Lab runner refused the Cook",
-                });
+                }));
             })
             .unwrap();
             let blocker = advance(&mut child, &args, true, 1).unwrap_err().message;

@@ -1222,8 +1222,8 @@ fn cook_continue_reports_active_runner_work_with_a_watch_command() {
                 record.set_runner_status_for_test(homeboy_core::api_jobs::JobStatus::Running);
                 record.metadata = serde_json::json!({
                     "provider_run_ids": ["fixture-provider-run-1"],
-                    "phase": "provider_execution",
                 });
+                record.runner_phase_for_test().phase = Some("provider_execution".into());
             },
         )
         .expect("record active runner and provider evidence");

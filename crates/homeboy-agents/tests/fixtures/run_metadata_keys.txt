@@ -72,7 +72,6 @@ annotation normalized_from
 annotation original_manifest_id
 annotation payload
 annotation payload_schema
-annotation phase_activity
 annotation plan_sha256
 annotation prompt_source
 annotation provider_error
@@ -165,14 +164,12 @@ decisional idempotency_key
 decisional intentional_no_change
 decisional intentional_no_change_verified
 decisional interrupted_owner
-decisional kind
 decisional lab
 decisional lab_pre_execution_circuit
 decisional lab_priority
 decisional local_command
 decisional local_provider_ownership
 decisional lost_accepted_runner_job
-decisional managed_recovery
 decisional managed_service_supervisor
 decisional managed_services
 decisional materialization_execution_ids
@@ -187,10 +184,7 @@ decisional optional_failure
 decisional parent_run_id
 decisional partial_delivery
 decisional pending_operator_feedback
-decisional phase
-decisional phase_started_at
 decisional plan_id
-decisional pre_execution_failure
 decisional pre_execution_recovery
 decisional prompt_input_v1
 decisional provider
@@ -205,7 +199,6 @@ decisional publication
 decisional publication_identity
 decisional queue_only
 decisional reclaimed_stale_running
-decisional reconciliation
 decisional recovered_controller_disconnect
 decisional recovery_review_form
 decisional remote_plan_path
@@ -215,7 +208,6 @@ decisional retries
 decisional retry_of
 decisional retry_origin
 decisional retry_root
-decisional retryable
 decisional route
 decisional run_id
 decisional runner_availability
@@ -234,10 +226,7 @@ decisional stop_reason
 decisional task_ids
 decisional terminal_failure_classification
 decisional terminal_phase
-decisional terminal_transport_recovery
 decisional timeout_recovery
-decisional transport_follow_up_failure
-decisional transport_recovery
 decisional workspace
 decisional workspace_root
 decisional worktree_provision

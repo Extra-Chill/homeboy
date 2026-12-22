@@ -5307,9 +5307,7 @@ pub(crate) fn phase(record: &AgentTaskRunRecord) -> Option<String> {
         RunExecutionState::Failed | RunExecutionState::PartialFailure
     ) {
         return Some(
-            if record.metadata["pre_execution_failure"].is_object()
-                && !record.has_cook_agent_progress()
-            {
+            if record.runner_phase().failure().is_object() && !record.has_cook_agent_progress() {
                 "pre_execution_failure"
             } else if crate::agent_task_lifecycle::CookRunState::of(record).recoverable {
                 "candidate_recoverable"
@@ -5320,14 +5318,12 @@ pub(crate) fn phase(record: &AgentTaskRunRecord) -> Option<String> {
         );
     }
     if record.state() == RunExecutionState::CandidateRecoverable
-        && record.metadata["transport_follow_up_failure"].is_object()
+        && record.runner_phase().transport_follow_up_failure.is_some()
         && crate::agent_task_lifecycle::CookRunState::of(record).recoverable
     {
         return Some("candidate_recoverable".to_string());
     }
-    if record.is_controller_pre_provider_phase()
-        && record.metadata["phase"] == "source_materialization"
-    {
+    if record.is_controller_pre_provider_phase() && record.is_materializing_source() {
         return Some("source_materialization".to_string());
     }
     // A queued execution step, or one parked in `pending_resource_admission`,
@@ -5373,9 +5369,9 @@ pub(crate) fn phase(record: &AgentTaskRunRecord) -> Option<String> {
         })
         .or_else(|| {
             record
-                .metadata
-                .get("phase")
-                .and_then(|value| value.as_str())
+                .runner_phase()
+                .phase
+                .as_deref()
                 .filter(|value| !value.trim().is_empty())
                 .map(|value| bounded(value, STATE_BOUND))
         })
@@ -5569,10 +5565,11 @@ fn blocker(
     }
     // Retain the original failure message even when agent evidence disproves
     // a legacy pre-execution classification.
-    if let Some(failure) = record
-        .metadata
-        .get("transport_follow_up_failure")
-        .or_else(|| record.metadata.get("pre_execution_failure"))
+    let phase = record.runner_phase();
+    if let Some(failure) = phase
+        .transport_follow_up_failure
+        .as_ref()
+        .or(phase.pre_execution_failure.as_ref())
     {
         if let Some(message) = failure["message"]
             .as_str()
@@ -5614,7 +5611,7 @@ fn blocker(
         record.state(),
         RunExecutionState::Failed | RunExecutionState::PartialFailure
     ) {
-        if let Some(stop) = homeboy_runner_contract::find_resource_guard_stop(&record.metadata) {
+        if let Some(stop) = record.resource_guard_stop() {
             return Some(ControlPlaneBlocker {
                 details: None,
                 code: Some(stop.violation.blocker_code()),
@@ -7834,15 +7831,15 @@ mod tests {
             AgentTaskRunRecord::new_queued(AGENT_TASK_RUN, "plan", "/plan", "2026-01-01T00:00:00Z");
         let mut active = record.clone();
         record.set_state_for_test(RunExecutionState::Failed);
-        record.metadata["phase"] = json!("in_flight");
+        record.runner_phase_for_test().phase = Some("in_flight".into());
         record.metadata["cook_progress"] = json!({"phase": "in_flight"});
-        record.metadata["pre_execution_failure"] = json!({
+        record.runner_phase_for_test().pre_execution_failure = Some(json!({
             "phase": "lab_staging_controller",
             "error_code": "checkpoint.stage_intent",
             "message": "checkpoint.stage_intent failed closed",
             "details": {},
             "provider_executions_consumed": 0
-        });
+        }));
         let resource = project_record(&record, None, None).expect("project failed attempt");
         assert_eq!(resource.phase.as_deref(), Some("pre_execution_failure"));
         let blocker = resource.blocker.expect("root cause");
@@ -7924,9 +7921,9 @@ mod tests {
             "submitted_at": chrono::Utc::now().to_rfc3339(),
             "updated_at": chrono::Utc::now().to_rfc3339(),
             "plan_path": "/plan",
+            "runner_phase": {"phase": "source_materialization"},
             "metadata": {
                 "runner_id": "selected-lab",
-                "phase": "source_materialization",
                 "cook_progress": {"phase": "provider_start", "updated_at": "1970-01-01T00:00:01Z"}
             }
         }))

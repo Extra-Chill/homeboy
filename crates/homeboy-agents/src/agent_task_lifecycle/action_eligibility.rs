@@ -241,7 +241,7 @@ fn resource_guard_blocks_replay(record: &AgentTaskRunRecord, state: &CookRunStat
     matches!(
         state.phase,
         CookRunPhase::Failed | CookRunPhase::PartialFailure
-    ) && homeboy_runner_contract::find_resource_guard_stop(&record.metadata).is_some()
+    ) && record.resource_guard_stop().is_some()
 }
 
 fn resume_availability(
@@ -288,18 +288,12 @@ fn resume_availability(
     }
     match state.phase {
         CookRunPhase::Queued => {
-            if record.is_controller_pre_provider_phase()
-                && record.metadata["phase"] == "source_materialization"
-            {
+            if record.is_controller_pre_provider_phase() && record.is_materializing_source() {
                 return unavailable("source materialization is controller-owned and has no runner job yet; watch or cancel this exact attempt");
             }
             if super::is_transport_proxy(record)
                 || (record.runner_id().is_some()
-                    && record
-                        .metadata
-                        .get("phase")
-                        .and_then(serde_json::Value::as_str)
-                        == Some("retry"))
+                    && record.runner_phase().phase.as_deref() == Some("retry"))
             {
                 return unavailable(if record.runner_job_id().is_some() {
                     "runner-owned transport proxy has a live job; watch or reconcile the runner job instead of dispatching again"
@@ -912,9 +906,10 @@ mod tests {
     #[test]
     fn queued_runner_proxy_retry_is_not_resumable_but_local_queue_is() {
         let mut proxy = record(RunExecutionState::Queued);
-        proxy.metadata["kind"] = serde_json::json!("lab_offload_controller_proxy");
+        proxy.runner_phase_for_test().kind =
+            Some(crate::agent_task_lifecycle::LabRecordKind::LabOffloadControllerProxy);
         proxy.set_runner_binding_for_test(Some("runner-7"), None);
-        proxy.metadata["phase"] = serde_json::json!("retry");
+        proxy.runner_phase_for_test().phase = Some("retry".into());
 
         let resume = lifecycle_action_eligibility(&proxy, None)
             .actions

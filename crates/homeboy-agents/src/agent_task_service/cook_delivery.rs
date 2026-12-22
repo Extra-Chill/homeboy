@@ -115,8 +115,7 @@ impl CookOutcome {
 
     /// Record the `pre_execution_failure` status of a run that failed before
     /// any provider work, beside the failure the same commit records.
-    pub(crate) fn record_pre_execution_failure(metadata: &mut Value) {
-        let failure = &metadata["pre_execution_failure"];
+    pub(crate) fn record_pre_execution_failure(metadata: &mut Value, failure: &Value) {
         let status =
             if failure["details"]["classification"] == super::cook_test_baseline::BASELINE_RED {
                 CookStatus::BaselineRed

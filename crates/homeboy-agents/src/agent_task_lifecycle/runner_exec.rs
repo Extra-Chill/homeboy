@@ -1291,17 +1291,15 @@ pub fn record_lab_offload_submission_intent_in_store(
     });
     handoff.submission_key = Some(submission_key);
     handoff.payload_fingerprint = None;
-    let metadata = record.ensure_metadata_object();
-    metadata.insert("phase".to_string(), json!("waiting_for_runner_capacity"));
-    metadata.insert(
-        "phase_activity".to_string(),
-        json!("durable runner submission intent recorded; waiting for runner capacity"),
-    );
     lifecycle_store.advance_record(
         &mut record,
         AgentTaskAdvance::PendLabHandoff,
         |record, write| {
             record.set_lab_handoff(write, Some(handoff));
+            record.runner_phase_mut(write).enter(
+                "waiting_for_runner_capacity",
+                "durable runner submission intent recorded; waiting for runner capacity",
+            );
             Ok(())
         },
     )?;

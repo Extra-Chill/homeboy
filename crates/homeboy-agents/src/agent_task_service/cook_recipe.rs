@@ -4971,22 +4971,16 @@ mod tests {
         )
         .unwrap();
         let fail = |retryable: bool| {
-            lifecycle_store
-                .mutate_record("retry", |record| {
-                    record
-                        .set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Failed);
-                    let metadata = record.ensure_metadata_object();
-                    metadata.insert("provider_run_ids".into(), serde_json::json!([]));
-                    metadata.insert(
-                        "pre_execution_failure".into(),
-                        serde_json::json!({
-                            "phase": "lab_staging_controller",
-                            "retryable": retryable,
-                        }),
-                    );
-                    true
-                })
-                .unwrap();
+            let mut record = lifecycle_store.read_record("retry").unwrap();
+            record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Failed);
+            record
+                .ensure_metadata_object()
+                .insert("provider_run_ids".into(), serde_json::json!([]));
+            record.runner_phase_for_test().pre_execution_failure = Some(serde_json::json!({
+                "phase": "lab_staging_controller",
+                "retryable": retryable,
+            }));
+            lifecycle_store.write_record(&record).unwrap();
         };
 
         fail(false);

@@ -2439,7 +2439,7 @@ fn retryable_cook_attempt(
     let retryable_pre_execution_failure =
         replaces_source_attempt || super::retryable_pre_execution_failure(source);
     agent_task_lifecycle::admit_lab_pre_execution_replay(source, &source_recipe_attempt.plan)?;
-    if source.metadata["pre_execution_failure"].is_object() && !retryable_pre_execution_failure {
+    if source.runner_phase().failure().is_object() && !retryable_pre_execution_failure {
         return Ok(None);
     }
     let acceptance_repair = source.acceptance.as_ref().is_some_and(|acceptance| {
@@ -3976,10 +3976,15 @@ mod tests {
                 record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Failed);
                 record.metadata["cook_id"] = json!(cook_id);
                 record.metadata["cook_attempt"] = json!(1);
-                record.metadata["pre_execution_failure"] = json!({
-                "phase": "runner_preflight",
-                "retryable": true,
-                });
+                true
+            })
+            .expect("fail source attempt");
+        store
+            .advance_runner_phase(run_id, |record, write| {
+                record.runner_phase_mut(write).pre_execution_failure = Some(json!({
+                    "phase": "runner_preflight",
+                    "retryable": true,
+                }));
                 true
             })
             .expect("mark retryable source attempt");
@@ -4230,7 +4235,7 @@ mod tests {
                 homeboy_lifecycle_contract::RunExecutionState::Failed
             );
             assert_eq!(
-                status.metadata["pre_execution_failure"]["phase"],
+                status.runner_phase().failure()["phase"],
                 "retry_preparation"
             );
             assert!(status.totals.is_some());

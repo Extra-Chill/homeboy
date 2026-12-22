@@ -3038,16 +3038,16 @@ fn disconnected_proxy_projects_terminal_child_aggregate_once_reachable() {
         record.runner_job_id(),
         Some("00000000-0000-0000-0000-000000000123")
     );
-    assert!(record.metadata.get("pre_execution_failure").is_none());
+    assert!(record.runner_phase().pre_execution_failure.is_none());
     let mut running_snapshot = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
     running_snapshot.job.status = homeboy_core::api_jobs::JobStatus::Running;
     running_snapshot.events.clear();
     reconcile_runner_job_snapshot_in_store(&lifecycle_store, &mut record, &running_snapshot)
         .expect("remote process heartbeat is retained");
-    assert_eq!(record.metadata["phase"], "executing");
+    assert_eq!(record.runner_phase().phase.as_deref(), Some("executing"));
     let heartbeat = record.updated_at.clone().expect("confirmed heartbeat");
 
-    record.annotate_runner_disconnected();
+    record.annotate_runner_disconnected(&SealedWrite::for_test());
     assert!(record.runner_disconnected());
     assert_eq!(record.stale_running_reason(), Some("runner_disconnected"));
     assert_eq!(record.updated_at, Some(heartbeat));

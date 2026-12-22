@@ -89,7 +89,7 @@ fn lost_exec_response_reconciles_the_single_accepted_durable_job() {
             homeboy_lifecycle_contract::RunExecutionState::Running
         );
         assert_eq!(record.runner_job_id(), Some("job-8525"));
-        assert!(record.metadata.get("pre_execution_failure").is_none());
+        assert!(record.runner_phase().pre_execution_failure.is_none());
     });
 }
 

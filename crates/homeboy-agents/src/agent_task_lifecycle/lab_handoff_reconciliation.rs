@@ -119,7 +119,7 @@ pub fn run_owes_candidate_follow_up_in_store(
     run_id: &str,
 ) -> Result<bool> {
     match lifecycle_store.read_record(&sanitize_run_id(run_id)) {
-        Ok(record) => Ok(record.metadata.get("transport_follow_up_failure").is_some()
+        Ok(record) => Ok(record.runner_phase().transport_follow_up_failure.is_some()
             || record
                 .metadata
                 .get("candidate_preserved")
@@ -158,21 +158,6 @@ pub(crate) fn expire_unaccepted_lab_handoff_in_store(
     let expired_at = now_timestamp();
     let record_run_id = record.run_id.clone();
     let runner_id = record.runner_id().unwrap_or_default().to_string();
-    let metadata = record.ensure_metadata_object();
-    metadata.insert("phase".to_string(), json!("handoff_rejected"));
-    metadata.insert(
-        "phase_activity".to_string(),
-        json!("runner handoff acceptance deadline expired before runner acceptance"),
-    );
-    metadata.insert(METADATA_KEY_RETRYABLE.to_string(), json!(true));
-    metadata.insert(
-        "managed_recovery".to_string(),
-        json!({
-            "action": "agent_task_retry",
-            "command": format!("homeboy agent-task retry {record_run_id} --run"),
-            "reason": EXPIRED_LAB_HANDOFF_REASON,
-        }),
-    );
     record.runner_observation_mut().execution = Some(
         homeboy_core::runner_execution_envelope::RunnerExecutionRecord::terminal(
             &record_run_id,
@@ -193,6 +178,16 @@ pub(crate) fn expire_unaccepted_lab_handoff_in_store(
             {
                 record.set_lab_handoff(write, Some(expired));
             }
+            let phase = record.runner_phase_mut(write);
+            phase.enter(
+                "handoff_rejected",
+                "runner handoff acceptance deadline expired before runner acceptance",
+            );
+            phase.retryable = Some(true);
+            phase.managed_recovery = Some(ManagedRecovery::retry(
+                &record_run_id,
+                EXPIRED_LAB_HANDOFF_REASON,
+            ));
             Ok(())
         },
     )?;
@@ -251,11 +246,9 @@ pub(crate) fn reconcile_runner_job_state_in_store(
                 terminalize_lost_accepted_lab_job_in_store(lifecycle_store, record, 1)?;
             }
             *record = lifecycle_store
-                .mutate_record(&record.run_id, |stored| {
-                    stored.ensure_metadata_object().insert(
-                        "reconciliation".into(),
-                        json!({"reason": "runner_job_absent", "evidence": evidence}),
-                    );
+                .advance_runner_phase(&record.run_id, |stored, write| {
+                    stored.runner_phase_mut(write).reconciliation =
+                        Some(json!({"reason": "runner_job_absent", "evidence": evidence}));
                     true
                 })?
                 .expect("reconciliation annotation");
@@ -275,10 +268,12 @@ pub(crate) fn reconcile_runner_job_state_in_store(
         }
         super::runner_continuation::RunnerJobReconciliation::UnconfirmedAbsence => {
             if disconnected && !persist_disconnect {
-                record.annotate_runner_disconnected();
+                lifecycle_store.prepare_transition(record, |record, write| {
+                    record.annotate_runner_disconnected(write)
+                });
             } else if disconnected {
                 if let Some(committed) =
-                    lifecycle_store.mutate_record(&record.run_id, |stored| {
+                    lifecycle_store.advance_runner_phase(&record.run_id, |stored, write| {
                         if stored.state() != RunExecutionState::Running
                             || !stored.is_runner_backed()
                             || stored.runner_disconnected()
@@ -286,7 +281,7 @@ pub(crate) fn reconcile_runner_job_state_in_store(
                         {
                             return RecordMutation::Skip;
                         }
-                        stored.annotate_runner_disconnected();
+                        stored.annotate_runner_disconnected(write);
                         RecordMutation::RenewWorkspace
                     })?
                 {
@@ -427,11 +422,10 @@ pub(crate) fn project_ledger_terminal_in_store(
     };
     settle_run(record, state, task_state);
     record.updated_at = Some(now_timestamp());
-    let metadata = record.ensure_metadata_object();
-    metadata.insert(
-        "reconciliation".into(),
-        json!({"reason": "runner_job_terminal", "evidence": evidence}),
-    );
+    lifecycle_store.prepare_transition(record, |record, write| {
+        record.runner_phase_mut(write).reconciliation =
+            Some(json!({"reason": "runner_job_terminal", "evidence": evidence}));
+    });
     *record = match lifecycle_store.commit_terminal_record(record)? {
         super::terminal_transition::TerminalRecordCommit::Committed(record)
         | super::terminal_transition::TerminalRecordCommit::Superseded(record) => record,
@@ -521,17 +515,17 @@ pub(crate) fn terminalize_lost_accepted_lab_job_in_store(
         &error,
     )?;
     *record = lifecycle_store
-        .mutate_record(&run_id, |stored| {
+        .advance_runner_phase(&run_id, |stored, write| {
+            let phase = stored.runner_phase_mut(write);
+            phase.enter(
+                "accepted_lab_runner_job_lost",
+                "accepted runner job was confirmed absent across authoritative daemon generations",
+            );
+            phase.retryable = Some(true);
             let metadata = stored.ensure_metadata_object();
             if service_cleanup != serde_json::json!({ "transport": "local", "services": [] }) {
                 metadata.insert("managed_service_cleanup".to_string(), service_cleanup);
             }
-            metadata.insert("phase".to_string(), json!("accepted_lab_runner_job_lost"));
-            metadata.insert(
-        "phase_activity".to_string(),
-        json!("accepted runner job was confirmed absent across authoritative daemon generations"),
-    );
-            metadata.insert(METADATA_KEY_RETRYABLE.to_string(), json!(true));
             metadata.insert(
                 "lost_accepted_runner_job".to_string(),
                 json!({
@@ -588,10 +582,7 @@ pub(crate) fn apply_runner_job_terminal_state(
             .with_job_id(&runner_job_id),
         );
     }
-    record.ensure_metadata_object().insert(
-        "retryable".to_string(),
-        json!(run_state != RunExecutionState::Succeeded),
-    );
+    record.runner_phase_for_test().retryable = Some(run_state != RunExecutionState::Succeeded);
 }
 
 /// Record a terminal runner job's status, bounded projection and execution

@@ -5236,7 +5236,10 @@ mod tests {
                 .parse()
                 .expect("child PID");
             let mut record = store.read_record(run_id).expect("materializing record");
-            assert_eq!(record.metadata["phase"], "source_materialization");
+            assert_eq!(
+                record.runner_phase().phase.as_deref(),
+                Some("source_materialization")
+            );
             assert!(record.runner_job_id().is_none());
             record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Cancelled);
             store.write_record(&record).expect("durable cancellation");
@@ -5339,7 +5342,10 @@ mod tests {
                         .expect("planned Lab proxy");
                     assert!(!record.state().is_terminal(), "{record:#?}");
                     assert_eq!(record.runner_execution_status(), Some("planned"));
-                    assert_eq!(record.metadata["phase"], "materializing");
+                    assert_eq!(
+                        record.runner_phase().phase.as_deref(),
+                        Some("materializing")
+                    );
                     Err(Error::internal_unexpected("stop after ownership assertion"))
                 },
             );
@@ -7203,8 +7209,14 @@ mod tests {
             let record =
                 homeboy_agents::agent_task_lifecycle::reconcile_status(&request.recipe.run_id)
                     .expect("persisted parent run");
-            assert_eq!(record.metadata["phase"], "runtime_staging");
-            assert_eq!(record.metadata["phase_activity"], "Homeboy runtime_staging");
+            assert_eq!(
+                record.runner_phase().phase.as_deref(),
+                Some("runtime_staging")
+            );
+            assert_eq!(
+                record.runner_phase().phase_activity.as_deref(),
+                Some("Homeboy runtime_staging")
+            );
             assert_eq!(
                 record.remote_workspace(),
                 Some("/runner/workspaces/attempt-1")
@@ -9207,11 +9219,11 @@ mod tests {
                 homeboy_lifecycle_contract::RunExecutionState::Failed
             ));
             assert_eq!(
-                record.metadata["pre_execution_failure"]["phase"],
+                record.runner_phase().failure()["phase"],
                 "lab_staging_prepare"
             );
             assert_eq!(
-                record.metadata["pre_execution_failure"]["provider_executions_consumed"],
+                record.runner_phase().failure()["provider_executions_consumed"],
                 0
             );
             assert!(!routing_ready());

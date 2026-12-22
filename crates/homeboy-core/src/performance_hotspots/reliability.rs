@@ -110,13 +110,13 @@ fn classify(diagnostic: Option<&str>, phase: &str) -> &'static str {
 fn diagnostic(run: &RunRecord) -> Option<String> {
     let record = &run.metadata_json["agent_task_run"];
     let metadata = &record["metadata"];
-    for path in [
-        "/cook_delivery/delivery/blocker",
-        "/cook_controller_failure",
-        "/pre_execution_failure",
-        "/lab_staging_controller_failure",
+    for (owner, path) in [
+        (metadata, "/cook_delivery/delivery/blocker"),
+        (metadata, "/cook_controller_failure"),
+        (&record["runner_phase"], "/pre_execution_failure"),
+        (metadata, "/lab_staging_controller_failure"),
     ] {
-        if let Some(value) = metadata.pointer(path) {
+        if let Some(value) = owner.pointer(path) {
             if let Some(message) = value["message"]
                 .as_str()
                 .or_else(|| value["detail"].as_str())
@@ -225,7 +225,7 @@ pub(super) fn reliability(
             })
             .or_else(|| {
                 run.metadata_json
-                    .pointer("/agent_task_run/metadata/phase")
+                    .pointer("/agent_task_run/runner_phase/phase")
                     .and_then(Value::as_str)
             })
             .unwrap_or("unknown");
@@ -394,6 +394,42 @@ mod tests {
                 .unwrap()
                 .infrastructure_failure_rate_delta,
             -0.25
+        );
+    }
+
+    /// The typed runner phase names the phase and cause of a run that failed
+    /// before any provider execution.
+    #[test]
+    fn performance_hotspots_reads_the_runner_phase_of_a_pre_execution_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ObservationStore::open_initialized_at(dir.path().join("runs.sqlite")).unwrap();
+        let run = store
+            .start_run(
+                crate::observation::NewRunRecordBuilder::new("agent-task")
+                    .homeboy_version("current")
+                    .metadata(json!({"agent_task_run": {"metadata": {}, "runner_phase": {
+                        "phase": "awaiting_runner_result",
+                        "pre_execution_failure": {"message": "runner lost its workspace"},
+                    }}}))
+                    .build(),
+            )
+            .unwrap();
+        store.finish_run(&run.id, RunStatus::Fail, None).unwrap();
+        let summary = phase_hotspots(
+            &store,
+            &PhaseHotspotQuery {
+                kind: Some("agent-task".into()),
+                last: 200,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .reliability;
+        let version = &summary.versions[0];
+        assert_eq!(version.infrastructure_failures, 1);
+        assert_eq!(
+            version.top_failing_phases[0].phase,
+            "awaiting_runner_result"
         );
     }
 
