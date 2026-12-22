@@ -35,6 +35,16 @@ liveness and action eligibility. Delivery receipts and terminal labels can
 explain the result but do not replace the stored state. Existing rows are not
 backfilled.
 
+## Task URL admission reservations
+
+A reservation makes a Cook visible to admission, status, and history before
+its lifecycle row exists. Detached handoff roots record the task and slice
+identity up front, so duplicate submissions can still follow the Cook before
+its recipe is available. The reconcile sweep checks lifecycle row existence
+without reading payload files and removes recorded reservations under the
+admission lock. If a launcher died before writing a row, the sweep records the
+abandoned admission before removing its reservation.
+
 ## Steps
 
 `CookRecoveryStep` is the whole vocabulary:

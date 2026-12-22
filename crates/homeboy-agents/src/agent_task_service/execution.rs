@@ -876,7 +876,9 @@ fn execute_claimed_queue_record(
 ) -> Result<AgentTaskRunNextResult> {
     if record.metadata["cook_id"].is_string()
         && (record.metadata["retry_of"].is_string()
-            || record.metadata["execution_scheduling"]["runtime_deferred"] == true)
+            || record
+                .execution_scheduling()
+                .is_some_and(|scheduling| scheduling.runtime_deferred))
     {
         let store = super::CookRecipeStore::from_current_data_root()?;
         let cook_id = record.metadata["cook_id"]
@@ -1078,14 +1080,14 @@ pub(super) fn prepare_reserved_cook_retry(
     Ok(())
 }
 
-/// Reservation metadata freezing the retry's preparation against its source
-/// recipe attempt.
-fn retry_reservation_metadata(
+/// The reservation freezing the retry's preparation against its source recipe
+/// attempt.
+fn retry_reservation(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     retry: &CookRetryAttempt,
     source_run_id: &str,
     replaces_source_attempt: bool,
-) -> Result<(super::RetryPreparation, serde_json::Map<String, Value>)> {
+) -> Result<agent_task_lifecycle::RetryReservation> {
     let recipes = super::CookRecipeStore::for_lifecycle_store(lifecycle_store);
     let preparation = super::RetryPreparation {
         cook_id: retry.cook_id.clone(),
@@ -1095,18 +1097,18 @@ fn retry_reservation_metadata(
         source_recipe_revision: source_recipe_revision(&recipes, &retry.cook_id, source_run_id)?,
         plan: retry.plan.clone(),
     };
-    let value = serde_json::to_value(&preparation)
-        .map_err(|error| Error::internal_json(error.to_string(), None))?;
     let recipe = recipes.load_recipe(&retry.cook_id)?;
     let metadata = serde_json::Map::from_iter([
         ("cook_id".into(), json!(retry.cook_id)),
-        ("execution_retry_preparation".into(), value),
         (
             "cook_retry_placement".into(),
             recipe.promotion_transport["attempt_dispatch"].clone(),
         ),
     ]);
-    Ok((preparation, metadata))
+    Ok(agent_task_lifecycle::RetryReservation {
+        metadata,
+        preparation,
+    })
 }
 
 fn source_recipe_revision(
@@ -1662,18 +1664,19 @@ pub fn retry(
                     )
                 })?;
             let reservation_source = lifecycle_store.read_record(&edge.source_run_id)?;
-            let (preparation, metadata) = retry_reservation_metadata(
+            let reservation = retry_reservation(
                 &lifecycle_store,
                 &cook_retry,
                 &reservation_source.run_id,
                 edge.kind == super::CookLineageKind::Replacement,
             )?;
+            let preparation = reservation.preparation.clone();
             agent_task_lifecycle::retry_with_force_and_metadata_and_preflight_in_store(
                 &lifecycle_store,
                 &reservation_source.run_id,
                 Some(retry_run_id),
                 force || preparation.replaces_source_attempt,
-                metadata,
+                reservation,
                 &preflight,
             )?;
             prepare_reserved_cook_retry(&lifecycle_store, retry_run_id, &preparation)?;
@@ -2290,7 +2293,7 @@ fn reserve_cook_retry_lifecycle(
             // idempotent across concurrent controllers and processes.
             let existed_before_claim =
                 agent_task_lifecycle::run_record_exists_in_store(lifecycle_store, retry_run_id)?;
-            let (_, reservation_metadata) = retry_reservation_metadata(
+            let reservation = retry_reservation(
                 lifecycle_store,
                 retry,
                 &source.run_id,
@@ -2302,7 +2305,7 @@ fn reserve_cook_retry_lifecycle(
                     &source.run_id,
                     Some(retry_run_id),
                     force,
-                    reservation_metadata,
+                    reservation,
                     preflight,
                 )?;
             let result = json!({ "run_id": retry_run_id });
@@ -4076,9 +4079,7 @@ mod tests {
             assert_eq!(persisted.options, retry.plan.options);
             let intent = super::super::load_execution_intent(
                 &store,
-                record.metadata["execution_scheduling"]["current_intent_id"]
-                    .as_str()
-                    .unwrap(),
+                record.current_execution_intent_id().unwrap(),
             )
             .unwrap();
             let super::super::ExecutionStepMode::QueuedRun {

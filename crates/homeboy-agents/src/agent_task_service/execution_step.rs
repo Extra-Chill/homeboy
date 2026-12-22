@@ -12,15 +12,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::agent_task_lifecycle::run_owner::OwnerLiveness;
-use crate::agent_task_lifecycle::{AgentTaskLifecycleStore, AgentTaskRunRecord, DetachedAdmission};
+use crate::agent_task_lifecycle::{
+    AgentTaskLifecycleStore, AgentTaskRunRecord, DetachedAdmission, ExecutionScheduling,
+    SealedWrite,
+};
 use crate::agent_task_scheduler::AgentTaskPlan;
 
 pub const EXECUTION_STEP_KIND: &str = "agent-task-execution-step";
 pub const EXECUTION_STEP_CONSUMER: &str = "agent-task.execution-step";
 const SCHEMA: &str = "homeboy/agent-task-execution-step/v1";
-pub(crate) const PENDING_EXECUTION_INTENT: &str = "pending_execution_intent";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetryPreparation {
     pub cook_id: String,
@@ -139,9 +141,10 @@ impl ExecutionStepIntent {
         record.run_id == self.subject_id
             && (matches!(self.mode, ExecutionStepMode::Recovery { .. })
                 || record.state() == RunExecutionState::Queued)
-            && record.metadata["execution_scheduling"]["epoch"].as_u64() == Some(self.epoch)
-            && record.metadata["execution_scheduling"]["current_intent_id"].as_str()
-                == Some(self.intent_id.as_str())
+            && record
+                .execution_scheduling()
+                .is_some_and(|scheduling| scheduling.epoch == self.epoch)
+            && record.current_execution_intent_id() == Some(self.intent_id.as_str())
             // A cancelled detached handoff parent is fenced.
             && !(record.state() == RunExecutionState::Cancelled
                 && record.detached_handoff().is_some())
@@ -188,17 +191,15 @@ fn deterministic_failure(
     error: &Error,
     delivery: &step_job::StepTerminalDelivery,
 ) -> crate::agent_task_lifecycle::AgentTaskTransition {
-    crate::agent_task_lifecycle::AgentTaskTransition::Terminate {
+    crate::agent_task_lifecycle::AgentTaskTransition::TerminateExecutionStep {
         outcome: RunExecutionState::Failed,
-        metadata: serde_json::Map::from_iter([(
-            "execution_step_failure".into(),
-            homeboy_core::redaction::redact_json(&json!({
-                "message": diagnostic_root_cause(&json!({"message": error.message, "details": error.details}))
-                    .unwrap_or_else(|| error.message.clone()),
-                "code": error.code.as_str(), "details": error.details,
-                "job_id": delivery.job_id, "step_key": delivery.key, "classification": "deterministic",
-            })),
-        )]),
+        scheduling: None,
+        failure: homeboy_core::redaction::redact_json(&json!({
+            "message": diagnostic_root_cause(&json!({"message": error.message, "details": error.details}))
+                .unwrap_or_else(|| error.message.clone()),
+            "code": error.code.as_str(), "details": error.details,
+            "job_id": delivery.job_id, "step_key": delivery.key, "classification": "deterministic",
+        })),
     }
 }
 
@@ -248,42 +249,36 @@ pub fn register_execution_step_runner_target(target: Arc<RunnerWaitTarget>) {
 pub(crate) fn prepare_execution_intent(
     store: &AgentTaskLifecycleStore,
     record: &mut AgentTaskRunRecord,
+    write: &SealedWrite,
     not_before: Option<String>,
 ) -> Result<()> {
-    let recovery_failures = record.metadata["execution_scheduling"]["recovery_failures"]
-        .as_u64()
-        .unwrap_or(0);
-    let epoch = record.metadata["execution_scheduling"]["epoch"]
-        .as_u64()
-        .unwrap_or(0)
+    let scheduling = record.execution_scheduling().cloned().unwrap_or_default();
+    let epoch = scheduling
+        .epoch
         .checked_add(1)
         .ok_or_else(|| invalid("execution scheduling epoch exhausted"))?;
     let id = intent_id(&record.run_id, epoch, 0);
     let previous = current_execution_intent(store, record)?;
     let admission = record.unmaterialized_admission().cloned();
-    let mode = if let Some(admission) = &admission {
-        ExecutionStepMode::Admission {
-            admission_request: admission.binding.clone(),
-        }
-    } else {
-        ExecutionStepMode::QueuedRun {
-            retry_preparation: record
-                .metadata
-                .get("execution_retry_preparation")
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|error| invalid(format!("invalid retry preparation: {error}")))?
-                .or_else(|| {
-                    previous.as_ref().and_then(|intent| match &intent.mode {
-                        ExecutionStepMode::QueuedRun { retry_preparation } => {
-                            retry_preparation.clone()
-                        }
-                        _ => None,
-                    })
-                }),
-        }
-    };
+    let mode =
+        if let Some(admission) = &admission {
+            ExecutionStepMode::Admission {
+                admission_request: admission.binding.clone(),
+            }
+        } else {
+            ExecutionStepMode::QueuedRun {
+                retry_preparation: record.execution_step().retry_preparation.clone().or_else(
+                    || {
+                        previous.as_ref().and_then(|intent| match &intent.mode {
+                            ExecutionStepMode::QueuedRun { retry_preparation } => {
+                                retry_preparation.clone()
+                            }
+                            _ => None,
+                        })
+                    },
+                ),
+            }
+        };
     let retry_placement = &record.metadata["cook_retry_placement"];
     let local = admission
         .as_ref()
@@ -390,18 +385,17 @@ pub(crate) fn prepare_execution_intent(
         mode,
         step,
     };
-    record
-        .metadata
-        .as_object_mut()
-        .map(|metadata| metadata.remove("execution_retry_preparation"));
-    record.metadata[PENDING_EXECUTION_INTENT] = serde_json::to_value(intent.work_intent()?)
-        .map_err(|error| Error::internal_json(error.to_string(), None))?;
-    let transport_attempts = record.metadata["execution_scheduling"]["transport_attempts"].clone();
-    record.metadata["execution_scheduling"] =
-        json!({"epoch": epoch, "current_intent_id": id, "recovery_failures": recovery_failures});
-    if !transport_attempts.is_null() {
-        record.metadata["execution_scheduling"]["transport_attempts"] = transport_attempts;
-    }
+    let work = intent.work_intent()?;
+    let step = record.execution_step_mut(write);
+    step.retry_preparation = None;
+    step.pending_intent = Some(work);
+    step.scheduling = Some(ExecutionScheduling {
+        epoch,
+        current_intent_id: Some(id),
+        recovery_failures: scheduling.recovery_failures,
+        transport_attempts: scheduling.transport_attempts,
+        ..Default::default()
+    });
     Ok(())
 }
 
@@ -424,7 +418,8 @@ pub fn admit_recovery_execution_step(
         .filter(|step| step.finished)
         .map(|step| step.intent_id);
     let mut failure = None;
-    store.mutate_record(&report.run_id, |record| {
+    let kind = crate::agent_task_lifecycle::AgentTaskAdvance::ProviderExecution;
+    store.advance_when(&report.run_id, kind, |record, write| {
         let result = (|| -> Result<Value> {
             if let Some(step) = open_recovery_step(&store, record)? {
                 if finished.as_deref() != Some(step.intent_id.as_str()) {
@@ -442,10 +437,12 @@ pub fn admit_recovery_execution_step(
                     return Ok(receipt);
                 }
             }
-            prepare_execution_intent(&store, record, None)?;
-            let work: WorkIntent =
-                serde_json::from_value(record.metadata[PENDING_EXECUTION_INTENT].clone())
-                    .map_err(|error| invalid(error.to_string()))?;
+            prepare_execution_intent(&store, record, write, None)?;
+            let work = record
+                .execution_step()
+                .pending_intent
+                .clone()
+                .ok_or_else(|| invalid("execution intent was not prepared"))?;
             let mut intent = ExecutionStepIntent::parse(&work.payload)?;
             intent.mode = ExecutionStepMode::Recovery {
                 step: report.step.clone(),
@@ -470,8 +467,7 @@ pub fn admit_recovery_execution_step(
             intent.step.wait.runner_eligible = None;
             intent.step.allows_terminal_linked_run = true;
             intent.step.waits_for_children = true;
-            record.metadata[PENDING_EXECUTION_INTENT] = serde_json::to_value(intent.work_intent()?)
-                .map_err(|error| invalid(error.to_string()))?;
+            record.execution_step_mut(write).pending_intent = Some(intent.work_intent()?);
             Ok(json!({"status": "admitted", "intent_id": intent.intent_id,
                 "status_command": format!("homeboy agent-task status {} --watch", report.run_id)}))
         })();
@@ -581,7 +577,7 @@ fn open_recovery_step(
         return Ok(None);
     };
     if !matches!(intent.mode, ExecutionStepMode::Recovery { .. })
-        || record.metadata["recovery_step_terminal"]["intent_id"] == intent.intent_id
+        || recovery_step_delivered(record, &intent.intent_id)
     {
         return Ok(None);
     }
@@ -693,13 +689,11 @@ pub fn cancel_recovery_step(run_id: &str, wait: std::time::Duration) -> Result<V
     client.cancel(&job_id, "operator cancelled the recovery step")?;
     let delivered = || -> Result<bool> {
         let record = store.read_record(run_id)?;
-        if record.metadata["execution_scheduling"]["current_intent_id"] != intent_id.as_str() {
+        if record.current_execution_intent_id() != Some(intent_id.as_str()) {
             return Ok(true);
         }
-        Ok(
-            record.metadata["recovery_step_terminal"]["intent_id"] == intent_id.as_str()
-                && !recovery_gate_lease_held(&store, run_id)?,
-        )
+        Ok(recovery_step_delivered(&record, &intent_id)
+            && !recovery_gate_lease_held(&store, run_id)?)
     };
     let mut done = delivered()?;
     while !done && std::time::Instant::now() < deadline {
@@ -736,21 +730,30 @@ pub fn recovery_step_projection(
         })
         .and_then(|step| step.get("kind").cloned())
         .unwrap_or(Value::Null);
-    let terminal = &record.metadata["recovery_step_terminal"];
-    let delivered = terminal["intent_id"].as_str() == Some(intent_id);
-    let exit_code = (if delivered {
-        terminal["exit_code"].as_i64()
-    } else {
-        None
-    })
-    .or_else(|| step_job::recorded_step_exit_code(job_id).map(i64::from));
+    let terminal = record
+        .execution_step()
+        .recovery_terminal
+        .as_ref()
+        .filter(|terminal| terminal.intent_id == intent_id);
+    let delivered = terminal.is_some();
+    let exit_code = terminal
+        .and_then(|terminal| terminal.exit_code)
+        .or_else(|| step_job::recorded_step_exit_code(job_id));
     let state = match exit_code {
         Some(0) => "succeeded",
         Some(_) => "failed",
-        None if delivered && terminal["outcome"] == "succeeded" => "succeeded",
+        None if terminal.is_some_and(|terminal| {
+            terminal.outcome == step_job::StepTerminalOutcome::Succeeded
+        }) =>
+        {
+            "succeeded"
+        }
         None if delivered => "failed",
         None => "in_flight",
     };
+    let terminal_error = terminal
+        .and_then(|terminal| terminal.error.as_ref())
+        .unwrap_or(&Value::Null);
     // A later publication of the candidate resolves what the failed step
     // stopped on, so its failure is history rather than a blocker (#19702).
     // A candidate adoption started after the step is newer evidence too: its
@@ -767,14 +770,18 @@ pub fn recovery_step_projection(
     };
     let failure = (state == "failed").then(|| {
         let cause = if delivered {
-            diagnostic_root_cause(&terminal["error"])
+            diagnostic_root_cause(terminal_error)
         } else {
             step_job::recorded_step_failure_cause(job_id)
         };
         let message = cause.unwrap_or_else(|| {
             format!(
                 "recovery step ended without success (outcome {}, exit {})",
-                terminal["outcome"].as_str().unwrap_or("unknown"),
+                terminal
+                    .and_then(|terminal| serde_json::to_value(terminal.outcome).ok())
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
                 exit_code.map_or("unknown".to_string(), |code| code.to_string())
             )
         });
@@ -784,7 +791,7 @@ pub fn recovery_step_projection(
         }
         // The step's own typed way forward (an interrupted gate's `--reason`
         // rerun, a base-red regate) outranks a generic next action (#20291).
-        if let Some(command) = terminal["error"]["details"]["next_command"]
+        if let Some(command) = terminal_error["details"]["next_command"]
             .as_str()
             .filter(|_| delivered)
             .map(str::to_string)
@@ -875,13 +882,16 @@ fn recovery_step_progress(job_id: &str) -> Option<Value> {
 pub fn recovery_step_exit_code(run_id: &str) -> Result<Option<i32>> {
     let store = AgentTaskLifecycleStore::from_environment()?;
     let record = store.read_record(run_id)?;
-    if record.metadata["recovery_step_terminal"]["intent_id"]
-        == record.metadata["execution_scheduling"]["current_intent_id"]
+    if let Some(terminal) = record
+        .execution_step()
+        .recovery_terminal
+        .as_ref()
+        .filter(|terminal| record.current_execution_intent_id() == Some(&terminal.intent_id))
     {
-        if let Some(code) = record.metadata["recovery_step_terminal"]["exit_code"].as_i64() {
-            return Ok(Some(code as i32));
+        if let Some(code) = terminal.exit_code {
+            return Ok(Some(code));
         }
-        if record.metadata["recovery_step_terminal"]["outcome"] == "succeeded" {
+        if terminal.outcome == step_job::StepTerminalOutcome::Succeeded {
             return Ok(Some(0));
         }
     }
@@ -892,13 +902,20 @@ pub fn recovery_step_exit_code(run_id: &str) -> Result<Option<i32>> {
         .then(|| step_job::recorded_step_exit_code(&job.job_id).unwrap_or(1)))
 }
 
+/// Whether the terminal of recovery step `intent_id` has been delivered.
+fn recovery_step_delivered(record: &AgentTaskRunRecord, intent_id: &str) -> bool {
+    record
+        .execution_step()
+        .recovery_terminal
+        .as_ref()
+        .is_some_and(|terminal| terminal.intent_id == intent_id)
+}
+
 pub(crate) fn recovery_step_owner(
     record: &AgentTaskRunRecord,
 ) -> Option<&crate::agent_task_lifecycle::DaemonJobOwner> {
     let job = record.daemon_run_owner(crate::agent_task_lifecycle::RunOwnerRole::RecoveryStep)?;
-    (job.scope.as_deref()?
-        == record.metadata["execution_scheduling"]["current_intent_id"].as_str()?)
-    .then_some(job)
+    (job.scope.as_deref()? == record.current_execution_intent_id()?).then_some(job)
 }
 
 fn bind_recovery_step_job(
@@ -913,7 +930,7 @@ fn bind_recovery_step_job(
         &intent.subject_id,
         AgentTaskAdvance::RecordDaemonOwner,
         |record, write| {
-            if record.metadata["execution_scheduling"]["current_intent_id"] != intent.intent_id
+            if record.current_execution_intent_id() != Some(intent.intent_id.as_str())
                 || recovery_step_owner(record).is_some_and(|job| job.job_id == job_id)
             {
                 return false;
@@ -1002,9 +1019,7 @@ pub(super) fn consume_execution_terminal_in_store(
     if !store.record_exists(subject)? {
         return Ok(json!({"acknowledged": true, "disposition": "missing_subject"}));
     }
-    if store.read_record(subject)?.metadata["execution_scheduling"]["current_intent_id"].as_str()
-        != Some(&delivery.key)
-    {
+    if store.read_record(subject)?.current_execution_intent_id() != Some(delivery.key.as_str()) {
         return Ok(json!({"acknowledged": true, "disposition": "stale"}));
     }
     if let Ok(intent) = load_execution_intent(store, &delivery.key) {
@@ -1016,14 +1031,21 @@ pub(super) fn consume_execution_terminal_in_store(
             } else {
                 delivery.error.clone()
             };
-            store.mutate_record(subject, |record| {
-                if record.metadata["execution_scheduling"]["current_intent_id"].as_str()
-                    != Some(&delivery.key)
-                    || record.metadata["recovery_step_terminal"]["intent_id"] == delivery.key
+            let kind = AgentTaskAdvance::ProviderExecution;
+            store.advance_when(subject, kind, |record, write| {
+                if record.current_execution_intent_id() != Some(delivery.key.as_str())
+                    || recovery_step_delivered(record, &delivery.key)
                 {
                     return false;
                 }
-                record.metadata["recovery_step_terminal"] = json!({"intent_id": delivery.key, "job_id": delivery.job_id, "exit_code": delivery.exit_code, "outcome": delivery.outcome, "error": error});
+                record.execution_step_mut(write).recovery_terminal =
+                    Some(crate::agent_task_lifecycle::RecoveryStepTerminal {
+                        intent_id: delivery.key.clone(),
+                        job_id: delivery.job_id.clone(),
+                        exit_code: delivery.exit_code,
+                        outcome: delivery.outcome,
+                        error: error.clone(),
+                    });
                 true
             })?;
             return Ok(json!({"acknowledged": true, "disposition": "recovery_completed"}));
@@ -1137,8 +1159,7 @@ pub(super) fn consume_execution_terminal_in_store(
                     }))));
     let mut interrupted_attempt = None;
     let committed = store.transition_when(subject, |stored, write| {
-        if stored.metadata["execution_scheduling"]["current_intent_id"].as_str()
-            != Some(&delivery.key)
+        if stored.current_execution_intent_id() != Some(delivery.key.as_str())
             || (stored.state().is_terminal()
                 && stored.detached_admission() != Some(&DetachedAdmission::Materialized))
         {
@@ -1178,7 +1199,7 @@ pub(super) fn consume_execution_terminal_in_store(
         }
         if !delivery.cancelled
             && execution_record.run_id != stored.run_id
-            && execution_record.metadata["execution_scheduling"]["current_intent_id"].is_string()
+            && execution_record.current_execution_intent_id().is_some()
         {
             disposition = "published";
             return None;
@@ -1198,15 +1219,14 @@ pub(super) fn consume_execution_terminal_in_store(
             disposition = "published";
             if !execution_record.state().is_terminal()
                 && !(execution_record.state() == RunExecutionState::Queued
-                    && execution_record.metadata["execution_scheduling"]["current_intent_id"]
-                        .is_string())
+                    && execution_record.current_execution_intent_id().is_some())
             {
                 if interrupted {
                     interrupted_attempt = Some((
                         execution_record.run_id.clone(),
-                        stored.metadata["execution_scheduling"]["recovery_failures"]
-                            .as_u64()
-                            .unwrap_or(0),
+                        stored
+                            .execution_scheduling()
+                            .map_or(0, |scheduling| scheduling.recovery_failures),
                     ));
                 } else {
                     reconcile = Some(execution_record.run_id.clone());
@@ -1214,14 +1234,10 @@ pub(super) fn consume_execution_terminal_in_store(
             }
             return None;
         }
-        let failures = stored.metadata["execution_scheduling"]["recovery_failures"]
-            .as_u64()
-            .unwrap_or(0);
+        let stored_scheduling = stored.execution_scheduling().cloned().unwrap_or_default();
+        let failures = stored_scheduling.recovery_failures;
         let unobserved = if readiness_unobserved {
-            stored.metadata["execution_scheduling"][READINESS_UNOBSERVED_OBSERVATIONS]
-                .as_u64()
-                .unwrap_or(0)
-                + 1
+            stored_scheduling.readiness_unobserved_observations + 1
         } else {
             0
         };
@@ -1241,12 +1257,12 @@ pub(super) fn consume_execution_terminal_in_store(
             } else {
                 "failed"
             };
-            let mut scheduling = stored.metadata["execution_scheduling"].clone();
+            let mut scheduling = stored_scheduling.clone();
             if recoverable && !delivery.cancelled && !readiness_exhausted && !transient_transport {
-                scheduling["recovery_failures"] = json!(failures + 1);
+                scheduling.recovery_failures = failures + 1;
             }
             if readiness_unobserved {
-                scheduling[READINESS_UNOBSERVED_OBSERVATIONS] = json!(unobserved);
+                scheduling.readiness_unobserved_observations = unobserved;
             }
             let mut diagnostic = diagnostic.clone();
             let mut reason = reason.clone();
@@ -1257,22 +1273,17 @@ pub(super) fn consume_execution_terminal_in_store(
                     diagnostic["details"]["attempts"] = json!(retry.attempts);
                 }
             }
-            return Some(AgentTaskTransition::Terminate {
+            return Some(AgentTaskTransition::TerminateExecutionStep {
                 outcome: if delivery.cancelled {
                     RunExecutionState::Cancelled
                 } else {
                     RunExecutionState::Failed
                 },
-                metadata: serde_json::Map::from_iter([
-                    ("execution_scheduling".into(), scheduling),
-                    (
-                        "execution_step_failure".into(),
-                        failure_record(json!({
-                            "message": reason, "diagnostic": diagnostic, "job_id": delivery.job_id,
-                            "step_key": delivery.key, "classification": if transient_transport && !delivery.cancelled { "transient" } else { disposition },
-                        })),
-                    ),
-                ]),
+                scheduling: Some(Box::new(scheduling)),
+                failure: failure_record(json!({
+                    "message": reason, "diagnostic": diagnostic, "job_id": delivery.job_id,
+                    "step_key": delivery.key, "classification": if transient_transport && !delivery.cancelled { "transient" } else { disposition },
+                })),
             });
         }
         let intent = match load_execution_intent(store, &delivery.key) {
@@ -1323,10 +1334,9 @@ pub(super) fn consume_execution_terminal_in_store(
             next.not_before = None;
         }
         next.step.wait.not_before = next.not_before.clone();
-        let work = match next.work_intent().and_then(|mut work| {
+        let work = match next.work_intent().map(|mut work| {
             work.retry = transport_retry.clone();
-            serde_json::to_value(work)
-                .map_err(|error| Error::internal_json(error.to_string(), None))
+            work
         }) {
             Ok(work) => work,
             Err(error) => {
@@ -1337,33 +1347,35 @@ pub(super) fn consume_execution_terminal_in_store(
         let mut prepared = stored.clone();
         prepared.updated_at = Some(chrono::Utc::now().to_rfc3339());
         crate::agent_task_lifecycle::reset_for_requeue(&mut prepared, write);
-        prepared.metadata[PENDING_EXECUTION_INTENT] = work;
-        prepared.metadata["execution_scheduling"]["current_intent_id"] = json!(next.intent_id);
-        prepared.metadata["execution_scheduling"]["epoch"] = json!(next.epoch);
-        prepared.metadata["execution_scheduling"]["recovery_failures"] =
-            json!(failures + u64::from(!runner_ineligible && !transient_transport));
+        let step = prepared.execution_step_mut(write);
+        step.pending_intent = Some(work);
+        let scheduling = step.scheduling.get_or_insert_with(Default::default);
+        scheduling.current_intent_id = Some(next.intent_id.clone());
+        scheduling.epoch = next.epoch;
+        scheduling.recovery_failures =
+            failures + u64::from(!runner_ineligible && !transient_transport);
         if let Some(retry) = transport_retry {
-            prepared.metadata["execution_scheduling"]["transport_attempts"] = json!(retry.attempts);
+            scheduling.transport_attempts = Some(retry.attempts);
         }
         // Consecutive: any other requeue resets the unobserved-readiness count.
         if readiness_unobserved {
-            prepared.metadata["execution_scheduling"][READINESS_UNOBSERVED_OBSERVATIONS] =
-                json!(unobserved);
-            prepared.metadata["execution_scheduling"]["admission_wait"] =
+            scheduling.readiness_unobserved_observations = unobserved;
+            scheduling.admission_wait = Some(
                 homeboy_core::pending_admission::PendingAdmission::held(Some(
                     homeboy_core::parsed_command_preflight::READINESS_UNOBSERVED,
                 ))
                 .record(json!({
                     "consecutive_observations": unobserved,
                     "limit": EXECUTION_RECOVERY_LIMIT,
-                }));
-        } else if let Some(scheduling) = prepared.metadata["execution_scheduling"].as_object_mut() {
-            scheduling.remove("admission_wait");
-            scheduling.remove(READINESS_UNOBSERVED_OBSERVATIONS);
+                })),
+            );
+        } else {
+            scheduling.admission_wait = None;
+            scheduling.readiness_unobserved_observations = 0;
         }
-        prepared.metadata["execution_step_failure"] = failure_record(
+        step.failure = Some(failure_record(
             json!({"message": reason, "diagnostic": diagnostic, "step_key": delivery.key}),
-        );
+        ));
         disposition = if runner_ineligible {
             "runner_wait"
         } else {
@@ -1379,8 +1391,7 @@ pub(super) fn consume_execution_terminal_in_store(
             return Err(error);
         }
         store.transition_when(subject, |record, _| {
-            (record.metadata["execution_scheduling"]["current_intent_id"].as_str()
-                == Some(&delivery.key)
+            (record.current_execution_intent_id() == Some(delivery.key.as_str())
                 && !record.state().is_terminal())
             .then(|| deterministic_failure(&error, delivery))
         })?;
@@ -1407,7 +1418,7 @@ pub(super) fn consume_execution_terminal_in_store(
             // Broken immutable provenance is a terminal diagnostic, not a
             // poison delivery to retry forever. A new step owner still wins.
             store.transition_when(&run_id, |record, _| {
-                let key = record.metadata["execution_scheduling"]["current_intent_id"].as_str();
+                let key = record.current_execution_intent_id();
                 (!record.state().is_terminal() && key.is_none_or(|key| key == delivery.key))
                     .then(|| deterministic_failure(&error, delivery))
             })?;
@@ -1447,17 +1458,17 @@ pub(super) fn consume_execution_terminal_in_store(
 /// Bound on consecutive failed execution-step recoveries, shared by
 /// unobserved-readiness admission waits.
 const EXECUTION_RECOVERY_LIMIT: u64 = 20;
-const READINESS_UNOBSERVED_OBSERVATIONS: &str = "readiness_unobserved_observations";
 
 pub(crate) const TRANSPORT_ATTEMPT_LIMIT: u32 = 5;
 
 pub(crate) fn transport_retry_after_failure(record: &AgentTaskRunRecord) -> WorkIntentRetry {
     // Count completed Cook attempts, not outbox delivery failures. Four
     // backoffs (10s, 20s, 40s, 60s) separate the five Cook attempts.
-    let attempts = record.metadata["execution_scheduling"]["transport_attempts"]
-        .as_u64()
+    let attempts = record
+        .execution_scheduling()
+        .and_then(|scheduling| scheduling.transport_attempts)
         .unwrap_or(0)
-        .min(u64::from(TRANSPORT_ATTEMPT_LIMIT)) as u32;
+        .min(TRANSPORT_ATTEMPT_LIMIT);
     WorkIntentRetry::after_failure(attempts, homeboy_engine_primitives::now_ms(), 10_000)
 }
 
@@ -1510,8 +1521,8 @@ pub fn current_execution_intent(
     store: &AgentTaskLifecycleStore,
     record: &AgentTaskRunRecord,
 ) -> Result<Option<ExecutionStepIntent>> {
-    record.metadata["execution_scheduling"]["current_intent_id"]
-        .as_str()
+    record
+        .current_execution_intent_id()
         .map(|id| load_execution_intent(store, id))
         .transpose()
 }
@@ -1791,7 +1802,7 @@ pub(crate) mod execution_step_fixtures {
     ) -> ExecutionStepIntent {
         let record = store.read_record(run_id).unwrap();
         assert!(
-            record.metadata.get(PENDING_EXECUTION_INTENT).is_none(),
+            record.execution_step().pending_intent.is_none(),
             "draft must not enter the lifecycle snapshot"
         );
         current_execution_intent(store, &record)
@@ -1931,12 +1942,18 @@ mod input_tests {
             "state": "succeeded", "submitted_at": "2026-01-01T00:00:00Z", "plan_path": "/plan",
         }))
         .unwrap();
-        record.metadata = json!({
-            "execution_scheduling": {"current_intent_id": "intent-1"},
-            "recovery_step_terminal": {
-                "intent_id": "intent-1", "exit_code": 1,
-                "error": {"message": "requested head does not match the checked-out branch"},
-            },
+        record.metadata = json!({});
+        let step = record.execution_step_for_test();
+        step.scheduling = Some(crate::agent_task_lifecycle::ExecutionScheduling {
+            current_intent_id: Some("intent-1".into()),
+            ..Default::default()
+        });
+        step.recovery_terminal = Some(crate::agent_task_lifecycle::RecoveryStepTerminal {
+            intent_id: "intent-1".into(),
+            job_id: "test-job".into(),
+            exit_code: Some(1),
+            outcome: step_job::StepTerminalOutcome::Exited,
+            error: Some(json!({"message": "requested head does not match the checked-out branch"})),
         });
         use crate::agent_task_lifecycle::{DaemonJobOwner, RunOwnerRole, StoredRunOwner};
         record.set_run_owner_for_test(StoredRunOwner::job(

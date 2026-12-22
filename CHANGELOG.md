@@ -4,6 +4,18 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.562.0] - 2026-12-22
+
+### Added
+- add `runs find` to resolve PR, SHA, branch and id handles to persisted runs
+
+### Fixed
+- stop inheriting workload-scoped TMPDIR into spawned daemons
+- exclude dependency hydration writes from Lab candidates
+- derive Cook worktrees from registered primary checkouts
+- reject bases missing from origin before admission
+- only open PRs or pushed branches block a Cook destination
+
 ## [0.561.6] - 2026-12-21
 
 ### Changed

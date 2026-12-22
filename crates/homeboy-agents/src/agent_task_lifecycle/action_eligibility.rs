@@ -592,7 +592,8 @@ mod tests {
             if let Some(owner) = owner {
                 record.set_run_owner_for_test(owner);
             }
-            record.metadata["execution_scheduling"] = json!({"current_intent_id": "step"});
+            let legacy = step.is_none() && jobs.is_none();
+            record.set_current_execution_intent_for_test("step");
             if let Some(step) = step {
                 record
                     .execution_custody_mut(&crate::agent_task_lifecycle::SealedWrite::for_test())
@@ -605,7 +606,6 @@ mod tests {
                     .execution_custody_mut(&crate::agent_task_lifecycle::SealedWrite::for_test())
                     .supervisor = Some(supervisor);
             }
-            let legacy = record.execution_custody().is_none();
             if legacy {
                 record.metadata["execution_step_owner"] =
                     json!(process(pid, Some(identity.clone())));
@@ -620,7 +620,8 @@ mod tests {
             let record: AgentTaskRunRecord =
                 serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
             if legacy {
-                assert!(record.execution_custody().is_none());
+                let custody = record.execution_custody().expect("scheduling fence");
+                assert!(custody.step.is_none() && custody.supervisor.is_none());
             }
             let state = CookRunState::of_at(&record, now, &jobs);
             let report = project_action_eligibility(&record, None, &state);

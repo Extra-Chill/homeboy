@@ -19,9 +19,7 @@ fn execute_retry_step_fixture(
         }
     }
     let record = agent_task_lifecycle::exact_record(run_id)?;
-    let id = record.metadata["execution_scheduling"]["current_intent_id"]
-        .as_str()
-        .unwrap();
+    let id = record.current_execution_intent_id().unwrap();
     homeboy::agents::agent_task_service::execute_execution_step(
         id, executor, dispatcher, &Transport,
     )
@@ -137,13 +135,14 @@ fn diagnose_recorded_pressure_refusal() {
         .capacity_refusal(Some("homeboy-lab"));
         assert_eq!(error.code.as_str(), "runner.capacity_busy");
         store.transition(run_id, store.read_record(run_id).unwrap().revision,
-            homeboy::agents::agent_task_lifecycle::AgentTaskTransition::Terminate {
+            homeboy::agents::agent_task_lifecycle::AgentTaskTransition::TerminateExecutionStep {
                 outcome: RunExecutionState::Failed,
-                metadata: serde_json::Map::from_iter([("execution_step_failure".into(), json!({
+                scheduling: None,
+                failure: json!({
                     "message": error.message,
                     "diagnostic": {"code": error.code.as_str(), "message": error.message, "details": error.details},
                     "classification": "failed"
-                }))]),
+                }),
             }).unwrap();
         let (value, _) = diagnose(DiagnoseArgs {
             run_id: run_id.into(),
@@ -190,13 +189,14 @@ fn diagnose_requires_a_recorded_cause_for_lab_unavailable() {
             .unwrap();
             store.transition(
                 run_id, store.read_record(run_id).unwrap().revision,
-                homeboy::agents::agent_task_lifecycle::AgentTaskTransition::Terminate {
+                homeboy::agents::agent_task_lifecycle::AgentTaskTransition::TerminateExecutionStep {
                     outcome: RunExecutionState::Failed,
-                    metadata: serde_json::Map::from_iter([("execution_step_failure".to_string(), json!({
+                    scheduling: None,
+                    failure: json!({
                         "message": "Lab handoff refused",
                         "diagnostic": {"code": "runner.lab_unavailable", "details": details},
                         "classification": "failed",
-                    }))]),
+                    }),
                 },
             ).unwrap();
             let (diagnosis, _) = diagnose(DiagnoseArgs {
@@ -235,13 +235,14 @@ fn admission_failure_is_visible_in_status_and_diagnose_without_provider_evidence
         store.transition(
             run_id,
             store.read_record(run_id).unwrap().revision,
-            homeboy::agents::agent_task_lifecycle::AgentTaskTransition::Terminate {
+            homeboy::agents::agent_task_lifecycle::AgentTaskTransition::TerminateExecutionStep {
                 outcome: RunExecutionState::Failed,
-                metadata: serde_json::Map::from_iter([("execution_step_failure".to_string(), json!({
+                scheduling: None,
+                failure: json!({
                     "message": error.message,
                     "diagnostic": {"code": "validation.invalid_argument", "message": error.message, "details": error.details},
                     "classification": "failed",
-                }))]),
+                }),
             },
         )
         .unwrap();
@@ -366,16 +367,14 @@ fn diagnose_classifies_input_errors_as_not_recoverable_with_the_operator_step() 
                 .transition(
                     run_id,
                     store.read_record(run_id).unwrap().revision,
-                    homeboy::agents::agent_task_lifecycle::AgentTaskTransition::Terminate {
+                    homeboy::agents::agent_task_lifecycle::AgentTaskTransition::TerminateExecutionStep {
                         outcome: RunExecutionState::Failed,
-                        metadata: serde_json::Map::from_iter([(
-                            "execution_step_failure".to_string(),
-                            json!({
+                        scheduling: None,
+                        failure: json!({
                                 "message": error.message,
                                 "diagnostic": {"code": error.code.as_str(), "message": error.message, "details": error.details},
                                 "classification": "failed",
                             }),
-                        )]),
                     },
                 )
                 .unwrap();
@@ -3410,16 +3409,23 @@ fn recover_detach_returns_before_blocking_gate_and_records_daemon_result() {
             assert!(std::time::Instant::now() < deadline, "gate never started");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(test_lifecycle_store().read_record(run_id).unwrap().metadata
-            ["recovery_step_terminal"]
-            .is_null());
+        assert!(test_lifecycle_store()
+            .read_record(run_id)
+            .unwrap()
+            .execution_step()
+            .recovery_terminal
+            .is_none());
         std::fs::write(&release, "release").unwrap();
         owned.wait_until_terminal().unwrap();
         owned.store().deliver_pending_step_terminals().unwrap();
         let record = test_lifecycle_store().read_record(run_id).unwrap();
-        assert_eq!(record.metadata["recovery_step_terminal"]["exit_code"], 7);
         assert_eq!(
-            record.metadata["recovery_step_terminal"]["error"]["message"],
+            serde_json::to_value(&record.execution_step().recovery_terminal).unwrap()["exit_code"],
+            7
+        );
+        assert_eq!(
+            serde_json::to_value(&record.execution_step().recovery_terminal).unwrap()["error"]
+                ["message"],
             "promotion resume refused"
         );
         let job_id = owned.job().unwrap().id.to_string();
@@ -3437,7 +3443,7 @@ fn recover_detach_returns_before_blocking_gate_and_records_daemon_result() {
             "{diagnosis:#}"
         );
         assert_eq!(
-            record.metadata["recovery_step_terminal"]["job_id"],
+            serde_json::to_value(&record.execution_step().recovery_terminal).unwrap()["job_id"],
             owned.job().unwrap().id.to_string()
         );
     });
@@ -5613,7 +5619,7 @@ fn running_cook_status_shows_execution_step_runner_wait() {
             record.set_state_for_test(RunExecutionState::Running);
             record.metadata["cook_id"] = json!(cook_id);
             record.set_runner_binding_for_test(Some("homeboy-lab"), None);
-            record.metadata["execution_scheduling"] = json!({"current_intent_id": intent_id});
+            record.set_current_execution_intent_for_test(&intent_id);
         })
         .unwrap();
         let mut request = StepJobRequest::new(
@@ -8221,7 +8227,7 @@ fn competing_retry_run_consumers_dispatch_a_queued_cook_replacement_exactly_once
         assert_eq!(record.metadata["cook_id"], cook_id);
         assert_eq!(
             Some(record.execution_step_process().unwrap().intent_id.as_str()),
-            replacement.record.metadata["execution_scheduling"]["current_intent_id"].as_str()
+            replacement.record.current_execution_intent_id()
         );
     });
 }

@@ -101,7 +101,7 @@ impl ObservationStore {
     /// and paid a second busy budget on the next read (#14832). A read-only
     /// probe of `sqlite_master` instead reports contention as
     /// `observation_store.busy` and an absent table as "no projection".
-    fn control_plane_resource_authority_readable(&self) -> Result<bool> {
+    pub(super) fn control_plane_resource_authority_readable(&self) -> Result<bool> {
         if !self.readonly {
             self.ensure_control_plane_resource_authority()?;
             return Ok(true);

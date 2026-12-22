@@ -326,8 +326,13 @@ fn execution_step_ordinary_retry_is_atomic_and_exact_executor_is_once_and_stale_
         assert_eq!(recovered.epoch, current.epoch);
         assert_eq!(recovered.recovery_attempt, 1);
         assert_eq!(
-            store.read_record(&retry.run_id).unwrap().metadata["execution_scheduling"]
-                ["recovery_failures"],
+            serde_json::to_value(
+                store
+                    .read_record(&retry.run_id)
+                    .unwrap()
+                    .execution_scheduling()
+            )
+            .unwrap()["recovery_failures"],
             1
         );
         let calls = Arc::new(AtomicUsize::new(0));
@@ -380,8 +385,7 @@ fn execution_step_failed_writer_and_sqlite_conflict_leave_no_intent_or_lifecycle
         let mut record = store.read_record("step-conflict").unwrap();
         let revision = record.revision;
         record.metadata["must_rollback"] = serde_json::json!(true);
-        record.metadata[PENDING_EXECUTION_INTENT] =
-            serde_json::to_value(changed.work_intent().unwrap()).unwrap();
+        record.execution_step_for_test().pending_intent = Some(changed.work_intent().unwrap());
         assert!(
             store.write_record(&record).is_err(),
             "conflicting immutable key must abort SQLite transaction"
@@ -535,7 +539,7 @@ fn execution_step_terminal_recovery_survives_exited_restart_and_lost_ack() {
         assert!(after.revision > before.revision);
         assert_eq!(after.revision, recovered.revision);
         assert_eq!(
-            after.metadata["execution_scheduling"]["recovery_failures"],
+            serde_json::to_value(after.execution_scheduling()).unwrap()["recovery_failures"],
             1
         );
         assert_eq!(
@@ -561,14 +565,14 @@ fn execution_step_unknown_exit_preserves_missing_publication_context() {
         consume_execution_terminal_in_store(&store, &delivery).unwrap();
         let record = store.read_record("signal-exit").unwrap();
         assert_eq!(
-            record.metadata["execution_step_failure"]["message"],
+            record.execution_step_failure().cloned().unwrap_or_default()["message"],
             format!(
                 "execution step {} ended before publication (Failed, exit None)",
                 delivery.key
             )
         );
         assert_eq!(
-            record.metadata["execution_scheduling"]["recovery_failures"],
+            serde_json::to_value(record.execution_scheduling()).unwrap()["recovery_failures"],
             1
         );
         assert_eq!(current_intent(&store, "signal-exit").recovery_attempt, 1);
@@ -631,14 +635,14 @@ fn execution_step_recovery_backoff_budget_exhaustion_and_stale_delivery() {
             let receipt = consume_execution_terminal_in_store(&store, &delivery).unwrap();
             let record = store.read_record("recovery-budget").unwrap();
             assert_eq!(
-                record.metadata["execution_scheduling"]["recovery_failures"],
+                serde_json::to_value(record.execution_scheduling()).unwrap()["recovery_failures"],
                 failures + 1
             );
             if failures == 19 {
                 assert_eq!(receipt["disposition"], "exhausted");
                 assert_eq!(record.state(), RunExecutionState::Failed);
                 assert_eq!(
-                    record.metadata["execution_step_failure"]["message"],
+                    record.execution_step_failure().cloned().unwrap_or_default()["message"],
                     "spawn interrupted before PID checkpoint"
                 );
             } else {
@@ -759,11 +763,11 @@ fn execution_step_deterministic_failure_and_cancellation_terminalize_without_suc
                 }
             );
             assert_eq!(
-                record.metadata["execution_scheduling"]["recovery_failures"],
+                serde_json::to_value(record.execution_scheduling()).unwrap()["recovery_failures"],
                 0
             );
             assert_eq!(
-                record.metadata["execution_scheduling"]["current_intent_id"],
+                serde_json::to_value(record.execution_scheduling()).unwrap()["current_intent_id"],
                 delivery.key
             );
             let calls = Arc::new(AtomicUsize::new(0));
@@ -1019,7 +1023,7 @@ fn unobserved_readiness_requeues_until_the_bound_then_fails_with_evidence() {
         assert_eq!(receipt["disposition"], "runner_wait");
         let record = store.read_record(subject).unwrap();
         assert_eq!(record.state(), RunExecutionState::Queued);
-        let scheduling = &record.metadata["execution_scheduling"];
+        let scheduling = &serde_json::to_value(record.execution_scheduling()).unwrap();
         assert_eq!(scheduling["recovery_failures"], 0);
         assert_eq!(
             scheduling["admission_wait"]["status"],
@@ -1049,10 +1053,11 @@ fn unobserved_readiness_requeues_until_the_bound_then_fails_with_evidence() {
         let record = store.read_record(subject).unwrap();
         assert_eq!(record.state(), RunExecutionState::Failed);
         assert_eq!(
-            record.metadata["execution_scheduling"]["readiness_unobserved_observations"],
+            serde_json::to_value(record.execution_scheduling()).unwrap()
+                ["readiness_unobserved_observations"],
             20
         );
-        let failure = &record.metadata["execution_step_failure"];
+        let failure = &record.execution_step_failure().cloned().unwrap_or_default();
         assert!(failure["message"]
             .as_str()
             .unwrap()
@@ -1129,7 +1134,7 @@ fn execution_step_substrate_refusal_fails() {
             }));
             let receipt = consume_execution_terminal_in_store(&store, &delivery).unwrap();
             let record = store.read_record(&retry.run_id).unwrap();
-            let failure = &record.metadata["execution_step_failure"];
+            let failure = &record.execution_step_failure().cloned().unwrap_or_default();
             assert!(failure["message"]
                 .as_str()
                 .unwrap()
@@ -1162,7 +1167,7 @@ fn execution_step_runner_ineligible_deferrals_never_consume_recovery_budget() {
             let record = store.read_record("runner-wait-budget").unwrap();
             assert_eq!(record.state(), RunExecutionState::Queued);
             assert_eq!(
-                record.metadata["execution_scheduling"]["recovery_failures"],
+                serde_json::to_value(record.execution_scheduling()).unwrap()["recovery_failures"],
                 0
             );
             let next = current_intent(&store, "runner-wait-budget");
@@ -1206,7 +1211,7 @@ fn execution_step_interrupted_materialization_retains_the_reserved_child_and_pro
             Some(child)
         );
         assert_eq!(
-            recovered.metadata["execution_scheduling"]["recovery_failures"],
+            serde_json::to_value(recovered.execution_scheduling()).unwrap()["recovery_failures"],
             1
         );
         assert_eq!(store.read_record(child).unwrap().revision, before.revision);
@@ -1225,8 +1230,8 @@ fn execution_step_interrupted_materialization_retains_the_reserved_child_and_pro
         assert_eq!(receipt["disposition"], "execution_owned");
         let after = store.read_record(parent).unwrap();
         assert_eq!(
-            after.metadata["execution_scheduling"],
-            recovered.metadata["execution_scheduling"]
+            serde_json::to_value(after.execution_scheduling()).unwrap(),
+            serde_json::to_value(recovered.execution_scheduling()).unwrap()
         );
     });
 }
@@ -1398,7 +1403,7 @@ fn execution_step_materialized_zero_execution_requeues_and_can_be_claimed_again(
             delivery.job_id
         );
         assert_eq!(
-            queued.metadata["execution_scheduling"]["recovery_failures"],
+            serde_json::to_value(queued.execution_scheduling()).unwrap()["recovery_failures"],
             1
         );
         let intent = current_intent(&store, child);
@@ -1477,7 +1482,10 @@ fn execution_step_materialized_provider_progress_still_interrupts_owner() {
         let record = store.read_record(child).unwrap();
         assert!(record.state().is_terminal());
         assert!(record.metadata["interrupted_owner"].is_object());
-        assert!(record.metadata["execution_scheduling"]["runtime_deferred"].is_null());
+        assert!(
+            serde_json::to_value(record.execution_scheduling()).unwrap()["runtime_deferred"]
+                .is_null()
+        );
     });
 }
 
@@ -1489,8 +1497,11 @@ fn execution_step_materialized_recovery_exhaustion_retains_interrupted_diagnosti
         let child = "lost-materialized-attempt-1";
         store
             .mutate_record(child, |record| {
-                record.metadata["execution_scheduling"] =
-                    serde_json::json!({"recovery_failures": 19});
+                record.execution_step_for_test().scheduling =
+                    Some(crate::agent_task_lifecycle::ExecutionScheduling {
+                        recovery_failures: 19,
+                        ..Default::default()
+                    });
                 true
             })
             .unwrap();
@@ -1498,7 +1509,10 @@ fn execution_step_materialized_recovery_exhaustion_retains_interrupted_diagnosti
         let record = store.read_record(child).unwrap();
         assert_eq!(record.state(), RunExecutionState::Failed);
         assert!(record.metadata["interrupted_owner"].is_object());
-        assert!(record.metadata["execution_scheduling"]["runtime_deferred"].is_null());
+        assert!(
+            serde_json::to_value(record.execution_scheduling()).unwrap()["runtime_deferred"]
+                .is_null()
+        );
     });
 }
 
@@ -1532,8 +1546,8 @@ fn execution_step_published_admission_delivery_preserves_child_deferral_custody(
         assert_eq!(after.revision, before.revision);
         assert_eq!(after.state(), RunExecutionState::Queued);
         assert_eq!(
-            after.metadata["execution_scheduling"],
-            before.metadata["execution_scheduling"]
+            serde_json::to_value(after.execution_scheduling()).unwrap(),
+            serde_json::to_value(before.execution_scheduling()).unwrap()
         );
     });
 }

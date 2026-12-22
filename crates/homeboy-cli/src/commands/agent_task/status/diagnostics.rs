@@ -715,19 +715,17 @@ pub(super) fn persisted_cook_failure_diagnostic(
             data: failure.clone(),
         });
     }
-    if let Some(failure) = record.metadata.get("execution_step_failure") {
+    if let Some(failure) = record.execution_step_failure() {
+        const SOURCE: &str = "execution_step";
         let diagnostic = &failure["diagnostic"];
         return Some(CollectedDiagnostic {
             task_id: "controller".to_string(),
-            class: diagnostic["code"]
-                .as_str()
-                .unwrap_or("execution_step_failure")
-                .to_string(),
+            class: diagnostic["code"].as_str().unwrap_or(SOURCE).to_string(),
             message: failure["message"]
                 .as_str()
                 .unwrap_or("execution step failed")
                 .to_string(),
-            source: "execution_step_failure".to_string(),
+            source: SOURCE.to_string(),
             data: diagnostic.get("details").cloned().unwrap_or(Value::Null),
         });
     }

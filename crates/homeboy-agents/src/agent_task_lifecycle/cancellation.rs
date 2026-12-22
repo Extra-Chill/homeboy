@@ -1787,7 +1787,7 @@ mod tests {
             .expect("live owner start identity");
         submit_plan(&AgentTaskPlan::new(id, Vec::new()), Some(id)).unwrap();
         let mut record = store.read_record(id).unwrap();
-        record.metadata["execution_scheduling"] = json!({"current_intent_id": "intent"});
+        record.set_current_execution_intent_for_test("intent");
         record
             .execution_custody_mut(&crate::agent_task_lifecycle::SealedWrite::for_test())
             .step = Some(ExecutionStepProcess {

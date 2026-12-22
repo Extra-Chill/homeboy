@@ -13,9 +13,9 @@ pub(crate) use implementation::{
     TempPlacement,
 };
 pub use implementation::{
-    cleanup_runtime_tmp, cleanup_runtime_tmp_bounded, runtime_temp_dir, runtime_tmp_root,
-    unique_name, CleanupSizeTotals, RuntimeTempCleanupOptions, RuntimeTempCleanupOutput,
-    RuntimeTempCleanupRow, RuntimeTempOwner,
+    cleanup_runtime_tmp, cleanup_runtime_tmp_bounded, is_workload_scoped_temp_dir,
+    process_temp_dir, runtime_temp_dir, runtime_tmp_root, unique_name, CleanupSizeTotals,
+    RuntimeTempCleanupOptions, RuntimeTempCleanupOutput, RuntimeTempCleanupRow, RuntimeTempOwner,
 };
 
 // Keep implementation references scoped to the engine-owned sibling modules.

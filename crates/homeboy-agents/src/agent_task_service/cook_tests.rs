@@ -2832,7 +2832,10 @@ fn executed_attempt_waits_out_short_runtime_owner_instead_of_failing_at_zero_ms(
             "the executed attempt is pinned, not deferred"
         );
         let record = lifecycle_store.read_record(&run_id).expect("read record");
-        assert!(record.metadata["execution_scheduling"]["runtime_deferred"].is_null());
+        assert!(
+            serde_json::to_value(record.execution_scheduling()).unwrap()["runtime_deferred"]
+                .is_null()
+        );
 
         releaser.join().expect("release thread joins");
         owner.wait().expect("runtime owner exits");
@@ -5381,7 +5384,10 @@ fn cook_persists_controller_admission_timeout_before_provider_execution() {
         .expect("the latest zero-execution failure reserves a complete retry")
         .record;
         assert_eq!(retry.state(), RunExecutionState::Queued);
-        assert!(retry.metadata["execution_scheduling"]["current_intent_id"].is_string());
+        assert!(
+            serde_json::to_value(retry.execution_scheduling()).unwrap()["current_intent_id"]
+                .is_string()
+        );
 
         assert_eq!(
             record.state(),
@@ -5960,7 +5966,7 @@ fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
                 assert!(record.lab_preacceptance().is_none());
                 assert!(record.metadata["pre_execution_failure"].is_null());
                 assert_eq!(record.provider_executions_consumed(), 0);
-                let scheduling = &record.metadata["execution_scheduling"];
+                let scheduling = &serde_json::to_value(record.execution_scheduling()).unwrap();
                 assert_eq!(scheduling["recovery_failures"], 0);
                 assert!(scheduling["current_intent_id"].is_string());
             } else {
@@ -9807,7 +9813,7 @@ fn cook_spine_returns_dispatch_capacity_and_reservation_holds_to_resource_admiss
             assert_eq!(record.state(), RunExecutionState::Queued, "{name}");
             assert!(record.metadata["pre_execution_failure"].is_null(), "{name}");
             assert_eq!(record.provider_executions_consumed(), 0, "{name}");
-            let scheduling = &record.metadata["execution_scheduling"];
+            let scheduling = &serde_json::to_value(record.execution_scheduling()).unwrap();
             assert_eq!(scheduling["recovery_failures"], 0, "{name}");
             assert!(scheduling["current_intent_id"].is_string(), "{name}");
         });
@@ -19380,10 +19386,13 @@ fn materialized_cook_queues_same_attempt_then_dispatches_once_after_upgrade_rele
         let record = agent_task_lifecycle::exact_record(&run_id).expect("durable queued attempt");
         assert_eq!(record.state(), RunExecutionState::Queued);
         assert_eq!(
-            record.metadata["execution_scheduling"]["runtime_deferred"],
+            serde_json::to_value(record.execution_scheduling()).unwrap()["runtime_deferred"],
             true
         );
-        assert_eq!(record.metadata["execution_scheduling"]["epoch"], 1);
+        assert_eq!(
+            serde_json::to_value(record.execution_scheduling()).unwrap()["epoch"],
+            1
+        );
         assert_eq!(record.provider_executions_consumed(), 0);
 
         assert_eq!(deferred.exit_code, 75);
@@ -19405,7 +19414,7 @@ fn materialized_cook_queues_same_attempt_then_dispatches_once_after_upgrade_rele
             assert_eq!(queued.state(), RunExecutionState::Queued);
             assert_eq!(queued.provider_executions_consumed(), 0);
             assert_eq!(
-                queued.metadata["execution_scheduling"]["recovery_failures"],
+                serde_json::to_value(queued.execution_scheduling()).unwrap()["recovery_failures"],
                 0
             );
             let next = current_intent(&lifecycle, &run_id);
@@ -19529,7 +19538,7 @@ fn launch_exit_after_runtime_admission_deferral_keeps_attempt_queued_until_relea
         let queued = lifecycle.read_record(&run_id).expect("queued attempt");
         assert_eq!(queued.state(), RunExecutionState::Queued, "{queued:?}");
         assert_eq!(
-            queued.metadata["execution_scheduling"]["runtime_deferred"],
+            serde_json::to_value(queued.execution_scheduling()).unwrap()["runtime_deferred"],
             true
         );
         assert!(queued.metadata.get("interrupted_owner").is_none());
@@ -19651,7 +19660,7 @@ fn deferred_lab_cook_attempt_resumes_with_runner_placement_without_local_probe()
         assert_eq!(deferred.exit_code, 75, "deferred Cook result: {deferred:?}");
         let record = agent_task_lifecycle::exact_record(&run_id).expect("deferred attempt");
         assert_eq!(
-            record.metadata["execution_scheduling"]["runtime_deferred"],
+            serde_json::to_value(record.execution_scheduling()).unwrap()["runtime_deferred"],
             true
         );
 

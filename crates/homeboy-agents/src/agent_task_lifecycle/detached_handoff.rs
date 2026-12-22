@@ -19,6 +19,21 @@ pub struct DetachedHandoff {
     pub deadline: Option<DateTime<Utc>>,
     pub attempt_run_id: Option<String>,
     pub materializing_attempt_run_id: Option<String>,
+    /// The task admission this root was launched for, copied from its
+    /// reservation so duplicate launches still find it once the reservation is
+    /// released and before a recipe exists (#20945).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) task_slice: Option<Box<TaskCookSlice>>,
+}
+
+/// The task URL and material inputs a relaunch is compared on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TaskCookSlice {
+    pub task_url: String,
+    pub head: Option<String>,
+    pub prompt_ref: Option<String>,
+    pub base: Option<String>,
+    pub gate_refs: Vec<String>,
 }
 
 impl DetachedHandoff {
@@ -33,6 +48,7 @@ impl DetachedHandoff {
             deadline: None,
             attempt_run_id: None,
             materializing_attempt_run_id: None,
+            task_slice: None,
         }
     }
 

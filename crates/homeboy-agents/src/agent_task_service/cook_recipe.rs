@@ -4503,13 +4503,22 @@ mod tests {
                         ] {
                             store
                                 .mutate_record(run_id, |record| {
-                                    record.metadata["recovery_step_terminal"] = serde_json::json!({
-                                        "intent_id": projection["intent_id"],
-                                        "job_id": "test-recovery-job",
-                                        "exit_code": exit_code,
-                                        "outcome": outcome,
-                                        "error": {"message": "runner connection lost"},
-                                    });
+                                    record.execution_step_for_test().recovery_terminal =
+                                        Some(crate::agent_task_lifecycle::RecoveryStepTerminal {
+                                            intent_id: projection["intent_id"]
+                                                .as_str()
+                                                .unwrap()
+                                                .to_string(),
+                                            job_id: "test-recovery-job".into(),
+                                            exit_code,
+                                            outcome: serde_json::from_value(serde_json::json!(
+                                                outcome
+                                            ))
+                                            .unwrap(),
+                                            error: Some(serde_json::json!({
+                                                "message": "runner connection lost"
+                                            })),
+                                        });
                                     true
                                 })
                                 .unwrap();

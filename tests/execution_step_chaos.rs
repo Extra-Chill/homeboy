@@ -369,9 +369,11 @@ fn crash_case(fault: Fault) {
                     "consumer commits exactly one recovery failure",
                     || {
                         let store = AgentTaskLifecycleStore::new(context.path_roots());
-                        store.read_record(COOK).unwrap().metadata["execution_scheduling"]
-                            ["recovery_failures"]
-                            == 1
+                        store
+                            .read_record(COOK)
+                            .unwrap()
+                            .execution_scheduling()
+                            .is_some_and(|scheduling| scheduling.recovery_failures == 1)
                     },
                 );
                 release(&context, "child");
@@ -474,7 +476,9 @@ fn crash_case(fault: Fault) {
         );
     }
     assert_eq!(
-        parent.metadata["execution_scheduling"]["recovery_failures"],
+        parent
+            .execution_scheduling()
+            .map_or(0, |scheduling| scheduling.recovery_failures),
         u64::from(matches!(fault, Fault::Child)),
         "{}",
         evidence(&context)
@@ -503,8 +507,9 @@ fn crash_case(fault: Fault) {
     if matches!(fault, Fault::Child) {
         // The wrapper reports SIGKILL as shell status 137; the consumer still
         // classifies no publication as a crash of the exact admission step.
-        let failure = parent.metadata["execution_step_failure"]["message"]
-            .as_str()
+        let failure = parent
+            .execution_step_failure()
+            .and_then(|failure| failure["message"].as_str())
             .unwrap_or_default();
         assert!(
             failure.contains("step child exited with status 137"),

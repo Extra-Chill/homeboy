@@ -891,8 +891,8 @@ fn scoped_resume_rearms_backoff_but_preserves_terminal_and_materializing_owners(
             "live subject ownership fences rearm"
         );
         assert_eq!(
-            materializing.metadata["execution_scheduling"],
-            original.metadata["execution_scheduling"]
+            serde_json::to_value(materializing.execution_scheduling()).unwrap(),
+            serde_json::to_value(original.execution_scheduling()).unwrap()
         );
         let terminal = rearm_unmaterialized_cook_admission("resume-terminal").unwrap();
         assert_eq!(terminal.state(), RunExecutionState::Cancelled);
@@ -1188,7 +1188,7 @@ fn execution_step_claim_preserves_existing_retry_lineage_metadata() {
     let record = lifecycle_store.read_record(first_retry_id).unwrap();
     let intent = crate::agent_task_service::load_execution_intent(
         &lifecycle_store,
-        record.metadata["execution_scheduling"]["current_intent_id"]
+        serde_json::to_value(record.execution_scheduling()).unwrap()["current_intent_id"]
             .as_str()
             .unwrap(),
     )

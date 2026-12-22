@@ -1325,7 +1325,7 @@ fn report_unmaterialized_cook_admission(
             "cancel": format!("homeboy agent-task cancel {cook_id}"),
             "resume": format!("homeboy agent-task recover {cook_id}"),
         },
-        "execution_scheduling": record.metadata["execution_scheduling"],
+        "scheduling": record.execution_scheduling(),
         "admission_wait": homeboy::agents::agent_task_service::cook_admission_wait(record),
     });
     if let Some(blocker) = blocker {

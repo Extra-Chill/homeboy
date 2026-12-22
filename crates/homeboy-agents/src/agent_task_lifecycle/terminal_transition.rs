@@ -40,6 +40,13 @@ pub enum AgentTaskTransition {
         outcome: RunExecutionState,
         metadata: serde_json::Map<String, Value>,
     },
+    /// Terminalize the run from its execution step, recording the step's
+    /// failure and, when given, its final scheduling fence.
+    TerminateExecutionStep {
+        outcome: RunExecutionState,
+        scheduling: Option<Box<ExecutionScheduling>>,
+        failure: Value,
+    },
     /// Commit a terminal aggregate projection the caller prepared from the
     /// record at the expected revision.
     ///
@@ -111,7 +118,8 @@ pub enum AgentTaskAdvance {
     ExecutionPlacement,
     /// Hand promotion custody to this process with its progress.
     PromotionProgress,
-    /// Reserve provider execution or hand its custody to the child process.
+    /// Reserve provider execution or hand its custody to the child process,
+    /// or record the execution step that runs it without changing run state.
     ProviderExecution,
     /// Claim, supersede or release a replacement gate fence and its custody.
     ReplacementGate,
@@ -173,6 +181,14 @@ impl AgentTaskAdvance {
             && !matches!(self, Self::Submit | Self::InheritExecutionSupervisor)
         {
             return Some("this transition cannot change the execution supervisor");
+        }
+        if stored.execution_step() != prepared.execution_step()
+            && !matches!(
+                self,
+                Self::Submit | Self::DetachedHandoff | Self::Requeue | Self::ProviderExecution
+            )
+        {
+            return Some("this transition cannot change the execution-step intents");
         }
         // A requeue returns an unmaterialized admission to the daemon queue,
         // so it may move that admission's sub-state and nothing else.
@@ -315,7 +331,10 @@ pub(super) fn ownership_change(
         Some("the Lab handoff")
     } else if prepared.detached_handoff() != stored.detached_handoff() {
         Some("detached admission")
-    } else if prepared.execution_custody() != stored.execution_custody() {
+    } else if prepared.execution_step_process() != stored.execution_step_process()
+        || prepared.execution_supervisor() != stored.execution_supervisor()
+    {
+        // `violation` owns which transitions may change the intents beside these.
         Some("execution custody")
     } else if prepared.workspace_identity != stored.workspace_identity
         || prepared.workspace_claim != stored.workspace_claim
@@ -348,7 +367,9 @@ fn cancellation_settlement_changed(
 impl AgentTaskTransition {
     pub(crate) fn name(&self) -> &'static str {
         match self {
-            Self::Terminate { .. } | Self::EndDetachedHandoff { .. } => "terminate",
+            Self::Terminate { .. }
+            | Self::TerminateExecutionStep { .. }
+            | Self::EndDetachedHandoff { .. } => "terminate",
             Self::ProjectAggregate { .. } => "project_aggregate",
             Self::CommitRecord { .. } => "commit_record",
             Self::SettleCancellation {
@@ -377,7 +398,9 @@ impl AgentTaskTransition {
     /// The state this transition commits.
     pub fn target_state(&self) -> RunExecutionState {
         match self {
-            Self::Terminate { outcome, .. } => *outcome,
+            Self::Terminate { outcome, .. } | Self::TerminateExecutionStep { outcome, .. } => {
+                *outcome
+            }
             Self::EndDetachedHandoff { .. } => RunExecutionState::Failed,
             Self::ProjectAggregate { prepared, .. }
             | Self::CommitRecord { prepared }
@@ -472,6 +495,24 @@ impl AgentTaskTransition {
                 record.updated_at = Some(now_timestamp());
                 set_run_state(&mut record, outcome);
                 Ok((record, stored_aggregate))
+            }
+            Self::TerminateExecutionStep {
+                outcome,
+                scheduling,
+                failure,
+            } => {
+                let metadata = serde_json::Map::new();
+                let (mut record, aggregate) = Self::Terminate { outcome, metadata }.apply_record(
+                    stored,
+                    stored_aggregate,
+                    write,
+                )?;
+                let step = record.execution_step_mut(write);
+                if let Some(scheduling) = scheduling {
+                    step.scheduling = Some(*scheduling);
+                }
+                step.failure = Some(failure);
+                Ok((record, aggregate))
             }
             Self::ProjectAggregate {
                 prepared,

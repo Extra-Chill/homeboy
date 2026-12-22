@@ -332,6 +332,17 @@ fn integrity_mismatch() -> Error {
     Error::internal_unexpected("Metadata payload integrity mismatch")
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static PAYLOAD_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count metadata payload file read attempts on the calling thread.
+#[cfg(any(test, feature = "test-support"))]
+pub fn payload_file_reads_for_test() -> usize {
+    PAYLOAD_FILE_READS.with(std::cell::Cell::get)
+}
+
 /// Load one payload, verifying digest and length only when it is read from disk.
 fn load_payload(
     sha: &str,
@@ -344,6 +355,8 @@ fn load_payload(
         }
         return Ok(value);
     }
+    #[cfg(any(test, feature = "test-support"))]
+    PAYLOAD_FILE_READS.with(|reads| reads.set(reads.get() + 1));
     let bytes = fs::read(root.join("metadata-payloads").join(sha)).map_err(io)?;
     if digest(&bytes) != sha || expected_bytes != Some(bytes.len() as u64) {
         return Err(integrity_mismatch());
