@@ -42,6 +42,7 @@ mod plan {
         pub services: Vec<AgentTaskManagedService>,
         pub options: AgentTaskScheduleOptions,
         pub metadata: Value,
+        pub cook_workspace_base: Option<crate::agent_task_lifecycle::CookWorkspaceBase>,
         pub delivery_repair_base: Option<DeliveryRepairBase>,
         /// Set when Lab routing replaced the attempt's earlier placement
         /// decision before staging. Execution evidence, not work.
@@ -54,6 +55,12 @@ mod plan {
     }
 
     impl AgentTaskPlan {
+        pub fn pinned_workspace_base_sha(&self) -> Option<&str> {
+            self.cook_workspace_base
+                .as_ref()
+                .map(|base| base.sha.as_str())
+        }
+
         pub fn new(plan_id: impl Into<String>, tasks: Vec<AgentTaskRequest>) -> Self {
             let mut plan = Self {
                 schema: AGENT_TASK_PLAN_SCHEMA.to_string(),
@@ -66,6 +73,7 @@ mod plan {
                 services: Vec::new(),
                 options: AgentTaskScheduleOptions::default(),
                 metadata: Value::Null,
+                cook_workspace_base: None,
                 delivery_repair_base: None,
                 execution_placement_invalidation: None,
                 workspace_identity: None,
@@ -155,6 +163,7 @@ mod plan {
                 services,
                 options,
                 metadata,
+                cook_workspace_base: None,
                 delivery_repair_base: None,
                 execution_placement_invalidation: None,
                 workspace_identity: None,
@@ -187,6 +196,7 @@ mod plan {
             let mut canonical = Self::from_homeboy_plan(self.homeboy_plan);
             // Workspace authority is plan-level durable state, not a step input.
             // Keep it through the generic Homeboy-plan normalization projection.
+            canonical.cook_workspace_base = self.cook_workspace_base;
             canonical.delivery_repair_base = self.delivery_repair_base;
             canonical.execution_placement_invalidation = self.execution_placement_invalidation;
             canonical.workspace_identity = self.workspace_identity;
@@ -332,6 +342,8 @@ mod plan {
         #[serde(default, skip_serializing_if = "Value::is_null")]
         metadata: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        cook_workspace_base: Option<crate::agent_task_lifecycle::CookWorkspaceBase>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         delivery_repair_base: Option<DeliveryRepairBase>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         execution_placement_invalidation:
@@ -366,6 +378,7 @@ mod plan {
                 services: self.services,
                 options: self.options,
                 metadata: self.metadata,
+                cook_workspace_base: self.cook_workspace_base,
                 delivery_repair_base: self.delivery_repair_base,
                 execution_placement_invalidation: self.execution_placement_invalidation,
                 workspace_identity: self.workspace_identity,
@@ -391,6 +404,7 @@ mod plan {
                 services: plan.services.clone(),
                 options: plan.options.clone(),
                 metadata: plan.metadata.clone(),
+                cook_workspace_base: plan.cook_workspace_base.clone(),
                 delivery_repair_base: plan.delivery_repair_base.clone(),
                 execution_placement_invalidation: plan.execution_placement_invalidation.clone(),
                 workspace_identity: plan.workspace_identity.clone(),

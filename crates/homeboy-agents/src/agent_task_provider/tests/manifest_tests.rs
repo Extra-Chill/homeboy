@@ -360,7 +360,7 @@ fn provider_attests_worktree_root_and_executes_nested_component() {
     let provider = fake.provider();
     request.workspace.root = Some(workspace.display().to_string());
     request.executor.config["component_cwd"] = json!("packages/component");
-    request.metadata = json!({ "cook_attempt_workspace_identity": attestation });
+    crate::agent_task::WorkspaceEvidence::AttemptIdentity.set(&mut request.metadata, attestation);
 
     let outcome = run_provider_command_once(&request, &provider);
 
