@@ -308,7 +308,7 @@ case "$1 $2" in
     fi
     mergeable=UNSTABLE conclusion=FAILURE
     if [ -f green ]; then mergeable=CLEAN conclusion=SUCCESS; fi
-    printf '{"state":"OPEN","isDraft":false,"headRefName":"cook","headRefOid":"%s","baseRefName":"main","mergeStateStatus":"%s","statusCheckRollup":[{"name":"php","status":"COMPLETED","conclusion":"%s"}]}' "$(cat head)" "$mergeable" "$conclusion" ;;
+    printf '{"state":"OPEN","isDraft":false,"headRefName":"cook","headRefOid":"%s","baseRefName":"main","mergeStateStatus":"%s","statusCheckRollup":[{"name":"php","detailsUrl":"https://github.com/o/r/actions/runs/55/job/77","status":"COMPLETED","conclusion":"%s"}]}' "$(cat head)" "$mergeable" "$conclusion" ;;
   'pr merge') [ "$5" = --match-head-commit ] && [ "$6" = "$(cat head)" ] && touch merged-pr ;;
   'api -X') [ "$3" = DELETE ] && [ "$4" = repos/o/r/git/refs/heads/cook ] ;;
   'pr update-branch') echo merged > head; echo 0 > behind; echo update >> actions ;;
