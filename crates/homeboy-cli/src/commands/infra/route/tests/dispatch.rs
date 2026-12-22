@@ -4278,8 +4278,8 @@ pub(super) fn reserved_retry_transport_fixture(
         false,
     )?
     .record
-    .metadata["cook_id"]
-        .is_string()
+    .cook_id()
+    .is_some()
     {
         // Cook retries must return through the controller so its promotion,
         // gates, and finalization lifecycle consumes the successful patch.

@@ -2656,7 +2656,7 @@ fn run_next_skips_stale_cook_identity_and_runs_later_work() {
         agent_task_lifecycle::submit_plan(&test_plan(), Some("stale-identity"))
             .expect("stale Cook record submitted");
         agent_task_lifecycle::rewrite_record_for_test("stale-identity", |record| {
-            record.metadata["cook_id"] = serde_json::json!("missing-cook-recipe");
+            record.set_cook_id_for_test("missing-cook-recipe");
         })
         .expect("stale Cook identity persisted");
         agent_task_lifecycle::submit_plan(&test_plan(), Some("identity-ready"))
@@ -3108,12 +3108,12 @@ fn superseded_workflow_cook_step_follows_its_owner_until_it_settles() {
         }
         agent_task_lifecycle::rewrite_record_for_test(owner, |record| {
             agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
-            record.metadata["cook_id"] = serde_json::json!(owner);
+            record.set_cook_id_for_test(owner);
         })
         .unwrap();
         agent_task_lifecycle::rewrite_record_for_test(superseded, |record| {
             agent_task_lifecycle::set_run_state(record, RunExecutionState::Cancelled);
-            record.metadata["cook_id"] = serde_json::json!(superseded);
+            record.set_cook_id_for_test(superseded);
             record
                 .cook_workspace_binding_for_test()
                 .superseded_by_active_cook = Some(agent_task_lifecycle::ActiveCookWorkspaceOwner {
@@ -3156,13 +3156,13 @@ fn superseded_workflow_cook_step_settles_when_its_owner_mission_is_fenced() {
         for run_id in [owner, owner_attempt.as_str()] {
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
-                record.metadata["cook_id"] = serde_json::json!(owner);
+                record.set_cook_id_for_test(owner);
             })
             .unwrap();
         }
         agent_task_lifecycle::rewrite_record_for_test(superseded, |record| {
             agent_task_lifecycle::set_run_state(record, RunExecutionState::Cancelled);
-            record.metadata["cook_id"] = serde_json::json!(superseded);
+            record.set_cook_id_for_test(superseded);
             record
                 .cook_workspace_binding_for_test()
                 .superseded_by_active_cook = Some(agent_task_lifecycle::ActiveCookWorkspaceOwner {
@@ -3223,7 +3223,7 @@ fn cancelled_workflow_cook_step_cancels_the_attempt_its_cook_redirected_to() {
         .expect("redirect parent");
         agent_task_lifecycle::rewrite_record_for_test(&attempt_id, |record| {
             agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
-            record.metadata["cook_id"] = serde_json::json!(cook_id);
+            record.set_cook_id_for_test(cook_id);
         })
         .expect("running attempt");
         index_cook_attempt(cook_id, &attempt_id);
@@ -3479,7 +3479,7 @@ fn scoped_reconcile_keeps_exact_attempts_separate_and_expands_cook_aliases_to_th
                 agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
                 record.set_runner_pid_for_test(u32::MAX);
                 if record.run_id == attempt_id {
-                    record.metadata["cook_id"] = serde_json::json!(cook_id);
+                    record.set_cook_id_for_test(cook_id);
                 }
             })
             .expect("stale record");
@@ -3543,7 +3543,7 @@ fn upgrade_admission_dedupes_linked_parent_and_attempt_recovery_commands() {
                 } else {
                     record.submitted_at = "2000-01-01T00:00:00+00:00".to_string();
                     record.updated_at = None;
-                    record.metadata["cook_id"] = serde_json::json!(cook_id);
+                    record.set_cook_id_for_test(cook_id);
                     record.set_runner_binding_for_test(Some("lab"), Some("stale-job"));
                 }
             })
@@ -3720,7 +3720,7 @@ fn upgrade_admission_repairs_ownerless_queued_runner_record_after_zero_live_reco
         ));
         agent_task_lifecycle::submit_plan(&discovery_plan(), Some(&run_id)).expect("submitted");
         agent_task_lifecycle::rewrite_record_for_test(&run_id, |record| {
-            record.metadata["cook_id"] = serde_json::json!(cook_id);
+            record.set_cook_id_for_test(cook_id);
             record.set_runner_binding_for_test(Some("homeboy-lab"), Some("stale-zero-live-job"));
             record.release_run_owner(
                 &crate::agent_task_lifecycle::SealedWrite::for_test(),
@@ -4152,7 +4152,7 @@ fn idle_runner_evidence_does_not_reclaim_live_or_ambiguous_queued_records() {
                         );
                     }
                     "queued-supervised" => {
-                        record.metadata["cook_id"] = serde_json::json!("supervised-cook");
+                        record.set_cook_id_for_test("supervised-cook");
                         agent_task_lifecycle::record_execution_step_fixture(record, "cook");
                     }
                     _ => unreachable!(),
@@ -4205,7 +4205,7 @@ fn scoped_reconcile_rejects_an_unproven_parent_child_link() {
             })
             .expect("link parent");
             agent_task_lifecycle::rewrite_record_for_test(&attempt_id, |record| {
-                record.metadata["cook_id"] = serde_json::json!(child_cook_id.unwrap_or(cook_id));
+                record.set_cook_id_for_test(child_cook_id.unwrap_or(cook_id));
             })
             .expect("write child Cook identity");
             if indexed {
@@ -4241,7 +4241,7 @@ fn upgrade_admission_keeps_an_unindexed_handoff_child_independent_with_executabl
         agent_task_lifecycle::rewrite_record_for_test(&attempt_id, |record| {
             agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
             record.set_runner_pid_for_test(std::process::id());
-            record.metadata["cook_id"] = serde_json::json!(cook_id);
+            record.set_cook_id_for_test(cook_id);
         })
         .expect("unindexed child");
 
@@ -4278,7 +4278,7 @@ fn scoped_reconcile_uses_validated_handoff_child_not_later_index_attempt() {
         for run_id in [&attempt_one, &attempt_two] {
             agent_task_lifecycle::submit_plan(&discovery_plan(), Some(run_id)).expect("attempt");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.metadata["cook_id"] = serde_json::json!(cook_id);
+                record.set_cook_id_for_test(cook_id);
             })
             .expect("record Cook identity");
         }
@@ -4856,7 +4856,7 @@ fn upgrade_admission_ignores_a_stranded_runner_attempt_only_when_its_cook_is_ter
             agent_task_lifecycle::rewrite_record_for_test(attempt_id, |record| {
                 record.submitted_at = "2000-01-01T00:00:00+00:00".to_string();
                 record.updated_at = None;
-                record.metadata["cook_id"] = serde_json::json!(cook_id);
+                record.set_cook_id_for_test(cook_id);
                 record.set_runner_binding_for_test(Some("lab"), Some("old-job"));
             })
             .expect("stranded attempt stored");

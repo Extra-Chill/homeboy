@@ -82,7 +82,7 @@ fn attempt_ended(data_root: &Path, record: &AgentTaskRunRecord) -> bool {
     if !state.is_terminal() || state == RunExecutionState::Unknown {
         return false;
     }
-    let Some(cook_id) = record.metadata.get("cook_id").and_then(|id| id.as_str()) else {
+    let Some(cook_id) = record.cook_id() else {
         return true;
     };
     let lifecycle = lifecycle_in_root(data_root);

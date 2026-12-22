@@ -419,7 +419,7 @@ esac
                     "status": "published", "published": true, "draft": false, "pr_url": url,
                 });
                 record.metadata["cook_delivery"] = delivery["cook_delivery"].take();
-                record.metadata["cook_id"] = json!("cook");
+                record.set_cook_id_for_test("cook");
             })
             .unwrap();
             let key = "landing-fixture-feedback";

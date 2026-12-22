@@ -72,7 +72,7 @@ pub fn record_pre_execution_failure_in_store(
     }
     // The failure is recorded; finishing the Cook is its consequence and
     // must not turn that recording into an error.
-    if let Some(cook_id) = record.metadata["cook_id"].as_str() {
+    if let Some(cook_id) = record.cook_id() {
         if let Err(error) =
             crate::agent_task_service::finish_cook_terminal(lifecycle_store, cook_id)
         {
@@ -581,7 +581,7 @@ pub fn record_workspace_snapshot_fence_invalidation_in_store(
 
 fn has_progress_to_preserve(record: &AgentTaskRunRecord) -> bool {
     record.has_recorded_provider_progress()
-        || (record.metadata["cook_id"].is_string() && record.has_cook_agent_progress())
+        || (record.cook_id().is_some() && record.has_cook_agent_progress())
 }
 
 fn record_pre_execution_failure_locked(

@@ -602,11 +602,7 @@ pub(super) fn provenance_build_skew_next_commands(
         .map(str::to_string)
         .chain(std::iter::once(format!(
             "homeboy agent-task retry {}",
-            posix_quote_arg(
-                record.metadata["cook_id"]
-                    .as_str()
-                    .unwrap_or(record.run_id.as_str())
-            )
+            posix_quote_arg(record.cook_id().unwrap_or(record.run_id.as_str()))
         )))
         .collect()
 }

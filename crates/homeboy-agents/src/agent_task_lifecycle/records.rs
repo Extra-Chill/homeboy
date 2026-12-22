@@ -72,7 +72,7 @@ pub(crate) const METADATA_KEY_RECLAIMED_STALE_RUNNING: &str = "reclaimed_stale_r
 pub(crate) const METADATA_KEY_CANCELLED_STALE_RUNNING: &str = "cancelled_stale_running";
 #[cfg(test)]
 pub(crate) fn record_execution_step_fixture(record: &mut AgentTaskRunRecord, cook_id: &str) {
-    record.metadata["cook_id"] = json!(cook_id);
+    record.set_cook_id_for_test(cook_id);
     record.execution_step_for_test().scheduling = Some(ExecutionScheduling {
         epoch: 1,
         current_intent_id: Some("fixture-step".into()),
@@ -357,6 +357,12 @@ pub struct AgentTaskRunRecord {
     /// Execution budget of the latest continuation pass, excluding admission waits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cook_continuation_deadline_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cook_membership: Option<Box<super::CookMembership>>,
+    /// The attempt index of the Cook whose alias resolved to this run. A view
+    /// on returned records, never stored; exact run status leaves it unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cook_index: Option<Box<super::AgentTaskCookIndex>>,
     /// What the owning Cook declared for this attempt (#20062), copied from
     /// its recipe when the attempt registers with the Cook through the
     /// lifecycle store that owns both, so read-time classification never
@@ -936,6 +942,8 @@ impl AgentTaskRunRecord {
             cook_baseline: None,
             retry_lineage: None,
             cook_continuation_deadline_seconds: None,
+            cook_membership: None,
+            cook_index: None,
             cook_declaration: None,
             execution_placement_decision: None,
             execution_placement_outcome: None,
@@ -1753,6 +1761,11 @@ impl AgentTaskRunRecord {
     /// continuation on a record about to replace it. Only a typed transition
     /// changes those, so a replacement that is not one carries them forward.
     pub(crate) fn keep_sealed_state_from(&mut self, write: &SealedWrite, stored: Option<&Self>) {
+        // Membership names the run rather than its custody, so an import that
+        // creates the record keeps the membership it arrived with.
+        if let Some(stored) = stored {
+            self.cook_membership = stored.cook_membership.clone();
+        }
         self.runner_binding = stored.and_then(|stored| stored.runner_binding.clone());
         self.cook_workspace_binding =
             stored.and_then(|stored| stored.cook_workspace_binding.clone());
@@ -1810,6 +1823,9 @@ impl AgentTaskRunRecord {
         self.keep_promotion_state_from(write, Some(existing));
         self.cook_workspace_binding = existing.cook_workspace_binding.clone();
         self.cook_baseline = existing.cook_baseline.clone();
+        if existing.cook_membership.is_some() {
+            self.cook_membership = existing.cook_membership.clone();
+        }
         if existing.retry_lineage.is_some() {
             self.retry_lineage = existing.retry_lineage.clone();
         }
@@ -1837,6 +1853,45 @@ impl AgentTaskRunRecord {
     #[cfg(test)]
     pub(crate) fn set_cook_baseline_for_test(&mut self, baseline: Option<super::CookBaseline>) {
         self.cook_baseline = baseline.map(Box::new);
+    }
+
+    pub fn cook_membership(&self) -> Option<&super::CookMembership> {
+        self.cook_membership.as_deref()
+    }
+
+    /// The Cook this run belongs to.
+    pub fn cook_id(&self) -> Option<&str> {
+        Some(self.cook_membership()?.cook_id.as_str())
+    }
+
+    /// Which attempt of its Cook this run is, once registered.
+    pub fn cook_attempt(&self) -> Option<u32> {
+        self.cook_membership()?.attempt
+    }
+
+    pub(crate) fn set_cook_membership(
+        &mut self,
+        _: &SealedWrite,
+        membership: Option<super::CookMembership>,
+    ) {
+        self.cook_membership = membership.map(Box::new);
+    }
+
+    /// Name this run's Cook, keeping any attempt already recorded.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_cook_id_for_test(&mut self, cook_id: &str) {
+        self.cook_membership = Some(Box::new(super::CookMembership {
+            cook_id: cook_id.to_string(),
+            attempt: self.cook_attempt(),
+        }));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_cook_membership_for_test(&mut self, cook_id: &str, attempt: u32) {
+        self.cook_membership = Some(Box::new(super::CookMembership {
+            cook_id: cook_id.to_string(),
+            attempt: Some(attempt),
+        }));
     }
 
     pub fn retry_lineage(&self) -> Option<&super::RetryLineage> {

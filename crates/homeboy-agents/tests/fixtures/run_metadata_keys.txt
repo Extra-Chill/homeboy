@@ -117,11 +117,8 @@ decisional candidate_preserved
 decisional control_plane
 decisional control_plane_submission
 decisional controller_identity
-decisional cook_attempt
 decisional cook_delivery
 decisional cook_dispatch_acceptance_receipts
-decisional cook_id
-decisional cook_index
 decisional cook_operation_claims
 decisional cook_progress
 decisional cook_repository_identity

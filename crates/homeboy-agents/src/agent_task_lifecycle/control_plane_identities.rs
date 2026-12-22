@@ -55,7 +55,7 @@ pub fn canonical_mission(record: &AgentTaskRunRecord) -> Result<Option<MissionId
 pub fn canonical_control_plane_identities(
     record: &AgentTaskRunRecord,
 ) -> Result<Option<CanonicalControlPlaneIdentities>> {
-    canonical_control_plane_identities_for_run(&record.run_id, recorded_cook_attempt(record))
+    canonical_control_plane_identities_for_run(&record.run_id, record.cook_attempt())
 }
 
 pub fn canonical_control_plane_identities_for_run(
@@ -101,14 +101,6 @@ pub fn canonical_control_plane_identities_for_run(
     }))
 }
 
-fn recorded_cook_attempt(record: &AgentTaskRunRecord) -> Option<u32> {
-    record
-        .metadata
-        .get("cook_attempt")
-        .and_then(|value| value.as_u64())
-        .and_then(|value| u32::try_from(value).ok())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -133,7 +125,7 @@ mod tests {
         }))
         .expect("record");
         if let Some(attempt) = cook_attempt {
-            record.metadata = json!({ "cook_attempt": attempt });
+            record.set_cook_membership_for_test(AGENT_TASK_COOK, attempt);
         }
         record
     }

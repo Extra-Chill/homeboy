@@ -6,7 +6,6 @@ use std::sync::{
 use homeboy_core::api_jobs::RunnerJobLogSnapshot;
 use homeboy_core::run_lifecycle_record::RunLifecycleRecord;
 use homeboy_lifecycle_contract::RunExecutionState;
-use serde_json::json;
 
 use super::*;
 use crate::agent_task_lifecycle::{
@@ -48,7 +47,7 @@ impl RunnerContinuationProvider for CountingRunnerProvider {
 fn lab_attempt(
     store: &AgentTaskLifecycleStore,
     cook_id: &str,
-    attempt: u64,
+    attempt: u32,
     state: RunExecutionState,
 ) -> AgentTaskRunRecord {
     let run_id = format!("{cook_id}-attempt-{attempt}");
@@ -73,7 +72,7 @@ fn lab_attempt(
             expired_at: None,
         }),
     );
-    record.metadata = json!({ "cook_id": cook_id, "cook_attempt": attempt });
+    record.set_cook_membership_for_test(cook_id, attempt);
     record.set_state_for_test(state);
     store.write_record(&record).expect("write attempt");
     record

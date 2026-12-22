@@ -279,9 +279,7 @@ pub(crate) fn attach_candidate_branch_status(
     {
         return;
     }
-    let cook = record.metadata["cook_id"]
-        .as_str()
-        .unwrap_or(&record.run_id);
+    let cook = record.cook_id().unwrap_or(&record.run_id);
     let apply = match checkout.as_deref() {
         Some("") if holds_commit(Path::new(repo), &full_branch) => {
             let operation = apply_operation(repo, &full_branch, pinned);
@@ -357,6 +355,7 @@ mod tests {
         homeboy::agents::agent_task_lifecycle::submit_plan(&plan, Some(run_id)).unwrap();
         homeboy::agents::agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.metadata = metadata.clone();
+            record.set_cook_id_for_test("cook");
         })
         .unwrap()
     }
@@ -385,7 +384,6 @@ mod tests {
                 .is_some_and(|code| code != 0));
 
             let record = record_with(json!({
-                "cook_id": "cook",
                 "source_checkout": {"local_path": source},
                 "cook_delivery": {"artifacts": {"promotion": {
                     "target": {"path": unrelated},
@@ -452,7 +450,7 @@ mod tests {
             let worktree = home.path().join("cook-worktree");
             repo(&worktree);
             let sha = homeboy_test_support::git::output(&worktree, &["rev-parse", "HEAD"]);
-            let mut record = record_with(json!({"cook_id": "cook"}));
+            let mut record = record_with(json!({}));
             persist_initial_recipe(&CookRequest {
                 identity: CookIdentity {
                     cook_id: "cook".into(),

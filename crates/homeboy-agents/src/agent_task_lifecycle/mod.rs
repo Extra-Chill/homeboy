@@ -145,8 +145,10 @@ pub use logs_projection::*;
 pub use private_attachment::*;
 mod cook_baseline;
 pub use cook_baseline::{CookBaseline, PriorAttemptCandidate};
+mod cook_membership;
 mod cook_workspace_binding;
 mod retry_lineage;
+pub use cook_membership::CookMembership;
 pub use cook_workspace_binding::*;
 pub use promotion_state::{PromotionProgress, PromotionProgressFrame};
 pub(crate) use promotion_state::{

@@ -1925,10 +1925,7 @@ pub fn resolve_recovery_target(id: &str) -> Result<String> {
 fn owning_cook_mission(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Result<Option<String>> {
-    let Some(cook_id) = record.metadata["cook_id"]
-        .as_str()
-        .filter(|cook_id| *cook_id != record.run_id)
-    else {
+    let Some(cook_id) = record.cook_id().filter(|cook_id| *cook_id != record.run_id) else {
         return Ok(None);
     };
     Ok(super::recipe_exists(cook_id)?.then(|| cook_id.to_string()))
@@ -1978,7 +1975,7 @@ fn plan_cook_recovery_with_probe_policy(
             && !preserved_fenced_candidate(record)
         {
             return Ok(fenced_cook_recovery_plan(
-                record.metadata["cook_id"].as_str().unwrap_or(id),
+                record.cook_id().unwrap_or(id),
                 record.run_id.clone(),
             ));
         }
@@ -1992,7 +1989,7 @@ fn plan_cook_recovery_with_probe_policy(
                 .is_none()
         {
             return Ok(CookRecoveryPlan {
-                cook_id: record.metadata["cook_id"].as_str().unwrap_or(id).to_string(),
+                cook_id: record.cook_id().unwrap_or(id).to_string(),
                 run_id: record.run_id.clone(),
                 status: "pre_execution_failure".into(),
                 step: CookRecoveryStep::none(
@@ -2017,7 +2014,7 @@ fn plan_cook_recovery_with_probe_policy(
 
 fn capacity_stopped_cook(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
     record.state() == homeboy_lifecycle_contract::RunExecutionState::Failed
-        && record.metadata["cook_id"].is_string()
+        && record.cook_id().is_some()
         && homeboy_core::admission_verdict::AdmissionVerdict::for_refusal(
             record.runner_phase().failure_code().unwrap_or_default(),
             &record.runner_phase().failure()["details"],
@@ -4647,13 +4644,7 @@ fn resolve_cook_key(
     }
     resolved_record
         .as_ref()
-        .and_then(|record| {
-            record
-                .metadata
-                .get("cook_id")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
+        .and_then(|record| record.cook_id().map(str::to_string))
         .ok_or_else(|| {
             Error::validation_invalid_argument(
                 "id",
@@ -5939,7 +5930,7 @@ mod tests {
             )).unwrap();
             store
                 .advance_runner_phase(run_id, |record, write| {
-                    record.metadata["cook_id"] = serde_json::json!("capacity-stopped-cook");
+                    record.set_cook_id_for_test("capacity-stopped-cook");
                     // A capacity refusal an earlier controller classified as
                     // invalid input.
                     let failure = record

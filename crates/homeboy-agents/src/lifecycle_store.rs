@@ -1338,6 +1338,31 @@ impl AgentTaskLifecycleStore {
         })
     }
 
+    /// Name the Cook that owns a run through a revision-fenced lifecycle
+    /// advance, keeping any attempt already registered.
+    pub(crate) fn advance_cook_owner(&self, run_id: &str, cook_id: &str) -> Result<()> {
+        self.advance_when(
+            &sanitize_run_id(run_id),
+            AgentTaskAdvance::CookMembership,
+            |record, write| {
+                if record.cook_id() == Some(cook_id) {
+                    return false;
+                }
+                let attempt = record.cook_attempt();
+                record.set_cook_membership(
+                    write,
+                    Some(super::CookMembership {
+                        cook_id: cook_id.to_string(),
+                        attempt,
+                    }),
+                );
+                record.updated_at = Some(super::now_timestamp());
+                true
+            },
+        )
+        .map(|_| ())
+    }
+
     /// Record retry lineage through a revision-fenced lifecycle advance.
     pub(crate) fn advance_retry_lineage(
         &self,
@@ -1597,6 +1622,21 @@ impl AgentTaskLifecycleStore {
         .map(|_| ())
     }
 
+    /// Rewrite a record from a fixture, sealed fields included, which
+    /// [`Self::mutate_record`] would restore.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn rewrite_record_for_test<T>(
+        &self,
+        run_id: &str,
+        rewrite: impl FnOnce(&mut AgentTaskRunRecord) -> T,
+    ) -> Result<AgentTaskRunRecord> {
+        let mut record = self.read_record(&sanitize_run_id(run_id))?;
+        rewrite(&mut record);
+        self.write_record(&record)?;
+        record.revision = self.read_record(&record.run_id)?.revision;
+        Ok(record)
+    }
+
     /// Commit a typed non-terminal change at `record.revision`, validating it
     /// against the stored record. Non-overlapping concurrent writes can rebase.
     pub(crate) fn advance_record(
@@ -1838,6 +1878,7 @@ impl AgentTaskLifecycleStore {
             let guard = RecordWriteGuard::annotation(&record);
             let workspace = record.cook_workspace_binding().cloned();
             let baseline = record.cook_baseline().cloned();
+            let membership = record.cook_membership().cloned();
             let retry_lineage = record.retry_lineage().cloned();
             let cancellation = record.cancellation().cloned();
             let runner_phase = record.runner_phase().clone();
@@ -1876,6 +1917,7 @@ impl AgentTaskLifecycleStore {
             }
             record.set_cook_workspace_binding(&SealedWrite(()), workspace);
             record.set_cook_baseline(&SealedWrite(()), baseline);
+            record.set_cook_membership(&SealedWrite(()), membership);
             record.set_retry_lineage(&SealedWrite(()), retry_lineage);
             write_record_fenced(
                 self,
@@ -2648,9 +2690,7 @@ fn prepare_record_write(
         }
     }
     if let Some(cook_id) = record
-        .metadata
-        .get("cook_id")
-        .and_then(Value::as_str)
+        .cook_id()
         .filter(|cook_id| !cook_id.is_empty() && *cook_id != record.run_id)
     {
         metadata_json["parent_run_id"] = json!(cook_id);
@@ -2873,9 +2913,7 @@ fn agent_task_resource_projection(
     // movable alias namespace used by Cook's latest-attempt pointer.
     let mut aliases = Vec::new();
     let cook_id = record
-        .metadata
-        .get("cook_id")
-        .and_then(Value::as_str)
+        .cook_id()
         .or_else(|| cook_index.map(|index| index.cook_id.as_str()));
     if let Some(cook_id) = cook_id {
         // Alias ownership is the SQLite projection committed with the lifecycle

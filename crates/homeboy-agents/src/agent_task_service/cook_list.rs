@@ -108,8 +108,8 @@ fn fold_cooks(
         if !seen.insert(record.run_id.clone()) || is_fixture_runner_record(&record) {
             continue;
         }
-        let cook_id = record.metadata["cook_id"]
-            .as_str()
+        let cook_id = record
+            .cook_id()
             .filter(|cook| !cook.is_empty())
             .unwrap_or(&record.run_id)
             .to_string();

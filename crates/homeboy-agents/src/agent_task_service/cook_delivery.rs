@@ -1965,7 +1965,7 @@ mod step_tests {
                     .to_string(),
                 "2026-11-30T00:00:00Z".to_string(),
             );
-            record.metadata = serde_json::json!({ "cook_id": cook_id });
+            record.set_cook_id_for_test(&cook_id);
             crate::agent_task_service::set_cook_delivery_artifact_for_test(
                 &mut record.metadata,
                 "/promotion",
