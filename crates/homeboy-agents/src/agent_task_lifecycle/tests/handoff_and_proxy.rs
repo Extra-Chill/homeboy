@@ -1913,7 +1913,6 @@ fn cook_lab_handoff_controller_reads_ignore_runner_plan_projection() {
         Some("cook-lab-retry"),
         false,
         false,
-        None,
         |_| Ok(json!({})),
     )
     .expect("controller retry uses its durable plan");

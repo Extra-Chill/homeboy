@@ -729,8 +729,6 @@ fn lifecycle_stores_submit_identical_run_ids_without_ambient_runtime() {
         right_record.metadata["controller_runtime"]["store"],
         "right"
     );
-    assert!(left_record.metadata.get("controller_admission").is_none());
-    assert!(right_record.metadata.get("controller_admission").is_none());
 }
 
 #[test]

@@ -44,7 +44,8 @@ impl Drop for LifecycleLockGuard {
 
 /// Write access to a run record's sealed fields: its Lab handoff, execution
 /// custody, detached handoff, cancellation, run owners, Cook continuation,
-/// placement decision and Lab preacceptance (#19768). Only this store mints one, and
+/// placement decision with its evidence, admission wait and Lab
+/// preacceptance (#19768). Only this store mints one, and
 /// only for the closures of typed transitions
 /// ([`AgentTaskLifecycleStore::transition_when`],
 /// [`AgentTaskLifecycleStore::advance_record`],
@@ -209,7 +210,6 @@ impl AgentTaskLifecycleStore {
             Some(run_id),
             None,
             None,
-            None,
             admit_runtime,
         )
     }
@@ -234,7 +234,6 @@ impl AgentTaskLifecycleStore {
             Some(run_id),
             super::lifecycle_ops::execution_runner_id(),
             submission_metadata,
-            None,
             |_| Ok(homeboy_core::controller_runtime::current()),
         )
     }
@@ -1306,6 +1305,26 @@ impl AgentTaskLifecycleStore {
             let mut prepared = Box::new(stored.clone());
             prepare(&mut prepared, write).then_some(AgentTaskTransition::Advance { kind, prepared })
         })
+    }
+
+    /// Record or clear the Lab admission one queued attempt waits in.
+    pub fn record_admission_wait(
+        &self,
+        run_id: &str,
+        wait: Option<super::AdmissionWait>,
+    ) -> Result<()> {
+        self.advance_when(
+            run_id,
+            AgentTaskAdvance::ExecutionPlacement,
+            |record, write| {
+                if record.admission_wait() == wait.as_ref() {
+                    return false;
+                }
+                record.set_admission_wait(write, wait.clone());
+                true
+            },
+        )
+        .map(|_| ())
     }
 
     /// Persist the Cook's Lab preacceptance receipt for one attempt.

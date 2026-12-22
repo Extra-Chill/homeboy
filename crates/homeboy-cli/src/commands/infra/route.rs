@@ -3841,25 +3841,21 @@ fn await_controller_lab_admission(
         );
         return Err(route.into_refusal_error(error.with_retryable(false), Some(runner_id)));
     }
-    agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?.mutate_record(
-        run_id,
-        |record| {
-            record.metadata["lab_admission_wait"] =
-                serde_json::json!({ "started_at": chrono::Utc::now().to_rfc3339() });
-            true
-        },
-    )?;
+    let mut wait = agent_task_lifecycle::AdmissionWait {
+        started_at: chrono::Utc::now().to_rfc3339(),
+        blocker: None,
+        owner: None,
+    };
+    agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?
+        .record_admission_wait(run_id, Some(wait.clone()))?;
     homeboy::core::substrate_wait::wait_through(
         "Lab handoff",
         wait_budget,
         || false,
         |error, _| {
             if let Ok(store) = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment() {
-                let _ = store.mutate_record(run_id, |record| {
-                    record.metadata["lab_admission_wait"]["blocker"] =
-                        serde_json::json!(error.message);
-                    true
-                });
+                wait.blocker = Some(error.message.clone());
+                let _ = store.record_admission_wait(run_id, Some(wait.clone()));
             }
         },
         || match dispatch(decision)? {
@@ -3962,34 +3958,13 @@ fn resolve_cook_attempt_placement_decision(
         None
     };
     let placement_decision = persisted.unwrap_or_else(|| initial.clone());
-    let stale_reasons = placement_decision.stale_reasons(&replacement);
-    if !plan.metadata.is_object() {
-        plan.metadata = serde_json::json!({ "legacy_metadata": plan.metadata });
-    }
-    if !stale_reasons.is_empty() {
-        plan.metadata["execution_placement_invalidated"] = serde_json::json!({
-            "lifecycle_transition": "pre_staging_replacement",
-            "prior_decision_id": placement_decision.decision_id,
-            "replacement_decision_id": replacement.decision_id,
-            "reasons": stale_reasons,
-            "evidence": {
-                "prior_identity": placement_decision.identity,
-                "replacement_identity": replacement.identity,
-                "prior_policy": {
-                    "id": placement_decision.policy_id,
-                    "revision": placement_decision.policy_revision,
-                },
-                "replacement_policy": {
-                    "id": replacement.policy_id,
-                    "revision": replacement.policy_revision,
-                },
-            },
-        });
-    }
-    Ok(if stale_reasons.is_empty() {
-        placement_decision
-    } else {
+    // Set or cleared for this submission; a replayed plan keeps no evidence of
+    // an earlier route.
+    plan.execution_placement_invalidation = placement_decision.invalidated_by(&replacement);
+    Ok(if plan.execution_placement_invalidation.is_some() {
         replacement
+    } else {
+        placement_decision
     })
 }
 

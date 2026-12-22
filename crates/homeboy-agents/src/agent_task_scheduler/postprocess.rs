@@ -1965,6 +1965,7 @@ mod tests {
                 artifact_declarations: Vec::new(),
                 output_declarations: Vec::new(),
                 metadata: serde_json::Value::Null,
+                provider_readiness_routing: None,
             };
             let step = AgentTaskArtifactPostprocessStep {
                 id: "compose".to_string(),

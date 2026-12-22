@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::agent_task::AgentTaskProviderReadinessRouting;
+
 use super::outcome::{
     artifact_matches_required_artifact, event, evidence_matches_required_artifact,
     invalid_required_typed_artifacts, missing_required_typed_artifacts,
@@ -1312,10 +1314,9 @@ impl AgentTaskScheduleSupport {
         };
         Self::apply_rotation_policy_limits(&mut candidate, policy);
         let bound_index = candidate
-            .metadata
-            .pointer("/provider_readiness_routing/next_rotation_index")
-            .and_then(Value::as_u64)
-            .and_then(|index| usize::try_from(index).ok())
+            .provider_readiness_routing
+            .as_ref()
+            .and_then(|routing| routing.next_rotation_index)
             .map(|index| index.min(policy.entries.len()));
         if bound_index.is_none() {
             if let Some(entry) = policy.entries.first() {
@@ -1447,17 +1448,10 @@ impl AgentTaskScheduleSupport {
         if skipped.is_empty() {
             return;
         }
-        if !outcome.metadata.is_object() {
-            outcome.metadata = serde_json::json!({});
-        }
-        outcome
-            .metadata
-            .as_object_mut()
-            .expect("outcome metadata object")
-            .insert(
-                "provider_readiness_routing".to_string(),
-                serde_json::json!({ "skipped": skipped }),
-            );
+        outcome.provider_readiness_routing = Some(AgentTaskProviderReadinessRouting {
+            skipped: skipped.to_vec(),
+            ..Default::default()
+        });
     }
 
     /// Make an exhausted rotation actionable without requiring an operator to

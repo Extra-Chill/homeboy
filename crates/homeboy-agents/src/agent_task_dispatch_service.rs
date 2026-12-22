@@ -1201,8 +1201,11 @@ mod tests {
 
             assert_eq!(plan.tasks[0].executor.model(), Some("test/fallback"));
             assert_eq!(
-                plan.tasks[0].metadata["provider_readiness_routing"]["next_rotation_index"],
-                1
+                plan.tasks[0]
+                    .provider_readiness_routing
+                    .as_ref()
+                    .and_then(|routing| routing.next_rotation_index),
+                Some(1)
             );
             assert_eq!(plan.options.rotation.as_ref().unwrap().entries.len(), 1);
         });
@@ -1302,10 +1305,7 @@ mod tests {
                 Some("pi.agent-task-executor")
             );
             assert_eq!(persisted.tasks[0].executor.model(), Some("test/model"));
-            assert!(persisted.tasks[0]
-                .metadata
-                .get("provider_readiness_routing")
-                .is_none());
+            assert!(persisted.tasks[0].provider_readiness_routing.is_none());
         });
     }
 

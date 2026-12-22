@@ -222,17 +222,13 @@ pub fn admission_queue_blocker(record: &agent_task_lifecycle::AgentTaskRunRecord
             return Some(wait.clone());
         }
     }
-    if let Some(lab) = record
-        .metadata
-        .get("lab_admission_wait")
-        .and_then(homeboy_core::pending_admission::PendingAdmission::read)
-    {
+    if let Some(lab) = record.admission_wait().filter(|wait| wait.owner.is_some()) {
         let runner = record.runner_id();
         let context = runner
             .map(homeboy_core::daemon::step_job::step_runner_wait_context)
             .unwrap_or(Value::Null);
-        let blocker = lab.reason.as_deref().unwrap_or("no admission slot");
-        let since = &json!(lab.since);
+        let blocker = lab.blocker.as_deref().unwrap_or("no admission slot");
+        let since = &json!(lab.started_at);
         let headline = runner_wait_headline(runner.unwrap_or("the Lab runner"), blocker, since);
         // The driver retries admission in-process: it holds no Lab queue
         // position, so no ETA can be estimated.
@@ -508,11 +504,8 @@ pub(crate) fn queued_admission_in_store(
     } else {
         liveness_for_record(record, chrono::Utc::now())
     };
-    let start = record
-        .metadata
-        .pointer("/lab_admission_wait/started_at")
-        .and_then(Value::as_str)
-        .unwrap_or(&record.submitted_at);
+    let admission_wait = record.admission_wait();
+    let start = admission_wait.map_or(&record.submitted_at, |wait| &wait.started_at);
     let deadline = chrono::DateTime::parse_from_rfc3339(start)
         .ok()
         .map(|start| {
@@ -528,8 +521,8 @@ pub(crate) fn queued_admission_in_store(
             record.runner_id().map(|runner_id| {
                 json!({
                     "runner_id": runner_id, "started_at": start, "deadline": deadline,
-                    "blocker": record.metadata.get("lab_admission_wait")
-                        .and_then(homeboy_core::pending_admission::PendingAdmission::reason_of)
+                    "blocker": admission_wait
+                        .and_then(|wait| wait.blocker.as_deref())
                         .map(Value::from)
                         .as_ref()
                         .or_else(|| record.metadata.get("pre_execution_failure"))

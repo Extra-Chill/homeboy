@@ -2249,8 +2249,11 @@ fn submitted_run_persists_and_executes_its_admitted_fallback_route() {
         let persisted = agent_task_lifecycle::load_plan("submitted-fallback").expect("plan");
         assert_eq!(persisted.tasks[0].executor.model(), Some("test/fallback"));
         assert_eq!(
-            persisted.tasks[0].metadata["provider_readiness_routing"]["next_rotation_index"],
-            1
+            persisted.tasks[0]
+                .provider_readiness_routing
+                .as_ref()
+                .and_then(|routing| routing.next_rotation_index),
+            Some(1)
         );
     });
 }
@@ -5498,6 +5501,7 @@ fn test_plan() -> AgentTaskPlan {
             output_declarations: Vec::new(),
             runtime_tools: Vec::new(),
             metadata: Value::Null,
+            provider_readiness_routing: None,
         }],
     )
 }

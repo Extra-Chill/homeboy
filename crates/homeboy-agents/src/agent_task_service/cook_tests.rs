@@ -261,6 +261,7 @@ fn deferred_materialization_binds_nested_component_without_replacing_repository_
                 output_declarations: Vec::new(),
                 runtime_tools: Vec::new(),
                 metadata: Value::Null,
+                provider_readiness_routing: None,
             }],
         );
         plan.group_key = Some("blocks-engine".to_string());
@@ -379,7 +380,6 @@ fn submit_plan_in_test_store(
         lifecycle_store,
         plan,
         requested_run_id,
-        None,
         None,
         None,
         |_| Ok(serde_json::json!({})),
@@ -686,7 +686,6 @@ fn startup_without_output_liveness_is_projected_without_becoming_a_timeout() {
         phase: "provider".to_string(),
         reason_code: "failed".to_string(),
         diagnostic: None,
-        continuation_admission: None,
         blocking_claim: None,
         provider_budget_consumed: true,
         provider_executions_consumed: 1,
@@ -894,6 +893,8 @@ fn seed_substantive_candidate_aggregate(
                 follow_up: None,
                 metadata: serde_json::json!({ "model": task.executor.model() }),
                 candidate,
+                provider_readiness_routing: None,
+                provider_readiness_exhaustion: None,
             }],
             events: Vec::new(),
             artifact_lineage: Vec::new(),
@@ -3115,6 +3116,7 @@ fn batch_cook_options(
                     output_declarations: Vec::new(),
                     runtime_tools: Vec::new(),
                     metadata: Value::Null,
+                    provider_readiness_routing: None,
                 }],
             ),
         },
@@ -5738,8 +5740,10 @@ fn lab_preacceptance_failure_falls_back_before_ensuring_one_worktree() {
                 );
                 let record = agent_task_lifecycle::exact_record(&run_id).expect("fallback record");
                 assert_eq!(
-                    record.metadata["execution_placement_outcome"]["effective"],
-                    "local"
+                    record
+                        .execution_placement_outcome()
+                        .map(|outcome| outcome.effective),
+                    Some(homeboy_lab_contract::EffectiveExecutionPlacement::Local)
                 );
                 assert_eq!(record.provider_executions_consumed(), 0);
                 let projected = crate::orchestration::project_record(&record, None, None).unwrap();
@@ -9198,14 +9202,13 @@ fn cook_dispatch_capacity_waits_without_terminalizing_the_attempt() {
                 record.state(),
                 homeboy_lifecycle_contract::RunExecutionState::Queued
             );
-            assert_eq!(
-                record.metadata["lab_admission_wait"]["status"],
-                "pending_resource_admission"
-            );
             // The waiting driver is named so `recover` can take it over (#20094).
             assert_eq!(
-                record.metadata["lab_admission_wait"]["owner"]["pid"],
-                std::process::id()
+                record
+                    .admission_wait()
+                    .and_then(|wait| wait.owner.as_ref())
+                    .map(|owner| owner.pid),
+                Some(std::process::id())
             );
             assert!(record.metadata["pre_execution_failure"].is_null());
             Ok(())
@@ -10095,8 +10098,10 @@ fn explicit_local_continuation_replaces_exhausted_auto_lab_transport_without_rep
         assert_eq!(transitioned.execution_placement_decision(), Some(&local));
         assert_eq!(local.identity.candidate.as_deref(), Some("candidate-a"));
         assert_eq!(
-            transitioned.metadata["transport_admission_reset"]["kind"],
-            "placement_transition"
+            transitioned
+                .execution_placement_transition()
+                .map(|transition| &transition.replacement_decision_id),
+            Some(&local.decision_id)
         );
     });
 }
@@ -10196,6 +10201,7 @@ fn cook_returns_after_accepted_detached_attempt_without_waiting_for_daemon_compl
                 output_declarations: Vec::new(),
                 runtime_tools: Vec::new(),
                 metadata: Value::Null,
+                provider_readiness_routing: None,
             }],
         );
         let result = run_cook(CookContext::new(
@@ -19842,6 +19848,7 @@ fn diverged_workspace_base_ancestry_preflight_is_deterministic_not_transport_ret
                 output_declarations: Vec::new(),
                 runtime_tools: Vec::new(),
                 metadata: Value::Null,
+                provider_readiness_routing: None,
             },
             "workspace_base_ancestry_preflight",
             &diverged,

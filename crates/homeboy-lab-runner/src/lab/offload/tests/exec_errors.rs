@@ -331,12 +331,16 @@ fn capability_fallback_with_opt_in_runs_locally_and_persists_the_outcome() {
         let record = homeboy_agents::agent_task_lifecycle::reconcile_status("fallback-run")
             .expect("durable fallback run");
         assert_eq!(
-            record.metadata["execution_placement_outcome"]["effective"],
-            "local"
+            record
+                .execution_placement_outcome()
+                .map(|outcome| outcome.effective),
+            Some(homeboy_lab_contract::EffectiveExecutionPlacement::Local)
         );
         assert_eq!(
-            record.metadata["execution_placement_outcome"]["decision_id"],
-            decision.decision_id
+            record
+                .execution_placement_outcome()
+                .map(|outcome| &outcome.decision_id),
+            Some(&decision.decision_id)
         );
     });
 }
@@ -447,12 +451,16 @@ fn timed_fallback_preserves_agent_task_target_for_the_verified_local_outcome() {
         let record = homeboy_agents::agent_task_lifecycle::reconcile_status("timed-fallback")
             .expect("durable fallback run");
         assert_eq!(
-            record.metadata["execution_placement_outcome"]["decision_id"],
-            decision.decision_id
+            record
+                .execution_placement_outcome()
+                .map(|outcome| &outcome.decision_id),
+            Some(&decision.decision_id)
         );
         assert_eq!(
-            record.metadata["execution_placement_outcome"]["effective"],
-            "local"
+            record
+                .execution_placement_outcome()
+                .map(|outcome| outcome.effective),
+            Some(homeboy_lab_contract::EffectiveExecutionPlacement::Local)
         );
     });
 }
