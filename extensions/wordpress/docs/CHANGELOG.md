@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.3.7] - 2026-12-22
+
+### Fixed
+- honor ordered .buildignore includes in packages
+
 ## [4.3.6] - 2026-12-21
 
 ### Fixed
