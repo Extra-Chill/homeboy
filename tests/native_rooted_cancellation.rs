@@ -35,15 +35,8 @@ fn seed_preparing(store: &AgentTaskLifecycleStore) {
         },
     )
     .expect("persist private run");
-    agent_task_lifecycle::record_lab_offload_submission_intent_in_store(
-        store,
-        RUN_ID,
-        RUNNER_ID,
-        "/private-runner/workspace",
-        &command,
-        &[],
-    )
-    .expect("persist submission intent");
+    agent_task_lifecycle::record_lab_offload_submission_intent_in_store(store, RUN_ID, RUNNER_ID)
+        .expect("persist submission intent");
 }
 
 fn cli(binary: &str, args: &[&str]) -> Output {

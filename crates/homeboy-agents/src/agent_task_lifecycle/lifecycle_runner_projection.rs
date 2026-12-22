@@ -304,16 +304,6 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
         }
         return Ok(());
     }
-    if matches!(
-        snapshot.job.status,
-        homeboy_core::api_jobs::JobStatus::Succeeded
-            | homeboy_core::api_jobs::JobStatus::Failed
-            | homeboy_core::api_jobs::JobStatus::Cancelled
-    ) {
-        if let Some(event) = terminal_runner_lifecycle_event(record, &snapshot.events)? {
-            preserve_terminal_runner_identity(record, &event)?;
-        }
-    }
     validate_runner_job_snapshot(record, snapshot)?;
     import_runner_phase_spans(lifecycle_store, record, snapshot);
     let mut reconciled = record.clone();
@@ -364,8 +354,8 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
                 let last_seen_at = reconciled.updated_at.clone();
                 let had_provider_activity = reconciled.provider_activity.is_some();
                 reconciled.observe_runner_job_events(&snapshot.events);
+                reconciled.runner_observation_mut().status = Some(snapshot.job.status);
                 let metadata = reconciled.ensure_metadata_object();
-                metadata.insert("runner_job_status".to_string(), json!(snapshot.job.status));
                 metadata.insert("runner_job_last_seen_at".to_string(), json!(last_seen_at));
                 let queued = snapshot.job.status == homeboy_core::api_jobs::JobStatus::Queued;
                 let phase = snapshot.events.iter().rev().find_map(|event| {
@@ -714,8 +704,9 @@ fn record_pending_runner_synchronization(
     snapshot: &homeboy_core::api_jobs::RunnerJobLogSnapshot,
 ) {
     record.observe_runner_job_events(&snapshot.events);
+    record.runner_observation_mut().status = Some(snapshot.job.status);
+    record.runner_observation_mut().synchronization = Some(RunnerSynchronization::Pending);
     let metadata = record.ensure_metadata_object();
-    metadata.insert("runner_job_status".to_string(), json!(snapshot.job.status));
     metadata.insert(
         "phase".to_string(),
         json!("awaiting_runner_synchronization"),
@@ -725,13 +716,6 @@ fn record_pending_runner_synchronization(
         json!("runner job is terminal; awaiting its authoritative agent-task aggregate"),
     );
     metadata.insert("provider_state".to_string(), json!("synchronizing"));
-    metadata.insert(
-        "runner_result_synchronization".to_string(),
-        json!({
-            "state": "pending",
-            "runner_job_status": snapshot.job.status,
-        }),
-    );
 }
 
 /// A cancelled daemon job has no inner aggregate when it was cancelled before
@@ -812,6 +796,9 @@ fn project_terminal_runner_job_snapshot(
         RunnerJobTerminal::compact_from_events(&snapshot.events)
     };
     record_runner_job_terminal_metadata(record, snapshot.job.status, &terminal, &snapshot.events);
+    record.runner_observation_mut().synchronization = Some(RunnerSynchronization::Projected {
+        error_sequence: None,
+    });
     let metadata = record.ensure_metadata_object();
     if succeeded {
         metadata.insert(
@@ -829,15 +816,7 @@ fn project_terminal_runner_job_snapshot(
         "phase_activity".to_string(),
         json!("authoritative runner daemon result projected"),
     );
-    metadata.insert(
-        "runner_result_synchronization".to_string(),
-        // The runner job's own terminal status is evidence, not run state:
-        // a succeeded job can still leave a failed run.
-        json!({
-            "state": "projected",
-            "runner_job_status": snapshot.job.status,
-        }),
-    );
+
     metadata.insert(
         METADATA_KEY_RETRYABLE.to_string(),
         json!(run_state != RunExecutionState::Succeeded),
@@ -918,7 +897,6 @@ fn project_terminal_runner_lifecycle_event_in_store(
     snapshot: &homeboy_core::api_jobs::RunnerJobLogSnapshot,
     event: &crate::agent_task_lifecycle::agent_task_lifecycle_event::AgentTaskRunPlanLifecycleEvent,
 ) -> Result<()> {
-    preserve_terminal_runner_identity(record, event)?;
     validate_runner_job_snapshot(record, snapshot)?;
     validate_terminal_child_identity(record, snapshot, event)?;
     let aggregate = projected_runner_aggregate(record, &event.aggregate);
@@ -1048,16 +1026,8 @@ fn project_terminal_runner_pre_provider_failure_in_store(
     }) else {
         return Ok(false);
     };
-    if record
-        .metadata
-        .pointer("/runner_result_synchronization/source")
-        .and_then(Value::as_str)
-        == Some("typed_runner_job_error")
-        && record
-            .metadata
-            .pointer("/runner_result_synchronization/event_sequence")
-            .and_then(Value::as_u64)
-            == Some(event.sequence)
+    if matches!(record.runner_synchronization(),
+        Some(RunnerSynchronization::Projected { error_sequence: Some(sequence) } | RunnerSynchronization::CandidatePreserved { error_sequence: sequence }) if sequence == event.sequence)
     {
         // The event has already been consumed. Report it handled so the caller
         // does not fall through and re-project the stale queued/running row.
@@ -1158,16 +1128,16 @@ fn annotate_runner_pre_provider_failure(
     );
     let terminalized = record.state().is_terminal();
     let run_id = record.run_id.clone();
+    record.runner_observation_mut().synchronization = Some(if terminalized {
+        RunnerSynchronization::Projected {
+            error_sequence: Some(event_sequence),
+        }
+    } else {
+        RunnerSynchronization::CandidatePreserved {
+            error_sequence: event_sequence,
+        }
+    });
     let metadata = record.ensure_metadata_object();
-    metadata.insert(
-        "runner_result_synchronization".to_string(),
-        json!({
-            "state": if terminalized { "projected" } else { "candidate_preserved" },
-            "runner_job_status": "failed",
-            "source": "typed_runner_job_error",
-            "event_sequence": event_sequence,
-        }),
-    );
     if !terminalized {
         return;
     }
@@ -1268,40 +1238,6 @@ fn projected_runner_aggregate(
     let mut aggregate = aggregate.clone();
     crate::agent_task_lifecycle::project_runner_evidence_refs(record, &mut aggregate);
     aggregate
-}
-
-fn preserve_terminal_runner_identity(
-    record: &mut AgentTaskRunRecord,
-    event: &crate::agent_task_lifecycle::agent_task_lifecycle_event::AgentTaskRunPlanLifecycleEvent,
-) -> Result<()> {
-    let identity = &event.identity;
-    // An accepted Lab handoff owns the identity of a handed-off run; metadata
-    // records it only for runs without one.
-    if CookRunState::accepted_lab_handoff(record)
-        || identity.runner_id.trim().is_empty()
-        || identity.runner_job_id.trim().is_empty()
-        || identity.run_id.as_deref() != Some(record.run_id.as_str())
-        || identity.persisted_run_id.as_deref() != Some(record.run_id.as_str())
-    {
-        return Ok(());
-    }
-
-    let metadata = record.ensure_metadata_object();
-    if metadata
-        .get("runner_id")
-        .and_then(Value::as_str)
-        .is_none_or(str::is_empty)
-    {
-        metadata.insert("runner_id".to_string(), json!(identity.runner_id));
-    }
-    if metadata
-        .get("runner_job_id")
-        .and_then(Value::as_str)
-        .is_none_or(str::is_empty)
-    {
-        metadata.insert("runner_job_id".to_string(), json!(identity.runner_job_id));
-    }
-    Ok(())
 }
 
 fn merge_live_provider_handles(

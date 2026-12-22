@@ -94,7 +94,7 @@ pub(crate) fn latest_executor_evidence(
         },
         provider_run_id: first_non_empty_json_string_value([
             outcome.metadata.get("provider_run_id"),
-            outcome.metadata.get("remote_run_id"),
+            legacy_remote_run_id(&outcome.metadata),
             outcome.metadata.pointer("/provider_handle/provider_run_id"),
             outcome.outputs.pointer("/provider_run_result/run_id"),
             outcome.outputs.pointer("/provider_run_result/id"),
@@ -391,9 +391,7 @@ pub(crate) fn provider_handle_from_outcome_metadata(
     outcome: &AgentTaskOutcome,
 ) -> Option<AgentTaskRunProviderHandle> {
     let provider = outcome.metadata.get("provider").and_then(Value::as_str)?;
-    let provider_run_id = outcome
-        .metadata
-        .get("remote_run_id")
+    let provider_run_id = legacy_remote_run_id(&outcome.metadata)
         .or_else(|| outcome.metadata.get("provider_run_id"))
         .and_then(Value::as_str)
         .or_else(|| {
@@ -440,4 +438,9 @@ pub(crate) fn run_provider_handle(
         )),
         metadata: handle.metadata,
     }
+}
+
+// Provider outcome wire field, not lifecycle record metadata.
+pub(crate) fn legacy_remote_run_id(outcome: &Value) -> Option<&Value> {
+    outcome.get("remote_run_id")
 }

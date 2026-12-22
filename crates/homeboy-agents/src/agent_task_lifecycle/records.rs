@@ -68,7 +68,6 @@ pub const AGENT_TASK_LAB_RUNTIME_RECOVERY_SCHEMA: &str =
 // staleness detection. (Step toward migrating these flags onto the typed
 // lifecycle state; for now this removes the string-drift hazard without
 // changing the on-disk format.)
-pub(crate) const METADATA_KEY_RUNNER_LIVENESS: &str = "runner_liveness";
 pub(crate) const METADATA_KEY_RETRYABLE: &str = "retryable";
 pub(crate) const METADATA_KEY_RECLAIMED_STALE_RUNNING: &str = "reclaimed_stale_running";
 pub(crate) const METADATA_KEY_CANCELLED_STALE_RUNNING: &str = "cancelled_stale_running";
@@ -312,6 +311,15 @@ pub struct AgentTaskRunRecord {
     /// holding the [`SealedWrite`] their setters require.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lab_handoff: Option<AgentTaskLabHandoff>,
+    /// Runner-local or preacceptance authority, separate from accepted Lab custody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runner_binding: Option<Box<RunnerBinding>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runner_observation: Option<Box<RunnerObservation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_run_id: Option<String>,
     /// Requests and evidence written only by cancellation transitions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cancellation: Option<Box<RunCancellation>>,
@@ -644,6 +652,29 @@ pub struct AgentTaskLabHandoff {
     pub expired_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct RunnerBinding {
+    runner_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    job_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub(crate) struct RunnerObservation {
+    pub(crate) status: Option<homeboy_core::api_jobs::JobStatus>,
+    pub(crate) disconnected: bool,
+    pub(crate) execution: Option<homeboy_core::runner_execution_envelope::RunnerExecutionRecord>,
+    pub(crate) synchronization: Option<RunnerSynchronization>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RunnerSynchronization {
+    Pending,
+    Projected { error_sequence: Option<u64> },
+    CandidatePreserved { error_sequence: u64 },
+}
+
 /// An immutable runner repair emitted by Lab admission before provider work.
 ///
 /// The action stores structured inputs and renders its own argv. Consumers must
@@ -850,6 +881,10 @@ impl AgentTaskRunRecord {
             latest_executor_evidence: None,
             lifecycle: RunLifecycleRecord::with_execution_state(RunExecutionState::Queued),
             lab_handoff: None,
+            runner_binding: None,
+            runner_observation: None,
+            remote_workspace: None,
+            remote_run_id: None,
             execution_custody: None,
             detached_handoff: None,
             run_owners: Vec::new(),
@@ -1115,7 +1150,6 @@ impl AgentTaskRunRecord {
     pub(crate) fn record_runner_metadata(&mut self, write: &SealedWrite, reclaimed_stale: bool) {
         self.hand_run_owner_to_current_process(write, super::RunOwnerRole::Runner);
         let metadata = self.ensure_metadata_object();
-        metadata.insert("runner_started_at".to_string(), json!(now_timestamp()));
         if reclaimed_stale {
             metadata.insert(
                 METADATA_KEY_RECLAIMED_STALE_RUNNING.to_string(),
@@ -1134,20 +1168,16 @@ impl AgentTaskRunRecord {
         {
             return;
         }
-        let metadata = self.ensure_metadata_object();
-        metadata.insert(
-            METADATA_KEY_RUNNER_LIVENESS.to_string(),
-            json!("disconnected"),
-        );
-        metadata.insert(METADATA_KEY_RETRYABLE.to_string(), json!(true));
+        self.runner_observation_mut().disconnected = true;
+        self.ensure_metadata_object()
+            .insert(METADATA_KEY_RETRYABLE.to_string(), json!(true));
     }
 
     /// A reachable runner job is authoritative liveness evidence. Clear only
     /// the controller's disconnect evidence, not unrelated metadata.
     pub(crate) fn record_runner_reachable(&mut self) {
-        let metadata = self.ensure_metadata_object();
-        metadata.insert(METADATA_KEY_RUNNER_LIVENESS.to_string(), json!("reachable"));
-        metadata.remove(METADATA_KEY_RETRYABLE);
+        self.runner_observation_mut().disconnected = false;
+        self.ensure_metadata_object().remove(METADATA_KEY_RETRYABLE);
     }
 
     pub(crate) fn owner_process_is_running(&self) -> bool {
@@ -1534,6 +1564,7 @@ impl AgentTaskRunRecord {
     /// continuation on a record about to replace it. Only a typed transition
     /// changes those, so a replacement that is not one carries them forward.
     pub(crate) fn keep_sealed_state_from(&mut self, write: &SealedWrite, stored: Option<&Self>) {
+        self.runner_binding = stored.and_then(|stored| stored.runner_binding.clone());
         self.execution_custody = stored.and_then(|stored| stored.execution_custody.clone());
         self.detached_handoff = stored.and_then(|stored| stored.detached_handoff.clone());
         self.cook_continuation = stored.and_then(|stored| stored.cook_continuation.clone());
@@ -1645,21 +1676,35 @@ impl AgentTaskRunRecord {
         ));
     }
 
-    /// The runner job that owns this run. An accepted Lab handoff is the one
-    /// owner of a handed-off run's job identity; every other run (local runner
-    /// exec, an unaccepted Lab proxy) records it in metadata.
+    /// Accepted Lab handoffs own their job identity; runner-local runs own a binding.
     pub fn runner_job_id(&self) -> Option<&str> {
         if CookRunState::accepted_lab_handoff(self) {
-            return self
-                .lab_handoff
-                .as_ref()
-                .and_then(|handoff| handoff.runner_job_id.as_deref());
+            return self.lab_handoff()?.runner_job_id.as_deref();
         }
-        self.metadata
-            .get("runner_job_id")
-            .or_else(|| self.metadata.get("job_id"))
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
+        self.runner_binding.as_ref()?.job_id.as_deref()
+    }
+
+    pub(crate) fn set_runner_binding(
+        &mut self,
+        _: &SealedWrite,
+        runner: Option<&str>,
+        job: Option<&str>,
+    ) {
+        self.replace_runner_binding(runner, job);
+    }
+
+    fn replace_runner_binding(&mut self, runner: Option<&str>, job: Option<&str>) {
+        self.runner_binding = runner.filter(|id| !id.trim().is_empty()).map(|runner_id| {
+            Box::new(RunnerBinding {
+                runner_id: runner_id.to_owned(),
+                job_id: job.filter(|id| !id.trim().is_empty()).map(str::to_owned),
+            })
+        });
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_runner_binding_for_test(&mut self, runner: Option<&str>, job: Option<&str>) {
+        self.replace_runner_binding(runner, job);
     }
 
     /// The controller job that owns this attempt's Lab staging, if any.
@@ -1677,7 +1722,7 @@ impl AgentTaskRunRecord {
     }
 
     /// The runner that owns this run: the valid Lab handoff's runner when the
-    /// run has one, otherwise the runner recorded in metadata.
+    /// run has one, otherwise the runner in the local binding.
     pub fn runner_id(&self) -> Option<&str> {
         if let Some(handoff) = self
             .lab_handoff
@@ -1686,10 +1731,9 @@ impl AgentTaskRunRecord {
         {
             return Some(handoff.runner_id.as_str());
         }
-        self.metadata
-            .get("runner_id")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
+        self.runner_binding
+            .as_ref()
+            .map(|binding| binding.runner_id.as_str())
     }
 
     /// Whether this running record reads as stale, derived on read.
@@ -1719,9 +1763,76 @@ impl AgentTaskRunRecord {
     }
 
     /// Whether the last runner probe recorded the runner as disconnected.
-    pub(crate) fn runner_disconnected(&self) -> bool {
+    pub fn runner_disconnected(&self) -> bool {
         self.is_runner_backed()
-            && self.metadata[METADATA_KEY_RUNNER_LIVENESS].as_str() == Some("disconnected")
+            && self
+                .runner_observation
+                .as_ref()
+                .is_some_and(|obs| obs.disconnected)
+    }
+
+    pub(crate) fn runner_observation_mut(&mut self) -> &mut RunnerObservation {
+        self.runner_observation.get_or_insert_with(Box::default)
+    }
+
+    pub(crate) fn runner_synchronization(&self) -> Option<RunnerSynchronization> {
+        self.runner_observation.as_ref()?.synchronization
+    }
+
+    pub fn runner_job_status(&self) -> Option<homeboy_core::api_jobs::JobStatus> {
+        self.runner_observation.as_ref()?.status
+    }
+
+    pub fn runner_execution_status(&self) -> Option<&str> {
+        Some(self.runner_execution()?.status.as_str())
+    }
+
+    pub(crate) fn runner_execution(
+        &self,
+    ) -> Option<&homeboy_core::runner_execution_envelope::RunnerExecutionRecord> {
+        self.runner_observation.as_ref()?.execution.as_ref()
+    }
+
+    pub fn remote_workspace(&self) -> Option<&str> {
+        self.remote_workspace.as_deref()
+    }
+
+    pub fn remote_run_id(&self) -> Option<&str> {
+        self.remote_run_id.as_deref()
+    }
+
+    pub(crate) fn clear_runner_transport(&mut self) {
+        self.remote_workspace = None;
+        self.runner_observation = None;
+    }
+
+    pub(crate) fn set_remote_workspace(&mut self, workspace: &str) {
+        self.remote_workspace = Some(workspace.to_owned());
+    }
+
+    pub(crate) fn set_remote_run_id(&mut self, run_id: &str) {
+        self.remote_run_id = Some(run_id.to_owned());
+    }
+
+    pub(crate) fn runner_submission_open(&self) -> bool {
+        self.lab_handoff().is_some_and(|handoff| {
+            handoff.is_valid()
+                && handoff.state == AgentTaskLabHandoffState::Pending
+                && handoff.submission_key.is_some()
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_runner_status_for_test(&mut self, status: homeboy_core::api_jobs::JobStatus) {
+        self.runner_observation_mut().status = Some(status);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_runner_execution_for_test(
+        &mut self,
+        execution: homeboy_core::runner_execution_envelope::RunnerExecutionRecord,
+    ) {
+        self.runner_observation_mut().execution = Some(execution);
     }
 
     /// Whether recorded heartbeat or runner progress is within the shared window.
@@ -1793,15 +1904,9 @@ impl AgentTaskRunRecord {
     }
 
     pub(crate) fn has_planned_runner_execution(&self) -> bool {
-        let execution = self.metadata.get("runner_execution_record");
-        execution
-            .and_then(|value| value.get("status"))
-            .and_then(Value::as_str)
-            == Some("planned")
-            && execution
-                .and_then(|value| value.get("runner_id"))
-                .and_then(Value::as_str)
-                .is_some_and(|runner_id| self.runner_id() == Some(runner_id))
+        self.runner_execution().is_some_and(|execution| {
+            execution.status == "planned" && self.runner_id() == Some(execution.runner_id.as_str())
+        })
     }
 
     /// Whether Cook is still in the controller-owned phase before runner or
@@ -2303,8 +2408,8 @@ mod tests {
     }
 
     /// The handoff state is the authority: an accepted handoff owns the run's
-    /// runner and job identity, and metadata answers only for runs that have
-    /// no accepted handoff.
+    /// runner and job identity; a typed local binding answers only when no
+    /// handoff owns that identity.
     #[test]
     fn handoff_state_decides_runner_identity_owner() {
         let pending = AgentTaskLabHandoff::pending(
@@ -2314,46 +2419,30 @@ mod tests {
         );
         let accepted = pending.accepted("handoff-job", "2026-01-01T00:01:00+00:00".to_string());
         let expired = pending.expired("2026-01-01T00:03:00+00:00".to_string());
-        let metadata = json!({ "runner_id": "metadata-runner", "runner_job_id": "metadata-job" });
-        for (handoff, metadata, runner_id, runner_job_id, accepted_by_runner) in [
-            (
-                None,
-                metadata.clone(),
-                Some("metadata-runner"),
-                Some("metadata-job"),
-                false,
-            ),
-            (None, Value::Null, None, None, false),
-            (
-                Some(pending),
-                Value::Null,
-                Some("handoff-runner"),
-                None,
-                false,
-            ),
+        for (handoff, local_binding, runner_id, runner_job_id, accepted_by_runner) in [
+            (None, true, Some("local-runner"), Some("local-job"), false),
+            (None, false, None, None, false),
+            (Some(pending), false, Some("handoff-runner"), None, false),
             (
                 Some(accepted.clone()),
-                Value::Null,
+                false,
                 Some("handoff-runner"),
                 Some("handoff-job"),
                 true,
             ),
             (
                 Some(accepted),
-                metadata.clone(),
+                true,
                 Some("handoff-runner"),
                 Some("handoff-job"),
                 true,
             ),
-            (
-                Some(expired),
-                Value::Null,
-                Some("handoff-runner"),
-                None,
-                false,
-            ),
+            (Some(expired), false, Some("handoff-runner"), None, false),
         ] {
-            let mut record = record_with_metadata(metadata);
+            let mut record = record_with_metadata(Value::Null);
+            if local_binding {
+                record.set_runner_binding_for_test(Some("local-runner"), Some("local-job"));
+            }
             record.lab_handoff = handoff;
             assert_eq!(record.runner_id(), runner_id, "{record:?}");
             assert_eq!(record.runner_job_id(), runner_job_id, "{record:?}");

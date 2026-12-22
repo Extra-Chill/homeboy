@@ -256,7 +256,9 @@ mod tests {
         // the bytes rather than failing closed at the binding gate.
         homeboy_core::test_support::with_isolated_home(|_| {
             let mut artifact = artifact(b"patch bytes");
-            artifact.metadata = json!({ "source_provenance": { "runner_id": "homeboy-lab" } });
+            artifact.metadata = json!({
+                "source_provenance": { "runner_id": "homeboy-lab" }
+            });
 
             let error = materialize_artifact(&mut artifact, "run", "task", None)
                 .expect_err("no runner evidence provider is registered in this unit test");

@@ -415,7 +415,7 @@ mod tests {
         let store = ObservationStore::open_initialized_at(temp.path().join("runs.db")).unwrap();
         let mut row = run_record("dead-owner", "running");
         row.started_at = chrono::Utc::now().to_rfc3339();
-        row.metadata_json = serde_json::json!({"homeboy_run_owner": {"pid": 2147483647}});
+        row.metadata_json = serde_json::json!({(homeboy_core::observation::RUN_OWNER_METADATA_KEY): {"pid": 2147483647}});
         store.import_run(&row).unwrap();
         let observed = poll_run(&store, "dead-owner", |run| {
             Ok(MirroredRunRefresh {

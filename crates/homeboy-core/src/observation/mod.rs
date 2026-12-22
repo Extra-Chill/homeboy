@@ -28,7 +28,7 @@ pub use homeboy_lifecycle_contract::timeline;
 
 pub use lifecycle::{
     finish_run_best_effort, merge_metadata, run_has_active_remote_job, run_owner_pid,
-    running_status_note, ActiveObservation, ACTIVE_RUN_ID_ENV,
+    running_status_note, ActiveObservation, ACTIVE_RUN_ID_ENV, RUN_OWNER_METADATA_KEY,
 };
 
 pub use bundle::{

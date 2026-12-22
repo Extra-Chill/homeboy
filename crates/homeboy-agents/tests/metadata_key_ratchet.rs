@@ -287,13 +287,54 @@ fn metadata_keys_only_shrink() {
         r"|\b(?:ensure_metadata_object|record_metadata_value|compare_and_set_metadata_value)\s*[(/]",
         r"|\bconst\s*(?:/|\w+\s*(?:/|:\s*(?:/|&\s*(?:/|str\b))))",
     )).unwrap();
-    let found = scan_metadata(
+    let mut found = scan_metadata(
         paths
             .iter()
             .zip(&sources)
             .filter(|(_, source)| candidate.is_match(source))
             .map(|(path, source)| (path.strip_prefix(&root).unwrap(), source.as_str())),
     );
+
+    // These fields belong to core observation rows, artifact references, or
+    // plan metadata, not to AgentTaskRunRecord. Keep the exceptions scoped
+    // to the owning call sites rather than allowing the keys in other files.
+    for (file, keys) in [
+        (
+            "crates/homeboy-agents/src/agent_task_lifecycle/runner_exec.rs",
+            &[
+                "homeboy_run_owner",
+                "remote_workspace",
+                "runner_execution_record",
+                "runner_id",
+                "runner_job_id",
+                "runner_job_status",
+                "runner_terminal_projection",
+            ][..],
+        ),
+        (
+            "crates/homeboy-agents/src/agent_task_lifecycle/cancellation.rs",
+            &["runner_job_id"][..],
+        ),
+        (
+            "crates/homeboy-agents/src/agent_task_lifecycle/lab_handoff_reconciliation.rs",
+            &["runner_job_id"][..],
+        ),
+        (
+            "crates/homeboy-agents/src/agent_task_lifecycle/lab_offload.rs",
+            &["runner_job_id"][..],
+        ),
+        (
+            "crates/homeboy-cli/src/commands/runs_summary.rs",
+            &["runner_terminal_projection"][..],
+        ),
+    ] {
+        for key in keys {
+            if let Some(files) = found.get_mut(*key) {
+                files.remove(Path::new(file));
+            }
+        }
+    }
+    found.retain(|_, files| !files.is_empty());
 
     let mut allowed = BTreeSet::new();
     let mut previous = None;

@@ -1142,8 +1142,7 @@ mod tests {
     fn verdict_refuses_runner_jobs_whose_runner_is_not_released() {
         with_isolated_home(|_| {
             let record = verdict_record("verdict-refuse", |record| {
-                record.metadata["runner_id"] = serde_json::json!("lab");
-                record.metadata["runner_job_id"] = serde_json::json!("job-1");
+                record.set_runner_binding_for_test(Some("lab"), Some("job-1"));
             });
             let mut evidence = verdict_evidence(AgentTaskLiveness::Stale);
             evidence.runner_job = Some(runner_job_evidence(
@@ -1621,7 +1620,7 @@ mod tests {
                 "planned proxy must stamp a heartbeat"
             );
             assert_eq!(
-                live.metadata["runner_execution_record"]["status"],
+                live.runner_execution_status().unwrap_or_default(),
                 "planned"
             );
             assert!(!live.is_stale_running());
@@ -1656,7 +1655,7 @@ mod tests {
                     &crate::agent_task_lifecycle::SealedWrite::for_test(),
                     crate::agent_task_lifecycle::RunOwnerRole::Runner,
                 );
-                record.metadata["runner_id"] = serde_json::json!("homeboy-lab");
+                record.set_runner_binding_for_test(Some("homeboy-lab"), None);
             })
             .expect("runner has not been submitted yet");
             agent_task_lifecycle::record_cook_progress_in_store(
@@ -1830,7 +1829,7 @@ mod tests {
                     &crate::agent_task_lifecycle::SealedWrite::for_test(),
                     crate::agent_task_lifecycle::RunOwnerRole::Runner,
                 );
-                record.metadata["runner_id"] = serde_json::json!("homeboy-lab");
+                record.set_runner_binding_for_test(Some("homeboy-lab"), None);
                 record.metadata["cook_progress"] = serde_json::json!({
                     "phase": "runner_submission",
                     "attempt": 1,
@@ -1933,7 +1932,7 @@ mod tests {
                 let now = chrono::Utc::now();
                 let old = (now - chrono::Duration::minutes(31)).to_rfc3339();
                 agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                    record.metadata["runner_id"] = serde_json::json!("fixture-lab");
+                    record.set_runner_binding_for_test(Some("fixture-lab"), None);
                     record.metadata["cook_progress"] = serde_json::json!({
                         "phase": phase,
                         "attempt": 1,
@@ -2197,7 +2196,8 @@ mod tests {
                 &crate::agent_task_lifecycle::SealedWrite::for_test(),
                 crate::agent_task_lifecycle::RunOwnerRole::Runner,
             );
-            record.metadata["runner_job_id"] = serde_json::json!(runner_job_id);
+            let runner = record.runner_id().unwrap_or("homeboy-lab").to_owned();
+            record.set_runner_binding_for_test(Some(&runner), Some(&runner_job_id));
             record.updated_at = Some(
                 (chrono::Utc::now() - chrono::Duration::hours(2))
                     .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
