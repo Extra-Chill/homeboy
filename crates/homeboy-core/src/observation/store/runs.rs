@@ -669,6 +669,20 @@ impl ObservationStore {
             .unwrap_or_else(crate::paths::artifact_root)
     }
 
+    /// Make every later commit through this handle survive a power loss. Call
+    /// it before recording that an external effect is about to start, when
+    /// losing that record would let the effect run twice.
+    pub fn sync_every_commit(&self) -> Result<()> {
+        schema::sync_every_commit(&self.connection)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn syncs_every_commit(&self) -> bool {
+        self.connection
+            .query_row("PRAGMA synchronous", [], |row| row.get::<_, i64>(0))
+            .is_ok_and(|level| level == 2)
+    }
+
     pub fn status(&self) -> Result<ObservationDbStatus> {
         schema::status_for_open_connection(&self.connection, self.path.clone(), true)
     }
@@ -2819,6 +2833,10 @@ impl ObservationStore {
                 )
             })?)
         };
+        if !intents.is_empty() {
+            // An accepted work intent must survive a power loss.
+            self.sync_every_commit()?;
+        }
         let mut captured = None;
         let mut applied = false;
         execute_with_retry(

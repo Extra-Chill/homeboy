@@ -663,24 +663,21 @@ pub(crate) fn open_initialized_connection(path: &Path) -> Result<Connection> {
     // lives in a differently named store file, never in place under this path.
     if initialized.contains(&canonical) {
         let connection = open_connection(path)?;
-        if !wal_path(path).exists() {
-            // SQLite creates the WAL on first use. Do that here, where a full
-            // filesystem can still be told apart from a damaged store.
-            connection
-                .query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))
-                .map_err(sqlite_error("open observation store WAL"))
-                .map_err(|error| classify_storage_exhaustion(path, error))?;
-        }
         #[cfg(any(test, feature = "test-support"))]
         skip_disk_sync(&connection)?;
         return Ok(connection);
     }
     let connection = with_initialization_lock(path, || {
-        let connection = open_connection(path)?;
-        check_schema_initialization(&connection, path)
+        let mut connection = open_connection(path)?;
+        let entered_wal = check_schema_initialization(&connection, path)
             .and_then(|_| ensure_incremental_auto_vacuum(&connection))
             .and_then(|()| ensure_wal_journal_mode(&connection))
-            .and_then(|()| ensure_schema(&connection, path))
+            .map_err(|error| classify_storage_exhaustion(path, error))?;
+        if entered_wal {
+            // Reopen so `open_connection` sees the new journal mode.
+            connection = open_connection(path)?;
+        }
+        ensure_schema(&connection, path)
             .map_err(|error| classify_storage_exhaustion(path, error))?;
         Ok(connection)
     })?;
@@ -780,7 +777,25 @@ pub(crate) fn open_connection(path: &Path) -> Result<Connection> {
     super::install_control_plane_busy_wait(&connection)?;
     enforce_foreign_keys(&connection)?;
     keep_wal_files(&connection)?;
+    // NORMAL cannot corrupt a WAL store, but can corrupt one that still uses a
+    // rollback journal, so such a store keeps SQLite's default, FULL. Reading
+    // the mode also creates a missing WAL. Do that here, where a full
+    // filesystem can still be told apart from a damaged store.
+    if is_wal(&connection).map_err(|error| classify_storage_exhaustion(path, error))? {
+        connection
+            .pragma_update(None, "synchronous", "NORMAL")
+            .map_err(sqlite_error("set observation store synchronous mode"))?;
+    }
     Ok(connection)
+}
+
+/// Make every later commit on this connection wait for the disk, for records
+/// that must survive a power loss. The sync covers the whole WAL, so commits
+/// made earlier by other connections become durable with it.
+pub(crate) fn sync_every_commit(connection: &Connection) -> Result<()> {
+    connection
+        .pragma_update(None, "synchronous", "FULL")
+        .map_err(sqlite_error("sync every observation store commit"))
 }
 
 /// Test stores live in throwaway directories. Tests kill processes but never
@@ -855,19 +870,22 @@ fn ensure_incremental_auto_vacuum(connection: &Connection) -> Result<()> {
         ))
 }
 
-fn ensure_wal_journal_mode(connection: &Connection) -> Result<()> {
+fn is_wal(connection: &Connection) -> Result<bool> {
     let mode: String = connection
         .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
         .map_err(sqlite_error("read observation store journal mode"))?;
-    if !mode.eq_ignore_ascii_case("wal") {
-        connection
-            .pragma_update(None, "journal_mode", "WAL")
-            .map_err(sqlite_error("set observation store journal mode to WAL"))?;
+    Ok(mode.eq_ignore_ascii_case("wal"))
+}
+
+/// Returns whether the store had to be switched to WAL.
+fn ensure_wal_journal_mode(connection: &Connection) -> Result<bool> {
+    if is_wal(connection)? {
+        return Ok(false);
     }
     connection
-        .pragma_update(None, "synchronous", "NORMAL")
-        .map_err(sqlite_error("set observation store synchronous mode"))?;
-    Ok(())
+        .pragma_update(None, "journal_mode", "WAL")
+        .map_err(sqlite_error("set observation store journal mode to WAL"))?;
+    Ok(true)
 }
 
 /// Turn on the referential integrity this schema has always declared.
@@ -1130,17 +1148,26 @@ mod tests {
     #[test]
     fn an_initializing_connection_applies_both_concurrency_pragmas() {
         let directory = tempfile::tempdir().expect("temp dir");
-        let connection = open_initialized_connection(&directory.path().join("observations.sqlite"))
-            .expect("open");
+        let path = directory.path().join("observations.sqlite");
+        let synchronous = |connection: &Connection| -> i64 {
+            connection
+                .query_row("PRAGMA synchronous;", [], |row| row.get(0))
+                .expect("read synchronous mode")
+        };
+        // NORMAL (1) is only corruption-safe in WAL mode, so a store that still
+        // uses a rollback journal stays at FULL (2) until it is switched.
+        let rollback = open_connection(&path).expect("open rollback store");
+        assert!(!is_wal(&rollback).expect("read journal mode"));
+        assert_eq!(synchronous(&rollback), 2);
+        drop(rollback);
 
-        let mode: String = connection
-            .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
-            .expect("read journal mode");
-        assert_eq!(mode.to_ascii_lowercase(), "wal");
-        let synchronous: i64 = connection
-            .query_row("PRAGMA synchronous;", [], |row| row.get(0))
-            .expect("read synchronous mode");
-        assert_eq!(synchronous, 1, "NORMAL is SQLite synchronous level 1");
+        let first = open_initialized_connection(&path).expect("initialize");
+        assert!(is_wal(&first).expect("read journal mode"));
+        assert_eq!(synchronous(&first), 1);
+        // Test builds override the setting on a reopened store after this
+        // call, so read what production gets (#21057).
+        let reopened = open_connection(&path).expect("reopen");
+        assert_eq!(synchronous(&reopened), 1);
     }
 
     #[test]

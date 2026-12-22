@@ -81,9 +81,7 @@ pub(crate) fn open_ledger(path: &Path) -> Result<Connection> {
         })?;
     }
     let connection = crate::observation::store::open_initialized_connection(path)?;
-    connection
-        .pragma_update(None, "synchronous", "FULL")
-        .map_err(|error| tombstone_error(path, "configure daemon job ledger", error))?;
+    crate::observation::store::sync_every_commit(&connection)?;
     Ok(connection)
 }
 
@@ -737,8 +735,21 @@ pub(super) fn job_not_found(job_id: Uuid) -> Error {
 }
 
 #[cfg(test)]
-mod ledger_read_tests {
+mod ledger_connection_tests {
     use super::*;
+
+    #[test]
+    fn every_ledger_connection_syncs_each_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ledger.sqlite");
+        for open in ["initializing", "reopened"] {
+            let synchronous: i64 = open_ledger(&path)
+                .unwrap()
+                .query_row("PRAGMA synchronous", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(synchronous, 2, "{open} ledger connection must be FULL");
+        }
+    }
 
     #[test]
     fn readonly_ledger_uses_control_plane_contention_budget() {

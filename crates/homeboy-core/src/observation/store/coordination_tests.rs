@@ -66,6 +66,10 @@ fn record_writes_compare_and_set_on_revision() {
             .unwrap(),
     );
     assert_eq!(created.revision, 1);
+    assert!(
+        first.syncs_every_commit(),
+        "a record must survive power loss"
+    );
 
     // A second create through another connection sees the stored record.
     match second
@@ -229,6 +233,10 @@ fn an_exclusive_lease_admits_one_holder_across_connections() {
         first
             .acquire_coordination_lease(exclusive("key", LeaseOwner::current_process(), &empty))
             .unwrap(),
+    );
+    assert!(
+        first.syncs_every_commit(),
+        "a fence must survive power loss"
     );
     match second
         .acquire_coordination_lease(exclusive("key", LeaseOwner::current_process(), &empty))

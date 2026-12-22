@@ -107,7 +107,9 @@ pub(super) fn append_work_intent_on(connection: &Connection, intent: &WorkIntent
 
 impl ObservationStore {
     /// Enqueue work for an existing run without changing its lifecycle projection.
+    /// Synced to disk, because an accepted request must survive a power loss.
     pub fn enqueue_work_intent(&self, intent: &WorkIntent) -> Result<()> {
+        self.sync_every_commit()?;
         let transaction = rusqlite::Transaction::new_unchecked(
             &self.connection,
             rusqlite::TransactionBehavior::Immediate,
@@ -270,7 +272,8 @@ mod tests {
                 version: 1,
                 payload: serde_json::json!({"frozen": true}),
             };
-            append_work_intent_on(&store.connection, &intent).unwrap();
+            store.enqueue_work_intent(&intent).unwrap();
+            assert!(store.syncs_every_commit());
             assert_eq!(
                 store.work_intent_by_id(&intent.id).unwrap(),
                 Some(intent.clone())
