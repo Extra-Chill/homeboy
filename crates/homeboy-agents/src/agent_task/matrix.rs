@@ -812,6 +812,7 @@ mod tests {
             output_declarations: Vec::new(),
             runtime_tools: Vec::new(),
             metadata: json!({ "report": "side-by-side" }),
+            provider_readiness_routing: None,
         }
     }
 }

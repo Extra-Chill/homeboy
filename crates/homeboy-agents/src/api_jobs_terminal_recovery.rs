@@ -5,13 +5,19 @@
 //! `AgentTaskTerminalRecoveryProvider` hook so the job store does not depend on
 //! the agent-task subsystem directly.
 
+use std::collections::HashMap;
+
 use homeboy_core::api_jobs::agent_task_terminal_recovery::{
     register_agent_task_terminal_recovery_provider, AgentTaskTerminalRecoveryProvider,
+    LinkedDurableRun,
 };
 use homeboy_core::api_jobs::{
     DaemonLinkedDurableRunState, JobArtifactMetadata, JobStatus, RecoveredTerminalJob,
 };
 
+use crate::agent_task_lifecycle::{
+    resolve_run_id_in_observations, run_state_from_observations, AgentTaskLifecycleStore,
+};
 use crate::agent_task_service;
 
 struct AgentTaskTerminalRecoveryProviderImpl;
@@ -70,20 +76,32 @@ impl AgentTaskTerminalRecoveryProvider for AgentTaskTerminalRecoveryProviderImpl
         ))
     }
 
-    fn linked_durable_run_state(&self, run_id: &str) -> Option<DaemonLinkedDurableRunState> {
-        let lifecycle_store =
-            crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().ok()?;
-        let resolved_run_id =
-            crate::agent_task_lifecycle::resolve_run_id_in_store(&lifecycle_store, run_id).ok()?;
-        if lifecycle_store
-            .read_run_state(&resolved_run_id)
-            .ok()?
-            .is_terminal()
-        {
-            Some(DaemonLinkedDurableRunState::Terminal)
-        } else {
-            Some(DaemonLinkedDurableRunState::Active)
-        }
+    fn linked_durable_runs(&self, run_ids: &[&str]) -> HashMap<String, LinkedDurableRun> {
+        let Ok(observations) = AgentTaskLifecycleStore::from_environment()
+            .and_then(|store| store.open_observation_readonly())
+        else {
+            return HashMap::new();
+        };
+        run_ids
+            .iter()
+            .filter_map(|run_id| {
+                let resolved = resolve_run_id_in_observations(&observations, run_id).ok()?;
+                let (state, has_aggregate) =
+                    run_state_from_observations(&observations, &resolved).ok()?;
+                Some((
+                    run_id.to_string(),
+                    LinkedDurableRun {
+                        state: if state.is_terminal() {
+                            DaemonLinkedDurableRunState::Terminal
+                        } else {
+                            DaemonLinkedDurableRunState::Active
+                        },
+                        has_terminal_result: has_aggregate
+                            && agent_task_service::has_terminal_result(state),
+                    },
+                ))
+            })
+            .collect()
     }
 }
 
@@ -107,8 +125,8 @@ mod tests {
 
     use super::*;
     use crate::agent_task_lifecycle::{
-        AgentTaskLabHandoff, AgentTaskLabHandoffState, AgentTaskLifecycleStore, AgentTaskRunRecord,
-        RunnerContinuationProvider, RunnerContinuationTestGuard,
+        observation_opens_for_test, AgentTaskLabHandoff, AgentTaskLabHandoffState,
+        AgentTaskRunRecord, RunnerContinuationProvider, RunnerContinuationTestGuard,
     };
     use crate::agent_task_scheduler::{AgentTaskAggregate, AgentTaskAggregateTotals};
     use homeboy_lifecycle_contract::RunExecutionState;
@@ -184,9 +202,20 @@ mod tests {
             let _guard = RunnerContinuationTestGuard::install(Box::new(CountingRunnerProvider(
                 Arc::clone(&calls),
             )));
+            let alias = "cook-alias-for-terminal-recovery";
+            let linked = |run_ids: &[&str]| {
+                let opens = observation_opens_for_test();
+                let runs = AgentTaskTerminalRecoveryProviderImpl.linked_durable_runs(run_ids);
+                assert_eq!(observation_opens_for_test() - opens, 1, "one store handle");
+                runs
+            };
+            let active = LinkedDurableRun {
+                state: DaemonLinkedDurableRunState::Active,
+                has_terminal_result: false,
+            };
             assert_eq!(
-                AgentTaskTerminalRecoveryProviderImpl.linked_durable_run_state(run_id),
-                Some(DaemonLinkedDurableRunState::Active)
+                linked(&[run_id, alias, "missing-run"]),
+                HashMap::from([(run_id.to_string(), active), (alias.to_string(), active)])
             );
             assert_eq!(calls.load(Ordering::SeqCst), 0);
 
@@ -205,6 +234,16 @@ mod tests {
             );
             assert!(!AgentTaskTerminalRecoveryProviderImpl
                 .durable_run_is_cancelled("cook-alias-for-terminal-recovery"));
+
+            // Terminal without an aggregate: there is no result to load.
+            let terminal = |has_terminal_result| LinkedDurableRun {
+                state: DaemonLinkedDurableRunState::Terminal,
+                has_terminal_result,
+            };
+            assert_eq!(
+                linked(&[&cancelled.run_id])[&cancelled.run_id],
+                terminal(false)
+            );
 
             let mut terminal_record = record;
             terminal_record.set_state_for_test(RunExecutionState::Succeeded);
@@ -235,6 +274,13 @@ mod tests {
             store
                 .write_record(&terminal_record)
                 .expect("write terminal record");
+            assert_eq!(
+                linked(&[run_id, alias]),
+                HashMap::from([
+                    (run_id.to_string(), terminal(true)),
+                    (alias.to_string(), terminal(true)),
+                ])
+            );
             assert!(AgentTaskTerminalRecoveryProviderImpl
                 .recovered_terminal_agent_task_job(run_id)
                 .is_some());

@@ -447,10 +447,6 @@ pub struct AgentTaskCookFailureContext {
     pub reason_code: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<Value>,
-    /// Bounded, durable admission predicates for a denied historical
-    /// continuation. It intentionally contains no provider output or evidence.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub continuation_admission: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocking_claim: Option<Value>,
     pub provider_budget_consumed: bool,

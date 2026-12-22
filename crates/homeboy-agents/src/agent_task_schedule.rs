@@ -43,6 +43,10 @@ mod plan {
         pub options: AgentTaskScheduleOptions,
         pub metadata: Value,
         pub delivery_repair_base: Option<DeliveryRepairBase>,
+        /// Set when Lab routing replaced the attempt's earlier placement
+        /// decision before staging. Execution evidence, not work.
+        pub execution_placement_invalidation:
+            Option<homeboy_lab_contract::ExecutionPlacementInvalidation>,
         pub workspace_identity: Option<WorkspaceIdentity>,
         pub workspace_lifecycle_revision: u64,
         pub workspace_owner_lease: Option<WorkspaceOwnerLease>,
@@ -63,6 +67,7 @@ mod plan {
                 options: AgentTaskScheduleOptions::default(),
                 metadata: Value::Null,
                 delivery_repair_base: None,
+                execution_placement_invalidation: None,
                 workspace_identity: None,
                 workspace_lifecycle_revision: 0,
                 workspace_owner_lease: None,
@@ -151,6 +156,7 @@ mod plan {
                 options,
                 metadata,
                 delivery_repair_base: None,
+                execution_placement_invalidation: None,
                 workspace_identity: None,
                 workspace_lifecycle_revision: 0,
                 workspace_owner_lease: None,
@@ -182,6 +188,7 @@ mod plan {
             // Workspace authority is plan-level durable state, not a step input.
             // Keep it through the generic Homeboy-plan normalization projection.
             canonical.delivery_repair_base = self.delivery_repair_base;
+            canonical.execution_placement_invalidation = self.execution_placement_invalidation;
             canonical.workspace_identity = self.workspace_identity;
             canonical.workspace_lifecycle_revision = self.workspace_lifecycle_revision;
             canonical.workspace_owner_lease = self.workspace_owner_lease;
@@ -327,6 +334,9 @@ mod plan {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivery_repair_base: Option<DeliveryRepairBase>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_placement_invalidation:
+            Option<homeboy_lab_contract::ExecutionPlacementInvalidation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace_identity: Option<WorkspaceIdentity>,
         #[serde(default)]
         workspace_lifecycle_revision: u64,
@@ -357,6 +367,7 @@ mod plan {
                 options: self.options,
                 metadata: self.metadata,
                 delivery_repair_base: self.delivery_repair_base,
+                execution_placement_invalidation: self.execution_placement_invalidation,
                 workspace_identity: self.workspace_identity,
                 workspace_lifecycle_revision: self.workspace_lifecycle_revision,
                 workspace_owner_lease: self.workspace_owner_lease,
@@ -381,6 +392,7 @@ mod plan {
                 options: plan.options.clone(),
                 metadata: plan.metadata.clone(),
                 delivery_repair_base: plan.delivery_repair_base.clone(),
+                execution_placement_invalidation: plan.execution_placement_invalidation.clone(),
                 workspace_identity: plan.workspace_identity.clone(),
                 workspace_lifecycle_revision: plan.workspace_lifecycle_revision,
                 workspace_owner_lease: plan.workspace_owner_lease.clone(),

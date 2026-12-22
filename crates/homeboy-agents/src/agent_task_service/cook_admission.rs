@@ -144,7 +144,7 @@ pub(super) fn durable_transient_pre_execution_failure(
         && !record.metadata["lab_pre_execution_circuit"].is_object()
         // An operator-authorized placement transition already decided how
         // this attempt continues; it is not an automatic replacement.
-        && !record.metadata["execution_placement_transition"].is_object()
+        && record.execution_placement_transition().is_none()
         && homeboy_runner_contract::find_resource_guard_stop(&record.metadata).is_none()
 }
 
@@ -227,24 +227,17 @@ pub(super) fn wait_out_transient_failure(
 /// An authorized placement transition gets one new transport admission after a
 /// failed route exhausted its own connection budget. Provider execution and the
 /// semantic Cook attempt remain untouched; the replacement run consumes this
-/// authority because it does not inherit this record metadata.
+/// authority because it does not inherit the transition.
 pub(super) fn transport_admission_reset_available(
     record: Option<&agent_task_lifecycle::AgentTaskRunRecord>,
 ) -> bool {
     record.is_some_and(|record| {
-        let Some(decision_id) = record
-            .execution_placement_decision()
-            .map(|decision| decision.decision_id.as_str())
-        else {
-            return false;
-        };
-        record.metadata["transport_admission_reset"]["kind"] == "placement_transition"
-            && record.metadata["transport_admission_reset"]["replacement_decision_id"]
-                == decision_id
-            && record.metadata["execution_placement_transition"]["kind"]
-                == "explicit_local_continuation"
-            && record.metadata["execution_placement_transition"]["replacement_decision_id"]
-                == decision_id
+        record
+            .execution_placement_transition()
+            .zip(record.execution_placement_decision())
+            .is_some_and(|(transition, decision)| {
+                transition.replacement_decision_id == decision.decision_id
+            })
     })
 }
 

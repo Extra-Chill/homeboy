@@ -967,6 +967,8 @@ pub(crate) fn build_pre_execution_failure_outcome(
             "candidate_adoption_recovery": candidate_adoption_recovery,
         }),
         candidate: None,
+        provider_readiness_routing: None,
+        provider_readiness_exhaustion: None,
     }
 }
 
@@ -1177,6 +1179,7 @@ pub fn record_pre_dispatch_failure(
             output_declarations: Vec::new(),
             runtime_tools: Vec::new(),
             metadata: metadata.clone(),
+            provider_readiness_routing: None,
         }],
     );
     submit_plan_in_store(lifecycle_store, &plan, Some(&run_id))?;
@@ -1212,6 +1215,8 @@ pub fn record_pre_dispatch_failure(
             follow_up: None,
             metadata,
             candidate: None,
+            provider_readiness_routing: None,
+            provider_readiness_exhaustion: None,
         }],
         events: vec![
             AgentTaskProgressEvent {
@@ -1504,6 +1509,7 @@ fn synthetic_remote_dispatch_plan(
                 output_declarations: Vec::new(),
                 runtime_tools: Vec::new(),
                 metadata: outcome.metadata.clone(),
+                provider_readiness_routing: None,
             }
         })
         .collect();
@@ -2876,6 +2882,7 @@ mod tests {
             output_declarations: Vec::new(),
             runtime_tools: Vec::new(),
             metadata: Value::Null,
+            provider_readiness_routing: None,
         }
     }
 

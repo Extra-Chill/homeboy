@@ -2,7 +2,7 @@
 //!
 //! A primary provider route skipped as unready (`credentials_unusable`,
 //! `auth_failure`, …) historically left only an event-log line and
-//! `metadata.provider_readiness_routing.skipped` evidence, so operators could
+//! `provider_readiness_routing.skipped` plan evidence, so operators could
 //! not see that a cook ran on a fallback model. Both render surfaces read one
 //! shared projection: one bounded, deduped line per skipped route, prefixed
 //! once with the route the run actually executed.
@@ -77,14 +77,7 @@ fn dedupe(skipped: Vec<ProviderRouteEvidence>) -> Vec<ProviderRouteEvidence> {
 fn readiness_route_skips(plan: &AgentTaskPlan) -> Vec<ProviderRouteEvidence> {
     plan.tasks
         .iter()
-        .flat_map(|task| {
-            task.metadata
-                .pointer("/provider_readiness_routing/skipped")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-        })
-        .filter_map(|value| serde_json::from_value(value.clone()).ok())
+        .flat_map(|task| task.readiness_skipped_routes().iter().cloned())
         .collect()
 }
 
@@ -146,8 +139,7 @@ mod tests {
             "task_id": "task-1",
             "executor": { "backend": "pi" },
             "instructions": "do the thing",
-            "metadata": {
-                "provider_readiness_routing": {
+            "provider_readiness_routing": {
                     "skipped": [{
                         "backend": "pi",
                         "selector": null,
@@ -161,7 +153,6 @@ mod tests {
                         "cache_identity": null,
                         "provider_identity": null,
                     }],
-                },
             },
         }))
         .expect("request fixture");

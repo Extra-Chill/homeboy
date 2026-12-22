@@ -15,11 +15,9 @@
 #   - idempotency (identical body → noop, no PATCH)
 #   - header/footer preservation and replacement across merges
 #
-# This script delegates this job's section body to
-# `homeboy review --report=pr-comment`, then lets Homeboy core merge the section
-# and footer into the shared sticky comment.
-#
-# Renderer migration tracked in: Extra-Chill/homeboy-action#239.
+# This script renders this job's section body from the result JSON its commands
+# already wrote, never by running a review again, then lets Homeboy core merge
+# the section and footer into the shared sticky comment.
 
 set -euo pipefail
 

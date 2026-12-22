@@ -1336,7 +1336,7 @@ pub(crate) fn persisted_terminal_run_result(
     run_id: &str,
 ) -> Result<Option<AgentTaskRunResult<AgentTaskAggregate>>> {
     let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
-    // Daemon health asks this of every active job on every refresh; only a
+    // Terminal-evidence reconciliation asks this of every active job; only a
     // run with a terminal result is worth the full record read.
     if !has_terminal_result(lifecycle_store.read_run_state(run_id)?) {
         return Ok(None);
@@ -1345,7 +1345,7 @@ pub(crate) fn persisted_terminal_run_result(
     terminal_run_result_for_record(record, false)
 }
 
-fn has_terminal_result(state: homeboy_lifecycle_contract::RunExecutionState) -> bool {
+pub(crate) fn has_terminal_result(state: homeboy_lifecycle_contract::RunExecutionState) -> bool {
     matches!(
         state,
         homeboy_lifecycle_contract::RunExecutionState::Succeeded
@@ -2413,6 +2413,11 @@ fn retryable_cook_attempt(
             )]),
         ));
     };
+    let any_outcome = |matches: fn(&crate::agent_task::AgentTaskOutcome) -> bool| {
+        lifecycle_store
+            .read_aggregate(&source.run_id)
+            .is_ok_and(|aggregate| aggregate.outcomes.iter().any(matches))
+    };
     // A failure before any provider execution holds no candidate, so the
     // durable recipe replays it as the same attempt whatever its transient
     // classification (#16441).
@@ -2420,18 +2425,14 @@ fn retryable_cook_attempt(
         == homeboy_lifecycle_contract::RunExecutionState::Failed
         && source.provider_executions_consumed() == 0
         && !source.has_harvested_candidate()
-        && lifecycle_store
-            .read_aggregate(&source.run_id)
-            .is_ok_and(|aggregate| {
-                aggregate.outcomes.iter().any(
-                    crate::agent_task::AgentTaskOutcome::rejected_lab_git_materialization_label,
-                )
-            });
+        && any_outcome(crate::agent_task::AgentTaskOutcome::rejected_lab_git_materialization_label);
+    let credentials_rejected = source.state()
+        == homeboy_lifecycle_contract::RunExecutionState::Failed
+        && !source.has_harvested_candidate()
+        && any_outcome(crate::agent_task_provider::credentials_rejected);
     let replaces_source_attempt = rejected_lab_label
         || super::cook_pre_execution::can_replace_pre_execution_attempt(source)
-        || (source.metadata["cook_provider_auth_blocked"] == true
-            && source.state() == homeboy_lifecycle_contract::RunExecutionState::Failed
-            && !source.has_harvested_candidate());
+        || credentials_rejected;
     let retryable_pre_execution_failure =
         replaces_source_attempt || super::retryable_pre_execution_failure(source);
     agent_task_lifecycle::admit_lab_pre_execution_replay(source, &source_recipe_attempt.plan)?;
@@ -2802,16 +2803,7 @@ pub(super) fn cook_retry_plans_match(expected: &AgentTaskPlan, observed: &AgentT
     // Lab routing stamps where the attempt was placed onto the durable plan
     // after the recipe froze it. Placement is execution evidence, not work
     // (homeboy#17676).
-    if let Some(metadata) = normalized.metadata.as_object_mut() {
-        for key in PLACEMENT_EVIDENCE_METADATA {
-            if expected.metadata.get(key).is_none() {
-                metadata.remove(key);
-            }
-        }
-        if metadata.is_empty() && expected.metadata.is_null() {
-            normalized.metadata = Value::Null;
-        }
-    }
+    normalized.execution_placement_invalidation = expected.execution_placement_invalidation.clone();
     for (expected_task, observed_task) in expected.tasks.iter().zip(&mut normalized.tasks) {
         normalize_dispatch_workspace_rebinding(expected_task, observed_task);
         normalize_handed_off_feedback(expected_task, observed_task);
@@ -2843,9 +2835,6 @@ pub(super) fn cook_retry_plans_match(expected: &AgentTaskPlan, observed: &AgentT
         .zip(serde_json::to_value(expected).ok())
         .is_some_and(|(observed, expected)| observed == expected)
 }
-
-/// Plan metadata Lab routing records after a Cook recipe froze the attempt.
-const PLACEMENT_EVIDENCE_METADATA: [&str; 1] = ["execution_placement_invalidated"];
 
 /// Task metadata a dispatch adds when it moves an attempt into a
 /// controller-owned baseline workspace.
@@ -3640,6 +3629,7 @@ mod tests {
                 output_declarations: Vec::new(),
                 runtime_tools: Vec::new(),
                 metadata: Value::Null,
+                provider_readiness_routing: None,
             }],
         )
     }
@@ -3904,8 +3894,8 @@ mod tests {
                     );
                     record.metadata["cook_id"] = json!(cook_id);
                     record.metadata["cook_attempt"] = json!(1);
-                    // The runner job this Lab attempt named is gone from the
-                    // daemon's job store, and its projection heartbeat aged out.
+                    // The runner this Lab attempt named was removed, and its
+                    // projection heartbeat aged out.
                     let runner = record.runner_id().unwrap_or("homeboy-lab").to_owned();
                     record.set_runner_binding_for_test(
                         Some(&runner),
@@ -3920,6 +3910,9 @@ mod tests {
             .expect("stale runner-backed Cook attempt");
             persist_single_attempt_recipe(&store, cook_id, run_id, &plan);
 
+            let _runner = agent_task_lifecycle::RunnerContinuationTestGuard::install(Box::new(
+                super::super::tests::RunnerAuthorityFixture::removed(),
+            ));
             let report = super::super::reconcile_run_in_store(&store, run_id, false)
                 .expect("reconcile stale attempt");
             assert_eq!(report.reconciled, 1, "{report:?}");
@@ -3946,10 +3939,7 @@ mod tests {
                     .unwrap()["cause"],
                 "reconcile"
             );
-            assert_eq!(
-                cancelled.cancellation_reason(),
-                Some("runner_job_not_found")
-            );
+            assert_eq!(cancelled.cancellation_reason(), Some("runner_removed"));
 
             let retry = retryable_cook_attempt(&store, &cancelled)
                 .expect("reconcile cancellation leaves the Cook admitted")
@@ -4289,11 +4279,23 @@ mod tests {
             "canonical_path": baseline_root,
             "git_representation": "file",
         });
-        if !dispatched.metadata.is_object() {
-            dispatched.metadata = json!({});
-        }
-        dispatched.metadata["execution_placement_invalidated"] =
-            json!({ "lifecycle_transition": "pre_staging_replacement" });
+        let decision = |workspace: &str| {
+            homeboy_lab_contract::ExecutionPlacementDecision::controller_local(
+                "test",
+                "1",
+                homeboy_lab_contract::ExecutionPlacementIdentity {
+                    task: "task".to_string(),
+                    candidate: None,
+                    base: None,
+                    repository: "repo".to_string(),
+                    workspace: workspace.to_string(),
+                },
+                homeboy_lab_contract::Placement::Auto,
+            )
+        };
+        dispatched.execution_placement_invalidation =
+            decision("before").invalidated_by(&decision("after"));
+        assert!(dispatched.execution_placement_invalidation.is_some());
         assert!(cook_retry_plans_match(&recipe_plan, &dispatched));
 
         // A first-attempt style dispatch also records where it came from.

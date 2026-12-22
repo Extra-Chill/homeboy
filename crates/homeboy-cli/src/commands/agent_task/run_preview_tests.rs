@@ -603,6 +603,7 @@ fn cook_validation_uses_valid_fallback_without_mutating_durable_primary() {
         output_declarations: Vec::new(),
         runtime_tools: Vec::new(),
         metadata: Value::Null,
+        provider_readiness_routing: None,
     };
     let mut plan = AgentTaskPlan::new("cook-model-fallback", vec![request]);
     plan.options.rotation = Some(AgentTaskProviderRotationPolicy {
@@ -621,8 +622,10 @@ fn cook_validation_uses_valid_fallback_without_mutating_durable_primary() {
         "compile validation returns the route readiness bound"
     );
     assert_eq!(
-        selected.tasks[0].metadata["provider_readiness_routing"]["skipped"][0]["model"],
-        "invalid-primary"
+        selected.tasks[0].readiness_skipped_routes()[0]
+            .model
+            .as_deref(),
+        Some("invalid-primary")
     );
     assert_eq!(plan.tasks[0].executor.model(), Some("invalid-primary"));
 }

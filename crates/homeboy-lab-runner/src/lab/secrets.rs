@@ -788,6 +788,7 @@ fn agent_task_dispatch_provider_plan_from_args(args: &[String]) -> Result<Option
             output_declarations: Vec::new(),
             runtime_tools: Vec::new(),
             metadata: serde_json::Value::Null,
+            provider_readiness_routing: None,
         }],
     )))
 }

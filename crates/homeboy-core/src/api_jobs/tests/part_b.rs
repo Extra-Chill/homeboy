@@ -469,6 +469,97 @@ fn recovery_evidence_resolves_linked_runs_without_holding_the_store() {
     assert!(unlocked.iter().all(|free| *free));
 }
 
+/// Each linked-run state gives the same evidence as before, the blocking count
+/// agrees with the evidence, and a result is loaded only for a run that has
+/// one: once per run for evidence, never for the count (#20984).
+#[test]
+fn linked_run_states_decide_dispositions_and_the_blocking_count() {
+    use DaemonActiveJobRecoveryDisposition as Disposition;
+    use DaemonLinkedDurableRunState as State;
+    let fixtures = crate::test_support::AgentTaskTerminalRunFixtures::install();
+    // (case, state, terminal status, live-lease disposition, dead-lease
+    // disposition, result loads per evidence read)
+    for (case, state, status, live, dead, loads) in [
+        (
+            "active",
+            Some(State::Active),
+            None,
+            Disposition::MissingChildIdentityRecoverable,
+            Disposition::BlockingAmbiguous,
+            0,
+        ),
+        (
+            "terminal",
+            Some(State::Terminal),
+            Some(JobStatus::Failed),
+            Disposition::TerminalEvidence,
+            Disposition::TerminalEvidence,
+            1,
+        ),
+        (
+            "terminal-without-result",
+            Some(State::Terminal),
+            None,
+            Disposition::MissingChildIdentityRecoverable,
+            Disposition::NeedsAttestation,
+            0,
+        ),
+        (
+            "unresolved",
+            None,
+            None,
+            Disposition::MissingChildIdentityRecoverable,
+            Disposition::NeedsAttestation,
+            0,
+        ),
+    ] {
+        let run_id = format!("run-20984-{case}-{}", Uuid::new_v4());
+        match case {
+            "active" => fixtures.active_run(&run_id),
+            "terminal" => fixtures.terminal_run(&run_id, JobStatus::Failed),
+            "terminal-without-result" => fixtures.terminal_run_without_result(&run_id),
+            _ => {}
+        }
+        let store = JobStore::default().with_daemon_lease("lease-20984".to_string());
+        for _ in 0..2 {
+            let job_id = admitted_staging_dispatch(&store, Some(&run_id));
+            store
+                .start_controller_execution(job_id)
+                .expect("claim execution");
+        }
+
+        for (lease, disposition) in [(Some("lease-20984"), live), (None, dead)] {
+            let loads_before = fixtures.result_loads(&run_id);
+            let blocking = store.jobs_blocking_daemon_replacement(lease);
+            assert_eq!(fixtures.result_loads(&run_id), loads_before, "{case}");
+
+            let evidence = store.active_daemon_job_recovery_evidence(lease);
+            assert_eq!(evidence.len(), 2, "{case}");
+            for item in &evidence {
+                assert_eq!(item.linked_durable_run_state, state, "{case}");
+                assert_eq!(item.linked_durable_run_terminal_status, status, "{case}");
+                assert_eq!(item.terminal_evidence, status, "{case}");
+                assert_eq!(item.disposition, disposition, "{case} {lease:?}");
+            }
+            assert_eq!(
+                blocking,
+                if disposition.blocks_daemon_replacement() {
+                    2
+                } else {
+                    0
+                },
+                "{case} {lease:?}"
+            );
+            assert_eq!(
+                fixtures.result_loads(&run_id) - loads_before,
+                loads,
+                "{case}"
+            );
+        }
+        fixtures.remove(&run_id);
+    }
+}
+
 /// A driver-owned controller job that is still queued and never started has
 /// no execution: its linked run's terminal evidence retires it. Otherwise it
 /// stays `queued` on a draining daemon generation forever and blocks that

@@ -24,6 +24,17 @@ pub struct DetachedHandoff {
     /// released and before a recipe exists (#20945).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) task_slice: Option<Box<TaskCookSlice>>,
+    /// The operator's explicit move of this queued admission onto the
+    /// controller; replaying the same update is a no-op while it is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) local_placement_authorization: Option<Box<LocalPlacementAuthorization>>,
+}
+
+/// Who authorized local placement for a queued admission, and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LocalPlacementAuthorization {
+    pub actor: String,
+    pub confirmed_at: String,
 }
 
 /// The task URL and material inputs a relaunch is compared on.
@@ -49,6 +60,7 @@ impl DetachedHandoff {
             attempt_run_id: None,
             materializing_attempt_run_id: None,
             task_slice: None,
+            local_placement_authorization: None,
         }
     }
 

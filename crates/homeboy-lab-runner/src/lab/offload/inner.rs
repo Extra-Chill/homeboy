@@ -3315,8 +3315,10 @@ mod tests {
                 "active_daemon_control_plane_build_identity != job_command_binary_build_identity"
             );
             assert_eq!(
-                record.metadata["execution_placement_outcome"]["effective"],
-                "local"
+                record
+                    .execution_placement_outcome()
+                    .map(|outcome| outcome.effective),
+                Some(homeboy_lab_contract::EffectiveExecutionPlacement::Local)
             );
         });
 
