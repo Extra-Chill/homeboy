@@ -70,11 +70,11 @@ fn admitted_missing_argument_blocker_retains_details() {
     with_isolated_home(|_| {
         prepare_empty_admission("missing-args");
         let mut record = test_lifecycle_store().read_record("missing-args").unwrap();
-        record.metadata["pre_execution_failure"] = serde_json::json!({
+        record.runner_phase_for_test().pre_execution_failure = Some(serde_json::json!({
             "error_code": "validation.missing_argument",
             "message": "Missing required argument",
             "details": {"args": ["prompt", "component"]}
-        });
+        }));
         let run = crate::orchestration::project_record(&record, None, None).unwrap();
         let blocker = serde_json::to_value(run.blocker.unwrap()).unwrap();
         assert_eq!(
@@ -1008,6 +1008,28 @@ fn live_claimed_cook_admission_is_not_requeued() {
             store.read_record(subject).unwrap().state(),
             RunExecutionState::Running
         );
+    });
+}
+
+/// A process spawned by another thread briefly holds a copy of the subject
+/// lock's descriptor. Once the step released the lock, that copy must not make
+/// its terminal delivery look owned, which would drop the requeue.
+#[test]
+fn released_subject_lock_is_free_while_an_inherited_descriptor_is_open() {
+    with_isolated_home(|home| {
+        let store = test_lifecycle_store();
+        let subject = "inherited-subject-lock";
+        record_queued_admission(&store, home.path(), subject);
+        let lock = try_execution_subject_lock_in_store(&store, subject)
+            .unwrap()
+            .unwrap();
+        // A duplicate shares the open file description, as a forked copy does.
+        let _inherited = lock.0.try_clone().unwrap();
+        drop(lock);
+
+        let (receipt, _) = unobserved_readiness_admission_tick(&store, subject);
+
+        assert_eq!(receipt["disposition"], "runner_wait");
     });
 }
 
@@ -2081,7 +2103,7 @@ fn lab_runner_handoff_materializes_the_run_before_preparation_failure() {
         assert!(!log.events.is_empty());
         assert_eq!(recovery.exit_code, 1);
         assert_eq!(
-            record.metadata["pre_execution_failure"]["phase"],
+            record.runner_phase().failure()["phase"],
             "prepare_plan_for_execution"
         );
         assert!(agent_task_lifecycle::load_plan(&record.run_id).is_ok());
@@ -2120,7 +2142,7 @@ fn runner_exec_materializes_the_run_before_incomplete_harvest_transport_failure(
         assert!(error.message.contains("incomplete Lab snapshot transport"));
         assert_eq!(record.state(), RunExecutionState::Failed);
         assert_eq!(
-            record.metadata["pre_execution_failure"]["phase"],
+            record.runner_phase().failure()["phase"],
             "validate_harvest_transport"
         );
     });
@@ -2281,7 +2303,7 @@ fn submitted_run_admission_denial_never_enters_running_or_spends_budget() {
         assert_eq!(record.state(), RunExecutionState::Failed);
         assert_ne!(record.lifecycle.execution.state, RunExecutionState::Running);
         assert_eq!(
-            record.metadata["pre_execution_failure"]["phase"],
+            record.runner_phase().failure()["phase"],
             "admit_plan_provider_dispatchability"
         );
         assert!(record
@@ -4524,20 +4546,17 @@ fn active_discovery_finds_records_beyond_a_thousand_terminal_rows() {
 }
 
 #[test]
-fn discovery_998_record_history_and_active_pages_do_not_repeat_or_lose_records() {
+fn discovery_history_and_active_pages_do_not_repeat_or_lose_records() {
     with_isolated_home(|_| {
         // Discovery reads observation snapshots, not admission artifacts.
-        // Build one real queued snapshot, then vary only its durable identity:
-        // 998 full submissions repeatedly initialize stores, write plans and
-        // prepare admission events without exercising any pagination behavior.
+        // Build one real queued snapshot, then vary only its durable identity,
+        // for one record more than a 100-row storage page holds.
         agent_task_lifecycle::seed_queued_run_for_tests(&discovery_plan(), Some("run-page-0000"))
             .expect("seed queued snapshot");
         let observation = homeboy_core::observation::ObservationStore::open_initialized().unwrap();
-        // One fixture transaction avoids 997 independent durable commits;
-        // the read contract under test is the same committed SQLite snapshot.
         let mut connection = rusqlite::Connection::open(observation.database_path()).unwrap();
         let transaction = connection.transaction().unwrap();
-        for index in 1..998 {
+        for index in 1..101 {
             let id = format!("run-page-{index:04}");
             transaction.execute(
                 "INSERT INTO runs (id, kind, component_id, started_at, finished_at, status, command, cwd, homeboy_version, git_sha, rig_id, metadata_json)
@@ -4549,67 +4568,38 @@ fn discovery_998_record_history_and_active_pages_do_not_repeat_or_lose_records()
         }
         transaction.commit().expect("commit discovery fixture");
 
-        let first = discover_runs_with_options(
-            AgentTaskDiscoveryFilter::All,
-            AgentTaskDiscoveryOptions {
-                limit: Some(20),
-                state: Some("queued".to_string()),
+        let page = |filter, state: Option<&str>, limit, cursor| {
+            let options = AgentTaskDiscoveryOptions {
+                limit,
+                cursor,
+                state: state.map(str::to_string),
                 ..Default::default()
-            },
-        )
-        .expect("first page");
-        let second = discover_runs_with_options(
-            AgentTaskDiscoveryFilter::All,
-            AgentTaskDiscoveryOptions {
-                limit: Some(20),
-                cursor: first.next_cursor.expect("continuation"),
-                state: Some("queued".to_string()),
-                ..Default::default()
-            },
-        )
-        .expect("second page");
-        let exhaustive = discover_runs_with_options(
-            AgentTaskDiscoveryFilter::All,
-            AgentTaskDiscoveryOptions {
-                state: Some("queued".to_string()),
-                ..Default::default()
-            },
-        )
-        .expect("full history");
-        let active_first = discover_runs_with_options(
-            AgentTaskDiscoveryFilter::Active,
-            AgentTaskDiscoveryOptions {
-                limit: Some(20),
-                ..Default::default()
-            },
-        )
-        .expect("first active page");
-        let active_second = discover_runs_with_options(
-            AgentTaskDiscoveryFilter::Active,
-            AgentTaskDiscoveryOptions {
-                limit: Some(20),
-                cursor: active_first.next_cursor.expect("active continuation"),
-                ..Default::default()
-            },
-        )
-        .expect("second active page");
+            };
+            discover_runs_with_options(filter, options).expect("discovery page")
+        };
+        use AgentTaskDiscoveryFilter::{Active, All};
+        let first = page(All, Some("queued"), Some(20), 0);
+        let second = page(All, Some("queued"), Some(20), first.next_cursor.unwrap());
+        let exhaustive = page(All, Some("queued"), None, 0);
+        let active_first = page(Active, None, Some(20), 0);
+        let active_second = page(Active, None, Some(20), active_first.next_cursor.unwrap());
 
-        assert_eq!(first.total, 998);
+        assert_eq!(first.total, 101);
         assert_eq!(first.count, 20);
         assert_eq!(first.limit, Some(20));
         assert_eq!(first.next_cursor, Some(20));
         assert!(first.truncated);
-        assert_eq!(second.total, 998);
+        assert_eq!(second.total, 101);
         assert_eq!(second.count, 20);
         assert_ne!(first.runs[0].run_id, second.runs[0].run_id);
-        assert_eq!(exhaustive.count, 998);
+        assert_eq!(exhaustive.count, 101);
         assert!(!exhaustive.truncated);
         assert_eq!(exhaustive.next_cursor, None);
-        assert_eq!(active_first.total, 998);
+        assert_eq!(active_first.total, 101);
         assert_eq!(active_first.next_cursor, Some(20));
         assert_eq!(active_second.count, 20);
         assert_ne!(active_first.runs[0].run_id, active_second.runs[0].run_id);
-        let expected = (0..998)
+        let expected = (0..101)
             .map(|index| format!("run-page-{index:04}"))
             .collect::<std::collections::BTreeSet<_>>();
         let observed = exhaustive
@@ -5512,6 +5502,7 @@ fn test_plan() -> AgentTaskPlan {
             runtime_tools: Vec::new(),
             metadata: Value::Null,
             provider_readiness_routing: None,
+            cook_baseline: None,
         }],
     )
 }

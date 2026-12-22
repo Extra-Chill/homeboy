@@ -384,6 +384,7 @@ fn resume_promoted_patch_internal(
         gate_results: gates.gate_results,
         verified_base,
         repository_integrity_evidence: options.repository_integrity_evidence.clone(),
+        gate_feedback_baseline: None,
         provenance: json!({
             "source_schema": outcome.schema,
             "candidate_commit": commit,
@@ -916,6 +917,7 @@ fn promote_candidate(
             gate_results: Vec::new(),
             verified_base: None,
             repository_integrity_evidence: options.repository_integrity_evidence.clone(),
+            gate_feedback_baseline: None,
             provenance: json!({"worktree_path": path}),
         });
     };
@@ -928,7 +930,11 @@ fn promote_candidate(
         )
     })?;
     super::destination::check_run(&path, options.source_run_id.as_deref())?;
-    let feedback = outcome.metadata.get("gate_feedback_baseline");
+    crate::agent_task_lifecycle::reject_retired_gate_feedback_evidence(
+        &outcome.metadata,
+        options.source_run_id.as_deref().unwrap_or(&outcome.task_id),
+    )?;
+    let feedback = outcome.gate_feedback_baseline.as_ref();
     let destination_head_alignment =
         align_superseded_head(&path, options, outcome, commit, feedback)?;
     let destination_residue = if feedback.is_none() && destination_head_alignment.is_none() {
@@ -1056,9 +1062,10 @@ fn promote_candidate(
         .as_ref()
         .and_then(|report| report.provenance.get("candidate").cloned())
         .and_then(|value| serde_json::from_value(value).ok());
-    let gate_feedback_baseline = post_apply
-        .as_ref()
-        .and_then(|report| report.provenance.get("gate_feedback_baseline").cloned());
+    let gate_feedback_baseline = match &post_apply {
+        Some(report) => report.recorded_gate_feedback_baseline()?.cloned(),
+        None => None,
+    };
     Ok(AgentTaskPromotionReport {
         candidate_ref: None,
         schema: AGENT_TASK_PROMOTION_REPORT_SCHEMA.to_string(),
@@ -1073,6 +1080,7 @@ fn promote_candidate(
         gate_results: gates.gate_results,
         verified_base,
         repository_integrity_evidence: options.repository_integrity_evidence.clone(),
+        gate_feedback_baseline,
         provenance: json!({
             "source_schema": outcome.schema,
             "candidate_commit": commit,
@@ -1087,7 +1095,6 @@ fn promote_candidate(
             "candidate_checkout": gates.candidate_checkout,
             "candidate": candidate,
             "destination_baseline": candidate,
-            "gate_feedback_baseline": gate_feedback_baseline,
         }),
         operator_notification,
     })
@@ -1109,7 +1116,7 @@ fn align_superseded_head(
     options: &AgentTaskPromotionRequest,
     outcome: &AgentTaskOutcome,
     candidate: &crate::agent_task::AgentTaskCandidate,
-    feedback: Option<&Value>,
+    feedback: Option<&crate::agent_task::AgentTaskCandidate>,
 ) -> Result<Option<Value>> {
     let head = run_git_trimmed(path, &["rev-parse", "HEAD"])?;
     if head == candidate.base_sha || head == candidate.candidate_sha {
@@ -1163,10 +1170,7 @@ fn align_superseded_head(
     }
     // Create-only: never overwrite an earlier saved head.
     run_git_trimmed(path, &["update-ref", &reference, &head, ""])?;
-    let feedback_baseline = feedback
-        .and_then(|baseline| baseline.pointer("/candidate_commit/candidate_sha"))
-        .and_then(Value::as_str)
-        == Some(head.as_str());
+    let feedback_baseline = feedback.is_some_and(|baseline| baseline.candidate_sha == head);
     let mode = if feedback_baseline {
         "--soft"
     } else {
@@ -2083,9 +2087,10 @@ fn promote_committed_changes(
         .as_ref()
         .and_then(|report| report.provenance.get("candidate").cloned())
         .and_then(|value| serde_json::from_value(value).ok());
-    let gate_feedback_baseline = post_apply
-        .as_ref()
-        .and_then(|report| report.provenance.get("gate_feedback_baseline").cloned());
+    let gate_feedback_baseline = match &post_apply {
+        Some(report) => report.recorded_gate_feedback_baseline()?.cloned(),
+        None => None,
+    };
     let mut operator_notification = operator_notification;
     attach_setup_retry_command(
         &mut operator_notification,
@@ -2118,6 +2123,7 @@ fn promote_committed_changes(
         gate_results: gates.gate_results,
         verified_base,
         repository_integrity_evidence: options.repository_integrity_evidence.clone(),
+        gate_feedback_baseline,
         provenance: json!({
             "source_schema": outcome.schema,
             "artifact_metadata": artifact.map(|artifact| artifact.metadata.clone()).unwrap_or(Value::Null),
@@ -2136,7 +2142,6 @@ fn promote_committed_changes(
             "resume_contract": post_apply.as_ref().and_then(|report| report.provenance.get("resume_contract")),
             "candidate": candidate,
             "destination_baseline": candidate,
-            "gate_feedback_baseline": gate_feedback_baseline,
         }),
         operator_notification,
     })
@@ -5716,11 +5721,11 @@ fn post_apply_report(
         crate::agent_task_promotion::candidate_fingerprint(&worktree_path.display().to_string())
             .ok();
     let gate_feedback_baseline = match candidate.as_ref() {
-        Some(crate::agent_task_promotion::AgentTaskPromotionCandidate::Git { .. }) => Some(json!({
-            "schema": "homeboy/agent-task-gate-feedback-baseline/v1",
-            "candidate_commit": outcome.candidate,
-            "current_diff": candidate_current_diff(worktree_path)?,
-        })),
+        Some(crate::agent_task_promotion::AgentTaskPromotionCandidate::Git { .. }) => {
+            Some(super::GateFeedbackBaseline {
+                current_diff: candidate_current_diff(worktree_path)?,
+            })
+        }
         _ => None,
     };
     // Managed targets pass their pre-apply snapshot. Unmanaged targets may not
@@ -5744,6 +5749,7 @@ fn post_apply_report(
         gate_results: Vec::new(),
         verified_base: verified_base.clone(),
         repository_integrity_evidence: options.repository_integrity_evidence.clone(),
+        gate_feedback_baseline,
         provenance: json!({
             "source_schema": source_schema,
             "destination_head_alignment": artifact_metadata.get("destination_head_alignment"),
@@ -5754,7 +5760,6 @@ fn post_apply_report(
             "candidate_commit": outcome.candidate,
             "candidate": candidate,
             "destination_baseline": candidate,
-            "gate_feedback_baseline": gate_feedback_baseline,
             "resume_contract": {
                 "inputs": {
                     "base_ref": options.base_ref,

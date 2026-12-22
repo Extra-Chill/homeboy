@@ -319,6 +319,7 @@ fn metadata_keys_only_shrink() {
             "crates/homeboy-agents/src/agent_task_lifecycle/runner_exec.rs",
             &[
                 "homeboy_run_owner",
+                "kind",
                 "remote_workspace",
                 "runner_execution_record",
                 "runner_id",

@@ -85,14 +85,14 @@ pub use command_runner::{
     ProviderReadinessInvocationResult, PROVIDER_READINESS_RESULT_SCHEMA,
 };
 pub use dispatchability::{
-    admit_plan_provider_dispatchability, evaluate_provider_capacity_with_config,
-    evaluate_provider_dispatchability, preflight_plan_provider_dispatchability_without_runtime,
-    preflight_provider_dispatchability, provider_readiness_is_runner_owned,
-    provider_runtime_readiness_cache_identity_for_plan, AgentTaskProviderCredentialStatus,
-    AgentTaskProviderDispatchability, AgentTaskProviderDispatchabilityCheck,
-    AgentTaskProviderDispatchabilityChecks, AgentTaskProviderDispatchabilityCredentialCheck,
-    AgentTaskProviderLiveInferenceReadiness, AgentTaskProviderReadiness,
-    AgentTaskProviderReadinessScope, AgentTaskProviderRuntimeEvidence,
+    admit_deferred_plan_provider_dispatchability, admit_plan_provider_dispatchability,
+    evaluate_provider_capacity_with_config, evaluate_provider_dispatchability,
+    preflight_plan_provider_dispatchability_without_runtime, preflight_provider_dispatchability,
+    provider_readiness_is_runner_owned, provider_runtime_readiness_cache_identity_for_plan,
+    AgentTaskProviderCredentialStatus, AgentTaskProviderDispatchability,
+    AgentTaskProviderDispatchabilityCheck, AgentTaskProviderDispatchabilityChecks,
+    AgentTaskProviderDispatchabilityCredentialCheck, AgentTaskProviderLiveInferenceReadiness,
+    AgentTaskProviderReadiness, AgentTaskProviderReadinessScope, AgentTaskProviderRuntimeEvidence,
 };
 pub(crate) use fixture_gate::fixture_provider_outcome;
 pub use fixture_gate::is_fixture_backend;

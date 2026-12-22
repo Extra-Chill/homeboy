@@ -74,6 +74,7 @@ mod run_processes;
 pub mod runner_continuation;
 mod runner_exec;
 mod runner_job_terminal;
+mod runner_phase;
 mod terminal_transition;
 mod workspace_authority;
 mod workspace_claims;
@@ -141,6 +142,8 @@ pub(crate) use lifecycle_store::{
 pub use lifecycle_transport_proxy::*;
 pub use logs_projection::*;
 pub use private_attachment::*;
+mod cook_baseline;
+pub use cook_baseline::{CookBaseline, PriorAttemptCandidate};
 mod cook_workspace_binding;
 pub use cook_workspace_binding::*;
 pub use promotion_state::{PromotionProgress, PromotionProgressFrame};
@@ -161,6 +164,7 @@ pub use runner_continuation::{
 };
 pub use runner_exec::*;
 pub(crate) use runner_job_terminal::RunnerJobTerminal;
+pub use runner_phase::{LabRecordKind, ManagedRecovery, RunnerPhase};
 pub(crate) use terminal_transition::{
     project_task_state, reset_for_requeue, set_run_state, settle_run, start_run,
     StateWriteAuthority,

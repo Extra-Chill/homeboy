@@ -476,11 +476,21 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
     if pr["mergeStateStatus"] == "DIRTY" {
         return repair(child, args, sha, Repair::conflicts("Landing found merge conflicts. Rebase onto the PR base, repair conflicts, rerun gates and update this same PR."));
     }
-    // Refresh stale children even when they are still waiting for their turn
-    // or for CI. A green head may merge behind its base only when protection
-    // allows it, the merge is clean and the base touched none of its files.
-    let decision = if !behind {
+    let checks = pr["statusCheckRollup"]
+        .as_array()
+        .ok_or_else(|| Error::internal_unexpected("missing check rollup"))?;
+    // Replacing a head restarts its CI, so a behind head is left alone (`None`)
+    // until its checks finish, and while a green one waits for its turn; the
+    // waits below name the reason. A failed head updates, since the base may
+    // hold the fix. A green head whose turn it is may merge behind its base
+    // only when protection allows it, the merge is clean and the base touched
+    // none of its files.
+    let decision = if !behind || checks.iter().any(pending) {
         None
+    } else if !checks.iter().all(green) {
+        Some(BehindLanding::Update(
+            "a check failed and the head is behind its base".into(),
+        ))
     } else if may_merge && checks_green(&pr, &args.required_checks) {
         let branch = pr["baseRefName"].as_str().unwrap_or_default();
         Some(behind::decide(
@@ -488,9 +498,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             || behind::merge_evidence(&child.repo, base, sha),
         ))
     } else {
-        Some(BehindLanding::Update(
-            "head is behind its base and not ready to merge".into(),
-        ))
+        None
     };
     if decision == Some(BehindLanding::Repair) {
         return repair(child, args, sha, Repair::conflicts("Landing found merge conflicts with the moved base. Rebase onto the PR base, repair conflicts, rerun gates and update this same PR."));
@@ -518,11 +526,21 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
         gh(&["pr", "update-branch", &child.url])?;
         return Ok(());
     }
-    let checks = pr["statusCheckRollup"]
-        .as_array()
-        .ok_or_else(|| Error::internal_unexpected("missing check rollup"))?;
     if checks.is_empty() || checks.iter().any(pending) {
-        return child.record("waiting", json!({"reason": if checks.is_empty() { "required check rollup empty" } else { "checks pending" }, "checks": checks.iter().filter(|c| pending(c)).map(check_name).collect::<Vec<_>>(), "sha": sha}));
+        let names = checks
+            .iter()
+            .filter(|c| pending(c))
+            .map(check_name)
+            .collect::<Vec<_>>();
+        let reason = if checks.is_empty() {
+            "required check rollup empty".to_string()
+        } else {
+            format!("checks pending: {}", names.join(", "))
+        };
+        return child.record(
+            "waiting",
+            json!({"reason": reason, "checks": names, "sha": sha}),
+        );
     }
     for required in &args.required_checks {
         if !checks.iter().any(|c| check_name(c) == required) {

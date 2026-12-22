@@ -1179,14 +1179,14 @@ fn cancel_resolved_run_in_store(
                 ControlPlaneState::Cancelled,
             );
 
+            if provider_launch_lost {
+                let phase = record.runner_phase_mut(write);
+                phase.retryable = Some(true);
+                phase.reconciliation.get_or_insert_with(|| json!({}))["reason"] =
+                    json!("provider_launch_lost");
+            }
             let metadata = record.ensure_metadata_object();
             terminalize_running_provider_executions(metadata, &cancelled_at);
-            if provider_launch_lost {
-                metadata.insert("retryable".to_string(), json!(true));
-                metadata
-                    .entry("reconciliation".to_string())
-                    .or_insert_with(|| json!({}))["reason"] = json!("provider_launch_lost");
-            }
             let mut settled = current.cancellation().cloned().unwrap_or_default();
             settled.cancelled_at = Some(cancelled_at.clone());
             settled.reason = Some(reason.unwrap_or("cancel requested").to_string());

@@ -377,7 +377,7 @@ fn primary_cook_branch_required(args: &AgentTaskCookArgs, path: &Path) -> homebo
 
 /// The destination inputs a Cook needs before anything is admitted: an
 /// explicit `--cwd`/`--to-worktree`, or `--task-url`/`--head` to derive one.
-/// `--repo` can come from the task URL, so destination resolution checks it. Admission (including `--detach` submission) and destination
+/// `--repo` can come from the task URL, so destination resolution checks it. Admission (including detached submission) and destination
 /// resolution both ask this, so a request that can never resolve a destination
 /// is refused before it gets a task ID.
 pub(crate) fn validate_cook_destination_inputs(
@@ -798,7 +798,7 @@ pub(super) fn explain_pull_request_branch_claim(
     error
 }
 
-/// Admission's claimed-branch check for PR rework (#20442): `--detach` returns
+/// Admission's claimed-branch check for PR rework (#20442): a launch returns
 /// its task id before provisioning, so refuse a PR head branch held by another
 /// worktree here, with the same judgment provisioning applies. Lab placement
 /// is checked too: the controller provisions the destination in its own

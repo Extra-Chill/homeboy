@@ -399,10 +399,11 @@ pub(super) fn workflow_cook_progress(cook_id: &str) -> Option<Value> {
         "run_id": record.run_id,
         "state": state,
         "phase": record
-            .metadata
-            .get("phase")
-            .or_else(|| record.metadata.get("current_phase"))
-            .cloned()
+            .runner_phase()
+            .phase
+            .as_ref()
+            .map(|phase| json!(phase))
+            .or_else(|| record.metadata.get("current_phase").cloned())
             .unwrap_or_else(|| json!(state)),
         "updated_at": record.updated_at,
         "provider": record.provider_handles.last().map(|handle| &handle.backend),
@@ -787,7 +788,9 @@ mod tests {
             let _job = EnvVarGuard::set("HOMEBOY_RUNNER_JOB_ID", "runner-job");
             let _run = EnvVarGuard::set("HOMEBOY_RUN_ID", "runner-exec-run");
             let _frame = EnvVarGuard::set("HOMEBOY_DAEMON_STATE_DIR", "/runner/daemon");
-            let _tmp = EnvVarGuard::set("TMPDIR", "/tmp/runner-job.t");
+            // Parallel tests create tempdirs through this process-wide value, so
+            // it must stay a directory that exists.
+            let _tmp = EnvVarGuard::set("TMPDIR", std::env::temp_dir());
             let _config = EnvVarGuard::set("HOMEBOY_COOK_STEP_CONTEXT_FIXTURE", "kept");
             let plan = admitted_cook_environment(Vec::new()).expect("admit environment");
             for name in [

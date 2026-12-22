@@ -45,7 +45,7 @@ pub(super) fn project(gate: &Value) -> Option<Value> {
 pub(super) fn project_pre_execution(
     record: &homeboy::agents::agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Option<Value> {
-    let failure = &record.metadata["pre_execution_failure"];
+    let failure = record.runner_phase().failure();
     if failure["error_code"] != homeboy::core::ErrorCode::DependencyHydrationFailed.as_str() {
         return None;
     }

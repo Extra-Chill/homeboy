@@ -102,12 +102,7 @@ where
         })?;
     let run_id = agent_task_service::resolve_cook_continuation_run_id(&args.cook_or_attempt_id)?;
     let record = agent_task_service::reconcile_recipe_attempt_for_continuation(&recipe, &run_id)?;
-    if record
-        .metadata
-        .pointer("/pre_execution_failure/error_code")
-        .and_then(Value::as_str)
-        == Some("runner.job_lost")
-    {
+    if record.runner_phase().failure_code() == Some("runner.job_lost") {
         let (_, retry) = reserve_retry_through_action(
             &run_id,
             None,

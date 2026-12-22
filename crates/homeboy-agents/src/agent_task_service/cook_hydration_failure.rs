@@ -35,7 +35,7 @@ pub(crate) struct DependencyHydrationFailure {
 pub(crate) fn recorded_dependency_hydration_failure(
     record: &AgentTaskRunRecord,
 ) -> Option<DependencyHydrationFailure> {
-    let failure = &record.metadata["pre_execution_failure"];
+    let failure = record.runner_phase().failure();
     (failure["error_code"].as_str()
         == Some(homeboy_core::ErrorCode::DependencyHydrationFailed.as_str()))
     .then(|| DependencyHydrationFailure::from_details(&failure["details"]))

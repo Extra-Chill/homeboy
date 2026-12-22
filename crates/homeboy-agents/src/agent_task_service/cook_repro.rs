@@ -25,8 +25,6 @@ use homeboy_core::observation::store::coordination::{
 };
 use homeboy_core::{Error, Result};
 
-/// Run metadata key mirroring [`CookReproBaseEvidence`] on the Cook's initial run.
-pub(crate) const COOK_REPRO_BASE_METADATA: &str = "cook_repro_base";
 const COOK_REPRO_BASE_SCHEMA: &str = "homeboy/agent-task-cook-repro-base/v1";
 
 /// The typed Cook outcome for a repro that passes on its base.
@@ -213,7 +211,11 @@ pub(crate) fn record_repro_base_evidence(
             "Cook {cook_id} repro base evidence changed concurrently"
         )));
     }
-    lifecycle_store.record_metadata_value(run_id, COOK_REPRO_BASE_METADATA, payload)
+    lifecycle_store
+        .advance_cook_baseline(run_id, |baseline| {
+            baseline.repro_base = Some(evidence.clone());
+        })
+        .map(drop)
 }
 
 pub(crate) fn recorded_repro_base_evidence(

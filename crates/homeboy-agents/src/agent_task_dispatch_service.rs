@@ -1291,10 +1291,10 @@ mod tests {
                 homeboy_core::run_lifecycle_record::RunExecutionState::Running
             );
             assert_eq!(
-                record.metadata["pre_execution_failure"]["phase"],
+                record.runner_phase().failure()["phase"],
                 "admit_plan_provider_dispatchability"
             );
-            assert_eq!(record.metadata["pre_execution_failure"]["retryable"], true);
+            assert_eq!(record.runner_phase().failure()["retryable"], true);
             assert!(record
                 .metadata
                 .get("provider_executions")

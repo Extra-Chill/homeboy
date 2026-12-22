@@ -74,7 +74,6 @@ annotation normalized_from
 annotation original_manifest_id
 annotation payload
 annotation payload_schema
-annotation phase_activity
 annotation plan_sha256
 annotation prompt_source
 annotation provider_error
@@ -124,10 +123,8 @@ decisional cook_dispatch_acceptance_receipts
 decisional cook_id
 decisional cook_index
 decisional cook_operation_claims
-decisional cook_prior_attempt_candidate_preservation
 decisional cook_progress
 decisional cook_repository_identity
-decisional cook_repro_base
 decisional cook_retry_placement
 decisional cook_retry_recipe_recovery
 decisional current_phase
@@ -139,28 +136,22 @@ decisional fresh_attempt_workspace_reset
 decisional gate_guided_attempt_workspace
 decisional handoff_acceptance
 decisional interrupted_owner
-decisional kind
 decisional lab_pre_execution_circuit
 decisional local_command
 decisional local_provider_ownership
 decisional lost_accepted_runner_job
-decisional managed_recovery
 decisional managed_service_supervisor
 decisional materialization_execution_ids
 decisional materialization_owner
 decisional materialization_resume
 decisional operator_acceptance
 decisional partial_delivery
-decisional phase
-decisional phase_started_at
-decisional pre_execution_failure
 decisional pre_execution_recovery
 decisional provider_rotation
 decisional provider_run_ids
 decisional provider_state
 decisional publication_identity
 decisional reclaimed_stale_running
-decisional reconciliation
 decisional recovered_controller_disconnect
 decisional recovery_review_form
 decisional remote_plan_path
@@ -170,7 +161,6 @@ decisional retries
 decisional retry_of
 decisional retry_origin
 decisional retry_root
-decisional retryable
 decisional runner_availability
 decisional runner_execution_context
 decisional runner_execution_runtime
@@ -181,9 +171,6 @@ decisional source_snapshot
 decisional stop_reason
 decisional terminal_failure_classification
 decisional terminal_phase
-decisional terminal_transport_recovery
-decisional transport_follow_up_failure
-decisional transport_recovery
 decisional worktree_provision
 other acceptance AgentTaskPlan
 other agent_task_terminal_state observation::RunRecord
@@ -198,9 +185,7 @@ other capability_evidence AgentTaskRequest
 other capability_requirements AgentTaskRequest
 other component AgentTaskRequest, AgentTaskPlan
 other cook_admission_key AgentTaskPlan
-other cook_initial_candidate_baseline AgentTaskRequest
 other cook_loop AgentTaskRequest
-other cook_prepared_base_sha AgentTaskPlan
 other cook_provider_route_overrides AgentTaskPlan
 other cook_retry_policy AgentTaskPlan
 other cook_timeout_overrides AgentTaskPlan
@@ -209,7 +194,6 @@ other executor AgentTaskOutcome
 other executor_artifact_finalized AgentTaskArtifact
 other expected_artifacts AgentTaskOutcome
 other gate_contract_validation AgentTaskPlan
-other gate_feedback_baseline AgentTaskOutcome
 other gate_workspace AgentTaskPlan
 other generic_lab_command_replay AgentTaskPlan
 other homeboy_empty_attempt_verified AgentTaskOutcome
@@ -229,7 +213,6 @@ other optional_failure AgentTaskOutcome
 other parent_run_id observation::RunRecord
 other pending_operator_feedback AgentTaskCookLoopOptions
 other plan_id control_plane_submission binding
-other previous_failure_set AgentTaskCookLoopOptions
 other prompt_input_v1 AgentTaskPlan
 other provider AgentTaskOutcome
 other provider_budget_consumed AgentTaskOutcome
@@ -247,6 +230,5 @@ other runner_exec_phase observation::RunRecord
 other source_provenance AgentTaskOutcome, AgentTaskArtifact, Lab offload context
 other task_ids control_plane_submission binding
 other timeout_recovery AgentTaskOutcome
-other verified_cook_baseline AgentTaskRequest
 other workspace AgentTaskRequest
 other workspace_root AgentTaskArtifact

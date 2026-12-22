@@ -9,8 +9,8 @@ use super::{rewrite_record_in_store, stub_lab_offload_submission};
 use crate::agent_task_lifecycle::{
     record_detached_lab_run_in_store, record_lab_offload_planned_with_submission_in_store,
     recover_transport_proxy_in_store, AgentTaskLabHandoffState, AgentTaskLifecycleStore,
-    DetachedLabRunRecord, LabOffloadProxyPlan, RunnerAuthority, RunnerContinuationProvider,
-    RunnerContinuationTestGuard, AGENT_TASK_TRANSITION_CONFLICT,
+    DetachedLabRunRecord, LabOffloadProxyPlan, LabRecordKind, ManagedRecovery, RunnerAuthority,
+    RunnerContinuationProvider, RunnerContinuationTestGuard, AGENT_TASK_TRANSITION_CONFLICT,
 };
 use homeboy_core::api_jobs::RunnerJobLogSnapshot;
 use homeboy_core::{Error, Result};
@@ -30,7 +30,51 @@ fn command() -> Vec<String> {
 }
 
 #[test]
-fn metadata_only_transport_proxy_cannot_fall_through_to_local_execution() {
+fn unbound_transport_proxy_cannot_fall_through_to_local_execution() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let mut record = crate::agent_task_lifecycle::AgentTaskRunRecord::new_queued(
+        RUN_ID,
+        "plan",
+        store.controller_plan_path(RUN_ID).display().to_string(),
+        "2026-01-01T00:00:00Z",
+    );
+    // A record from before the typed kind names its runner and kind only in
+    // metadata; its planned runner execution still keeps it runner-owned.
+    record.metadata = serde_json::json!({
+        "kind": "lab_offload_controller_proxy",
+        "runner_id": RUNNER_ID,
+        "runner_job_id": RUNNER_JOB_ID,
+    });
+    record.runner_observation_mut().execution = Some(
+        homeboy_core::runner_execution_envelope::RunnerExecutionRecord::planned(
+            RUN_ID, RUNNER_ID, "daemon",
+        ),
+    );
+    store.write_record(&record).expect("persist legacy proxy");
+    let refused = || {
+        let error = recover_transport_proxy_in_store(&store, RUN_ID)
+            .expect_err("metadata does not grant runner authority or permit local execution");
+        assert!(error.to_string().contains("homeboy agent-task recover"));
+        assert_eq!(store.read_record(RUN_ID).unwrap().runner_job_id(), None);
+    };
+    refused();
+
+    store
+        .advance_runner_phase(RUN_ID, |record, write| {
+            record.runner_phase_mut(write).kind = Some(LabRecordKind::LabOffloadControllerProxy);
+            record.runner_observation_mut().execution = None;
+            true
+        })
+        .expect("name the kind");
+    refused();
+}
+
+/// The phase projection, its failure evidence and its recovery change only
+/// through the typed advance; an annotation neither writes nor drops them, and
+/// their old metadata names carry no authority.
+#[test]
+fn runner_phase_changes_only_through_its_typed_advance() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let store = AgentTaskLifecycleStore::new(context.path_roots());
     let mut record = crate::agent_task_lifecycle::AgentTaskRunRecord::new_queued(
@@ -40,16 +84,61 @@ fn metadata_only_transport_proxy_cannot_fall_through_to_local_execution() {
         "2026-01-01T00:00:00Z",
     );
     record.metadata = serde_json::json!({
-        "kind": "lab_offload_controller_proxy",
-        "runner_id": RUNNER_ID,
-        "runner_job_id": RUNNER_JOB_ID,
+        "phase": "provider_done",
+        "retryable": true,
+        "pre_execution_failure": {"retryable": true, "error_code": "runner.job_lost"},
     });
-    store.write_record(&record).expect("persist legacy proxy");
+    store.write_record(&record).expect("persist old record");
+    let old = store.read_record(RUN_ID).unwrap();
+    assert_eq!(
+        old.runner_phase(),
+        &crate::agent_task_lifecycle::RunnerPhase::default()
+    );
+    assert!(!crate::agent_task_service::retryable_pre_execution_failure(
+        &old
+    ));
 
-    let error = recover_transport_proxy_in_store(&store, RUN_ID)
-        .expect_err("metadata does not grant runner authority or permit local execution");
-    assert!(error.to_string().contains("homeboy agent-task recover"));
-    assert_eq!(store.read_record(RUN_ID).unwrap().runner_job_id(), None);
+    let advanced = store
+        .advance_runner_phase(RUN_ID, |record, write| {
+            let phase = record.runner_phase_mut(write);
+            phase.enter("materializing", "Homeboy materializing");
+            phase.managed_recovery = Some(ManagedRecovery::retry(RUN_ID, "test"));
+            true
+        })
+        .unwrap()
+        .expect("typed advance commits");
+
+    let error = store
+        .mutate_record(RUN_ID, |record| {
+            record.runner_phase_for_test().phase = Some("provider_done".to_string());
+            true
+        })
+        .expect_err("an annotation cannot change the runner phase");
+    assert!(
+        error.message.contains("only a typed transition"),
+        "{error:?}"
+    );
+
+    store
+        .mutate_record(RUN_ID, |record| {
+            record.metadata = serde_json::json!({});
+            true
+        })
+        .expect("annotate");
+    let stored = store.read_record(RUN_ID).unwrap();
+    assert_eq!(stored.runner_phase(), advanced.runner_phase());
+    assert_eq!(
+        serde_json::to_value(&stored).unwrap()["runner_phase"],
+        serde_json::json!({
+            "phase": "materializing",
+            "phase_activity": "Homeboy materializing",
+            "managed_recovery": {
+                "action": "agent_task_retry",
+                "command": format!("homeboy agent-task retry {RUN_ID} --run"),
+                "reason": "test",
+            },
+        })
+    );
 }
 
 /// The runner daemon accepts the handoff while transport-proxy recovery is
@@ -299,7 +388,7 @@ fn sealed_cook_fields_change_only_through_their_own_transition() {
         }),
     };
     type Change = Box<dyn Fn(&mut AgentTaskRunRecord)>;
-    let cases: [(&str, Change, AgentTaskAdvance, AgentTaskAdvance); 2] = [
+    let cases: [(&str, Change, AgentTaskAdvance, AgentTaskAdvance); 3] = [
         (
             "detached admission",
             Box::new(|record| {
@@ -317,6 +406,12 @@ fn sealed_cook_fields_change_only_through_their_own_transition() {
             }),
             AgentTaskAdvance::CookContinuation,
             AgentTaskAdvance::DetachedHandoff,
+        ),
+        (
+            "the Cook baseline",
+            Box::new(|record| record.set_cook_baseline_for_test(Some(Default::default()))),
+            AgentTaskAdvance::CookBaseline,
+            AgentTaskAdvance::CookWorkspace,
         ),
     ];
     for (field, change, owner, other) in cases {
@@ -339,6 +434,7 @@ fn sealed_cook_fields_change_only_through_their_own_transition() {
             prepared.cook_continuation(),
             "{field}"
         );
+        assert_eq!(stored.cook_baseline(), prepared.cook_baseline(), "{field}");
     }
 }
 

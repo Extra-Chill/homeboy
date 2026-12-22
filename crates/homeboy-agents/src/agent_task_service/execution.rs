@@ -2413,7 +2413,7 @@ fn retryable_cook_attempt(
         ));
     };
     agent_task_lifecycle::reject_retired_plan_workspace_evidence(
-        &source_recipe_attempt.plan.metadata,
+        &source_recipe_attempt.plan,
         &source.run_id,
     )?;
     let any_outcome = |matches: fn(&crate::agent_task::AgentTaskOutcome) -> bool| {
@@ -2439,7 +2439,7 @@ fn retryable_cook_attempt(
     let retryable_pre_execution_failure =
         replaces_source_attempt || super::retryable_pre_execution_failure(source);
     agent_task_lifecycle::admit_lab_pre_execution_replay(source, &source_recipe_attempt.plan)?;
-    if source.metadata["pre_execution_failure"].is_object() && !retryable_pre_execution_failure {
+    if source.runner_phase().failure().is_object() && !retryable_pre_execution_failure {
         return Ok(None);
     }
     let acceptance_repair = source.acceptance.as_ref().is_some_and(|acceptance| {
@@ -2877,15 +2877,11 @@ fn normalize_dispatch_workspace_rebinding(
             evidence.remove(metadata);
         }
     }
-    if expected
-        .metadata
-        .get("cook_initial_candidate_baseline")
-        .is_none()
-    {
-        metadata.remove("cook_initial_candidate_baseline");
-    }
     if metadata.is_empty() && expected.metadata.is_null() {
         observed.metadata = Value::Null;
+    }
+    if expected.initial_candidate_baseline().is_none() {
+        observed.clear_initial_candidate_baseline();
     }
 }
 
@@ -3490,7 +3486,7 @@ mod tests {
     use crate::agent_task::{
         AgentTaskExecutor, AgentTaskLimits, AgentTaskOutcome, AgentTaskOutcomeStatus,
         AgentTaskPolicy, AgentTaskRequest, AgentTaskWorkspace, AgentTaskWorkspaceMode,
-        AGENT_TASK_REQUEST_SCHEMA,
+        InitialCandidateBaseline, AGENT_TASK_REQUEST_SCHEMA,
     };
     use crate::agent_task_scheduler::{
         AgentTaskExecutionContext, AgentTaskExecutorAdapter, AgentTaskManagedService,
@@ -3629,6 +3625,7 @@ mod tests {
                 runtime_tools: Vec::new(),
                 metadata: Value::Null,
                 provider_readiness_routing: None,
+                cook_baseline: None,
             }],
         )
     }
@@ -3968,7 +3965,7 @@ mod tests {
     ) {
         let context = homeboy_core::test_support::HermeticTestContext::new();
         let store = agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
-        let workspace = tempfile::tempdir().expect("workspace");
+        let workspace = tempfile::tempdir_in(context.temp_dir()).expect("workspace");
         let cook_id = "rooted-retry-cook";
         let run_id = "rooted-retry-attempt-1";
         let plan = one_task_plan("rooted-retry-plan", workspace.path());
@@ -3979,10 +3976,15 @@ mod tests {
                 record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Failed);
                 record.metadata["cook_id"] = json!(cook_id);
                 record.metadata["cook_attempt"] = json!(1);
-                record.metadata["pre_execution_failure"] = json!({
-                "phase": "runner_preflight",
-                "retryable": true,
-                });
+                true
+            })
+            .expect("fail source attempt");
+        store
+            .advance_runner_phase(run_id, |record, write| {
+                record.runner_phase_mut(write).pre_execution_failure = Some(json!({
+                    "phase": "runner_preflight",
+                    "retryable": true,
+                }));
                 true
             })
             .expect("mark retryable source attempt");
@@ -4233,7 +4235,7 @@ mod tests {
                 homeboy_lifecycle_contract::RunExecutionState::Failed
             );
             assert_eq!(
-                status.metadata["pre_execution_failure"]["phase"],
+                status.runner_phase().failure()["phase"],
                 "retry_preparation"
             );
             assert!(status.totals.is_some());
@@ -4313,8 +4315,11 @@ mod tests {
                 "task_workspace": { "root": recipe_plan.tasks[0].workspace.root },
             }),
         );
-        first_attempt_style.tasks[0].metadata["cook_initial_candidate_baseline"] =
-            json!({ "commit": "abc" });
+        first_attempt_style.tasks[0].bind_initial_candidate_baseline(InitialCandidateBaseline {
+            source_root: None,
+            commit: "abc".to_string(),
+            tree: "def".to_string(),
+        });
         assert!(cook_retry_plans_match(&recipe_plan, &first_attempt_style));
 
         // A root move without an attestation of that exact root is still

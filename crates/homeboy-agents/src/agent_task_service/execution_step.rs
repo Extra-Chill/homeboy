@@ -1321,7 +1321,7 @@ pub(super) fn consume_execution_terminal_in_store(
                 + chrono::Duration::seconds(if runner_ineligible {
                     2
                 } else {
-                    15 * (1i64 << failures.min(5))
+                    recovery_backoff_secs() * (1i64 << failures.min(5))
                 }))
             .to_rfc3339(),
         );
@@ -1458,6 +1458,15 @@ pub(super) fn consume_execution_terminal_in_store(
 /// Bound on consecutive failed execution-step recoveries, shared by
 /// unobserved-readiness admission waits.
 const EXECUTION_RECOVERY_LIMIT: u64 = 20;
+
+/// Delay before the first retry of a failed step; it doubles per failure.
+fn recovery_backoff_secs() -> i64 {
+    #[cfg(feature = "test-support")]
+    if let Ok(secs) = std::env::var("HOMEBOY_TEST_EXECUTION_RECOVERY_BACKOFF_SECS") {
+        return secs.parse().expect("fixture recovery backoff");
+    }
+    15
+}
 
 pub(crate) const TRANSPORT_ATTEMPT_LIMIT: u32 = 5;
 
@@ -1666,12 +1675,24 @@ pub(super) fn pin_execution_generation_or_defer(
     }
 }
 
+/// Held execution-subject ownership. Dropping it unlocks explicitly: a child
+/// another thread is spawning holds a copy of the descriptor until it execs, so
+/// closing ours alone would leave the subject owned by nobody.
+#[derive(Debug)]
+pub(crate) struct ExecutionSubjectLock(pub(super) std::fs::File);
+
+impl Drop for ExecutionSubjectLock {
+    fn drop(&mut self) {
+        let _ = fs4::fs_std::FileExt::unlock(&self.0);
+    }
+}
+
 /// Crash-released subject ownership, shared with explicit rearm/placement.
 /// A live child is never superseded by a timeout or a blocking writer.
 pub(crate) fn try_execution_subject_lock_in_store(
     store: &AgentTaskLifecycleStore,
     subject: &str,
-) -> Result<Option<std::fs::File>> {
+) -> Result<Option<ExecutionSubjectLock>> {
     use fs4::fs_std::FileExt;
     let root = store.data_root().join("agent-task-execution-locks");
     std::fs::create_dir_all(&root)
@@ -1688,7 +1709,7 @@ pub(crate) fn try_execution_subject_lock_in_store(
         .open(&path)
         .map_err(|error| Error::internal_io(error.to_string(), Some(path.display().to_string())))?;
     match lock.try_lock_exclusive() {
-        Ok(true) => Ok(Some(lock)),
+        Ok(true) => Ok(Some(ExecutionSubjectLock(lock))),
         Ok(false) => Ok(None),
         Err(error) => Err(Error::internal_io(
             error.to_string(),

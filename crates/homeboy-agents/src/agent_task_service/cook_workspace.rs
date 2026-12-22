@@ -107,7 +107,7 @@ pub(super) fn cook_run_record_needs_execution(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> bool {
     !super::cook_admission::lab_admission_wait_exhausted(
-        &record.metadata["pre_execution_failure"]["details"],
+        &record.runner_phase().failure()["details"],
     ) && (!agent_task_lifecycle::CookRunState::of(record).terminal
         || retryable_pre_execution_failure(record))
         && !agent_task_lifecycle::CookRunState::accepted_lab_handoff(record)
@@ -573,7 +573,11 @@ pub(super) fn pin_cook_workspace_base_at(
     let pr_rework =
         is_cook_pr_rework(&options.identity.initial_plan.metadata["cook_issue_resolution"]);
     let pr_head = options.finalization.head.as_deref().filter(|_| pr_rework);
-    let prepared = options.identity.initial_plan.metadata["cook_prepared_base_sha"].as_str();
+    let prepared = options
+        .identity
+        .initial_plan
+        .cook_prepared_base_sha
+        .as_deref();
     let pinned = if let Some(prepared) = prepared.filter(|_| {
         pr_rework
             || (!cook_uses_explicit_cwd_workspace(options)
@@ -664,7 +668,7 @@ pub(super) fn preflight_cook_workspace_base_ancestry_with_provider(
     let readonly_pin = if pr_rework && !tracked_candidate {
         pin
     } else if cook_uses_explicit_cwd_workspace(options) {
-        plan.metadata["cook_prepared_base_sha"].as_str()
+        plan.cook_prepared_base_sha.as_deref()
     } else {
         None
     };
@@ -2169,10 +2173,7 @@ pub(super) fn rebind_baseline_continuation_workspace(
         task.inputs
             .pointer("/cook_loop/artifact_provenance/source_run_id")
             .is_some()
-            || task
-                .metadata
-                .get("cook_initial_candidate_baseline")
-                .is_some()
+            || task.initial_candidate_baseline().is_some()
     });
     if !baseline_bound_continuation {
         if continuation_plan

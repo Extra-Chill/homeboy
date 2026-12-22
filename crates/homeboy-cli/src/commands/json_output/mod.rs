@@ -1020,10 +1020,7 @@ mod tests {
                 record.state(),
                 homeboy_lifecycle_contract::RunExecutionState::Failed
             );
-            assert_eq!(
-                record.metadata["pre_execution_failure"]["phase"],
-                "output_bootstrap"
-            );
+            assert_eq!(record.runner_phase().failure()["phase"], "output_bootstrap");
         });
     }
 

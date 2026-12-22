@@ -324,8 +324,6 @@ pub(crate) struct AgentTaskPromotionApplyRequest {
     pub(crate) patch: Option<String>,
     pub(crate) patch_path: String,
     pub(crate) changed_files: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) gate_feedback_baseline: Option<serde_json::Value>,
     #[serde(default)]
     pub(crate) dry_run: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

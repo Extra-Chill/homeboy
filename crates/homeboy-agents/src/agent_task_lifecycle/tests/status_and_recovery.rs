@@ -1209,7 +1209,10 @@ fn accepted_handoff_waits_for_authoritative_aggregate_after_terminal_daemon_stat
             record.runner_synchronization(),
             Some(RunnerSynchronization::Pending)
         ));
-        assert_eq!(record.metadata["phase"], "awaiting_runner_synchronization");
+        assert_eq!(
+            record.runner_phase().phase.as_deref(),
+            Some("awaiting_runner_synchronization")
+        );
     }
 }
 

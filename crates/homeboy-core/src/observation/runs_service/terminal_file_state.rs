@@ -16,7 +16,7 @@
 //! registered [`CookRetentionProvider`] (the Cook layer, which owns the Cook
 //! index, the attempt records and the driver lock) says it has settled.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
@@ -40,7 +40,33 @@ pub trait CookRetentionProvider: Send + Sync {
     fn cook_settled(&self, data_root: &Path, cook_id: &str) -> Result<bool>;
 
     /// Whether Cook, recovery or publication still owns a terminal run.
-    fn retains_run(&self, data_root: &Path, run: &RunRecord, deadline: Instant) -> bool;
+    fn retains_run(&self, data_root: &Path, run: &RunRecord, walk: &mut CookRetentionWalk) -> bool;
+}
+
+/// What one retention pass shares between its ownership checks.
+pub struct CookRetentionWalk {
+    /// One network budget per pass, also bounded by the caller's deadline.
+    pub deadline: Instant,
+    /// Whether each publication asked about in this pass has settled, by URL,
+    /// so runs sharing a publication ask once.
+    pub settled_publications: HashMap<String, bool>,
+}
+
+impl CookRetentionWalk {
+    pub fn new(deadline: Option<SystemTime>) -> Self {
+        let budget = Duration::from_secs(5);
+        let budget = deadline.map_or(budget, |deadline| {
+            budget.min(
+                deadline
+                    .duration_since(SystemTime::now())
+                    .unwrap_or_default(),
+            )
+        });
+        Self {
+            deadline: Instant::now() + budget,
+            settled_publications: HashMap::new(),
+        }
+    }
 }
 
 /// Without the Cook layer nothing can prove a Cook settled, so none is pruned.
@@ -51,7 +77,12 @@ impl CookRetentionProvider for NoopCookRetentionProvider {
         Ok(false)
     }
 
-    fn retains_run(&self, _data_root: &Path, run: &RunRecord, _deadline: Instant) -> bool {
+    fn retains_run(
+        &self,
+        _data_root: &Path,
+        run: &RunRecord,
+        _walk: &mut CookRetentionWalk,
+    ) -> bool {
         // Without a lifecycle reader, ownership of real agent-task runs is unknown.
         run.metadata_json.get("agent_task_run").is_some()
     }
@@ -66,30 +97,17 @@ homeboy_engine_primitives::provider_registry! {
     with: fn with_cook_retention_provider,
 }
 
-/// One network budget per pass, also bounded by the caller's action deadline.
-pub(super) fn ownership_deadline(deadline: Option<SystemTime>) -> Instant {
-    let budget = Duration::from_secs(5);
-    Instant::now()
-        + deadline.map_or(budget, |deadline| {
-            budget.min(
-                deadline
-                    .duration_since(SystemTime::now())
-                    .unwrap_or_default(),
-            )
-        })
-}
-
 pub(super) fn cook_retains_run(
     store: &ObservationStore,
     data_root: &Path,
     run_id: &str,
-    deadline: Instant,
+    walk: &mut CookRetentionWalk,
 ) -> Result<bool> {
     let Some(run) = store.get_run(run_id)? else {
         return Ok(true);
     };
     Ok(with_cook_retention_provider(|provider| {
-        provider.retains_run(data_root, &run, deadline)
+        provider.retains_run(data_root, &run, walk)
     }))
 }
 

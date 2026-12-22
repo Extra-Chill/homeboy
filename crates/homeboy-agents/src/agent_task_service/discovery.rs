@@ -1227,6 +1227,7 @@ fn discovery_run(
     // The root owns its state; task counts still come from the current attempt.
     let task_source = discovery_task_source(&record);
     let remote_run_id = record.remote_run_id().map(str::to_owned);
+    let retryable = record.runner_phase().retryable.or(stale);
     AgentTaskDiscoveryRun {
         run_id: run_id.clone(),
         branch: metadata_string(&record.metadata, "branch")
@@ -1244,8 +1245,7 @@ fn discovery_run(
         remote_run_id,
         stale,
         stale_reason,
-        retryable: metadata_bool(&record.metadata, agent_task_lifecycle::METADATA_KEY_RETRYABLE)
-            .or(stale),
+        retryable,
         liveness,
         liveness_reconcilable: liveness.map(AgentTaskLiveness::is_reconcilable),
         source,
@@ -1361,10 +1361,6 @@ fn metadata_string(metadata: &Value, key: &str) -> Option<String> {
         .get(key)
         .and_then(Value::as_str)
         .map(str::to_string)
-}
-
-fn metadata_bool(metadata: &Value, key: &str) -> Option<bool> {
-    metadata.get(key).and_then(Value::as_bool)
 }
 
 #[path = "task_history.rs"]

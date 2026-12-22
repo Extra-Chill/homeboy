@@ -115,6 +115,8 @@ pub enum AgentTaskAdvance {
     CookContinuation,
     /// Bind workspace evidence without changing execution state or custody.
     CookWorkspace,
+    /// Record baseline evidence without changing execution state or custody.
+    CookBaseline,
     /// Adopt a placement decision, or record its outcome, admission wait or Lab
     /// preacceptance receipt, without changing run state.
     ExecutionPlacement,
@@ -130,6 +132,9 @@ pub enum AgentTaskAdvance {
     RecordDaemonOwner,
     /// Bind runner-local execution without changing the run state.
     BindRunnerExecution,
+    /// Project the phase, failure or recovery evidence of the run's runner
+    /// without changing run state.
+    RunnerPhase,
     /// Record delivery evidence without changing run state.
     CookDelivery,
     /// Record `recover`'s takeover from an owner that only waited for
@@ -155,6 +160,7 @@ impl AgentTaskAdvance {
             Self::ExpireLabHandoff => "expire_lab_handoff",
             Self::CookContinuation => "cook_continuation",
             Self::CookWorkspace => "cook_workspace",
+            Self::CookBaseline => "cook_baseline",
             Self::ExecutionPlacement => "execution_placement",
             Self::PromotionProgress => "promotion_progress",
             Self::ProviderExecution => "provider_execution",
@@ -162,6 +168,7 @@ impl AgentTaskAdvance {
             Self::CandidateAdoption => "candidate_adoption",
             Self::BindRunnerExecution => "bind_runner_execution",
             Self::RecordDaemonOwner => "record_daemon_owner",
+            Self::RunnerPhase => "runner_phase",
             Self::CookDelivery => "cook_delivery",
             Self::AdmissionWaitTakeover => "admission_wait_takeover",
             Self::GateReplacement => "gate_replacement",
@@ -257,6 +264,9 @@ impl AgentTaskAdvance {
         {
             return Some("this transition cannot change the Cook workspace binding");
         }
+        if prepared.cook_baseline() != stored.cook_baseline() && self != Self::CookBaseline {
+            return Some("this transition cannot change the Cook baseline");
+        }
         if prepared.delivery_repair_base() != stored.delivery_repair_base() {
             return Some("the delivery repair base is fixed at submission");
         }
@@ -327,12 +337,14 @@ impl AgentTaskAdvance {
             .then_some("only a cancelled run's Lab handoff can expire"),
             Self::CookContinuation
             | Self::CookWorkspace
+            | Self::CookBaseline
             | Self::ExecutionPlacement
             | Self::PromotionProgress
             | Self::ProviderExecution
             | Self::ReplacementGate
             | Self::CandidateAdoption
             | Self::RecordDaemonOwner
+            | Self::RunnerPhase
             | Self::CookDelivery
             | Self::AdmissionWaitTakeover
             | Self::GateReplacement => {

@@ -23,48 +23,30 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::agents::agent_task::VerifiedCookBaseline;
 use crate::agents::agent_task_service::DerivedCookBaselineCapability;
 use crate::commands::utils::resource_policy;
 use crate::core::io::output_file::write_output_file;
 
 /// Pin the public Cook ID before any admission probes. Daemon and runner
 /// children already have an owner and must not announce a second receipt.
-/// Returns the receipt ID to announce once duplicate submission checks pass,
-/// so a refused duplicate's first stdout line names the existing Cook.
+/// Returns whether this invocation is a new, controller-owned submission.
 pub(crate) fn allocate_cli_cook_id(
     cli: &mut Cli,
     argv: &mut Vec<String>,
-) -> homeboy::core::Result<Option<String>> {
+) -> homeboy::core::Result<bool> {
     let has_owner = runs_on_runner(cli) || local_detach::is_cook_step_child(cli);
-    let waits = !cli.detach_after_handoff();
     let Commands::AgentTask(crate::commands::agent_task::AgentTaskArgs {
         command: crate::commands::agent_task::AgentTaskCommand::Cook(cook),
     }) = &mut cli.command
     else {
-        return Ok(None);
+        return Ok(false);
     };
     if cook.preview {
-        return Ok(None);
-    }
-    // Validate the global observation flag regardless of where it was passed.
-    if cook.detach && waits {
-        return Err(Error::validation_invalid_argument(
-            "detach",
-            "--detach cannot be combined with --wait",
-            None,
-            None,
-        ));
+        return Ok(false);
     }
     if has_owner {
-        if cook.detach {
-            return Err(Error::validation_invalid_argument(
-                "detach",
-                "an already supervised Cook cannot detach",
-                None,
-                None,
-            ));
-        }
-        return Ok(None);
+        return Ok(false);
     }
     if cook.dispatch.run_id.is_none() {
         let id = new_cook_id();
@@ -81,23 +63,7 @@ pub(crate) fn allocate_cli_cook_id(
             None,
         ));
     }
-    Ok((!cook.detach).then(|| homeboy::core::paths::sanitize_path_segment(cook_id)))
-}
-
-/// Announce a submitted Cook's ID before admission.
-pub(crate) fn emit_cli_cook_receipt(cook_id: &str) -> homeboy::core::Result<()> {
-    local_detach::emit_cook_receipt(cook_id, None)
-}
-
-pub(crate) fn emit_detached_existing_cook(
-    report: &serde_json::Value,
-    output_file: Option<&str>,
-) -> homeboy::core::Result<()> {
-    let id = report["cook_id"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| Error::internal_unexpected("existing Cook has no durable Cook ID"))?;
-    local_detach::emit_cook_receipt(id, output_file)
+    Ok(true)
 }
 
 pub(crate) fn new_cook_id() -> String {
@@ -161,7 +127,6 @@ pub(crate) fn route_after_parse_with_provenance(
             output_file,
             runner_side,
             Some("local"),
-            None,
         )? {
             return Ok(Some(exit_code));
         }
@@ -353,7 +318,6 @@ pub(crate) fn route_after_parse_with_provenance(
             output_file,
             false,
             Some(provider_placement),
-            inferred_runner_id,
         )? {
             return Ok(Some(exit_code));
         }
@@ -587,7 +551,11 @@ fn dispatch_materialized_lab_command(
                 .and_then(|handoff| handoff.expected_source_snapshot_identity.as_deref()),
             verified_cook_baseline: retry_handoff
                 .as_ref()
-                .and_then(|handoff| retry_verified_cook_baseline(&handoff.plan)),
+                .and_then(|handoff| retry_verified_cook_baseline(&handoff.plan))
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|error| Error::internal_json(error.to_string(), None))?
+                .as_ref(),
             require_controller_git_bundle: false,
             job_overrides,
         },
@@ -920,7 +888,7 @@ fn split_placement_coordinator_label(command: &Commands) -> Option<&'static str>
 /// Preserve durable Cook admission when no provider route is currently
 /// executable. Automatic local execution under pressure needs the separately
 /// audited local-capacity fallback; a stale or failed runner refresh is not it.
-fn cook_requires_unmaterialized_admission(
+pub(crate) fn cook_requires_unmaterialized_admission(
     cli: &Cli,
     preflight: &homeboy::core::parsed_command_preflight::ParsedCommandPreflightResult,
 ) -> bool {
@@ -1139,10 +1107,6 @@ fn admit_unmaterialized_cook(
             CookAdmissionKeyClaim::InFlight(report) => {
                 let report = serde_json::to_value(report)
                     .map_err(|error| Error::internal_json(error.to_string(), None))?;
-                if cook.detach {
-                    emit_detached_existing_cook(&report, output_file)?;
-                    return Ok(0);
-                }
                 return Ok(super::output_runtime::emit_existing_cook(
                     report,
                     output_file,
@@ -1289,11 +1253,6 @@ fn report_unmaterialized_cook_admission(
 ) -> homeboy::core::Result<i32> {
     let cook_id = &record.run_id;
     let blocker = homeboy::agents::agent_task_service::ensure_scheduling_daemon();
-    if matches!(&cli.command, Commands::AgentTask(args) if matches!(&args.command, crate::commands::agent_task::AgentTaskCommand::Cook(cook) if cook.detach))
-    {
-        local_detach::emit_cook_receipt(cook_id, output_file)?;
-        return Ok(0);
-    }
     if !cli.detach_after_handoff() && blocker.is_none() {
         let (output, exit_code) =
             crate::commands::agent_task::status::wait_for_terminal_status(cook_id)?;
@@ -3642,6 +3601,10 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
         if let Some(verified_cook_baseline) = verified_cook_baseline.as_ref() {
             attach_verified_cook_baseline(&mut plan, verified_cook_baseline);
         }
+        let verified_cook_baseline = verified_cook_baseline
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|error| Error::internal_json(error.to_string(), None))?;
         let serialized_plan = serde_json::to_string(&plan).map_err(|error| {
             Error::internal_json(
                 error.to_string(),
@@ -4041,29 +4004,20 @@ fn stage_retry_lab_handoff_before_preacceptance(
 /// the original Cook attempt does, so the runner admits the synced baseline.
 fn retry_verified_cook_baseline(
     plan: &homeboy::agents::agent_task_schedule::AgentTaskPlan,
-) -> Option<&serde_json::Value> {
+) -> Option<&VerifiedCookBaseline> {
     plan.tasks.iter().find_map(|task| {
-        let baseline = task.metadata.get("verified_cook_baseline")?;
-        (baseline["bound_task_id"].as_str() == Some(task.task_id.as_str())).then_some(baseline)
+        task.verified_cook_baseline()
+            .filter(|baseline| baseline.bound_task_id == task.task_id)
     })
 }
 
 fn attach_verified_cook_baseline(
     plan: &mut homeboy::agents::agent_task_schedule::AgentTaskPlan,
-    baseline: &serde_json::Value,
+    baseline: &VerifiedCookBaseline,
 ) {
-    let Some(bound_task_id) = baseline
-        .get("bound_task_id")
-        .and_then(serde_json::Value::as_str)
-    else {
-        return;
-    };
     for task in &mut plan.tasks {
-        if task.task_id == bound_task_id {
-            if !task.metadata.is_object() {
-                task.metadata = serde_json::json!({});
-            }
-            task.metadata["verified_cook_baseline"] = baseline.clone();
+        if task.task_id == baseline.bound_task_id {
+            task.bind_verified_cook_baseline(baseline.clone());
         }
     }
 }

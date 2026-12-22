@@ -263,6 +263,7 @@ fn deferred_materialization_binds_nested_component_without_replacing_repository_
                 runtime_tools: Vec::new(),
                 metadata: Value::Null,
                 provider_readiness_routing: None,
+                cook_baseline: None,
             }],
         );
         plan.group_key = Some("blocks-engine".to_string());
@@ -896,6 +897,7 @@ fn seed_substantive_candidate_aggregate(
                 candidate,
                 provider_readiness_routing: None,
                 provider_readiness_exhaustion: None,
+                gate_feedback_baseline: None,
             }],
             events: Vec::new(),
             artifact_lineage: Vec::new(),
@@ -3118,6 +3120,7 @@ fn batch_cook_options(
                     runtime_tools: Vec::new(),
                     metadata: Value::Null,
                     provider_readiness_routing: None,
+                    cook_baseline: None,
                 }],
             ),
         },
@@ -3679,8 +3682,7 @@ fn pr_rework_pins_the_preview_merge_base_and_keeps_the_pr_head() {
             options.identity.initial_plan.metadata["cook_issue_resolution"] =
                 serde_json::json!({ "route": "pr_rework", "pr_url": url });
             if let Some(prepared) = prepared {
-                options.identity.initial_plan.metadata["cook_prepared_base_sha"] =
-                    Value::String(prepared.to_string());
+                options.identity.initial_plan.cook_prepared_base_sha = Some(prepared.to_string());
             }
             store
                 .persist_initial_recipe(&options)
@@ -4247,11 +4249,11 @@ fn dirty_destination_recovery_actions_commit_review_and_adopt_through_publicatio
         let record = agent_task_lifecycle::reconcile_status(&fixture.run_id)
             .expect("read dirty-destination failure");
         assert_eq!(
-            record.metadata["pre_execution_failure"]["failure_classification"],
+            record.runner_phase().failure()["failure_classification"],
             "invalid_input"
         );
         assert_eq!(
-            record.metadata["pre_execution_failure"]["candidate_adoption_recovery"]["reason"],
+            record.runner_phase().failure()["candidate_adoption_recovery"]["reason"],
             "dirty_destination_first_provider_admission"
         );
         let context = ambient_cook_report(CookReportInput {
@@ -4330,7 +4332,7 @@ fn dirty_destination_recovery_actions_commit_review_and_adopt_through_publicatio
             RunExecutionState::Succeeded
         );
         assert_eq!(
-            record.metadata["pre_execution_failure"]["candidate_adoption_recovery"]["reason"],
+            record.runner_phase().failure()["candidate_adoption_recovery"]["reason"],
             "dirty_destination_first_provider_admission",
             "the initial refusal remains authenticated adoption provenance"
         );
@@ -4437,7 +4439,7 @@ fn losing_the_cook_driver_race_never_terminalizes_the_attempt() {
 
         assert_eq!(after.state(), before.state());
         assert!(!after.state().is_terminal());
-        assert!(after.metadata.get("pre_execution_failure").is_none());
+        assert!(after.runner_phase().pre_execution_failure.is_none());
     });
 }
 
@@ -5410,7 +5412,7 @@ fn cook_persists_controller_admission_timeout_before_provider_execution() {
         assert!(record.provider_handles.is_empty());
         assert_eq!(record.provider_executions_consumed(), 0);
         assert_eq!(
-            record.metadata["pre_execution_failure"]["phase"],
+            record.runner_phase().failure()["phase"],
             "controller_admission"
         );
         assert_eq!(retry.metadata["retry_of"], successor);
@@ -5489,8 +5491,7 @@ fn pending_issue_cook_ensures_native_destination_at_declared_base_pin() {
         options.workspace.to_worktree = "fixture@native-provision".to_string();
         options.identity.initial_plan.tasks[0].workspace.task_url =
             Some("https://example.test/issues/8017".into());
-        options.identity.initial_plan.metadata["cook_prepared_base_sha"] =
-            Value::String(pin.clone());
+        options.identity.initial_plan.cook_prepared_base_sha = Some(pin.clone());
         options.identity.initial_plan.metadata["cook_provision"] = serde_json::json!({
             "action": "lookup_pending",
             "kind": "provider",
@@ -5972,15 +5973,15 @@ fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
                     agent_task_lifecycle::LabPreacceptanceState::Ready
                 );
                 assert!(
-                    record.metadata["pre_execution_failure"].is_null(),
+                    record.runner_phase().failure().is_null(),
                     "{:?}",
-                    record.metadata["pre_execution_failure"]
+                    record.runner_phase().failure()
                 );
             } else if reason == "capacity_reached" {
                 assert!(result.expect("a full runner requeues").is_break());
                 assert_eq!(record.state(), RunExecutionState::Queued);
                 assert!(record.lab_preacceptance().is_none());
-                assert!(record.metadata["pre_execution_failure"].is_null());
+                assert!(record.runner_phase().failure().is_null());
                 assert_eq!(record.provider_executions_consumed(), 0);
                 let scheduling = &serde_json::to_value(record.execution_scheduling()).unwrap();
                 assert_eq!(scheduling["recovery_failures"], 0);
@@ -5993,7 +5994,7 @@ fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
                     agent_task_lifecycle::LabPreacceptanceState::Failed
                 );
                 assert_eq!(
-                    record.metadata["pre_execution_failure"]["phase"],
+                    record.runner_phase().failure()["phase"],
                     "transport_dispatcher_prepare"
                 );
             }
@@ -6207,7 +6208,7 @@ fn admission_refused_lifecycle_retry_dispatches_through_its_cook() {
             status.state(),
             homeboy_lifecycle_contract::RunExecutionState::Succeeded
         );
-        assert!(status.metadata["pre_execution_failure"].is_null());
+        assert!(status.runner_phase().failure().is_null());
         assert_eq!(status.provider_executions_consumed(), 1);
         let projected = crate::orchestration::run_from_current_environment(cook_id).unwrap();
         assert_eq!(projected.run.as_str(), retry.run_id);
@@ -6223,11 +6224,9 @@ fn admission_refused_lifecycle_retry_dispatches_through_its_cook() {
             original.state(),
             homeboy_lifecycle_contract::RunExecutionState::Failed
         );
-        assert!(
-            serde_json::to_string(&original.metadata["pre_execution_failure"])
-                .unwrap()
-                .contains("runner_unavailable")
-        );
+        assert!(serde_json::to_string(original.runner_phase().failure())
+            .unwrap()
+            .contains("runner_unavailable"));
     });
 }
 
@@ -7247,7 +7246,7 @@ fn recover_redispatches_a_cook_whose_controller_daemon_stopped() {
         // the dead controller wrote just before its daemon stopped.
         agent_task_lifecycle::rewrite_record_for_test(&run, |record| {
             record.set_detached_handoff_for_test(None);
-            record.metadata["phase"] = serde_json::json!("source_materialization");
+            record.runner_phase_for_test().phase = Some("source_materialization".into());
             record.metadata["lab_staging_controller_job_id"] =
                 serde_json::json!(job_id.to_string());
             record.updated_at = Some(chrono::Utc::now().to_rfc3339());
@@ -8033,8 +8032,11 @@ fn zero_execution_pre_execution_failure_recovers_by_retrying_its_recipe() {
             agent_task_lifecycle::rewrite_record_for_test(
                 &options.identity.initial_run_id,
                 |record| {
-                    record.metadata["pre_execution_failure"]["retryable"] =
-                        serde_json::json!(retryable);
+                    record
+                        .runner_phase_for_test()
+                        .pre_execution_failure
+                        .as_mut()
+                        .unwrap()["retryable"] = serde_json::json!(retryable);
                 },
             )
             .expect("set failure classification");
@@ -8097,7 +8099,11 @@ fn lab_pre_execution_retry_preserves_admitted_placement_and_accepts_projected_st
         });
         recipes.persist_recipe(&recipe).unwrap();
         agent_task_lifecycle::rewrite_record_for_test(&options.identity.initial_run_id, |record| {
-            let failure = &mut record.metadata["pre_execution_failure"];
+            let failure = record
+                .runner_phase_for_test()
+                .pre_execution_failure
+                .as_mut()
+                .unwrap();
             failure["phase"] = serde_json::json!("lab_handoff_preacceptance");
             failure["error_code"] = serde_json::json!("validation.invalid_argument");
             failure["message"] = serde_json::json!(
@@ -8366,9 +8372,8 @@ fn failed_provider_retry_returns_terminal_successor_without_reexecution() {
         agent_task_lifecycle::rewrite_record_for_test(&options.identity.initial_run_id, |record| {
             // An executed attempt without a candidate is eligible for a new
             // attempt, not a replay of the same pre-execution failure.
-            let metadata = record.metadata.as_object_mut().unwrap();
-            metadata.remove("pre_execution_failure");
-            metadata.insert(
+            record.runner_phase_for_test().pre_execution_failure = None;
+            record.metadata.as_object_mut().unwrap().insert(
                 "provider_executions".to_string(),
                 serde_json::json!([{ "state": "failed" }]),
             );
@@ -8452,7 +8457,7 @@ fn replayed_materialized_attempt_terminalizes_when_canonicalization_fails() {
             .read_record(run_id)
             .expect("terminal replay record");
         assert_eq!(record.state(), RunExecutionState::Failed);
-        assert!(record.metadata.get("pre_execution_failure").is_some());
+        assert!(record.runner_phase().pre_execution_failure.is_some());
     });
 }
 
@@ -9164,7 +9169,7 @@ fn cook_transport_preparation_failure_is_durable_and_resumes_after_runner_recove
             homeboy_lifecycle_contract::RunExecutionState::Failed
         );
         assert_eq!(
-            blocked.metadata["pre_execution_failure"]["retryable"],
+            blocked.runner_phase().failure()["retryable"],
             Value::Bool(true)
         );
         assert_eq!(blocked.provider_executions_consumed(), 0);
@@ -9222,7 +9227,7 @@ fn cook_dispatch_capacity_waits_without_terminalizing_the_attempt() {
                     .map(|owner| owner.pid),
                 Some(std::process::id())
             );
-            assert!(record.metadata["pre_execution_failure"].is_null());
+            assert!(record.runner_phase().failure().is_null());
             Ok(())
         }
 
@@ -9349,7 +9354,7 @@ fn cook_stops_when_task_pr_is_terminal_at_admission_or_dispatch() {
                 result.value
             );
             let record = lifecycle.read_record(&run_id).unwrap();
-            assert_eq!(record.metadata["pre_execution_failure"]["error_code"], code);
+            assert_eq!(record.runner_phase().failure()["error_code"], code);
             assert_eq!(dispatcher.dispatches.load(Ordering::SeqCst), 0);
             assert_eq!(record.provider_executions_consumed(), 0);
             assert!(record.runner_job_id().is_none());
@@ -9439,7 +9444,7 @@ fn cook_ignores_untrusted_or_malformed_lab_runtime_recovery_metadata() {
             agent_task_lifecycle::rewrite_record_for_test(
                 &options.identity.initial_run_id,
                 |record| {
-                    record.metadata["pre_execution_failure"] = metadata.clone();
+                    record.runner_phase_for_test().pre_execution_failure = Some(metadata.clone());
                 },
             )
             .expect("persist adversarial metadata");
@@ -9714,7 +9719,7 @@ fn pre_provider_retry_replaces_only_runner_side_losses() {
                 assert_eq!(report.value.status.as_str(), "queued");
                 assert_eq!(run_ids, vec![base.clone()]);
                 let record = agent_task_lifecycle::exact_record(&base).unwrap();
-                assert!(record.metadata["pre_execution_failure"].is_null());
+                assert!(record.runner_phase().failure().is_null());
                 return;
             }
             if name == "cancelled-hydration" {
@@ -9826,7 +9831,7 @@ fn cook_spine_returns_dispatch_capacity_and_reservation_holds_to_resource_admiss
             let record = agent_task_lifecycle::exact_record(&format!("{cook_id}-attempt-1"))
                 .expect("durable attempt");
             assert_eq!(record.state(), RunExecutionState::Queued, "{name}");
-            assert!(record.metadata["pre_execution_failure"].is_null(), "{name}");
+            assert!(record.runner_phase().failure().is_null(), "{name}");
             assert_eq!(record.provider_executions_consumed(), 0, "{name}");
             let scheduling = &serde_json::to_value(record.execution_scheduling()).unwrap();
             assert_eq!(scheduling["recovery_failures"], 0, "{name}");
@@ -10216,6 +10221,7 @@ fn cook_returns_after_accepted_detached_attempt_without_waiting_for_daemon_compl
                 runtime_tools: Vec::new(),
                 metadata: Value::Null,
                 provider_readiness_routing: None,
+                cook_baseline: None,
             }],
         );
         let result = run_cook(CookContext::new(
@@ -17269,10 +17275,10 @@ fn selected_candidate_provenance_flags_cross_invocation_selection() {
                 "historical",
             );
         agent_task_lifecycle::rewrite_record_for_test(selected_run_id, |record| {
-            record.metadata["pre_execution_failure"] = serde_json::json!({
+            record.runner_phase_for_test().pre_execution_failure = Some(serde_json::json!({
                 "phase": "lab_staging_controller",
                 "details": { "lab_handoff_runtime_recovery": historical_recovery },
-            });
+            }));
         })
         .expect("persist historical recovery");
         let current_recovery = agent_task_lifecycle::AgentTaskLabRuntimeRecovery::refresh_homeboy(
@@ -18194,11 +18200,10 @@ fn cook_takes_over_a_nonterminal_destination_after_driver_death() {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(evidence["prior_run_id"], prior_run);
+        assert_eq!(evidence.prior_run_id, prior_run);
         assert_eq!(porcelain(&target), "");
-        assert!(evidence["recovery_command"]
-            .as_str()
-            .unwrap()
+        assert!(evidence
+            .recovery_command
             .contains("cherry-pick --no-commit"));
     });
 }
@@ -18255,30 +18260,32 @@ fn run_cook_preserves_prior_failed_candidate_before_detached_dispatch() {
         let prior = test_lifecycle_store()
             .read_record(&prior_run)
             .expect("prior record");
-        let evidence = &prior.metadata["cook_prior_attempt_candidate_preservation"];
-        assert_eq!(evidence["preserved_by_run_id"], run_id);
+        let evidence = prior
+            .cook_baseline()
+            .and_then(|baseline| baseline.prior_attempt_candidate.as_ref())
+            .expect("preservation evidence");
+        assert_eq!(evidence.preserved_by_run_id, run_id);
         // The destination is clean at its unchanged base.
         assert_eq!(porcelain(&target), "");
         assert_eq!(
             homeboy_test_support::git::output(&target, &["rev-parse", "HEAD"]),
             head_before
         );
-        assert_eq!(evidence["action"], "preserved_and_reset");
-        assert_eq!(evidence["prior_run_id"], prior_run);
-        assert_eq!(evidence["prior_run_state"], "failed");
-        assert_eq!(evidence["changed_path_count"], 2);
+        assert_eq!(evidence.prior_run_id, prior_run);
+        assert_eq!(evidence.prior_run_state, RunExecutionState::Failed);
+        assert_eq!(evidence.changed_path_count, 2);
         assert_eq!(
-            evidence["changed_paths"],
-            serde_json::json!(["tracked.txt", "tests/runtime-smoke.php"])
+            evidence.changed_paths,
+            ["tracked.txt", "tests/runtime-smoke.php"]
         );
 
         // The candidate is reachable from a durable ref and contains both the
         // tracked edit and the untracked file.
-        let reference = evidence["ref"].as_str().expect("ref").to_string();
+        let reference = &evidence.reference;
         assert!(reference.starts_with(&format!("refs/homeboy/preserved-candidates/{prior_run}/")));
         assert_eq!(
-            homeboy_test_support::git::output(&target, &["rev-parse", &reference]),
-            evidence["commit"].as_str().expect("commit")
+            homeboy_test_support::git::output(&target, &["rev-parse", reference]),
+            evidence.commit
         );
         assert_eq!(
             homeboy_test_support::git::output(
@@ -18296,7 +18303,7 @@ fn run_cook_preserves_prior_failed_candidate_before_detached_dispatch() {
         );
 
         // The recorded recovery command restores the prior candidate.
-        let recovery = evidence["recovery_command"].as_str().expect("recovery");
+        let recovery = &evidence.recovery_command;
         let restored = Command::new("sh")
             .args(["-c", recovery])
             .output()
@@ -19304,6 +19311,10 @@ fn cook_repro_that_fails_on_base_and_passes_on_candidate_is_verified() {
         let record = agent_task_lifecycle::reconcile_status(&options.identity.initial_run_id)
             .expect("the dispatched Cook has a durable run");
         assert_ne!(record.state(), RunExecutionState::Failed);
+        assert!(record
+            .cook_baseline()
+            .and_then(|baseline| baseline.repro_base.as_ref())
+            .is_some_and(|evidence| evidence.reproduces()));
         let evidence = super::super::cook_repro::recorded_repro_base_evidence(
             &test_lifecycle_store(),
             &options.identity.cook_id,
@@ -19892,6 +19903,7 @@ fn diverged_workspace_base_ancestry_preflight_is_deterministic_not_transport_ret
                 runtime_tools: Vec::new(),
                 metadata: Value::Null,
                 provider_readiness_routing: None,
+                cook_baseline: None,
             },
             "workspace_base_ancestry_preflight",
             &diverged,
@@ -19971,8 +19983,7 @@ fn workspace_snapshot_fence_invalidation_is_retryable_without_provider_execution
             serde_json::json!({ "worktree_provision": { "kind": "explicit_cwd" } });
         // A preview-prepared base ahead of the caller's checkout is what
         // projects an isolated attempt snapshot for an explicit workspace.
-        options.identity.initial_plan.metadata["cook_prepared_base_sha"] =
-            serde_json::Value::String(prepared_base);
+        options.identity.initial_plan.cook_prepared_base_sha = Some(prepared_base);
         options.provider_transport.attempt_dispatcher = None;
         let drift = destination.clone();
         crate::agent_task_scheduler::set_snapshot_fence_test_hook(move || {
@@ -19983,10 +19994,10 @@ fn workspace_snapshot_fence_invalidation_is_retryable_without_provider_execution
         let record =
             agent_task_lifecycle::reconcile_status(&options.identity.initial_run_id).unwrap();
         assert_eq!(
-            record.metadata["pre_execution_failure"]["phase"],
+            record.runner_phase().failure()["phase"],
             "workspace_snapshot_fence"
         );
-        assert_eq!(record.metadata["pre_execution_failure"]["retryable"], true);
+        assert_eq!(record.runner_phase().failure()["retryable"], true);
         assert_eq!(record.provider_executions_consumed(), 0);
         assert!(record.metadata["provider_executions"].is_null());
         let retry = crate::agent_task_service::retry(
@@ -20462,7 +20473,7 @@ fn declared_base_admission_requeues_until_origin_recovers_or_budget_exhausts() {
                     } else {
                         assert_eq!(dispatches.load(Ordering::SeqCst), 0);
                         assert_eq!(report.value.status.as_str(), "pre_execution_failure");
-                        let failure = &record.metadata["pre_execution_failure"];
+                        let failure = record.runner_phase().failure();
                         assert_eq!(failure["error_code"], "git.transient_transport");
                         assert_eq!(failure["failure_classification"], "transient");
                         assert_eq!(failure["details"]["attempts"], 5);
@@ -20479,7 +20490,7 @@ fn declared_base_admission_requeues_until_origin_recovers_or_budget_exhausts() {
                     "{:?}",
                     report.value.stop_reason
                 );
-                assert!(record.metadata["pre_execution_failure"].is_null());
+                assert!(record.runner_phase().failure().is_null());
                 assert_eq!(dispatches.load(Ordering::SeqCst), 0);
                 assert!(observation
                     .next_pending_work_intent(homeboy_engine_primitives::now_ms())

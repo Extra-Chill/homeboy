@@ -2359,7 +2359,7 @@ fn a_supervision_stop_survives_an_hour_of_routine_resource_samples() {
     // long run would evict the answer with the noise.
     //
     // Rooted in an explicit store rather than a mutated process environment
-    // (#7505). Three hundred routine samples and the two decisions they must not
+    // (#7505). A full window of samples and the two decisions they must not
     // evict are one durable record; reading the surviving window from a home
     // other than the one they were appended to would prove nothing about the
     // eviction policy.
@@ -2401,9 +2401,18 @@ fn a_supervision_stop_survives_an_hour_of_routine_resource_samples() {
         "stop_executed"
     );
 
-    // Enough routine heartbeats to overrun the bounded timeline window.
+    // Seed all but one slot of the bounded window, then overrun it for real.
+    lifecycle_store
+        .mutate_record(run_id, |record| {
+            let samples = (0..239).map(|beat| json!({ "sample": { "rss_mib": beat } }));
+            record
+                .ensure_metadata_object()
+                .insert("cook_resource_timeline".to_string(), samples.collect());
+            true
+        })
+        .expect("seed routine samples");
     let mut record = executed;
-    for beat in 0..300 {
+    for beat in 239..241 {
         record = record_cook_supervision_in_store(
             &lifecycle_store,
             run_id,
@@ -2424,7 +2433,7 @@ fn a_supervision_stop_survives_an_hour_of_routine_resource_samples() {
     );
     assert_eq!(
         timeline.last().expect("newest sample")["sample"]["rss_mib"],
-        299,
+        240,
         "the window keeps the most recent samples"
     );
 
@@ -3029,16 +3038,16 @@ fn disconnected_proxy_projects_terminal_child_aggregate_once_reachable() {
         record.runner_job_id(),
         Some("00000000-0000-0000-0000-000000000123")
     );
-    assert!(record.metadata.get("pre_execution_failure").is_none());
+    assert!(record.runner_phase().pre_execution_failure.is_none());
     let mut running_snapshot = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
     running_snapshot.job.status = homeboy_core::api_jobs::JobStatus::Running;
     running_snapshot.events.clear();
     reconcile_runner_job_snapshot_in_store(&lifecycle_store, &mut record, &running_snapshot)
         .expect("remote process heartbeat is retained");
-    assert_eq!(record.metadata["phase"], "executing");
+    assert_eq!(record.runner_phase().phase.as_deref(), Some("executing"));
     let heartbeat = record.updated_at.clone().expect("confirmed heartbeat");
 
-    record.annotate_runner_disconnected();
+    record.annotate_runner_disconnected(&SealedWrite::for_test());
     assert!(record.runner_disconnected());
     assert_eq!(record.stale_running_reason(), Some("runner_disconnected"));
     assert_eq!(record.updated_at, Some(heartbeat));

@@ -182,17 +182,14 @@ fn converge(
     // Retain the decision before that refresh, not only on cancellation.
     let reason = liveness_stale_reason(&record, Some(liveness))
         .unwrap_or_else(|| "controller_owner_not_live".to_string());
-    store.mutate_record(run_id, |record| {
+    store.advance_runner_phase(run_id, |record, write| {
         let owner_pid = record.owner_pid();
-        record.ensure_metadata_object().insert(
-            "reconciliation".to_string(),
-            serde_json::json!({
-                "actor": RECONCILER_ACTOR,
-                "liveness": liveness.as_str(),
-                "reason": reason,
-                (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): owner_pid,
-            }),
-        );
+        record.runner_phase_mut(write).reconciliation = Some(serde_json::json!({
+            "actor": RECONCILER_ACTOR,
+            "liveness": liveness.as_str(),
+            "reason": reason,
+            (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): owner_pid,
+        }));
         true
     })?;
     let mut record = agent_task_lifecycle::exact_record_in_store(store, run_id)?;
@@ -881,8 +878,11 @@ fn reconcile_exact_run(
         if !dry_run && !before.state().is_terminal() {
             run.liveness = before_liveness;
             run.source = "local".to_string();
-            run.stale_reason = record.metadata["reconciliation"]["reason"]
-                .as_str()
+            run.stale_reason = record
+                .runner_phase()
+                .reconciliation
+                .as_ref()
+                .and_then(|evidence| evidence["reason"].as_str())
                 .map(str::to_owned);
             run.action = "reconciled";
         }
@@ -1249,7 +1249,7 @@ mod tests {
             );
             let retained = store.read_record(cook_id).expect("retained parent");
             assert_eq!(retained.state(), RunExecutionState::Running);
-            assert!(retained.metadata.get("reconciliation").is_none());
+            assert!(retained.runner_phase().reconciliation.is_none());
             assert_eq!(
                 store.read_record(child_id).expect("child").state(),
                 RunExecutionState::Running
@@ -1287,7 +1287,7 @@ mod tests {
                 homeboy_lifecycle_contract::RunExecutionState::Running
             );
             assert_eq!(retained.updated_at, before.updated_at);
-            assert!(retained.metadata.get("reconciliation").is_none());
+            assert!(retained.runner_phase().reconciliation.is_none());
 
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 record.set_runner_pid_for_test(999_999u32);
@@ -1300,8 +1300,13 @@ mod tests {
                 .read_record(run_id)
                 .expect("reconciled");
             assert!(reconciled.state().is_terminal());
-            assert_eq!(reconciled.metadata["reconciliation"]["liveness"], "stale");
-            assert!(reconciled.metadata["reconciliation"]["reason"].is_string());
+            assert_eq!(
+                reconciled.runner_phase().reconciliation.as_ref().unwrap()["liveness"],
+                "stale"
+            );
+            assert!(
+                reconciled.runner_phase().reconciliation.as_ref().unwrap()["reason"].is_string()
+            );
         });
     }
 

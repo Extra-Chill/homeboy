@@ -159,12 +159,7 @@ fn resource_guard_stop_becomes_the_cook_result_blocker() {
         }))
         .expect("record");
 
-    apply_resource_guard_stop(
-        &mut failed,
-        &record.metadata,
-        &record.run_id,
-        record.runner_id(),
-    );
+    apply_resource_guard_stop(&mut failed, &record);
 
     assert_eq!(
         failed.value.terminal_failure_classification.as_deref(),
