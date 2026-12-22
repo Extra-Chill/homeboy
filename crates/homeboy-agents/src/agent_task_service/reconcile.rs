@@ -559,13 +559,13 @@ pub fn reconcile_stale_active_runs(dry_run: bool) -> Result<AgentTaskReconcileRe
     // (#7505).
     let lifecycle_store = LifecycleStore::from_environment()?;
     if !dry_run {
-        // A Cook admitted for a task whose launcher died before recording it
-        // gets its terminal record here, not only on the next launch (#20791).
+        // Hand recorded Cooks over to lifecycle history and leave a terminal
+        // record for abandoned launches (#20791).
         if let Err(error) =
-            super::task_cook_reservation::settle_abandoned_task_cook_reservations(&lifecycle_store)
+            super::task_cook_reservation::settle_task_cook_reservations(&lifecycle_store)
         {
             eprintln!(
-                "homeboy: could not settle abandoned Cook admissions: {}",
+                "homeboy: could not sweep Cook reservations: {}",
                 error.message
             );
         }

@@ -257,7 +257,7 @@ impl AgentTaskLifecycleStore {
         ObservationStore::open_lifecycle_reader_in_roots(&self.roots)
     }
 
-    fn open_observation_without_repair(&self) -> Result<ObservationStore> {
+    pub(crate) fn open_observation_without_repair(&self) -> Result<ObservationStore> {
         count_observation_open();
         ObservationStore::open_readonly_in_roots(&self.roots)
     }
@@ -1052,12 +1052,22 @@ impl AgentTaskLifecycleStore {
     /// snapshot, would otherwise claim lifecycle ownership. A record exists
     /// exactly when [`parse_record_from_run`] has something to decode.
     pub fn record_exists_readonly(&self, run_id: &str) -> Result<bool> {
-        Ok(self
-            .open_observation_without_repair()?
-            .get_run(run_id)?
-            .is_some_and(|run| {
-                run.kind == "agent-task" && run.metadata_json.get("agent_task_run").is_some()
-            }))
+        Self::record_exists_in_observations(&self.open_observation_without_repair()?, run_id, false)
+    }
+
+    /// Check lifecycle row existence on a shared reader, optionally following
+    /// the Cook alias. Do not select an attempt or hydrate any payloads.
+    pub(crate) fn record_exists_in_observations(
+        observations: &ObservationStore,
+        id: &str,
+        follow_cook_alias: bool,
+    ) -> Result<bool> {
+        observations.run_has_metadata(
+            id,
+            "agent-task",
+            "$.agent_task_run",
+            follow_cook_alias.then_some("agent_task_run"),
+        )
     }
 
     /// This store's bounded page of raw durable agent-task observation rows.
