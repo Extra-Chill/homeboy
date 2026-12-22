@@ -4,6 +4,16 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.6] - 2026-12-22
+
+### Changed
+- make progress saves cheap and skip unchanged ones
+- drop recovery for old Lab Git label refusals
+
+### Fixed
+- give cancelled workloads their full shutdown grace
+- let a starting step finish launching before the daemon stops
+
 ## [0.565.5] - 2026-12-22
 
 ### Changed
