@@ -134,4 +134,55 @@ else
     echo "composer/php unavailable; skipping composer-failure surface check" >&2
 fi
 
+# 5. WordPress.org downloads retry transient failures with backoff, a bounded
+#    number of times; a permanent failure stops at once. The final error names
+#    the URL and HTTP status. The fake curl plays one "status:exit" per attempt
+#    and repeats the last one.
+(
+    export HOMEBOY_CACHE_DIR="${TMPDIR}/download-cache"
+    curl() {
+        local count=0 step output=""
+        [ ! -f "${TMPDIR}/curl-count" ] || count=$(cat "${TMPDIR}/curl-count")
+        printf '%s\n' "$((count + 1))" > "${TMPDIR}/curl-count"
+        [ "$count" -lt "${#curl_steps[@]}" ] || count=$((${#curl_steps[@]} - 1))
+        step="${curl_steps[$count]}"
+        while [ "$#" -gt 0 ]; do
+            [ "$1" != "-o" ] || output="$2"
+            shift
+        done
+        : > "$output"
+        printf '%s' "${step%%:*}"
+        return "${step##*:}"
+    }
+    unzip() { mkdir -p "$4/demo-plugin"; }
+    sleep() { printf '%s\n' "$1" >> "${TMPDIR}/sleeps"; }
+
+    # expected exit, expected attempts, expected backoff, final error, steps...
+    check_download() {
+        local expected_exit="$1" expected_attempts="$2" expected_sleeps="$3" expected_error="$4"
+        shift 4
+        curl_steps=("$@")
+        rm -rf "$HOMEBOY_CACHE_DIR" "${TMPDIR}/curl-count" "${TMPDIR}/sleeps"
+        : > "${TMPDIR}/sleeps"
+        local actual_exit=0 error
+        _homeboy_materialize_wordpress_org_zip_dependency demo-plugin \
+            > "${TMPDIR}/download.out" 2> "${TMPDIR}/download.err" || actual_exit=$?
+        error=$(cat "${TMPDIR}/download.err")
+        [ "$actual_exit" -eq "$expected_exit" ] || fail "download [$*] exited ${actual_exit}: ${error}"
+        [ "$(cat "${TMPDIR}/curl-count")" = "$expected_attempts" ] || fail "download [$*] made $(cat "${TMPDIR}/curl-count") attempts"
+        [ "$(paste -sd' ' "${TMPDIR}/sleeps")" = "$expected_sleeps" ] || fail "download [$*] backoff: $(paste -sd' ' "${TMPDIR}/sleeps")"
+        if [ -n "$expected_error" ]; then
+            grep -F "Error: Could not download WordPress validation dependency from https://downloads.wordpress.org/plugin/demo-plugin.latest-stable.zip: ${expected_error}" <<< "$error" >/dev/null \
+                || fail "download [$*] final error: ${error}"
+        else
+            grep -F "/demo-plugin" "${TMPDIR}/download.out" >/dev/null || fail "download [$*] printed no path"
+        fi
+    }
+
+    check_download 0 1 "" "" 200:0
+    check_download 0 4 "2 4 8" "" 502:22 429:22 000:7 200:0
+    check_download 1 5 "2 4 8 16" "HTTP status 502" 502:22
+    check_download 1 1 "" "HTTP status 404" 404:22
+)
+
 echo "Validation dependency unresolved-fatal smoke passed"

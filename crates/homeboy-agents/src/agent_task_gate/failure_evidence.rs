@@ -109,8 +109,7 @@ pub(crate) fn gate_failure_evidence(
         homeboy_gate_setup_failure(exit_code, stdout, stderr)
             .or_else(|| homeboy_gate_comparison_ref_unresolved(stdout, stderr))
     };
-    // Concrete failures outrank bare signature mentions, but not diagnostics.
-    let environment_error = environment_error_line(stdout, stderr, !failed_tests.is_empty());
+    let environment_error = gate_environment_error(stdout, stderr);
     let classification = match selection_problem {
         _ if environment_error.is_some()
             || missing_executable.is_some()
@@ -220,6 +219,14 @@ pub(crate) fn gate_failure_evidence(
                 "A deterministic verification gate failed after the candidate patch was applied. Fix the code so `{command}` passes, using the captured stdout/stderr tails as the primary failure evidence."
             ),
         }
+    };
+
+    // The setup diagnostic may precede the retained tails; keep it as context.
+    let agent_feedback = match outranked_setup_error(stdout, stderr) {
+        Some(line) if classification == AgentTaskGateFailureClassification::CandidateCode => {
+            format!("{agent_feedback}\nThe gate also reported a setup error, which did not stop these tests from running: {line}")
+        }
+        _ => agent_feedback,
     };
 
     AgentTaskGateFailureEvidence {
@@ -552,8 +559,36 @@ pub(super) fn failed_tests_feedback(failed_tests: &[AgentTaskGateFailedTest]) ->
 /// may be a candidate bug, but spawn failures and toolchain/setup errors are not.
 /// Shared with feedback evaluation so older persisted candidate-code labels
 /// cannot authorize another provider attempt for a broken environment.
+///
+/// Concrete failures outrank bare signature mentions, but not diagnostics.
+/// Failing tests also outrank a setup-phase diagnostic: the suite executed, so
+/// that setup error did not prevent a verdict (#21044).
 pub(crate) fn gate_environment_error<'a>(stdout: &'a str, stderr: &'a str) -> Option<&'a str> {
-    environment_error_line(stdout, stderr, false)
+    let tests_failed = !gate_failed_tests(stdout, stderr).is_empty();
+    let require_diagnostic = tests_failed || !gate_lint_findings(stdout).is_empty();
+    environment_error_line(stdout, stderr, require_diagnostic, !tests_failed)
+}
+
+/// The setup-phase error that failing tests outranked, if any.
+fn outranked_setup_error<'a>(stdout: &'a str, stderr: &'a str) -> Option<&'a str> {
+    if gate_failed_tests(stdout, stderr).is_empty() {
+        return None;
+    }
+    stderr.lines().chain(stdout.lines()).find(|line| {
+        test_status_line(line).is_none()
+            && explicit_environment_diagnostic(line)
+            && setup_phase_error(&line.to_ascii_lowercase())
+    })
+}
+
+/// A failure of a phase that runs before the gate's own command or suite.
+fn setup_phase_error(text: &str) -> bool {
+    text.contains("lab_workspace_dependency_hydration")
+        || ((text.contains("dependency hydration")
+            || text.contains("workspace staging")
+            || text.contains("runner handoff")
+            || text.contains("candidate materialization"))
+            && (text.contains("failed") || text.contains("error")))
 }
 
 /// A non-executed gate only blocks on environment when there is a concrete
@@ -585,6 +620,7 @@ fn environment_error_line<'a>(
     stdout: &'a str,
     stderr: &'a str,
     require_diagnostic: bool,
+    include_setup_phase: bool,
 ) -> Option<&'a str> {
     stderr.lines().chain(stdout.lines()).find(|line| {
         if test_status_line(line).is_some()
@@ -604,13 +640,8 @@ fn environment_error_line<'a>(
                 && (text.contains("not installed")
                     || text.contains("not found")
                     || text.contains("no default toolchain")))
-            || text.contains("lab_workspace_dependency_hydration")
             || gate_transport_diagnostic(&text)
-            || ((text.contains("dependency hydration")
-                || text.contains("workspace staging")
-                || text.contains("runner handoff")
-                || text.contains("candidate materialization"))
-                && (text.contains("failed") || text.contains("error")))
+            || (include_setup_phase && setup_phase_error(&text))
     })
 }
 
