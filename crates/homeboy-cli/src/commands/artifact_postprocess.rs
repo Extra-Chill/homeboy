@@ -155,7 +155,9 @@ mod tests {
                 .start_run(
                     homeboy::core::observation::NewRunRecordBuilder::new("lab-runner")
                         .command("homeboy runs artifact postprocess")
-                        .metadata(serde_json::json!({ "runner_id": "homeboy-lab" }))
+                        .metadata(serde_json::json!({
+                            "runner_id": "homeboy-lab"
+                        }))
                         .build(),
                 )
                 .expect("run");

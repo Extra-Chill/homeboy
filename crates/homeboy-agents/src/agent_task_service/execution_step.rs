@@ -539,7 +539,7 @@ pub fn reconcile_recovery_runner_step(run_id: &str) -> Result<Option<Value>> {
             "state": current.state(),
             "runner_id": current.runner_id(),
             "job_id": current.runner_job_id(),
-            "runner_job_status": current.metadata["runner_job_status"],
+            "runner_job_status": current.runner_job_status(),
         })
     }))
 }

@@ -165,13 +165,7 @@ fn controller_terminal_run(
     lifecycle_store: &AgentTaskLifecycleStore,
     controller: &AgentTaskRunRecord,
 ) -> std::result::Result<TerminalRun, WorktreeAuthorityRefusal> {
-    if controller.lab_handoff().is_some()
-        || controller.is_runner_backed()
-        || controller
-            .metadata
-            .get("runner_submission_intent")
-            .is_some()
-    {
+    if controller.lab_handoff().is_some() || controller.is_runner_backed() {
         return Err(refuse(
             MissingActiveWorktreeReason::RemoteClaimReleaseUnsupported,
             "owning run was dispatched to a runner that may hold a workspace claim",
@@ -1646,18 +1640,20 @@ mod tests {
                 ),
             );
             store.write_record(&handed_off).expect("handed-off run");
-            controller_run(
-                &store,
-                "legacy-runner-run",
-                succeeded,
-                serde_json::json!({ "runner_id": "runner-a" }),
+            let mut runner_bound =
+                controller_run(&store, "runner-bound-run", succeeded, serde_json::json!({}));
+            runner_bound.set_runner_binding_for_test(Some("runner-a"), None);
+            store.write_record(&runner_bound).expect("runner-bound run");
+            let mut submission =
+                controller_run(&store, "submitted-run", succeeded, serde_json::json!({}));
+            let mut pending =
+                AgentTaskLabHandoff::pending("runner-a", now_timestamp(), now_timestamp());
+            pending.submission_key = Some("submission-a".into());
+            submission.set_lab_handoff(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                Some(pending),
             );
-            controller_run(
-                &store,
-                "submitted-run",
-                succeeded,
-                serde_json::json!({ "runner_submission_intent": { "state": "preparing" } }),
-            );
+            store.write_record(&submission).expect("submission pending");
             controller_run(
                 &store,
                 "running-run",
@@ -1677,7 +1673,7 @@ mod tests {
             };
             let remote = MissingActiveWorktreeReason::RemoteClaimReleaseUnsupported;
             assert_eq!(reason("handed-off", Some("handed-off-run")), remote);
-            assert_eq!(reason("legacy", Some("legacy-runner-run")), remote);
+            assert_eq!(reason("runner-bound", Some("runner-bound-run")), remote);
             assert_eq!(reason("submitted", Some("submitted-run")), remote);
             assert_eq!(
                 reason("running", Some("running-run")),

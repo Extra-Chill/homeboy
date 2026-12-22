@@ -184,6 +184,23 @@ fn deploy_args(mut customize: impl FnMut(&mut DeployArgs)) -> DeployArgs {
     args
 }
 
+/// A tag-style `--version v1.2.3` names the same release as `1.2.3` (#14413).
+#[test]
+fn version_accepts_a_tag_style_v_prefix() {
+    for (input, expected) in [
+        ("v0.39.0", "0.39.0"),
+        ("0.39.0", "0.39.0"),
+        ("vnext", "vnext"),
+    ] {
+        let cli = Cli::try_parse_from(["homeboy", "deploy", "site", "plugin", "--version", input])
+            .expect("deploy --version parses");
+        let Commands::Deploy(args) = cli.command else {
+            panic!("expected deploy command");
+        };
+        assert_eq!(args.version.as_deref(), Some(expected));
+    }
+}
+
 /// `--ref` selects immutable source; `--version` asserts what that source
 /// builds. Recovery needs both at once (#10648).
 #[test]

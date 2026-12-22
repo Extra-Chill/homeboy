@@ -2389,14 +2389,15 @@ where
         metadata["acceptance_requirement"] =
             serde_json::to_value(requirement).expect("acceptance requirement is serializable");
     }
+    let mut bound_job_id = None;
     if let Some(runner_id) = execution_runner_id.as_deref() {
-        metadata["runner_id"] = json!(runner_id);
         if let Some(execution_context) =
             homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::from_direct_daemon_child_environment(
                 runner_id,
             )?
         {
             project_runner_execution_context(&mut metadata, &execution_context)?;
+            bound_job_id = Some(execution_context.runner_job_id().to_owned());
         }
     }
     // The placement decision this submission offers the record, its only
@@ -2578,8 +2579,8 @@ where
             // `run-plan`. Keep that transport identity when run-plan replaces
             // the staged record, or terminal projection cannot join its daemon
             // snapshot back to the completed agent-task run.
-            if let Some(runner_job_id) = existing.runner_job_id() {
-                record.metadata["runner_job_id"] = json!(runner_job_id);
+            if bound_job_id.is_none() {
+                bound_job_id = existing.runner_job_id().map(str::to_owned);
             }
             preserved_controller_runtime = existing
                 .metadata
@@ -2603,6 +2604,13 @@ where
     // The submission's sealed fields, set by whichever typed transition
     // commits it: the `Submit` advance or the pre-execution rearm.
     let seal_submission = |record: &mut AgentTaskRunRecord, write: &SealedWrite| -> Result<()> {
+        if !keeps_lab_handoff {
+            record.set_runner_binding(
+                write,
+                execution_runner_id.as_deref(),
+                bound_job_id.as_deref(),
+            );
+        }
         if let Some(supervisor) = env_supervisor.clone() {
             record.execution_custody_mut(write).supervisor = Some(supervisor);
         }
@@ -2748,7 +2756,6 @@ pub(crate) fn project_runner_execution_context(
     execution_context: &homeboy_core::runner_job_execution_context::RunnerJobExecutionContext,
 ) -> Result<()> {
     execution_context.verify_integrity()?;
-    metadata["runner_job_id"] = json!(execution_context.runner_job_id());
     metadata["runner_execution_context"] = execution_context.evidence_record()?;
     Ok(())
 }
@@ -6071,28 +6078,33 @@ where
             serde_json::to_value(route).expect("notification route is serializable"),
         );
     }
-    let mut retry_origin = [
-        "runner_id",
-        "runner_job_id",
-        "remote_workspace",
-        "remote_command",
-        "runner_execution_record",
-        "pre_execution_failure",
-    ]
-    .into_iter()
-    .filter_map(|key| {
-        source
-            .metadata
-            .get(key)
-            .map(|value| (key.to_string(), value.clone()))
-    })
-    .chain(source.runner_job_terminal().map(|terminal| {
-        (
-            super::runner_job_terminal::RUNNER_JOB_TERMINAL_KEY.to_string(),
-            serde_json::to_value(terminal).expect("runner job terminal serializes"),
-        )
-    }))
-    .collect::<serde_json::Map<_, _>>();
+    let mut retry_origin = ["remote_command", "pre_execution_failure"]
+        .into_iter()
+        .filter_map(|key| {
+            source
+                .metadata
+                .get(key)
+                .map(|value| (key.to_string(), value.clone()))
+        })
+        .chain(source.runner_job_terminal().map(|terminal| {
+            (
+                super::runner_job_terminal::RUNNER_JOB_TERMINAL_KEY.to_string(),
+                serde_json::to_value(terminal).expect("runner job terminal serializes"),
+            )
+        }))
+        .collect::<serde_json::Map<_, _>>();
+    for (key, value) in [
+        ("runner_id", source.runner_id()),
+        ("runner_job_id", source.runner_job_id()),
+        ("remote_workspace", source.remote_workspace()),
+    ] {
+        if let Some(value) = value {
+            retry_origin.insert(key.to_owned(), json!(value));
+        }
+    }
+    if let Some(execution) = source.runner_execution() {
+        retry_origin.insert("runner_execution_record".to_owned(), json!(execution));
+    }
     // The source attempt (identified by retry_of) owns the runner observation.
     if let Some(details) = retry_origin
         .get_mut("pre_execution_failure")

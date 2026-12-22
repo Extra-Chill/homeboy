@@ -931,6 +931,7 @@ fn accepted_daemon_context_keeps_a_pidless_runner_submission_live() {
         .expect("submit run");
     set_run_state(&mut record, RunExecutionState::Running);
     record.updated_at = Some(now_timestamp());
+    record.set_runner_binding_for_test(Some("homeboy-lab"), Some(context.runner_job_id()));
     project_runner_execution_context(&mut record.metadata, &context)
         .expect("project accepted authority");
     lifecycle_store
@@ -3042,7 +3043,7 @@ fn disconnected_proxy_projects_terminal_child_aggregate_once_reachable() {
     let heartbeat = record.updated_at.clone().expect("confirmed heartbeat");
 
     record.annotate_runner_disconnected();
-    assert_eq!(record.metadata["runner_liveness"], "disconnected");
+    assert!(record.runner_disconnected());
     assert_eq!(record.stale_running_reason(), Some("runner_disconnected"));
     assert_eq!(record.updated_at, Some(heartbeat));
 
@@ -3074,8 +3075,14 @@ fn disconnected_proxy_projects_terminal_child_aggregate_once_reachable() {
     assert_eq!(record.state(), RunExecutionState::Succeeded);
     assert!(crate::agent_task_lifecycle::CookRunState::accepted_lab_handoff(&record));
     assert_eq!(record.artifact_refs[0].uri, "/runner/artifacts/patch.diff");
-    assert_eq!(record.metadata["runner_job_status"], "succeeded");
-    assert_eq!(record.metadata["runner_liveness"], "reachable");
+    assert_eq!(
+        record
+            .runner_job_status()
+            .map(|status| status.as_str())
+            .unwrap_or_default(),
+        "succeeded"
+    );
+    assert!(!record.runner_disconnected());
     let aggregate = lifecycle_store
         .read_aggregate("agent-task-disconnected-child")
         .expect("projected child aggregate");
@@ -3222,7 +3229,13 @@ fn accepted_handoff_projects_a_remote_timeout_aggregate_even_when_daemon_transpo
         record.totals.as_ref().map(|totals| totals.timed_out),
         Some(1)
     );
-    assert_eq!(record.metadata["runner_job_status"], "succeeded");
+    assert_eq!(
+        record
+            .runner_job_status()
+            .map(|status| status.as_str())
+            .unwrap_or_default(),
+        "succeeded"
+    );
 }
 
 #[test]
@@ -3412,8 +3425,6 @@ fn recovery_preserves_terminal_runner_identity_before_projecting_runner_artifact
         &stub_lab_offload_submission,
     )
     .expect("detached handoff");
-    record.ensure_metadata_object().remove("runner_id");
-    record.ensure_metadata_object().remove("runner_job_id");
 
     let patch = "runner patch";
     let finalized = lifecycle_store
@@ -4044,10 +4055,7 @@ fn cancel_run_emits_recovery_commands_for_runner_backed_run() {
     // Runner-backed: owner pid lives on the runner host (not running
     // here), so live cancellation must hand back recovery commands.
     record.set_runner_pid_for_test(u32::MAX);
-    record.metadata = json!({
-        "runner_id": "lab-a",
-        "runner_job_id": "job-123",
-    });
+    record.set_runner_binding_for_test(Some("lab-a"), Some("job-123"));
     lifecycle_store
         .write_record(&record)
         .expect("stored runner record");

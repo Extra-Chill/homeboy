@@ -2,7 +2,7 @@ use std::path::Path;
 
 use super::{NewFindingRecord, NewRunRecord, ObservationStore, RunRecord, RunStatus};
 
-const RUN_OWNER_METADATA_KEY: &str = "homeboy_run_owner";
+pub const RUN_OWNER_METADATA_KEY: &str = "homeboy_run_owner";
 pub const ACTIVE_RUN_ID_ENV: &str = "HOMEBOY_ACTIVE_RUN_ID";
 
 pub struct ActiveObservation {

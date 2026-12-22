@@ -96,7 +96,7 @@ pub struct DeployArgs {
     #[arg(long)]
     pub keep_deps: bool,
     /// Select a published release version, or assert the version in explicit local-source modes
-    #[arg(long)]
+    #[arg(long, value_parser = parse_version_arg)]
     pub version: Option<String>,
     /// Skip auto-pulling latest changes before deploy
     #[arg(long)]
@@ -578,6 +578,16 @@ fn resolve_single_deploy_target(args: &DeployArgs) -> homeboy::core::Result<(Str
             Some(DEPLOY_RECIPES.iter().map(|r| (*r).to_string()).collect()),
         )),
     }
+}
+
+/// Accept a tag-style `v1.2.3` for `--version`. Everything downstream compares
+/// it exactly against bare versions read from artifacts and targets.
+fn parse_version_arg(value: &str) -> Result<String, std::convert::Infallible> {
+    Ok(value
+        .strip_prefix('v')
+        .filter(|rest| rest.starts_with(|first: char| first.is_ascii_digit()))
+        .unwrap_or(value)
+        .to_string())
 }
 
 fn build_config(args: &DeployArgs, skip_build: bool) -> DeployConfig {

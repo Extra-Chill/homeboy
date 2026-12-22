@@ -142,9 +142,7 @@ impl WorkspaceTerminalAuthorityStore {
             return Ok(());
         };
         let Some(remote_workspace) = record
-            .metadata
-            .get("remote_workspace")
-            .and_then(Value::as_str)
+            .remote_workspace()
             .filter(|value| !value.trim().is_empty())
         else {
             return Ok(());

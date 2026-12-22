@@ -3906,7 +3906,11 @@ mod tests {
                     record.metadata["cook_attempt"] = json!(1);
                     // The runner job this Lab attempt named is gone from the
                     // daemon's job store, and its projection heartbeat aged out.
-                    record.metadata["runner_job_id"] = json!(uuid::Uuid::new_v4().to_string());
+                    let runner = record.runner_id().unwrap_or("homeboy-lab").to_owned();
+                    record.set_runner_binding_for_test(
+                        Some(&runner),
+                        Some(&uuid::Uuid::new_v4().to_string()),
+                    );
                     record.updated_at = Some(
                         (chrono::Utc::now() - chrono::Duration::hours(2))
                             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),

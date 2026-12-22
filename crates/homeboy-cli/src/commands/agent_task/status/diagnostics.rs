@@ -862,7 +862,7 @@ pub(super) fn runner_cancellation_diagnostic(
             "runner_id": record.runner_id(),
             "runner_job_id": record.runner_job_id(),
             "provider_executions_consumed": record.provider_executions_consumed(),
-            "runner_execution_status": record.metadata.pointer("/runner_execution_record/status"),
+            "runner_execution_status": record.runner_execution_status(),
         }),
     })
 }
@@ -1064,7 +1064,7 @@ pub(super) fn queued_runner_ownership_diagnostic(
             "ownership": "runner",
             "runner_id": record.runner_id(),
             "runner_job_id": record.runner_job_id(),
-            "runner_execution_status": record.metadata.pointer("/runner_execution_record/status"),
+            "runner_execution_status": record.runner_execution_status(),
         }),
     })
 }

@@ -199,13 +199,7 @@ fn retained_terminal_run(record: &AgentTaskRunRecord) -> homeboy_core::observati
     let mut remote = record.clone();
     remote.set_state_for_test(RunExecutionState::Failed);
     remote.set_lab_handoff(&crate::agent_task_lifecycle::SealedWrite::for_test(), None);
-    remote
-        .ensure_metadata_object()
-        .insert("runner_id".to_string(), json!(record.runner_id().unwrap()));
-    remote.ensure_metadata_object().insert(
-        "runner_job_id".to_string(),
-        json!(record.runner_job_id().unwrap()),
-    );
+    remote.set_runner_binding_for_test(record.runner_id(), record.runner_job_id());
     let context =
         homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::direct_daemon(
             Some(&record.run_id),
@@ -433,7 +427,7 @@ fn durable_terminal_run_rejects_unbound_or_tampered_evidence_without_mutating_st
             match field {
                 "run" => source.metadata_json["agent_task_run"]["run_id"] = json!("unrelated-run"),
                 "job" => {
-                    source.metadata_json["agent_task_run"]["metadata"]["runner_job_id"] =
+                    source.metadata_json["agent_task_run"]["runner_binding"]["job_id"] =
                         json!("unrelated-job")
                 }
                 "digest" => {
@@ -928,8 +922,7 @@ fn controller_proxy_is_queued_before_handoff_then_binds_runner_child() {
     .expect("controller proxy recorded before handoff");
 
     assert_eq!(planned.state(), RunExecutionState::Queued);
-    assert!(planned.metadata.get("runner_job_id").is_none());
-    assert_eq!(planned.metadata["lifecycle_store_owner"], "controller");
+    assert!(planned.runner_job_id().is_none());
     assert!(planned.lab_handoff().is_none());
     assert!(planned.metadata.get("handoff_acceptance").is_none());
     assert!(
@@ -941,7 +934,7 @@ fn controller_proxy_is_queued_before_handoff_then_binds_runner_child() {
             .is_none()
     );
     assert_eq!(
-        planned.metadata["runner_execution_record"]["status"],
+        planned.runner_execution_status().unwrap_or_default(),
         "planned"
     );
     assert_eq!(
@@ -965,7 +958,6 @@ fn controller_proxy_is_queued_before_handoff_then_binds_runner_child() {
     .expect("accepted child binds proxy");
     assert_eq!(running.state(), RunExecutionState::Running);
     assert_eq!(running.runner_job_id(), Some("job-123"));
-    assert_eq!(running.metadata["lifecycle_store_owner"], "controller");
     assert!(running.metadata.get("handoff_acceptance").is_none());
     assert_eq!(
         running.lab_handoff().map(|handoff| handoff.state),
@@ -1018,7 +1010,7 @@ fn reserved_lab_admission_is_named_on_the_durable_run_before_acceptance() {
     assert_eq!(reservation.lease_expires_at_ms, Some(1_700_000_000_000));
     // Naming a reservation is evidence, never acceptance.
     assert_eq!(reserved.state(), RunExecutionState::Queued);
-    assert!(reserved.metadata.get("runner_job_id").is_none());
+    assert!(reserved.runner_job_id().is_none());
 
     // A terminal run is never reopened by a late reservation write.
     cancel_run_in_store(
@@ -1099,13 +1091,7 @@ fn accepted_handoff_replays_idempotently_and_rejects_a_different_identity() {
 
 #[test]
 fn preacceptance_snapshot_binds_replacement_job_from_planned_execution_record() {
-    // Issue #9382: a durable Lab-offloaded run interrupted *before* acceptance
-    // has no accepted runner_job_id and — after deadline/recovery handling — no
-    // Pending controller handoff to bind from either. Its runner identity lives
-    // only in the planned `runner_execution_record`. Recovery re-executes the
-    // exact run, the runner accepts a fresh replacement job, and its snapshot
-    // must bind that replacement rather than reject it as "no accepted runner
-    // job identity".
+    // A planned binding without an accepted job can acquire the replacement job.
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_store =
         crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
@@ -1128,20 +1114,12 @@ fn preacceptance_snapshot_binds_replacement_job_from_planned_execution_record() 
     // runner_id was not persisted, so the runner identity survives only on
     // the planned execution record.
     record.set_lab_handoff(&crate::agent_task_lifecycle::SealedWrite::for_test(), None);
-    record
-        .metadata
-        .as_object_mut()
-        .expect("metadata object")
-        .remove("runner_id");
-    assert!(record.runner_id().is_none());
+    assert_eq!(record.runner_id(), Some("homeboy-lab"));
     assert_eq!(
-        record.metadata["runner_execution_record"]["status"],
+        record.runner_execution_status().unwrap_or_default(),
         "planned"
     );
-    assert_eq!(
-        record.metadata["runner_execution_record"]["runner_id"],
-        "homeboy-lab"
-    );
+    assert_eq!(record.runner_execution().unwrap().runner_id, "homeboy-lab");
     lifecycle_store
         .write_record(&record)
         .expect("persist recovery state");
@@ -1309,7 +1287,7 @@ fn detached_cook_attempt_proxy_advances_after_daemon_acceptance() {
 
     assert_eq!(queued.state(), RunExecutionState::Queued);
     assert_eq!(queued.metadata["phase"], "materializing");
-    assert!(queued.metadata.get("runner_job_id").is_none());
+    assert!(queued.runner_job_id().is_none());
 
     let accepted = record_detached_lab_run_in_store(
         &lifecycle_store,
@@ -1366,7 +1344,13 @@ fn accepted_handoff_adopts_a_job_found_on_another_known_generation() {
         let reconciled = reconcile_status(run_id).expect("adopted generation snapshot");
 
         assert_eq!(reconciled.state(), RunExecutionState::Running);
-        assert_eq!(reconciled.metadata["runner_job_status"], "running");
+        assert_eq!(
+            reconciled
+                .runner_job_status()
+                .map(|status| status.as_str())
+                .unwrap_or_default(),
+            "running"
+        );
         assert_eq!(reconciled.provider_executions_consumed(), 0);
         assert!(reconciled.provider_handles.is_empty());
     });
@@ -1855,7 +1839,7 @@ fn missing_lab_attempt_plan_is_recovered_before_handoff_or_terminalized() {
         terminal.metadata["pre_execution_failure"]["phase"],
         "lab_attempt_plan_recovery"
     );
-    assert!(terminal.metadata.get("runner_job_id").is_none());
+    assert!(terminal.runner_job_id().is_none());
 }
 
 /// The retry is spelled as `retry_with_runtime_admission_in_store(.., false,
@@ -2007,12 +1991,12 @@ fn runner_terminal_reconciliation_is_idempotent_and_preserves_execution_owner() 
         .expect("same child handoff is idempotent");
         assert_eq!(retry.state(), RunExecutionState::Succeeded);
         assert_eq!(
-            retry.metadata["runner_execution_record"]["status"],
+            retry.runner_execution_status().unwrap_or_default(),
             "succeeded"
         );
         assert_eq!(
-            retry.metadata["runner_execution_record"]["job_id"],
-            "job-456"
+            retry.runner_execution().unwrap().job_id.as_deref(),
+            Some("job-456")
         );
     });
 }
@@ -2045,7 +2029,7 @@ fn reachable_running_child_clears_disconnected_liveness_and_refreshes_heartbeat(
         .expect("reachable reconciliation");
 
     assert_eq!(record.state(), RunExecutionState::Running);
-    assert_eq!(record.metadata["runner_liveness"], "reachable");
+    assert!(!record.runner_disconnected());
     assert!(!record.is_stale_running());
     assert!(record.metadata.get("retryable").is_none());
     assert_ne!(record.updated_at, disconnected_updated_at);
@@ -2393,13 +2377,13 @@ fn remote_dispatch_failure_preserves_structured_outcome_details() {
             loaded.metadata["kind"],
             "lab_offload_remote_dispatch_failure"
         );
-        assert_eq!(loaded.metadata["runner_id"], "lab-a");
+        assert_eq!(loaded.runner_id().unwrap_or_default(), "lab-a");
         assert!(std::path::Path::new(&loaded.plan_path).is_file());
         let loaded_plan = load_plan("local-run").expect("plan loaded");
         assert_eq!(loaded_plan.plan_id, "plan-a");
         assert_eq!(loaded_plan.tasks[0].task_id, "task-a");
         assert_eq!(
-            loaded.metadata["remote_workspace"],
+            loaded.remote_workspace().unwrap_or_default(),
             "/runner/workspace/repo"
         );
         assert!(
@@ -2663,7 +2647,7 @@ fn status_keeps_fresh_planned_runner_submission_live() {
 
         assert_eq!(loaded.state(), RunExecutionState::Running);
         assert_eq!(
-            loaded.metadata["runner_execution_record"]["status"],
+            loaded.runner_execution_status().unwrap_or_default(),
             "planned"
         );
         assert!(!loaded.is_stale_running());
@@ -2764,7 +2748,7 @@ fn planned_lab_proxy_stamps_heartbeat_without_a_runner_pid() {
         assert!(loaded.has_fresh_controller_pre_provider_heartbeat());
         assert!(!loaded.is_stale_running());
         assert_eq!(
-            loaded.metadata["runner_execution_record"]["status"],
+            loaded.runner_execution_status().unwrap_or_default(),
             "planned"
         );
         assert_eq!(loaded.metadata["cook_progress"]["phase"], "provider_start");
@@ -2783,10 +2767,7 @@ fn cancel_run_marks_queued_record_cancelled() {
     let mut record = lifecycle_store
         .read_record("run-cancel-queued")
         .expect("record");
-    record.metadata = json!({
-        "runner_id": "homeboy-lab",
-        "runner_job_id": "queued-reservation",
-    });
+    record.set_runner_binding_for_test(Some("homeboy-lab"), Some("queued-reservation"));
     lifecycle_store
         .write_record(&record)
         .expect("store runner reservation");

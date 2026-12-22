@@ -1336,22 +1336,18 @@ pub fn record_remote_dispatch_failure(
             "kind".to_string(),
             json!("lab_offload_remote_dispatch_failure"),
         );
-        metadata.insert("runner_id".to_string(), json!(failure.identity.runner_id));
-        metadata.insert(
-            "remote_workspace".to_string(),
-            json!(failure.remote_workspace),
-        );
         metadata.insert("local_command".to_string(), json!(failure.local_command));
         metadata.insert("remote_command".to_string(), json!(failure.remote_command));
         metadata.insert("exit_code".to_string(), json!(failure.exit_code));
         metadata.insert("stdout".to_string(), json!(failure.stdout));
         metadata.insert("stderr".to_string(), json!(failure.stderr));
-        metadata.insert("remote_run_id".to_string(), json!(remote_run_id));
         metadata.insert("remote_plan_path".to_string(), json!(remote_plan_path));
         metadata.insert("provider_run_ids".to_string(), json!(provider_run_ids));
         true
     };
     annotate(&mut record);
+    record.set_remote_workspace(failure.remote_workspace);
+    record.set_remote_run_id(&remote_run_id);
 
     if aggregate
         .outcomes
@@ -1368,12 +1364,39 @@ pub fn record_remote_dispatch_failure(
     }
     if needs_atomic_terminal_commit {
         lifecycle_store.import_record_with_aggregate(&mut record, &aggregate)?;
+        let job = record.runner_job_id().map(str::to_owned);
+        record = lifecycle_store
+            .advance_when(
+                &record.run_id,
+                AgentTaskAdvance::BindRunnerExecution,
+                |stored, write| {
+                    stored.set_runner_binding(
+                        write,
+                        Some(failure.identity.runner_id),
+                        job.as_deref(),
+                    );
+                    true
+                },
+            )?
+            .expect("imported runner binding");
     } else {
         record = lifecycle_store
-            .mutate_record(&record.run_id, |stored| {
-                annotate(stored);
-                RecordMutation::RenewWorkspace
-            })?
+            .advance_when(
+                &record.run_id,
+                AgentTaskAdvance::BindRunnerExecution,
+                |stored, write| {
+                    let job_id = stored.runner_job_id().map(str::to_owned);
+                    stored.set_runner_binding(
+                        write,
+                        Some(failure.identity.runner_id),
+                        job_id.as_deref(),
+                    );
+                    stored.set_remote_workspace(failure.remote_workspace);
+                    stored.set_remote_run_id(&remote_run_id);
+                    annotate(stored);
+                    true
+                },
+            )?
             .expect("remote dispatch annotation");
     }
     Ok(Some(record))
@@ -1557,9 +1580,19 @@ pub(crate) fn record_terminal_artifact_projection_in_store(
     let projection = match &runner {
         Ok(runner) => {
             if let Some(runner) = runner {
-                record
-                    .ensure_metadata_object()
-                    .insert("runner_id".into(), json!(runner));
+                *record = lifecycle_store
+                    .advance_when(
+                        &record.run_id,
+                        AgentTaskAdvance::BindRunnerExecution,
+                        |stored, write| {
+                            if stored.runner_id().is_some() {
+                                return false;
+                            }
+                            stored.set_runner_binding(write, Some(runner), None);
+                            true
+                        },
+                    )?
+                    .unwrap_or(lifecycle_store.read_record(&record.run_id)?);
             }
             let observation_store = lifecycle_store.open_observation_initialized()?;
             project_terminal_artifacts_in_store(&observation_store, record, aggregate)
@@ -1579,11 +1612,7 @@ pub(crate) fn record_terminal_artifact_projection_in_store(
     };
     *record = lifecycle_store
         .mutate_record(&record.run_id, |stored| {
-            let missing_runner = stored.runner_id().is_none();
             let metadata = stored.ensure_metadata_object();
-            if let (true, Ok(Some(runner))) = (missing_runner, runner) {
-                metadata.insert("runner_id".into(), json!(runner));
-            }
             metadata.insert("artifact_projection".into(), status);
             RecordMutation::RenewWorkspace
         })?
