@@ -17,10 +17,15 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const CACHE_SCHEMA: &str = "homeboy/dependency-output-cache/v2";
-/// Keep an idle tree for a week. Retain the existing count bound as well,
-/// since each entry contains a full dependency tree.
+/// Keep an idle tree for a week.
 const IDLE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const MAX_ENTRIES: usize = 8;
+/// Entries kept when the volume has room. The cache is shared by every
+/// component on the host, and one monorepo hydrates a dozen or more package
+/// roots per run: a bound smaller than that evicts each entry before the next
+/// run can restore it, so nothing ever hits (#19412).
+const MAX_ENTRIES: usize = 256;
+/// Entries kept once the volume runs low on free space.
+const LOW_SPACE_ENTRIES: usize = 8;
 const LAST_USED: &str = ".last-used";
 
 pub(super) struct OutputCache {
@@ -172,6 +177,17 @@ impl OutputCache {
 
     /// Opportunistic sweep, after dropping the current install's lease.
     pub(super) fn evict(&self) {
+        let limit = match (
+            fs4::available_space(&self.root),
+            fs4::total_space(&self.root),
+        ) {
+            (Ok(available), Ok(total)) => entry_limit(available, total),
+            _ => LOW_SPACE_ENTRIES,
+        };
+        self.evict_beyond(limit);
+    }
+
+    fn evict_beyond(&self, limit: usize) {
         let Ok(entries) = std::fs::read_dir(&self.root) else {
             return;
         };
@@ -184,7 +200,7 @@ impl OutputCache {
             .collect::<Vec<_>>();
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
         for (index, (used, path)) in entries.into_iter().enumerate() {
-            if index < MAX_ENTRIES && !is_expired(used) {
+            if index < limit && !is_expired(used) {
                 continue;
             }
             if let Ok(lock) = self.open_lock(&path) {
@@ -292,6 +308,16 @@ pub(super) fn optional_paths(plan: &DependencyProviderHydrationPlan) -> Vec<Path
         .filter(|output| output.kind == DependencyInstallOutputKind::OptionalDirectory)
         .map(|output| PathBuf::from(&output.path))
         .collect()
+}
+
+/// Each entry holds a full dependency tree, so keep many only while at least a
+/// quarter of the volume is free.
+fn entry_limit(available: u64, total: u64) -> usize {
+    if available >= total / 4 {
+        MAX_ENTRIES
+    } else {
+        LOW_SPACE_ENTRIES
+    }
 }
 
 fn last_used(path: &Path) -> Option<std::time::SystemTime> {
@@ -496,6 +522,41 @@ mod tests {
         fs::write(&archive, b"corrupt").unwrap();
         assert!(!cache.restore(&workspace));
         assert_eq!(fs::read_dir(&workspace).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn eviction_keeps_a_monorepo_of_installs_until_the_volume_runs_low() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("dependency-output-cache");
+        fs::create_dir(&root).unwrap();
+        let now = std::time::SystemTime::now();
+        let entries = (0..20_u64)
+            .map(|age| {
+                let entry = root.join(format!("{age:02x}").repeat(32));
+                fs::create_dir(&entry).unwrap();
+                File::create(entry.join(LAST_USED))
+                    .unwrap()
+                    .set_modified(now - Duration::from_secs(age * 60))
+                    .unwrap();
+                entry
+            })
+            .collect::<Vec<_>>();
+        let cache = OutputCache {
+            entry: entries[0].clone(),
+            root,
+            outputs: Vec::new(),
+            optional: Vec::new(),
+        };
+        let kept = || entries.iter().filter(|entry| entry.is_dir()).count();
+
+        cache.evict_beyond(entry_limit(25, 100));
+        assert_eq!(kept(), entries.len());
+
+        cache.evict_beyond(entry_limit(24, 100));
+        assert_eq!(kept(), LOW_SPACE_ENTRIES);
+        assert!(entries[..LOW_SPACE_ENTRIES]
+            .iter()
+            .all(|entry| entry.is_dir()));
     }
 
     #[test]
