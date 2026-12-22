@@ -4,6 +4,20 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.562.2] - 2026-12-22
+
+### Changed
+- Cook workspace binding as typed fields
+- count replacement blockers from run states without loading results
+- fold placement and admission leftovers into typed fields
+- delete retired compatibility paths and the tests that guard them
+
+### Fixed
+- keep a partial delivery's remaining scope on its source issue
+- say Closes when the agent completed the task, even without a repro
+- recover active jobs of a dead daemon scope on a shared store
+- honor ordered .buildignore includes in packages
+
 ## [0.562.1] - 2026-12-22
 
 ### Changed

@@ -3560,8 +3560,9 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
             .tasks
             .first()
             .and_then(|task| {
-                task.metadata
-                    .pointer("/cook_continuation_workspace/candidate_source_root")
+                homeboy::agents::agent_task::WorkspaceEvidence::Continuation
+                    .get(&task.metadata)
+                    .and_then(|evidence| evidence.get("candidate_source_root"))
                     .and_then(serde_json::Value::as_str)
             })
             .map(PathBuf::from)

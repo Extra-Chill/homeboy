@@ -10,6 +10,21 @@ pub fn capture(context: Value) -> Result<Value> {
     )
 }
 
+/// Caller checkout on a dispatch request (not a persisted run record).
+pub(crate) fn caller_workspace(request: &Value) -> Option<&Value> {
+    request
+        .get("caller_workspace")
+        .filter(|value| !value.is_null())
+}
+
+pub(crate) fn declares_caller_workspace(request: &Value) -> bool {
+    request.get("caller_workspace").is_some()
+}
+
+pub(crate) fn put_caller_workspace(request: &mut Value, workspace: Value) {
+    request["caller_workspace"] = workspace;
+}
+
 /// A child execution keeps the controller-owned checkout and original caller,
 /// independently of the worker's execution directory or ambient shell owner.
 pub fn inherit_ownership(target: &mut Value, source: &Value) {
