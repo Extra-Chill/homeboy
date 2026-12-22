@@ -10,7 +10,7 @@ use homeboy_extension_contract::api::v1::{
 
 use super::environment::execute_extension_runtime;
 use super::execute_idempotency::{self, IdempotencyClaim};
-use super::{ExtensionExecutionMode, ExtensionRunResult, ExtensionStepFilter};
+use super::{ExtensionExecutionMode, ExtensionRunResult, RunnerStepFilter};
 use crate::extension::catalog::{resolve_api, validate_operation_request};
 
 pub fn execute_run_request(
@@ -20,7 +20,7 @@ pub fn execute_run_request(
     inputs: Vec<(String, String)>,
     argv: Vec<String>,
     mode: ExtensionExecutionMode,
-    filter: &ExtensionStepFilter,
+    filter: &RunnerStepFilter,
     idempotency_key: String,
 ) -> ExtensionApiExecuteRequest {
     execute_run_request_with_control_plane(
@@ -45,7 +45,7 @@ pub fn execute_run_request_with_control_plane(
     inputs: Vec<(String, String)>,
     argv: Vec<String>,
     mode: ExtensionExecutionMode,
-    filter: &ExtensionStepFilter,
+    filter: &RunnerStepFilter,
     idempotency_key: String,
 ) -> ExtensionApiExecuteRequest {
     use homeboy_extension_contract::api::v1::{
@@ -266,7 +266,7 @@ fn invoke_once(
     let filter = request
         .step_filter
         .as_ref()
-        .map(|filter| ExtensionStepFilter {
+        .map(|filter| RunnerStepFilter {
             step: filter.step.clone(),
             skip: filter.skip.clone(),
         })
@@ -704,7 +704,7 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 ExtensionExecutionMode::Captured,
-                &ExtensionStepFilter::default(),
+                &RunnerStepFilter::default(),
                 "identity-run".to_string(),
             );
 
@@ -773,7 +773,7 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 ExtensionExecutionMode::Captured,
-                &ExtensionStepFilter::default(),
+                &RunnerStepFilter::default(),
                 "identity-replay".to_string(),
             );
             assert_eq!(

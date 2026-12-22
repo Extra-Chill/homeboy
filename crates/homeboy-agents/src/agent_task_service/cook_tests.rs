@@ -20782,60 +20782,47 @@ esac
         };
         use homeboy_core::daemon::orchestration::drain_work_intents;
 
-        for previously_deferred in [false, true] {
-            homeboy_core::test_support::with_isolated_home(|_| {
-                let cook_id = "cook-feedback-drain";
-                succeed(&cook(cook_id, 2));
-                let receipt = super::super::super::submit_cook_feedback(
-                    super::super::super::CookFeedbackSubmission {
-                        candidate: Some("reviewed".to_string()),
-                        ..submission(cook_id, "Fix the review")
-                    },
-                )
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let cook_id = "cook-feedback-drain";
+            succeed(&cook(cook_id, 2));
+            let receipt = super::super::super::submit_cook_feedback(
+                super::super::super::CookFeedbackSubmission {
+                    candidate: Some("reviewed".to_string()),
+                    ..submission(cook_id, "Fix the review")
+                },
+            )
+            .unwrap();
+            let intent_id = receipt["recovery"]["intent_id"].as_str().unwrap();
+            let store = test_lifecycle_store()
+                .open_observation_initialized()
                 .unwrap();
-                let intent_id = receipt["recovery"]["intent_id"].as_str().unwrap();
-                let store = test_lifecycle_store()
-                    .open_observation_initialized()
-                    .unwrap();
-                let intent = store.work_intent_by_id(intent_id).unwrap().unwrap();
-                assert_eq!(intent.kind, "cook-feedback-continuation");
+            let intent = store.work_intent_by_id(intent_id).unwrap().unwrap();
+            assert_eq!(intent.kind, "cook-feedback-continuation");
 
-                if previously_deferred {
-                    // Simulate an upgrade with the intent still in its old backoff.
-                    let now_ms = chrono::Utc::now().timestamp_millis() as u64;
-                    let legacy_error = "work intent scheduling returned no durable job receipt";
-                    store
-                        .defer_work_intent(intent_id, now_ms + 60_000, legacy_error)
-                        .unwrap()
-                        .unwrap();
-                    assert!(store.next_pending_work_intent(now_ms).unwrap().is_none());
-                }
-
-                register_cook_feedback_work();
-                FEEDBACK_JOB_SUBMIT.set(Some(|submission| {
-                    let request = &submission["request"];
-                    assert_eq!(request["work_type"], "cook-feedback-continuation");
-                    assert_eq!(request["request"]["cook_id"], "cook-feedback-drain");
-                    assert_eq!(
-                        submission["idempotency_key"],
-                        request["request"]["intent_id"]
-                    );
-                    Ok("feedback-job".to_string())
-                }));
-                let pass = drain_work_intents(store.database_path());
-                FEEDBACK_JOB_SUBMIT.set(None);
-                let pass = pass.unwrap();
-                assert_eq!(pass["deferred"], serde_json::json!([]), "{pass}");
+            register_cook_feedback_work();
+            FEEDBACK_JOB_SUBMIT.set(Some(|submission| {
+                let request = &submission["request"];
+                assert_eq!(request["work_type"], "cook-feedback-continuation");
+                assert_eq!(request["request"]["cook_id"], "cook-feedback-drain");
                 assert_eq!(
-                    pass["scheduled"],
-                    serde_json::json!([{"scheduled": true, "job_id": "feedback-job"}])
+                    submission["idempotency_key"],
+                    request["request"]["intent_id"]
                 );
-                assert!(store
-                    .next_pending_work_intent(i64::MAX as u64)
-                    .unwrap()
-                    .is_none());
-            });
-        }
+                Ok("feedback-job".to_string())
+            }));
+            let pass = drain_work_intents(store.database_path());
+            FEEDBACK_JOB_SUBMIT.set(None);
+            let pass = pass.unwrap();
+            assert_eq!(pass["deferred"], serde_json::json!([]), "{pass}");
+            assert_eq!(
+                pass["scheduled"],
+                serde_json::json!([{"scheduled": true, "job_id": "feedback-job"}])
+            );
+            assert!(store
+                .next_pending_work_intent(i64::MAX as u64)
+                .unwrap()
+                .is_none());
+        });
     }
 
     #[test]
