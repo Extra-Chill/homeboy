@@ -565,6 +565,16 @@ pub(super) fn run_gate_argv(
             result => return result,
         }
     }
+    // Every gate that reaches this point runs on this host. Runner-admitted
+    // Lab gates call `run_gate_argv_local` directly and never pass here.
+    if let Some(denial) = homeboy_core::placement_policy::local_denial() {
+        return Err(homeboy_core::placement_policy::local_denied_by_host_error(
+            &denial,
+            "gate has no Lab runner and would run on this host",
+            None,
+            None,
+        ));
+    }
     let replaced_environment = replaced_local.then(|| {
         let mut environment = gate_environment.clone();
         environment.lab_runner = None;

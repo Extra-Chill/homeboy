@@ -84,6 +84,7 @@ pub use command_runner::{
     provider_command_parts, run_provider_readiness_probe, ProviderReadinessInvocationCapacity,
     ProviderReadinessInvocationResult, PROVIDER_READINESS_RESULT_SCHEMA,
 };
+pub(crate) use dispatchability::enforce_agent_task_local_execution_policy;
 pub use dispatchability::{
     admit_deferred_plan_provider_dispatchability, admit_plan_provider_dispatchability,
     evaluate_provider_capacity_with_config, evaluate_provider_dispatchability,

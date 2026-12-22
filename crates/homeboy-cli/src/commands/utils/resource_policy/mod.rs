@@ -9,6 +9,7 @@ use crate::runner::runners::LabRunnerReadiness;
 use crate::commands::resources::{DoctorOutput, ResourceRecommendation};
 use serde::Serialize;
 
+pub(crate) use classification::is_step_coordination;
 use classification::{
     is_agent_task_local_control, is_bounded_agent_task_metadata_read,
     is_controller_owned_fanout_coordination, is_executable_agent_task_retry,
@@ -494,6 +495,7 @@ pub(crate) fn hot_command(command: &Commands) -> Option<HotCommand> {
         || is_controller_owned_fanout_coordination(command)
         || is_bounded_agent_task_metadata_read(command)
         || is_agent_task_local_control(command)
+        || is_step_coordination(command)
         || is_local_registry_management(command)
     {
         return None;
