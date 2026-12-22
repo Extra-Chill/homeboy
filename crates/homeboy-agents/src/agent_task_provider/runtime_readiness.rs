@@ -201,13 +201,11 @@ fn acquire_probe_permit_from_gate<'a>(
 }
 
 fn run_readiness_probe_with_gate(
-    provider: &AgentTaskExecutorProvider,
-    config: &Value,
-    credential_env: &[(String, String)],
+    provider_id: &str,
     gate: &ProviderReadinessProbeGate,
     probe_deadline: Instant,
     probe_timeout_ms: u64,
-    mode: Option<&str>,
+    probe: impl Fn(Duration) -> std::result::Result<ProviderReadinessInvocationResult, String>,
 ) -> std::result::Result<ProviderReadinessInvocationResult, String> {
     homeboy_engine_primitives::phase_timing::PhaseTimer::current()
         .time_with_outcome::<_, homeboy_core::Error>(
@@ -220,18 +218,11 @@ fn run_readiness_probe_with_gate(
                     let Some(remaining) = probe_deadline.checked_duration_since(Instant::now())
                     else {
                         result = Err(format!(
-                            "provider '{}' readiness invocation timed out after {} ms",
-                            provider.id, probe_timeout_ms
+                            "provider '{provider_id}' readiness invocation timed out after {probe_timeout_ms} ms"
                         ));
                         break;
                     };
-                    result = run_provider_readiness_probe_with_env_and_timeout(
-                        provider,
-                        config,
-                        credential_env,
-                        remaining,
-                        mode,
-                    );
+                    result = probe(remaining);
                     let should_retry = match &result {
                         Err(_) => true,
                         Ok(verdict) => {
@@ -543,13 +534,19 @@ pub(crate) fn readiness_verdict(
                                 let result =
                                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                         run_readiness_probe_with_gate(
-                                            &provider,
-                                            &config,
-                                            &credential_env,
+                                            &provider.id,
                                             probe_gate.as_ref(),
                                             probe_deadline,
                                             probe_timeout_ms,
-                                            probe_mode.as_deref(),
+                                            |remaining| {
+                                                run_provider_readiness_probe_with_env_and_timeout(
+                                                    &provider,
+                                                    &config,
+                                                    &credential_env,
+                                                    remaining,
+                                                    probe_mode.as_deref(),
+                                                )
+                                            },
                                         )
                                     }))
                                     .unwrap_or_else(|_| {
@@ -1309,40 +1306,24 @@ mod tests {
 
     #[test]
     fn readiness_timeout_is_shared_across_retries() {
-        let (_fake, provider, config, count) = pi_fixture(
-            "if [ ! -f \"$COUNT\" ]; then printf 'probe\\n' >> \"$COUNT\"; sleep 4; exit 1; fi; printf 'probe\\n' >> \"$COUNT\"; sleep 600",
-        );
-        // The budget only has to cover the first attempt's process startup on
-        // a loaded host; the retry never answers, so it always runs into the
-        // shared deadline whatever the budget is (#14832).
-        const BUDGET_MS: u64 = 10_000;
-        let gate = Box::leak(Box::new(ProviderReadinessProbeGate {
+        // Record the budget each attempt is given. Killing a probe that overruns
+        // it is `readiness_command_timeout_is_capped_to_the_absolute_deadline`.
+        let gate = ProviderReadinessProbeGate {
             active: Mutex::new(0),
             changed: Condvar::new(),
-        }));
-        let started = Instant::now();
-        let result = run_readiness_probe_with_gate(
-            &provider,
-            &config,
-            &[],
-            gate,
-            Instant::now() + Duration::from_millis(BUDGET_MS),
-            BUDGET_MS,
-            None,
-        );
-        match result {
-            Ok(verdict) => {
-                assert!(!verdict.ready);
-                assert_eq!(verdict.classification, "transient_failure");
-                assert!(verdict.remediation.contains("timed out"));
-            }
-            Err(error) => assert!(error.contains("timed out"), "{error}"),
-        }
-        // A fresh ten-second budget for the retry would take at least fourteen
-        // seconds, rather than sharing the original ten-second deadline.
-        assert!(started.elapsed() >= Duration::from_millis(BUDGET_MS - 500));
-        assert!(started.elapsed() < Duration::from_secs(12));
-        assert_eq!(probe_count(&count), 2);
+        };
+        let budgets = Mutex::new(Vec::new());
+        let attempt = Duration::from_millis(50);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let result = run_readiness_probe_with_gate("pi", &gate, deadline, 60_000, |remaining| {
+            budgets.lock().unwrap().push(remaining);
+            std::thread::sleep(attempt);
+            Err("probe failed".to_string())
+        });
+        assert_eq!(result.unwrap_err(), "probe failed");
+        let budgets = budgets.into_inner().unwrap();
+        assert_eq!(budgets.len(), 2);
+        assert!(budgets[1] <= budgets[0] - attempt, "{budgets:?}");
     }
 
     #[test]
