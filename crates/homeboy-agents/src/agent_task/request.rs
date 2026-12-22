@@ -6,7 +6,8 @@ use super::schema::request_schema;
 use super::{
     AgentTaskArtifactDeclaration, AgentTaskCapabilityEvidence, AgentTaskCapabilityRequirements,
     AgentTaskEvidenceRef, AgentTaskExecutor, AgentTaskLimits, AgentTaskOutcome, AgentTaskPolicy,
-    AgentTaskRuntimeTool, AgentTaskSourceRef, AgentTaskWorkspace,
+    AgentTaskRuntimeTool, AgentTaskSourceRef, AgentTaskWorkspace, CookTaskBaseline,
+    InitialCandidateBaseline, VerifiedCookBaseline,
 };
 use crate::agent_task_scheduler::ProviderRouteEvidence;
 
@@ -159,6 +160,9 @@ pub struct AgentTaskRequest {
     /// configured primary was dispatchable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_readiness_routing: Option<AgentTaskProviderReadinessRouting>,
+    /// The baselines a Cook dispatch bound to this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cook_baseline: Option<CookTaskBaseline>,
 }
 
 /// Which provider routes readiness skipped, and where rotation continues.
@@ -238,6 +242,34 @@ impl std::ops::Deref for AgentTaskExecutorRequest {
 }
 
 impl AgentTaskRequest {
+    pub fn initial_candidate_baseline(&self) -> Option<&InitialCandidateBaseline> {
+        self.cook_baseline.as_ref()?.initial_candidate.as_ref()
+    }
+
+    pub fn verified_cook_baseline(&self) -> Option<&VerifiedCookBaseline> {
+        self.cook_baseline.as_ref()?.verified.as_ref()
+    }
+
+    pub fn bind_initial_candidate_baseline(&mut self, baseline: InitialCandidateBaseline) {
+        self.cook_baseline
+            .get_or_insert_with(Default::default)
+            .initial_candidate = Some(baseline);
+    }
+
+    pub fn bind_verified_cook_baseline(&mut self, baseline: VerifiedCookBaseline) {
+        self.cook_baseline
+            .get_or_insert_with(Default::default)
+            .verified = Some(baseline);
+    }
+
+    pub(crate) fn clear_initial_candidate_baseline(&mut self) {
+        if let Some(baseline) = &mut self.cook_baseline {
+            baseline.initial_candidate = None;
+        }
+        self.cook_baseline
+            .take_if(|baseline| *baseline == Default::default());
+    }
+
     /// Provider routes readiness skipped before binding this task.
     pub fn readiness_skipped_routes(&self) -> &[ProviderRouteEvidence] {
         self.provider_readiness_routing

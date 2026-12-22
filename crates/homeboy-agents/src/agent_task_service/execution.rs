@@ -2413,7 +2413,7 @@ fn retryable_cook_attempt(
         ));
     };
     agent_task_lifecycle::reject_retired_plan_workspace_evidence(
-        &source_recipe_attempt.plan.metadata,
+        &source_recipe_attempt.plan,
         &source.run_id,
     )?;
     let any_outcome = |matches: fn(&crate::agent_task::AgentTaskOutcome) -> bool| {
@@ -2877,15 +2877,11 @@ fn normalize_dispatch_workspace_rebinding(
             evidence.remove(metadata);
         }
     }
-    if expected
-        .metadata
-        .get("cook_initial_candidate_baseline")
-        .is_none()
-    {
-        metadata.remove("cook_initial_candidate_baseline");
-    }
     if metadata.is_empty() && expected.metadata.is_null() {
         observed.metadata = Value::Null;
+    }
+    if expected.initial_candidate_baseline().is_none() {
+        observed.clear_initial_candidate_baseline();
     }
 }
 
@@ -3490,7 +3486,7 @@ mod tests {
     use crate::agent_task::{
         AgentTaskExecutor, AgentTaskLimits, AgentTaskOutcome, AgentTaskOutcomeStatus,
         AgentTaskPolicy, AgentTaskRequest, AgentTaskWorkspace, AgentTaskWorkspaceMode,
-        AGENT_TASK_REQUEST_SCHEMA,
+        InitialCandidateBaseline, AGENT_TASK_REQUEST_SCHEMA,
     };
     use crate::agent_task_scheduler::{
         AgentTaskExecutionContext, AgentTaskExecutorAdapter, AgentTaskManagedService,
@@ -3629,6 +3625,7 @@ mod tests {
                 runtime_tools: Vec::new(),
                 metadata: Value::Null,
                 provider_readiness_routing: None,
+                cook_baseline: None,
             }],
         )
     }
@@ -3968,7 +3965,7 @@ mod tests {
     ) {
         let context = homeboy_core::test_support::HermeticTestContext::new();
         let store = agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
-        let workspace = tempfile::tempdir().expect("workspace");
+        let workspace = tempfile::tempdir_in(context.temp_dir()).expect("workspace");
         let cook_id = "rooted-retry-cook";
         let run_id = "rooted-retry-attempt-1";
         let plan = one_task_plan("rooted-retry-plan", workspace.path());
@@ -4313,8 +4310,11 @@ mod tests {
                 "task_workspace": { "root": recipe_plan.tasks[0].workspace.root },
             }),
         );
-        first_attempt_style.tasks[0].metadata["cook_initial_candidate_baseline"] =
-            json!({ "commit": "abc" });
+        first_attempt_style.tasks[0].bind_initial_candidate_baseline(InitialCandidateBaseline {
+            source_root: None,
+            commit: "abc".to_string(),
+            tree: "def".to_string(),
+        });
         assert!(cook_retry_plans_match(&recipe_plan, &first_attempt_style));
 
         // A root move without an attestation of that exact root is still

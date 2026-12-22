@@ -171,8 +171,8 @@ fn recover_rearms_gate_feedback_promotion_refused_before_apply() {
         let store = test_lifecycle_store();
         let candidate = promotion.provenance["candidate_commit"].clone();
         let mut aggregate = store.read_aggregate(&run).unwrap();
-        aggregate.outcomes[0].metadata["gate_feedback_baseline"] =
-            json!({"candidate_commit": candidate});
+        aggregate.outcomes[0].gate_feedback_baseline =
+            Some(serde_json::from_value(candidate.clone()).unwrap());
         store
             .record_run_aggregate(&run, &options.identity.initial_plan, &aggregate)
             .unwrap();

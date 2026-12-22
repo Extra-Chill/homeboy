@@ -349,6 +349,7 @@ pub fn adopt_cook_candidate(
                 recovery.is_some() || adopted_source_never_executed(&record),
             )?,
             metadata: serde_json::json!({"adopted_candidate_ref": candidate_ref}),
+            previous_failure_set: None,
         });
         let finalization = super::recorded_finalization_receipt(&record.metadata).cloned();
         let status = finalization
@@ -542,13 +543,14 @@ pub fn adopt_cook_candidate(
         attempt: adopted_attempt,
         max_attempts: options.retry_policy.max_attempts,
         source_run_id: Some(record.run_id.clone()),
-        current_diff: gate_feedback_current_diff(&promotion),
+        current_diff: gate_feedback_current_diff(&promotion)?,
         review_form: adopted_review_form(
             lifecycle_store,
             &record.run_id,
             recovery.is_some() || adopted_source_never_executed(&record),
         )?,
         metadata: serde_json::json!({"adopted_candidate_ref": candidate_ref}),
+        previous_failure_set: None,
     });
     let attempt = AgentTaskCookAttemptReport {
         attempt: adopted_attempt,
@@ -1481,6 +1483,7 @@ mod reuse_tests {
                 runtime_tools: Vec::new(),
                 metadata: Value::Null,
                 provider_readiness_routing: None,
+                cook_baseline: None,
             }],
         )
     }

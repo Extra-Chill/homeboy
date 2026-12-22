@@ -299,7 +299,7 @@ fn sealed_cook_fields_change_only_through_their_own_transition() {
         }),
     };
     type Change = Box<dyn Fn(&mut AgentTaskRunRecord)>;
-    let cases: [(&str, Change, AgentTaskAdvance, AgentTaskAdvance); 2] = [
+    let cases: [(&str, Change, AgentTaskAdvance, AgentTaskAdvance); 3] = [
         (
             "detached admission",
             Box::new(|record| {
@@ -317,6 +317,12 @@ fn sealed_cook_fields_change_only_through_their_own_transition() {
             }),
             AgentTaskAdvance::CookContinuation,
             AgentTaskAdvance::DetachedHandoff,
+        ),
+        (
+            "the Cook baseline",
+            Box::new(|record| record.set_cook_baseline_for_test(Some(Default::default()))),
+            AgentTaskAdvance::CookBaseline,
+            AgentTaskAdvance::CookWorkspace,
         ),
     ];
     for (field, change, owner, other) in cases {
@@ -339,6 +345,7 @@ fn sealed_cook_fields_change_only_through_their_own_transition() {
             prepared.cook_continuation(),
             "{field}"
         );
+        assert_eq!(stored.cook_baseline(), prepared.cook_baseline(), "{field}");
     }
 }
 

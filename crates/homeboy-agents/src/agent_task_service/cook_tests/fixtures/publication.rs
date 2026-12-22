@@ -431,6 +431,7 @@ pub(super) fn exercise_real_git_base_advance(conflicting: bool, rewritten: bool)
                     candidate: None,
                     provider_readiness_routing: None,
                     provider_readiness_exhaustion: None,
+                    gate_feedback_baseline: None,
                 }],
                 events: Vec::new(),
                 artifact_lineage: Vec::new(),
@@ -1041,12 +1042,9 @@ pub(super) fn record_tracked_promotion_continuation_in_stores(
         "post_apply": true,
         "candidate_commit": immutable,
         "candidate": candidate,
-        "worktree_path": target,
-        "gate_feedback_baseline": {
-            "schema": "homeboy/agent-task-gate-feedback-baseline/v1",
-            "current_diff": patch
-        }
+        "worktree_path": target
     });
+    checkpoint["gate_feedback_baseline"] = serde_json::json!({ "current_diff": patch });
     lifecycle_store
         .record_promotion(&options.identity.initial_run_id, checkpoint)
         .unwrap();

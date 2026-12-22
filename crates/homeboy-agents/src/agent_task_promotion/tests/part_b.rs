@@ -2029,26 +2029,22 @@ fn gate_failure_preserves_the_pre_gate_candidate_baseline_for_feedback_retry() {
         report.status,
         AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
     );
-    let baseline = report.provenance["gate_feedback_baseline"].clone();
+    let baseline = report.gate_feedback_baseline.clone();
     assert_eq!(
-        checkpoint.expect("post-apply checkpoint").provenance["gate_feedback_baseline"],
+        checkpoint
+            .expect("post-apply checkpoint")
+            .gate_feedback_baseline,
         baseline
     );
-    assert!(baseline["current_diff"]
-        .as_str()
-        .is_some_and(|diff| !diff.is_empty()));
+    let baseline = baseline.expect("gate feedback baseline");
+    assert!(!baseline.current_diff.is_empty());
 
     let evidence_path = temp.path().join("feedback-evidence.patch");
-    let diff = baseline["current_diff"].as_str().unwrap();
+    let diff = baseline.current_diff.as_str();
     std::fs::write(&evidence_path, diff).unwrap();
-    let feedback_baseline = serde_json::json!({
-        "candidate_commit": report.provenance["candidate_commit"],
-        "current_diff": diff,
-        "candidate": report.candidate,
-    });
     crate::agent_task_candidate_tree::validate_gate_feedback_candidate_baseline(
         &workspace,
-        &feedback_baseline,
+        report.candidate.as_ref(),
     )
     .expect("exactly matching applied candidate is safe to retry");
 
@@ -2056,7 +2052,7 @@ fn gate_failure_preserves_the_pre_gate_candidate_baseline_for_feedback_retry() {
     assert!(
         crate::agent_task_candidate_tree::validate_gate_feedback_candidate_baseline(
             &workspace,
-            &feedback_baseline,
+            report.candidate.as_ref(),
         )
         .is_err()
     );

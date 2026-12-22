@@ -20,15 +20,37 @@ pub(crate) fn reject_retired_run_workspace_evidence(
             "superseded_by_run_id",
             "superseded_by_active_cook",
             "superseded_candidate",
+            "cook_repro_base",
+            "cook_prior_attempt_candidate_preservation",
         ],
     )
 }
 
 pub(crate) fn reject_retired_plan_workspace_evidence(
-    annotations: &serde_json::Value,
+    plan: &crate::agent_task_schedule::AgentTaskPlan,
     run_id: &str,
 ) -> homeboy_core::Result<()> {
-    reject_retired_workspace_evidence(annotations, run_id, &["cook_workspace_base"])
+    reject_retired_workspace_evidence(
+        &plan.metadata,
+        run_id,
+        &["cook_workspace_base", "cook_prepared_base_sha"],
+    )?;
+    plan.tasks.iter().try_for_each(|task| {
+        reject_retired_workspace_evidence(
+            &task.metadata,
+            run_id,
+            &["cook_initial_candidate_baseline", "verified_cook_baseline"],
+        )
+    })
+}
+
+/// Outcome metadata and promotion provenance written before the gate-feedback
+/// baseline became a typed field on both.
+pub(crate) fn reject_retired_gate_feedback_evidence(
+    evidence: &serde_json::Value,
+    run_id: &str,
+) -> homeboy_core::Result<()> {
+    reject_retired_workspace_evidence(evidence, run_id, &["gate_feedback_baseline"])
 }
 
 /// Reject the old layout without interpreting or transferring any old value.

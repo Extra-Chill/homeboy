@@ -2,24 +2,26 @@ use homeboy_core::git::run_git_trimmed;
 use homeboy_core::git::run_git_trimmed_with_env;
 use std::path::Path;
 
+use crate::agent_task::{AgentTaskCandidate, AgentTaskRequest};
 use homeboy_core::{Error, Result};
-use serde_json::Value;
+use serde::Deserialize;
 
 /// Authenticate a continuation against its immutable candidate, never patch evidence.
 pub(crate) fn validate_gate_feedback_candidate_baseline(
     root: &Path,
-    baseline: &Value,
-) -> Result<crate::agent_task::AgentTaskCandidate> {
-    let candidate: crate::agent_task::AgentTaskCandidate = serde_json::from_value(
-        baseline
-            .get("candidate_commit")
-            .cloned()
-            .unwrap_or(Value::Null),
-    )
-    .map_err(|_| invalid("non-recoverable: baseline has no immutable candidate; run a new Cook"))?;
-    crate::agent_task_promotion::validate_candidate_commit(root, &candidate)?;
+    baseline: Option<&AgentTaskCandidate>,
+) -> Result<AgentTaskCandidate> {
+    let candidate = baseline.ok_or_else(|| {
+        invalid("non-recoverable: baseline has no immutable candidate; run a new Cook")
+    })?;
+    crate::agent_task_promotion::validate_candidate_commit(root, candidate)?;
     validate_immutable_candidate_tree(root, &candidate.candidate_sha)?;
-    Ok(candidate)
+    Ok(candidate.clone())
+}
+
+/// The immutable candidate a gate-feedback request continues from.
+pub(crate) fn cook_loop_candidate(request: &AgentTaskRequest) -> Option<AgentTaskCandidate> {
+    AgentTaskCandidate::deserialize(request.inputs.pointer("/cook_loop/candidate_commit")?).ok()
 }
 
 pub(crate) fn validate_immutable_candidate_tree(root: &Path, candidate_sha: &str) -> Result<()> {
@@ -119,9 +121,8 @@ fn invalid(message: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
-    fn candidate_repo() -> (tempfile::TempDir, Value) {
+    fn candidate_repo() -> (tempfile::TempDir, AgentTaskCandidate) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         homeboy_test_support::git::output(root, &["init", "-b", "main"]);
@@ -139,16 +140,19 @@ mod tests {
         let tree = homeboy_test_support::git::output(root, &["rev-parse", "HEAD^{tree}"]);
         (
             temp,
-            json!({"candidate_commit":{"base_sha":base,"candidate_sha":sha,"tree_sha":tree}}),
+            AgentTaskCandidate {
+                excluded_dependency_paths: 0,
+                base_sha: base,
+                candidate_sha: sha,
+                tree_sha: tree,
+            },
         )
     }
 
     #[test]
     fn immutable_candidate_tree_accepts_exact_commit_and_rejects_dirty_state() {
         let (temp, baseline) = candidate_repo();
-        let sha = baseline["candidate_commit"]["candidate_sha"]
-            .as_str()
-            .unwrap();
+        let sha = baseline.candidate_sha.as_str();
         validate_immutable_candidate_tree(temp.path(), sha).unwrap();
         std::fs::write(temp.path().join("tracked.txt"), "drift\n").unwrap();
         assert!(validate_immutable_candidate_tree(temp.path(), sha).is_err());
@@ -157,13 +161,14 @@ mod tests {
     #[test]
     fn layered_remediation_uses_complete_candidate_commit() {
         let (temp, baseline) = candidate_repo();
-        let candidate = validate_gate_feedback_candidate_baseline(temp.path(), &baseline).unwrap();
+        let candidate =
+            validate_gate_feedback_candidate_baseline(temp.path(), Some(&baseline)).unwrap();
         assert_eq!(
             candidate.candidate_sha,
             homeboy_test_support::git::output(temp.path(), &["rev-parse", "HEAD"])
         );
         std::fs::write(temp.path().join("unrelated.txt"), "drift\n").unwrap();
-        assert!(validate_gate_feedback_candidate_baseline(temp.path(), &baseline).is_err());
+        assert!(validate_gate_feedback_candidate_baseline(temp.path(), Some(&baseline)).is_err());
     }
 
     #[test]
@@ -223,9 +228,7 @@ mod tests {
     #[test]
     fn patch_carried_baselines_are_non_recoverable() {
         let (temp, _) = candidate_repo();
-        let error =
-            validate_gate_feedback_candidate_baseline(temp.path(), &json!({"candidate":null}))
-                .unwrap_err();
+        let error = validate_gate_feedback_candidate_baseline(temp.path(), None).unwrap_err();
         assert!(error.message.contains("non-recoverable"));
     }
 }

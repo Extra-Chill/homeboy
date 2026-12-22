@@ -1319,6 +1319,21 @@ impl AgentTaskLifecycleStore {
         })
     }
 
+    /// Record baseline evidence through a revision-fenced lifecycle advance.
+    pub(crate) fn advance_cook_baseline(
+        &self,
+        run_id: &str,
+        update: impl Fn(&mut super::CookBaseline),
+    ) -> Result<Option<AgentTaskRunRecord>> {
+        self.advance_when(run_id, AgentTaskAdvance::CookBaseline, |record, write| {
+            let mut baseline = record.cook_baseline().cloned().unwrap_or_default();
+            update(&mut baseline);
+            record.set_cook_baseline(write, Some(baseline));
+            record.updated_at = Some(super::now_timestamp());
+            true
+        })
+    }
+
     /// Set the original caller checkout on a live admission, never replacing it.
     pub fn bind_caller_workspace(
         &self,
@@ -1749,6 +1764,7 @@ impl AgentTaskLifecycleStore {
             let mut record = self.read_record(run_id)?;
             let guard = RecordWriteGuard::annotation(&record);
             let workspace = record.cook_workspace_binding().cloned();
+            let baseline = record.cook_baseline().cloned();
             let cancellation = record.cancellation().cloned();
             let mutation = mutate(&mut record).into();
             if !matches!(mutation, RecordMutation::Skip)
@@ -1775,6 +1791,7 @@ impl AgentTaskLifecycleStore {
                 }
             }
             record.set_cook_workspace_binding(&SealedWrite(()), workspace);
+            record.set_cook_baseline(&SealedWrite(()), baseline);
             write_record_fenced(
                 self,
                 &record,

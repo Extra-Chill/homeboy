@@ -1128,7 +1128,7 @@ mod tests {
                 // report, candidate diff included.
                 result: ControlPlaneActionPayload {
                     schema: "test/result".to_string(),
-                    data: serde_json::json!({"provenance": {"gate_feedback_baseline": {
+                    data: serde_json::json!({"promotion": {"gate_feedback_baseline": {
                         "current_diff": format!("{marker}{}", "d".repeat(2 * 1024 * 1024)),
                     }}}),
                 },

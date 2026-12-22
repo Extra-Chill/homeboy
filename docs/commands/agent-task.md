@@ -967,7 +967,7 @@ homeboy agent-task cook --prompt @task.md --to-worktree project@fix-reload \
 
 - Before the provider starts, Cook runs each repro against a detached checkout
   of the pinned base, in the same placement and gate environment as the gates.
-  The result is recorded on the Cook's first run as `cook_repro_base`.
+  The result is recorded on the Cook's first run as `cook_baseline.repro_base`.
 - If a repro passes on the base, it does not reproduce the issue. The Cook
   stops before dispatch with the outcome `repro_passes_on_base` and a next
   action: change the repro to a command that fails on this base.

@@ -49,12 +49,13 @@ fn reconcile_releases_recorded_cook_reservations_without_reading_payloads() {
         for i in 0..COOKS {
             let cook = format!("recorded-cook-{i}");
             let mut row = observations.get_run(&cook).unwrap().unwrap().metadata_json;
-            row["agent_task_run"]["metadata"]["gate_feedback_baseline"]["current_diff"] =
+            row["agent_task_run"]["metadata"]["cook_delivery"]["artifacts"]["promotion"]
+                ["gate_feedback_baseline"]["current_diff"] =
                 json!(format!("{cook}: {}", "x".repeat(64 * 1024)));
             let stored = observations.update_run_metadata(&cook, row).unwrap();
             assert!(
-                stored.metadata_json["agent_task_run"]["metadata"]["gate_feedback_baseline"]
-                    ["current_diff"]["metadata_payload"]
+                stored.metadata_json["agent_task_run"]["metadata"]["cook_delivery"]["artifacts"]
+                    ["promotion"]["metadata_payload"]
                     .is_object()
             );
         }
@@ -87,7 +88,9 @@ fn reconcile_releases_recorded_cook_reservations_without_reading_payloads() {
 
         // Positive control: a payload consumer still reads and hydrates it.
         let record = store.read_record_bounded("recorded-cook-0").unwrap();
-        assert!(record.metadata["gate_feedback_baseline"]["current_diff"].is_string());
+        assert!(record.metadata["cook_delivery"]["artifacts"]["promotion"]
+            ["gate_feedback_baseline"]["current_diff"]
+            .is_string());
         assert!(payload_file_reads_for_test() > before);
     });
 }

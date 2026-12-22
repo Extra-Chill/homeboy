@@ -788,7 +788,7 @@ pub(super) fn run_preflight_cook_execution(
         }
     });
     if let Some(prepared_base_sha) = &args.prepared_base_sha {
-        initial_plan.metadata["cook_prepared_base_sha"] = Value::String(prepared_base_sha.clone());
+        initial_plan.cook_prepared_base_sha = Some(prepared_base_sha.clone());
     }
     // Empty recipe title delegates to the validated agent form after candidate gates.
     let title = args.title.clone().unwrap_or_default();

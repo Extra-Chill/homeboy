@@ -141,6 +141,8 @@ pub(crate) use lifecycle_store::{
 pub use lifecycle_transport_proxy::*;
 pub use logs_projection::*;
 pub use private_attachment::*;
+mod cook_baseline;
+pub use cook_baseline::{CookBaseline, PriorAttemptCandidate};
 mod cook_workspace_binding;
 pub use cook_workspace_binding::*;
 pub use promotion_state::{PromotionProgress, PromotionProgressFrame};

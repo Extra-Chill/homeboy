@@ -72,9 +72,17 @@ pub struct AgentTaskPromotionReport {
     pub verified_base: Option<AgentTaskPromotionVerifiedBase>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_integrity_evidence: Option<RepositoryIntegrityEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_feedback_baseline: Option<GateFeedbackBaseline>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub provenance: Value,
     pub operator_notification: AgentTaskPromotionNotification,
+}
+
+/// The applied candidate's state captured before gates can create files.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GateFeedbackBaseline {
+    pub current_diff: String,
 }
 
 /// The single durable projection of deterministic gate evidence for a promoted
@@ -87,6 +95,21 @@ pub struct AgentTaskPromotionGateOutcome {
 }
 
 impl AgentTaskPromotionReport {
+    /// The applied state gate feedback continues from. Refuses a report whose
+    /// provenance still carries the retired untyped copy.
+    pub(crate) fn recorded_gate_feedback_baseline(
+        &self,
+    ) -> homeboy_core::Result<Option<&GateFeedbackBaseline>> {
+        crate::agent_task_lifecycle::reject_retired_gate_feedback_evidence(
+            &self.provenance,
+            self.source
+                .run_id
+                .as_deref()
+                .unwrap_or(&self.source.task_id),
+        )?;
+        Ok(self.gate_feedback_baseline.as_ref())
+    }
+
     /// Whether all declared gates passed on the candidate.
     pub fn finalization_eligible(&self) -> bool {
         !self.deterministic_gates.is_empty() && self.finalization_blocking_gates().next().is_none()
