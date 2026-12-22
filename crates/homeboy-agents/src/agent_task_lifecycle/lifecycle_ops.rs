@@ -7131,9 +7131,22 @@ pub(crate) fn resolve_run_id_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
 ) -> Result<String> {
+    match lifecycle_store.open_observation_without_repair() {
+        Ok(observations) => resolve_run_id_in_observations(&observations, run_id),
+        Err(error) if error.code == ErrorCode::ObservationStoreBusy => Err(error),
+        Err(_) => Ok(sanitize_run_id(run_id)),
+    }
+}
+
+/// [`resolve_run_id_in_store`] using an already-open observation store.
+pub(crate) fn resolve_run_id_in_observations(
+    observations: &homeboy_core::observation::ObservationStore,
+    run_id: &str,
+) -> Result<String> {
     let run_id = sanitize_run_id(run_id);
-    match lifecycle_store.read_cook_index(&run_id) {
-        Ok(index) => Ok(index.latest_run_id),
+    match store::cook_index_from_observations(observations, &run_id) {
+        Ok(Some(index)) => Ok(index.latest_run_id),
+        Ok(None) => Ok(run_id),
         // A busy store is not "no Cook alias": falling through would spend a
         // second read-only busy budget on the record read that follows, so a
         // contended durable read took twice its bound (#14832).

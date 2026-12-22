@@ -151,6 +151,24 @@ pub struct AgentTaskOrchestrationCandidates<'a> {
     pub active_promotion: bool,
 }
 
+/// One agent-task run's state facts by its primary key.
+const AGENT_TASK_RUN_STATE_QUERY: &str = "
+    SELECT json_extract(metadata_json, '$.agent_task_run.schema'),
+           json_extract(metadata_json, '$.agent_task_run.lifecycle.execution.state'),
+           COALESCE(json_type(metadata_json, '$.agent_task_aggregate'), 'null') <> 'null'
+    FROM runs
+    WHERE id = ?1
+";
+
+/// The scalar state facts of one agent-task run row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentTaskRunStateRow {
+    pub schema: Option<String>,
+    pub state: Option<String>,
+    /// Whether the row holds an aggregate result, inline or externalized.
+    pub has_aggregate: bool,
+}
+
 /// One run by its primary key.
 const GET_RUN_QUERY: &str = r#"
     SELECT id, kind, component_id, started_at, finished_at, status, command, cwd,
@@ -1695,6 +1713,26 @@ impl ObservationStore {
             })
         };
         result.map_err(|error| self.read_error("check run metadata", error))
+    }
+
+    /// Read an agent-task run's state from its row without decoding the record
+    /// or its aggregate.
+    pub fn agent_task_run_state(&self, run_id: &str) -> Result<Option<AgentTaskRunStateRow>> {
+        validate_required("run_id", run_id)?;
+        self.connection
+            .prepare_cached(AGENT_TASK_RUN_STATE_QUERY)
+            .and_then(|mut query| {
+                query
+                    .query_row([run_id], |row| {
+                        Ok(AgentTaskRunStateRow {
+                            schema: row.get(0)?,
+                            state: row.get(1)?,
+                            has_aggregate: row.get(2)?,
+                        })
+                    })
+                    .optional()
+            })
+            .map_err(|error| self.read_error("read agent-task run state", error))
     }
 
     /// Follow a durable resource alias and read its run in one query.
