@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.3.9] - 2026-12-22
+
+### Fixed
+- send failing tests to the next attempt despite an earlier setup error
+
 ## [4.3.8] - 2026-12-22
 
 ### Fixed
