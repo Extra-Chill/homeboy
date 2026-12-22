@@ -497,7 +497,8 @@ pub fn refresh_mirrored_daemon_evidence(
     run: &RunRecord,
 ) -> Result<homeboy_core::observation::runs_service::runner_evidence::MirroredRunRefresh> {
     use homeboy_core::observation::runs_service::runner_evidence::MirroredRunRefresh;
-    let Some((runner_id, job_id)) = mirrored_runner_job_identity(run) else {
+    let Some((runner_id, job_id)) = homeboy_core::observation::runs_service::lab_run_lineage(run)
+    else {
         return Ok(MirroredRunRefresh {
             run: run.clone(),
             job: None,
@@ -830,33 +831,6 @@ pub fn runner_job_log_snapshot_for_session_until(
             )
         })?,
     })
-}
-
-pub fn mirrored_runner_job_identity(run: &RunRecord) -> Option<(String, String)> {
-    let lab_identity = || {
-        let lab = run.metadata_json.get("lab")?;
-        Some((
-            lab.pointer("/runner/id")
-                .or_else(|| lab.get("runner_id"))
-                .and_then(Value::as_str)?,
-            lab.pointer("/remote_job/id")
-                .or_else(|| lab.get("remote_job_id"))
-                .and_then(Value::as_str)?,
-        ))
-    };
-    let execution_identity = || {
-        let record = run.metadata_json.get("runner_execution_record")?;
-        Some((
-            record.get("runner_id").and_then(Value::as_str)?,
-            record
-                .get("job_id")
-                .or_else(|| record.get("execution_id"))
-                .and_then(Value::as_str)?,
-        ))
-    };
-    lab_identity()
-        .or_else(execution_identity)
-        .map(|(runner_id, job_id)| (runner_id.to_string(), job_id.to_string()))
 }
 
 fn fetch_daemon_job(runner_id: &str, job_id: &str) -> Result<Job> {
