@@ -83,6 +83,17 @@ pub struct LintRunWorkflowResult {
     pub extension_phase_timings: Vec<ExtensionPhaseTiming>,
 }
 
+impl LintRunWorkflowResult {
+    /// The base failure that left this run's findings without a verdict.
+    pub(crate) fn invalid_base(&self) -> Option<&lint_baseline::LintBaseFailure> {
+        let provenance = self.baseline_provenance.as_ref()?;
+        (self.infrastructure_failure
+            && provenance.resolution == lint_baseline::LintBaselineResolution::BaselineInvalid)
+            .then_some(provenance.base_failure.as_ref())
+            .flatten()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScopedLintRun {
     pub(crate) glob: String,

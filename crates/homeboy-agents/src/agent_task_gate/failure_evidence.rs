@@ -837,8 +837,8 @@ pub(super) fn homeboy_gate_diagnostic(stdout: &str, stderr: &str) -> Option<Stri
 /// example, test runners use it too). Require Homeboy's structured error
 /// envelope, or a Homeboy runner result whose own verdict is an
 /// infrastructure failure (`failure.category: infrastructure` or
-/// `harness_error`, such as a `--changed-since` comparison checkout that
-/// could not be measured), so an ordinary tool failure remains candidate
+/// `harness_error`) or a `--changed-since` base that could not be measured
+/// (`failure.category: baseline_invalid`), so an ordinary tool failure remains candidate
 /// feedback.
 ///
 /// Returns the setup error itself (the envelope's message, else its summary,
@@ -865,11 +865,11 @@ pub(crate) fn homeboy_gate_setup_failure(
             .get("data")
             .filter(|data| data.is_object())
             .unwrap_or(&result);
-        if data
-            .pointer("/failure/category")
-            .and_then(serde_json::Value::as_str)
-            == Some("infrastructure")
-            || data.get("harness_error") == Some(&serde_json::Value::Bool(true))
+        if matches!(
+            data.pointer("/failure/category")
+                .and_then(serde_json::Value::as_str),
+            Some("infrastructure" | "baseline_invalid")
+        ) || data.get("harness_error") == Some(&serde_json::Value::Bool(true))
         {
             return Some(
                 text(data.pointer("/failure/summary"))
