@@ -26,6 +26,7 @@ use homeboy_engine_primitives::text::short_sha;
 use homeboy_lifecycle_contract::RunExecutionState;
 use std::path::{Path, PathBuf};
 
+use crate::agent_task_lifecycle;
 use serde_json::Value;
 
 use crate::agent_task_lifecycle::AgentTaskLifecycleStore;
@@ -116,7 +117,7 @@ fn foreign_destination_owner(
 pub(crate) fn require_destination_free_of_live_cook(
     lifecycle_store: &AgentTaskLifecycleStore,
     options: &CookRequest,
-) -> Result<Option<Value>> {
+) -> Result<Option<agent_task_lifecycle::ActiveCookWorkspaceOwner>> {
     let registered = homeboy_core::worktree::resolve_workspace_ref_if_present_in_root(
         &options.workspace.to_worktree,
         &lifecycle_store.data_root(),
@@ -138,11 +139,11 @@ pub(crate) fn require_destination_free_of_live_cook(
     else {
         return Ok(None);
     };
-    Ok(Some(serde_json::json!({
-        "cook_id": owner_cook,
-        "worktree": options.workspace.to_worktree,
-        "path": path,
-    })))
+    Ok(Some(agent_task_lifecycle::ActiveCookWorkspaceOwner {
+        cook_id: owner_cook,
+        worktree: options.workspace.to_worktree.clone(),
+        path,
+    }))
 }
 
 /// Classify the destination's native lifecycle owner. Returns `None` unless
