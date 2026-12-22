@@ -37,7 +37,7 @@ ask it rather than re-deriving the answer.
 | What happens to a ledger job across restart? | `JobStore::restart_disposition` (`api_jobs/store/restart_disposition.rs`) supplies startup recovery and status evidence from the same ownership rules. |
 | Can it admit new root work? | `DaemonStatus::admits_work`. |
 | Does a live daemon need replacement? | `stale_daemon_action` (`daemon/control.rs`), independent of the active job count. |
-| Is it shutting down? | The `serve` shutdown flag (SIGINT/SIGTERM or a requested stop). Once set, the daemon stops accepting connections, marks its lease stopping (`replacement_stop`), and workflow drivers yield at the next step boundary for the successor. |
+| Is it shutting down? | The `serve` shutdown flag (SIGINT/SIGTERM or a requested stop). Once set, the daemon stops accepting connections, marks its lease stopping (`replacement_stop`), and workflow drivers yield at the next step boundary for the successor. A step launch that began before the stop records its child before the daemon exits; a later one is refused and left waiting for the successor (`begin_step_spawn`). |
 | What should recovery do next? | `recovery_actions::plan_recovery`, named on the wire as a `lifecycle_plan::Plan`. |
 | Which recovery commands exist? | `recovery_actions`, which defines each `homeboy daemon *` invocation once, as argv. |
 | When does an idle daemon stop itself? | `lifetime.rs`. |

@@ -22,6 +22,7 @@
 //! | 14 | Daemon stop/start with Cook step held; resume once | `execution_step_chaos::execution_step_survives_daemon_stop_start` |
 //! | 15 | Host reboot kills the daemon; `workflow status` reads without starting one (#20091) | `workflow_status_after_a_killed_daemon_reads_without_starting_one` |
 //! | 16 | Binary replaced under a chain that never goes idle (#20827) | `binary_replacement_under_a_self_admitting_workflow_chain` |
+//! | 17 | Daemon stopped, or killed, between starting a step's child and recording it (#21071) | `stop_mid_step_spawn_hands_over_the_child` and `kill_mid_step_spawn_never_spawns_again` |
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -1167,4 +1168,139 @@ fn binary_replacement_under_a_self_admitting_workflow_chain() {
         new_pid,
         "one replacement finishes the chain"
     );
+}
+
+/// Case 17 (#21071): a requested stop lets a starting step record its child,
+/// and the next daemon adopts it.
+#[cfg(unix)]
+#[test]
+fn stop_mid_step_spawn_hands_over_the_child() {
+    interrupted_step_spawn_case(libc::SIGTERM);
+}
+
+/// Case 17, crash: the child's identity died with the daemon, so the next one
+/// fails the step rather than start a second process.
+#[cfg(unix)]
+#[test]
+fn kill_mid_step_spawn_never_spawns_again() {
+    interrupted_step_spawn_case(libc::SIGKILL);
+}
+
+#[cfg(unix)]
+fn interrupted_step_spawn_case(signal: libc::c_int) {
+    use homeboy_core::test_support::{HermeticDaemonGuard, HermeticTestContext, TestBinary};
+    use serde_json::{json, Value};
+
+    let context = HermeticTestContext::new();
+    let run = |args: &[&str]| -> Value {
+        let output = context
+            .command(TestBinary::HomeboyFixture)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let wait = |what: &str, predicate: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !predicate() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // Only the first daemon holds a started child at the gate.
+    let gate = context.root().join("spawn");
+    let stderr = context.root().join("daemon.stderr");
+    let _daemon = HermeticDaemonGuard::new(&context, TestBinary::HomeboyFixture);
+    let mut reaper = Reaper::default();
+    reaper.children.push(
+        context
+            .command(TestBinary::HomeboyFixture)
+            .args(["daemon", "serve", "--addr", "127.0.0.1:0"])
+            .env("HOMEBOY_TEST_STEP_SPAWN_GATE", &gate)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = i64::from(reaper.children[0].id());
+    wait("the first daemon serves", &mut || {
+        let current = run(&["daemon", "status"]);
+        serving_and_admitting(&current["data"]) && daemon_pid(&current["data"]) == pid
+    });
+
+    let spawns = context.root().join("spawns");
+    let finish = context.root().join("finish");
+    let definition = context.root().join("spawn.json");
+    std::fs::write(
+        &definition,
+        json!({
+            "schema": "homeboy/workflow/v1", "id": "interrupted-spawn",
+            "steps": [{"id": "work", "exec": {"program": "sh", "args": [
+                "-c", "echo $$ >> \"$1\"; while [ -e \"$1\" ] && [ ! -e \"$2\" ]; do sleep 0.05; done",
+                "work", spawns, finish
+            ]}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let admitted = run(&["workflow", "run", definition.to_str().unwrap()]);
+    let instance = admitted["data"]["instance"].as_str().unwrap();
+    let spawned = || std::fs::read_to_string(&spawns).unwrap_or_default();
+    wait("the step's child starts unrecorded", &mut || {
+        gate.exists() && spawned().ends_with('\n')
+    });
+    let child = spawned();
+
+    // SAFETY: signalling the daemon this test spawned and has not reaped.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, signal) }, 0);
+    if signal == libc::SIGTERM {
+        // Record the child only once the stop is seen waiting for it.
+        wait("the stop waits for the starting step", &mut || {
+            assert!(
+                reaper.children[0].try_wait().unwrap().is_none(),
+                "the daemon exited before its starting step recorded a child"
+            );
+            std::fs::read_to_string(&stderr)
+                .unwrap()
+                .contains("waiting for a starting step")
+        });
+        std::fs::write(gate.with_extension("release"), "").unwrap();
+    }
+    wait("the first daemon exits", &mut || {
+        reaper.children[0].try_wait().unwrap().is_some()
+    });
+
+    run(&["daemon", "ensure-running"]);
+    if signal == libc::SIGTERM {
+        std::fs::write(&finish, "").unwrap();
+    }
+    let expected = if signal == libc::SIGTERM {
+        "succeeded"
+    } else {
+        "failed"
+    };
+    wait("the workflow settles under the next daemon", &mut || {
+        // `runs show` exits nonzero for a failed run, so read its output as is.
+        let output = context
+            .command(TestBinary::HomeboyFixture)
+            .args(["runs", "show", instance])
+            .output()
+            .unwrap();
+        let shown: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let status = shown["data"]["status"].as_str().unwrap();
+        assert!(
+            status == "running" || status == expected,
+            "expected {expected}: {shown}"
+        );
+        status == expected
+    });
+    std::fs::write(&finish, "").unwrap();
+    assert_eq!(spawned(), child, "the step's process started once");
 }
