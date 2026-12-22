@@ -1,7 +1,9 @@
 # Wave 8.0 (#19285): literal metadata accesses found by metadata_key_ratchet.
 # Annotation = diagnostic, provenance, or presentation; decisional = input to
 # execution or lifecycle decisions (migrate Cook state through #19262).
-# This lexical inventory also includes non-Cook metadata in the scanned crates.
+# Other = metadata of the named object, never AgentTaskRunRecord.metadata; the
+# scanner cannot see types, so each entry was reviewed by reading its accesses.
+# A key also used on a run record stays annotation or decisional.
 annotation acceptance_repair_lineage
 annotation accepted_at
 annotation actionable
@@ -103,101 +105,52 @@ annotation stream_uri
 annotation terminal_json_result
 annotation unavailable_reason
 annotation visibility
-decisional acceptance
 decisional acceptance_repair
 decisional acceptance_requirement
 decisional active_provider
-decisional agent_task_terminal_state
-decisional artifact
 decisional artifact_projection
-decisional attempt_dispatch
 decisional cancelled_stale_running
 decisional candidate
-decisional candidate_adoption
 decisional candidate_adoption_cancel_requested_at
-decisional candidate_adoption_recovery
 decisional candidate_adoption_replacements
 decisional candidate_preserved
-decisional candidate_selection
-decisional candidate_sha
-decisional candidate_status
-decisional capability_evidence
-decisional capability_requirements
-decisional component
 decisional control_plane
 decisional control_plane_submission
 decisional controller_identity
-decisional cook_admission_key
 decisional cook_attempt
 decisional cook_delivery
 decisional cook_dispatch_acceptance_receipts
 decisional cook_id
 decisional cook_index
-decisional cook_loop
 decisional cook_operation_claims
 decisional cook_progress
-decisional cook_provider_route_overrides
 decisional cook_repository_identity
 decisional cook_retry_placement
-decisional cook_retry_policy
 decisional cook_retry_recipe_recovery
-decisional cook_timeout_overrides
 decisional current_phase
 decisional detached_cook_handoff_cancellation
-decisional execution_provider
-decisional executor
-decisional executor_artifact_finalized
 decisional exit_code
-decisional expected_artifacts
 decisional explicit_cwd_cleanliness_admission
 decisional fanout
 decisional fresh_attempt_workspace_reset
-decisional gate_contract_validation
 decisional gate_guided_attempt_workspace
-decisional gate_workspace
-decisional generic_lab_command_replay
 decisional handoff_acceptance
-decisional homeboy_empty_attempt_verified
-decisional homeboy_ownership_handoff
-decisional homeboy_prompt_base_instructions
-decisional idempotency_key
-decisional intentional_no_change
-decisional intentional_no_change_verified
 decisional interrupted_owner
-decisional lab
 decisional lab_pre_execution_circuit
-decisional lab_priority
 decisional local_command
 decisional local_provider_ownership
 decisional lost_accepted_runner_job
 decisional managed_service_supervisor
-decisional managed_services
 decisional materialization_execution_ids
 decisional materialization_owner
 decisional materialization_resume
-decisional matrix_axes
-decisional model
-decisional next_action
-decisional no_change_relative_to_candidate
 decisional operator_acceptance
-decisional optional_failure
-decisional parent_run_id
 decisional partial_delivery
-decisional pending_operator_feedback
-decisional plan_id
 decisional pre_execution_recovery
-decisional prompt_input_v1
-decisional provider
-decisional provider_budget_consumed
-decisional provider_handle
-decisional provider_handles
 decisional provider_rotation
-decisional provider_run_id
 decisional provider_run_ids
 decisional provider_state
-decisional publication
 decisional publication_identity
-decisional queue_only
 decisional reclaimed_stale_running
 decisional recovered_controller_disconnect
 decisional recovery_review_form
@@ -208,25 +161,74 @@ decisional retries
 decisional retry_of
 decisional retry_origin
 decisional retry_root
-decisional route
-decisional run_id
 decisional runner_availability
-decisional runner_exec_artifact_declarations
-decisional runner_exec_declaration_promotions
-decisional runner_exec_directory_promotions
-decisional runner_exec_phase
 decisional runner_execution_context
 decisional runner_execution_runtime
 decisional runner_job_last_seen_at
 decisional runner_queue
 decisional source_checkout
-decisional source_provenance
 decisional source_snapshot
 decisional stop_reason
-decisional task_ids
 decisional terminal_failure_classification
 decisional terminal_phase
-decisional timeout_recovery
-decisional workspace
-decisional workspace_root
 decisional worktree_provision
+other acceptance AgentTaskPlan
+other agent_task_terminal_state observation::RunRecord
+other artifact AgentTaskArtifact
+other attempt_dispatch AgentTaskPlan
+other candidate_adoption AgentTaskOutcome
+other candidate_adoption_recovery AgentTaskOutcome
+other candidate_selection AgentTaskOutcome
+other candidate_sha observation::ArtifactRecord
+other candidate_status AgentTaskOutcome
+other capability_evidence AgentTaskRequest
+other capability_requirements AgentTaskRequest
+other component AgentTaskRequest, AgentTaskPlan
+other cook_admission_key AgentTaskPlan
+other cook_loop AgentTaskRequest
+other cook_provider_route_overrides AgentTaskPlan
+other cook_retry_policy AgentTaskPlan
+other cook_timeout_overrides AgentTaskPlan
+other execution_provider observation::RunRecord
+other executor AgentTaskOutcome
+other executor_artifact_finalized AgentTaskArtifact
+other expected_artifacts AgentTaskOutcome
+other gate_contract_validation AgentTaskPlan
+other gate_workspace AgentTaskPlan
+other generic_lab_command_replay AgentTaskPlan
+other homeboy_empty_attempt_verified AgentTaskOutcome
+other homeboy_ownership_handoff observation::RunRecord
+other homeboy_prompt_base_instructions AgentTaskRequest
+other idempotency_key control_plane_submission binding
+other intentional_no_change AgentTaskCookLoopOptions
+other intentional_no_change_verified AgentTaskOutcome
+other lab observation::RunRecord
+other lab_priority AgentTaskPlan
+other managed_services AgentTaskRequest, AgentTaskOutcome
+other matrix_axes AgentTaskOutcome
+other model AgentTaskOutcome, AgentTaskRunProviderHandle
+other next_action AgentTaskOutcome
+other no_change_relative_to_candidate AgentTaskCookLoopReport
+other optional_failure AgentTaskOutcome
+other parent_run_id observation::RunRecord
+other pending_operator_feedback AgentTaskCookLoopOptions
+other plan_id control_plane_submission binding
+other prompt_input_v1 AgentTaskPlan
+other provider AgentTaskOutcome
+other provider_budget_consumed AgentTaskOutcome
+other provider_handle AgentTaskOutcome
+other provider_handles AgentTaskOutcome
+other provider_run_id AgentTaskOutcome
+other publication AgentTaskRequest, AgentTaskOutcome
+other queue_only control_plane_submission binding
+other route ProviderRuntimeLifecycle
+other run_id AgentTaskOutcome, control_plane_submission binding
+other runner_exec_artifact_declarations observation::RunRecord
+other runner_exec_declaration_promotions observation::RunRecord
+other runner_exec_directory_promotions observation::RunRecord
+other runner_exec_phase observation::RunRecord
+other source_provenance AgentTaskOutcome, AgentTaskArtifact, Lab offload context
+other task_ids control_plane_submission binding
+other timeout_recovery AgentTaskOutcome
+other workspace AgentTaskRequest
+other workspace_root AgentTaskArtifact

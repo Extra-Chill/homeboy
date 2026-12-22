@@ -1,6 +1,7 @@
 //! Wave 8.0 (#19285): freeze literal top-level metadata accesses, not JSON schemas.
 //! This is a lexical guard, not Rust type or data-flow analysis. It also sees
 //! request/outcome accesses spelled `metadata`, and does not infer computed keys.
+//! Reviewed keys of those other objects are listed as `other` with their owner.
 
 use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,6 +9,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const ALLOWLIST: &str = include_str!("fixtures/run_metadata_keys.txt");
+
+/// Parse `<class> <key>`, or `other <key> <owning object>` for a reviewed key
+/// that belongs to another object's metadata.
+fn allowlist_entry(line: &str) -> (&str, &str) {
+    let (class, rest) = line.split_once(' ').expect("expected `<class> <key>`");
+    let (key, owner) = match rest.split_once(' ') {
+        Some((key, owner)) => (key, Some(owner)),
+        None => (rest, None),
+    };
+    match class {
+        "decisional" | "annotation" => assert!(owner.is_none(), "unexpected owner: {line}"),
+        "other" => assert!(owner.is_some(), "missing owning object: {line}"),
+        _ => panic!("invalid class: {line}"),
+    }
+    (class, key)
+}
 
 fn source_files(dir: &Path, paths: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).unwrap() {
@@ -342,11 +359,7 @@ fn metadata_keys_only_shrink() {
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
     {
-        let (class, key) = line.split_once(' ').expect("expected `<class> <key>`");
-        assert!(
-            matches!(class, "decisional" | "annotation"),
-            "invalid class: {line}"
-        );
+        let (class, key) = allowlist_entry(line);
         assert!(
             previous.is_none_or(|prev| prev < (class, key)),
             "allowlist out of order: {line}"
@@ -357,7 +370,7 @@ fn metadata_keys_only_shrink() {
     let actual: BTreeSet<_> = found.keys().map(String::as_str).collect();
     let mut problems = Vec::new();
     for key in actual.difference(&allowed) {
-        problems.push(format!("new metadata key {key:?} in {:?}; add a typed field via a transition instead; see #19262", found[*key]));
+        problems.push(format!("new metadata key {key:?} in {:?}; add a typed field via a transition instead, or list it as `other` with its owning object if no run record uses it; see #19262", found[*key]));
     }
     for key in allowed.difference(&actual) {
         problems.push(format!(
@@ -411,8 +424,10 @@ fn serialized_record_readers_use_live_metadata_keys() {
     live.extend(
         ALLOWLIST
             .lines()
-            .filter(|line| !line.starts_with('#'))
-            .filter_map(|line| Some(line.split_once(' ')?.1)),
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(allowlist_entry)
+            .filter(|(class, _)| *class != "other")
+            .map(|(_, key)| key),
     );
     let mut problems = Vec::new();
     for path in paths {
