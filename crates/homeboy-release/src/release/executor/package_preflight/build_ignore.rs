@@ -9,6 +9,7 @@ struct Rule {
     pattern: String,
     anchored: bool,
     exclude: bool,
+    directory_only: bool,
 }
 
 impl BuildIgnore {
@@ -30,9 +31,6 @@ impl BuildIgnore {
             if line.is_empty() || line.starts_with(['#', ';']) {
                 continue;
             }
-            // The WordPress packager strips the trailing slash before handing
-            // the rules to rsync --exclude-from. Keep the leading root anchor.
-            let line = line.strip_suffix('/').unwrap_or(line);
             if line == "!" {
                 rules.clear();
                 continue;
@@ -41,6 +39,11 @@ impl BuildIgnore {
                 Some(pattern) => (false, pattern),
                 None => (true, line.strip_prefix("- ").unwrap_or(line)),
             };
+            // The WordPress packager strips the trailing slash of exclusions
+            // before handing the rules to rsync --exclude-from. Includes keep
+            // it and match directories only. Keep the leading root anchor.
+            let directory_only = !exclude && pattern.ends_with('/');
+            let pattern = pattern.strip_suffix('/').unwrap_or(pattern);
             let anchored = pattern.starts_with('/');
             let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
             if !pattern.is_empty() {
@@ -48,6 +51,7 @@ impl BuildIgnore {
                     pattern: pattern.to_string(),
                     anchored,
                     exclude,
+                    directory_only,
                 });
             }
         }
@@ -55,9 +59,15 @@ impl BuildIgnore {
     }
 
     pub(super) fn excludes(&self, path: &str) -> bool {
-        if self.0.is_empty() {
-            return false;
-        }
+        self.excluded_by(path, |_| true)
+    }
+
+    /// Whether a `+ ` rule keeps a path that the exclusions alone would drop.
+    pub(super) fn re_includes(&self, path: &str) -> bool {
+        !self.excludes(path) && self.excluded_by(path, |rule| rule.exclude)
+    }
+
+    fn excluded_by(&self, path: &str, applies: impl Fn(&Rule) -> bool) -> bool {
         // Check ancestor directories too: an include for a file cannot bring
         // it back if the packager never descends into its excluded parent.
         path.match_indices('/')
@@ -66,7 +76,7 @@ impl BuildIgnore {
             .any(|(candidate, directory)| {
                 self.0
                     .iter()
-                    .find(|rule| rule.matches(candidate, directory))
+                    .find(|rule| applies(rule) && rule.matches(candidate, directory))
                     .is_some_and(|rule| rule.exclude)
             })
     }
@@ -74,6 +84,9 @@ impl BuildIgnore {
 
 impl Rule {
     fn matches(&self, path: &str, directory: bool) -> bool {
+        if self.directory_only && !directory {
+            return false;
+        }
         if let Some(parent) = self.pattern.strip_suffix("/***") {
             // rsync's trailing /*** matches both the directory and its contents.
             return (directory && self.matches_pattern(parent, path))
@@ -101,7 +114,8 @@ fn matches_glob(pattern: &str, path: &str) -> bool {
         return pattern == path;
     }
     // rsync does not use glob-match's brace expansion or leading negation.
-    let pattern = pattern.replace('{', "\\{");
+    // Its `/**/` spans at least one directory; glob-match's also spans none.
+    let pattern = pattern.replace('{', "\\{").replace("/**/", "/*/**/");
     if pattern.starts_with('!') {
         glob_match::glob_match(&format!("\\{pattern}"), path)
     } else {
@@ -143,5 +157,21 @@ mod tests {
         assert!(!ignore.excludes("assets/keep.css"));
         assert!(ignore.excludes("assets/omit.css"));
         assert!(ignore.excludes("src/keep.css"));
+    }
+
+    #[test]
+    fn buildignore_re_includes_only_files_an_exclusion_would_drop() {
+        let ignore = BuildIgnore::parse("+ */\n+ /guides/**/*.md\n+ /plugin.php\n*.md\n/tools/\n");
+        for path in ["guides/user/a.md", "guides/user/deep/a.md"] {
+            assert!(ignore.re_includes(path), "{path}");
+        }
+        // The directory include reopens /tools, so its files ship as well.
+        assert!(ignore.re_includes("tools/run.sh"));
+        for path in ["guides/a.md", "README.md"] {
+            assert!(ignore.excludes(path), "{path}");
+            assert!(!ignore.re_includes(path), "{path}");
+        }
+        // Nothing excludes this file, so its include rule changes nothing.
+        assert!(!ignore.re_includes("plugin.php"));
     }
 }
