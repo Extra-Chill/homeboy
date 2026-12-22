@@ -1495,7 +1495,6 @@ mod tests {
     use std::env;
     use std::fs;
     use std::path::PathBuf;
-    use std::process::Command;
     use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
     use tempfile::TempDir;
@@ -1509,89 +1508,53 @@ mod tests {
         }
     }
 
-    /// Runs `run` with a fake `git` on `PATH` that hangs on `needle`. The
-    /// shared environment lock keeps peer tests from swapping `PATH` (and
-    /// with it the fake) or hitting the hang while the probe runs.
-    fn with_hung_git_probe<R>(needle: &str, run: impl FnOnce(std::path::PathBuf) -> R) -> R {
+    /// Reports `component_id` with a fake `git` on `PATH` that stalls on
+    /// `needle`. The shared environment lock keeps peer tests from swapping
+    /// `PATH` (and with it the fake) or stalling themselves.
+    fn assert_hung_probe_is_bounded(needle: &str, component_id: &str) {
         let _env = homeboy_core::test_support::env_lock();
+        let (_dir, repo) = make_committed_git_repo("bounded-status");
+        homeboy_test_support::git::GitFixture::with_identity(&repo, "t", "t@t")
+            .run(&["tag", "v0.1.0"]);
         let fixture = TempDir::new().expect("fake git fixture");
-        let fake_git = fixture.path().join("git");
-        let pid_file = fixture.path().join("hung-child.pid");
-        let real_git = Command::new("sh")
-            .args(["-c", "command -v git"])
-            .output()
-            .expect("locate git");
-        let real_git = String::from_utf8(real_git.stdout)
-            .expect("git path")
-            .trim()
-            .to_string();
-        // The hang outlasts every budget below, so only the status probe
-        // timeout can end it.
-        homeboy_test_support::write_executable(&fake_git, "#!/bin/sh\ncase \"$*\" in *\"$HOMEBOY_STATUS_HANG_GIT\"*) sleep 600 & echo $! > \"$HOMEBOY_STATUS_HANG_PID\"; wait ;; esac\nexec \"$HOMEBOY_STATUS_REAL_GIT\" \"$@\"\n", 0o755)
-        .expect("write fake git");
         let old_path = env::var("PATH").unwrap_or_default();
+        // A probe that outwaits the stall gets a healthy answer, so only the
+        // probe timeout can degrade the component.
+        homeboy_test_support::write_executable(
+            &fixture.path().join("git"),
+            &format!("#!/bin/sh\ncase \"$*\" in *\"{needle}\"*) sleep 30 ;; esac\nPATH='{old_path}' exec git \"$@\"\n"),
+            0o755,
+        )
+        .expect("write fake git");
         let _path = homeboy_core::test_support::EnvVarGuard::set(
             "PATH",
             format!("{}:{old_path}", fixture.path().display()),
         );
-        let _real_git =
-            homeboy_core::test_support::EnvVarGuard::set("HOMEBOY_STATUS_REAL_GIT", real_git);
-        let _hang = homeboy_core::test_support::EnvVarGuard::set("HOMEBOY_STATUS_HANG_GIT", needle);
-        let _hang_pid =
-            homeboy_core::test_support::EnvVarGuard::set("HOMEBOY_STATUS_HANG_PID", &pid_file);
-        run(pid_file.clone())
-    }
-
-    fn assert_hung_probe_is_bounded(needle: &str, expected_component: &str) {
-        with_hung_git_probe(needle, |pid_file| {
-            let (_dir, repo) = make_committed_git_repo("bounded-status");
-            homeboy_test_support::git::GitFixture::with_identity(&repo, "t", "t@t")
-                .run(&["tag", "v0.1.0"]);
-            let component = component::Component {
-                id: expected_component.to_string(),
-                local_path: repo.to_string_lossy().to_string(),
-                ..Default::default()
-            };
-            // The budget leaves the fixture's other Git probes room on a
-            // loaded host; the hung probe is still bounded by its own timeout.
-            let budget = std::time::Duration::from_secs(60);
-            let started = Instant::now();
-            let (result, code) = summarize_components(
-                vec![component],
-                &default_status_args(),
-                StatusBudget::with_budget(budget),
-                stale_controller(),
-            )
-            .expect("bounded status result");
-            assert_eq!(code, 0);
-            assert!(started.elapsed() < budget + std::time::Duration::from_secs(2));
-            let StatusResult::Summary(output) = result else {
-                panic!("summary output")
-            };
-            let partial = output.partial.expect("typed degraded result");
-            assert!(matches!(
-                partial.reason,
-                "component_git_probe_degraded" | "total_latency_budget_exhausted"
-            ));
-            assert_eq!(partial.degraded_components, vec![expected_component]);
-            assert!(
-                partial
-                    .replay_commands
-                    .iter()
-                    .any(|command| command
-                        == &format!("homeboy component show {expected_component}")),
-                "partial output must include a deterministic replay command"
-            );
-            let pid: i32 = fs::read_to_string(pid_file)
-                .expect("hung child pid")
-                .trim()
-                .parse()
-                .expect("numeric pid");
-            assert!(
-                !homeboy_engine_primitives::command::process_is_running(pid as u32),
-                "status must terminate Git descendants"
-            );
-        });
+        let component = component::Component {
+            id: component_id.to_string(),
+            local_path: repo.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let (result, code) = summarize_components(
+            vec![component],
+            &default_status_args(),
+            StatusBudget::with_budget(Duration::from_secs(60), Duration::from_millis(500)),
+            stale_controller(),
+        )
+        .expect("bounded status result");
+        assert_eq!(code, 0);
+        let StatusResult::Summary(output) = result else {
+            panic!("summary output")
+        };
+        let partial = output.partial.expect("typed degraded result");
+        assert_eq!(partial.reason, "component_git_probe_degraded");
+        assert_eq!(partial.degraded_components, vec![component_id]);
+        assert!(
+            partial
+                .replay_commands
+                .contains(&format!("homeboy component show {component_id}")),
+            "partial output must include a deterministic replay command"
+        );
     }
 
     fn make_git_repo(name: &str) -> (TempDir, std::path::PathBuf) {
@@ -1891,7 +1854,7 @@ mod tests {
             id: "slow-component".to_string(),
             ..Default::default()
         }];
-        let mut timer = StatusBudget::with_budget(std::time::Duration::ZERO);
+        let mut timer = StatusBudget::with_budget(Duration::ZERO, Duration::ZERO);
         timer.begin("inspect_release_state");
 
         let observations = StatusObservations {

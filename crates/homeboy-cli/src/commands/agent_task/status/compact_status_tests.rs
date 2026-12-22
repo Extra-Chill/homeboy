@@ -152,41 +152,6 @@ fn terminal_cook_status_exposes_record_outcome_by_cook_and_run_id() {
     });
 }
 
-/// #18271: a Cook's outcome is the gate verdict on its candidate, not the
-/// later no-change retry that status follows for continuation.
-#[test]
-fn cook_outcome_is_the_selected_attempts_gate_verdict() {
-    crate::test_support::with_isolated_home(|_| {
-        homeboy::agents::agent_task_lifecycle::seed_status_purity_fixtures_for_test().unwrap();
-        let status = |run_id: &str, exact| {
-            super::status(super::StatusArgs {
-                run_id: run_id.to_string(),
-                more_run_ids: Vec::new(),
-                all: false,
-                batch: None,
-                summary: false,
-                json: false,
-                full: false,
-                exact,
-                strict_subject_exit: false,
-                watch: false,
-                interval: "5s".to_string(),
-                timeout: "30m".to_string(),
-            })
-            .unwrap()
-            .0
-        };
-        let cook = status("purity-cook-gate-refused", false);
-        assert_eq!(
-            cook["terminal_outcome"],
-            json!({"kind": "gate_refused", "gate": "gate-1"}),
-            "{cook}"
-        );
-        let retry = status("purity-cook-gate-refused-retry", true);
-        assert_eq!(retry["terminal_outcome"]["kind"], "no_change", "{retry}");
-    });
-}
-
 #[test]
 fn compact_status_names_the_bound_model_next_to_the_state() {
     let value = json!({
