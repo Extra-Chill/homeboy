@@ -18377,7 +18377,7 @@ fn finalization_options_for_task(
 }
 
 #[test]
-fn agent_task_review_dossier_keeps_explicit_closures_without_repro() {
+fn agent_task_review_dossier_keeps_explicit_closures_without_completion() {
     use crate::agent_task_review_dossier::{
         render_review_dossier_for_worktree, AgentTaskReviewRepro,
     };
@@ -18408,6 +18408,8 @@ fn agent_task_review_dossier_keeps_explicit_closures_without_repro() {
             options.review_dossier.repro,
             Some(AgentTaskReviewRepro::None)
         );
+        // Without a completed form, only an explicit directive closes the issue.
+        options.review_dossier.completion = None;
         assert!(crate::agent_task_finalization::settle_task_proof(
             &mut options.review_dossier
         ));
