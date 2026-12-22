@@ -468,7 +468,9 @@ fn cleanup_job_parse_error(error: serde_json::Error) -> homeboy::core::Error {
 ///
 /// The fallback is deliberately narrow. It triggers only when the failure is
 /// positively identified as exhausted storage, either by the submission error
-/// itself or by an observation-store probe. A daemon that is merely down, or a
+/// itself or by an observation-store probe. While the store still opens, every
+/// requested category runs here with its usual guards; only a store that cannot
+/// open limits the sweep to the store-free categories. A daemon that is merely down, or a
 /// database that is merely corrupt, still surfaces its own error — silently
 /// downgrading a durable `--apply` into a partial in-process sweep for an
 /// unrelated fault would be worse than failing.
@@ -477,30 +479,38 @@ fn apply_cleanup(
     placement: homeboy::cli_surface::Placement,
 ) -> CmdResult<Value> {
     if placement.is_explicit_local_override() {
-        let mut result = cleanup_inventory(args)?;
-        result.output["execution"] = serde_json::json!({
-            "placement": "local",
-            "mode": "synchronous",
-            "durable": false,
-            "reason": "explicit operator --placement local",
-        });
-        return Ok((result.output, result.exit_code));
+        return synchronous_cleanup(args, "explicit operator --placement local".to_string());
     }
 
+    match submit_cleanup(&args) {
+        Ok(output) => Ok((output, 0)),
+        Err(error) => {
+            cleanup_without_submission(args, error, cleanup::observation_store_availability)
+        }
+    }
+}
+
+fn cleanup_without_submission(
+    args: CleanupArgs,
+    error: homeboy::core::Error,
+    probe_store: impl FnOnce() -> cleanup::StoreAvailability,
+) -> CmdResult<Value> {
     // The degraded sweep only needs the overrides for store-free cleanup.
     let overrides = CleanupPolicyOverrides {
         runtime_tmp_managed_days: args.runtime_tmp_managed_older_than_days,
         limit: args.limit,
         ..CleanupPolicyOverrides::default()
     };
-    let error = match submit_cleanup(&args) {
-        Ok(output) => return Ok((output, 0)),
-        Err(error) => error,
-    };
-
-    let store = cleanup::observation_store_availability();
+    let store = probe_store();
     if !error.is_storage_exhausted() && !store.is_storage_exhausted() {
         return Err(error);
+    }
+    let reason = format!(
+        "durable cleanup could not be submitted because storage is exhausted: {}",
+        error.message
+    );
+    if store.is_available() {
+        return synchronous_cleanup(args, reason);
     }
 
     let policy =
@@ -508,10 +518,7 @@ fn apply_cleanup(
     let outcome = cleanup::degraded_cleanup(
         cleanup::DegradedCleanupOptions::from_policy(&policy, true),
         store,
-        format!(
-            "durable cleanup could not be submitted because storage is exhausted: {}",
-            error.message
-        ),
+        reason,
     );
     serde_json::to_value(&outcome)
         .map(|mut output| {
@@ -532,6 +539,17 @@ fn apply_cleanup(
                 Some("serialize degraded cleanup output".to_string()),
             )
         })
+}
+
+fn synchronous_cleanup(args: CleanupArgs, reason: String) -> CmdResult<Value> {
+    let mut result = cleanup_inventory(args)?;
+    result.output["execution"] = serde_json::json!({
+        "placement": "local",
+        "mode": "synchronous",
+        "durable": false,
+        "reason": reason,
+    });
+    Ok((result.output, result.exit_code))
 }
 
 fn submit_cleanup(args: &CleanupArgs) -> homeboy::core::Result<Value> {
@@ -7448,6 +7466,41 @@ mod tests {
             automatic_retention_rotation(Some("retired-phase")),
             canonical
         );
+    }
+
+    /// #20938: with no free inode the job cannot be submitted, but a store that
+    /// still opens lets the requested categories run with all their guards.
+    #[test]
+    fn cleanup_that_cannot_be_submitted_runs_here_only_when_storage_is_exhausted() {
+        homeboy::test_support::with_isolated_home(|_| {
+            let args = || CleanupArgs {
+                apply: true,
+                include: vec![CleanupCategoryArg::ControllerScratch],
+                exclude: Vec::new(),
+                include_untagged: false,
+                older_than_days: None,
+                runtime_tmp_managed_older_than_days: None,
+                limit: None,
+                full: false,
+                cursor: None,
+                command: None,
+            };
+            let run = |error| {
+                cleanup_without_submission(args(), error, || cleanup::StoreAvailability::Available)
+            };
+            let (output, exit_code) = run(homeboy::core::Error::storage_exhausted(
+                "No space left on device (os error 28)",
+                None,
+            ))
+            .expect("synchronous cleanup");
+            assert_eq!(exit_code, 0, "{output:#}");
+            assert_eq!(output["categories"][0]["category"], "controller_scratch");
+            assert_eq!(output["execution"]["durable"], false);
+
+            let error = run(homeboy::core::Error::internal_unexpected("daemon is down"))
+                .expect_err("other failures are reported");
+            assert_eq!(error.message, "daemon is down");
+        });
     }
 
     #[test]

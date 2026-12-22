@@ -370,7 +370,7 @@ set -eu
 cd "${SHIP_FORGE_DIR:?}"
 echo "$*" >> calls
 case "$1 $2" in
-  'pr view') printf '{"state":"OPEN","isDraft":false,"headRefName":"cook","headRefOid":"pub","baseRefName":"main","mergeStateStatus":"UNSTABLE","statusCheckRollup":[{"name":"php","status":"COMPLETED","conclusion":"FAILURE"}]}' ;;
+  'pr view') printf '{"state":"OPEN","isDraft":false,"headRefName":"cook","headRefOid":"pub","baseRefName":"main","mergeStateStatus":"UNSTABLE","statusCheckRollup":[{"name":"php","detailsUrl":"https://github.com/o/r/actions/runs/55/job/77","status":"COMPLETED","conclusion":"FAILURE"}]}' ;;
   'pr diff') echo src/lib.php ;;
   'run view') printf 'php\ttest\tfailed\n' ;;
   'api repos/o/r/compare/main...pub?per_page=1') printf '{"base_commit":{"sha":"base"},"behind_by":0}' ;;
@@ -486,5 +486,138 @@ esac
 
         let calls = std::fs::read_to_string(root.join("calls")).unwrap();
         assert!(!calls.contains("local-"), "{calls}");
+    });
+}
+
+/// Each check is judged by its latest run, whatever the rollup still lists: a
+/// blocking row must also name the run that decided it, not an older one or
+/// another workflow's job of the same name.
+#[cfg(unix)]
+#[test]
+fn ship_judges_each_check_by_its_latest_run() {
+    use super::{advance, tests::gated_cook, Child, ShipArgs};
+    use clap::{Args, FromArgMatches};
+    use homeboy::core::test_support::EnvVarGuard;
+
+    const FORGE: &str = r#"#!/bin/sh
+set -eu
+cd "${SHIP_FORGE_DIR:?}"
+case "$1 $2" in
+  'pr view') cat pr.json ;;
+  'pr merge') ;;
+  'pr diff') echo src/lib.php ;;
+  'run view') echo "log of job $4" ;;
+  'api -X') ;;
+  'api repos/o/r/compare/main...pub-'*) printf '{"base_commit":{"sha":"base"},"behind_by":0}' ;;
+  'api repos/o/r/commits/main/check-runs?per_page=100') printf '{"total_count":0,"check_runs":[]}' ;;
+  'api repos/o/r/commits/pub-'*'/check-runs?per_page=100') cat runs.json ;;
+  *) echo "unexpected forge command: $*" >&2; exit 1 ;;
+esac
+"#;
+    // Runs are (workflow, conclusion) in start order; "" is still running.
+    // The outcome is the last event's action and what its text must name.
+    type Row = (
+        &'static str,
+        &'static [(&'static str, &'static str)],
+        &'static str,
+        &'static str,
+    );
+    let rows: [Row; 5] = [
+        (
+            "cancelled then passed",
+            &[("CI", "CANCELLED"), ("CI", "SUCCESS")],
+            "merge",
+            "",
+        ),
+        ("cancelled only", &[("CI", "CANCELLED")], "repair", "/job/1"),
+        (
+            "passed then failed",
+            &[("CI", "SUCCESS"), ("CI", "FAILURE")],
+            "repair",
+            "/job/2",
+        ),
+        (
+            "passed then pending",
+            &[("CI", "SUCCESS"), ("CI", "")],
+            "waiting",
+            "checks pending: test",
+        ),
+        (
+            "two workflows share a job name",
+            &[("CI", "FAILURE"), ("Nightly", "SUCCESS")],
+            "repair",
+            "/job/1",
+        ),
+    ];
+    crate::test_support::with_isolated_home(|home| {
+        let root = home.path();
+        homeboy_test_support::write_executable(root.join("gh"), FORGE, 0o755).unwrap();
+        let _forge = EnvVarGuard::set("SHIP_FORGE_DIR", root.display().to_string());
+        let _path = EnvVarGuard::set("PATH", format!("{}:/usr/bin:/bin", root.display()));
+        for (index, (row, runs, action, names)) in rows.into_iter().enumerate() {
+            let number = index + 1;
+            let cook = format!("cook-{number}");
+            publish(&cook, number);
+            lifecycle::rewrite_record_for_test(&cook, |record| {
+                let proof = json!({"publication_sha": format!("pub-{number}")});
+                record.metadata["cook_delivery"] = gated_cook(proof)["cook_delivery"].take();
+            })
+            .unwrap();
+            let job = |id: usize| format!("https://github.com/o/r/actions/runs/{id}/job/{id}");
+            let mut rollup = Vec::new();
+            let mut check_runs = Vec::new();
+            for (at, (workflow, conclusion)) in runs.iter().enumerate() {
+                let id = at + 1;
+                let status = if conclusion.is_empty() {
+                    "IN_PROGRESS"
+                } else {
+                    "COMPLETED"
+                };
+                rollup.push(
+                    json!({"workflowName": workflow, "name": "test", "status": status,
+                    "conclusion": conclusion, "startedAt": format!("2026-01-01T10:0{at}:00Z"),
+                    "detailsUrl": job(id)}),
+                );
+                check_runs.push(json!({"id": id, "name": "test", "details_url": job(id)}));
+            }
+            let view = json!({"state": "OPEN", "isDraft": false, "headRefName": "cook",
+                "headRefOid": format!("pub-{number}"), "baseRefName": "main",
+                "mergeStateStatus": "CLEAN", "statusCheckRollup": rollup});
+            std::fs::write(root.join("pr.json"), view.to_string()).unwrap();
+            let runs = json!({"total_count": check_runs.len(), "check_runs": check_runs});
+            std::fs::write(root.join("runs.json"), runs.to_string()).unwrap();
+            let args = ShipArgs::from_arg_matches(
+                &ShipArgs::augment_args(clap::Command::new("ship"))
+                    .try_get_matches_from(["ship", "--child", &pr(number)])
+                    .unwrap(),
+            )
+            .unwrap();
+            let mut child = Child {
+                cook: cook.clone(),
+                ship_intent: None,
+                url: pr(number),
+                repo: "o/r".into(),
+                run: cook,
+                events: Vec::new(),
+                bound_at: 0,
+                reason: None,
+                merged: false,
+                observed: ("waiting", String::new()),
+                timed_out: false,
+                queue_feedback: |_| Ok(()),
+            };
+            advance(&mut child, &args, true, 1).unwrap();
+            if action == "waiting" {
+                // Another poll of the same outstanding checks adds nothing.
+                advance(&mut child, &args, true, 1).unwrap();
+            }
+            assert_eq!(child.events.len(), 1, "{row}: {:?}", child.events);
+            assert_eq!(child.events[0]["action"], action, "{row}");
+            assert!(
+                child.observed.1.contains(names),
+                "{row}: {:?}",
+                child.observed
+            );
+        }
     });
 }

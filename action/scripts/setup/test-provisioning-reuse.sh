@@ -63,7 +63,7 @@ record() {
     BINARY_SOURCE=release \
     HOMEBOY_VERSION_OUTPUT='homeboy 1.2.3' \
     TOOLING_IDENTITY='homeboy-1.2.3-abc1234' \
-    PORTABLE_PHP_OUTPUT='' \
+    PORTABLE_PHP_OUTPUT="${RECORD_PHP:-}" \
     PORTABLE_NODE_OUTPUT='' \
     INSTALLED_EXTENSION=wordpress \
     EXTENSION_SETUP="${RECORD_EXTENSION_SETUP:-true}" \
@@ -123,6 +123,17 @@ RECORD_EXTENSION_SETUP=false record "${key}"
 record "${key}"
 [ "$(output_value reuse "$(CHECK_EXTENSION_SETUP=false check latest "${source_a}")")" = true ] || fail 'operations-only invocation reuses set-up provisioning'
 echo 'PASS: skipped extension setup invalidates reuse only for invocations that need it'
+
+# Another component's invocation switched the active PHP version.
+printf '#!/bin/sh\ncat "${PHP_STUB_VERSION_FILE}"\n' > "${TMP_DIR}/bin/php"
+chmod +x "${TMP_DIR}/bin/php"
+export PHP_STUB_VERSION_FILE="${TMP_DIR}/php-version"
+printf '8.2.0' > "${PHP_STUB_VERSION_FILE}"
+RECORD_PHP=8.2 record "${key}"
+[ "$(output_value reuse "$(check latest "${source_a}")")" = true ] || fail 'same php version reuses provisioning'
+printf '8.4.0' > "${PHP_STUB_VERSION_FILE}"
+[ "$(output_value reuse "$(check latest "${source_a}")")" = false ] || fail 'switched php version re-provisions'
+echo 'PASS: switched php version re-provisions'
 
 record "${key}"
 rm -rf "${EXTENSION_DIR}"

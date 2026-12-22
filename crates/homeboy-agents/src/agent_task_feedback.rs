@@ -438,6 +438,43 @@ impl CookFeedbackStore {
         })
     }
 
+    /// Retire a pending finding the operator says `candidate_sha` already
+    /// satisfies. The finding stays in the ledger with who vouched for it.
+    /// Replaying a resolution returns the retired finding unchanged.
+    pub(crate) fn resolve(
+        &self,
+        cook_id: &str,
+        idempotency_key: &str,
+        candidate_sha: &str,
+        author: &str,
+    ) -> Result<CookFeedback> {
+        self.with_lock(cook_id, || {
+            let mut document = self.load(cook_id)?;
+            let item = document
+                .feedback
+                .iter_mut()
+                .find(|item| item.idempotency_key == idempotency_key)
+                .ok_or_else(|| {
+                    Error::validation_invalid_argument(
+                        "resolve",
+                        "feedback finding was not found",
+                        Some(idempotency_key.to_string()),
+                        None,
+                    )
+                })?;
+            if item.state != FeedbackState::Pending {
+                return Ok(item.clone());
+            }
+            item.state = FeedbackState::Superseded;
+            item.stale_reason = Some(format!(
+                "resolved by {author}: candidate `{candidate_sha}` already satisfies it"
+            ));
+            let resolved = item.clone();
+            self.persist(&document)?;
+            Ok(resolved)
+        })
+    }
+
     /// Remove a still-pending finding no continuation will consume, so a
     /// refused submission never leaves feedback pending forever.
     pub fn withdraw(&self, cook_id: &str, idempotency_key: &str) -> Result<()> {

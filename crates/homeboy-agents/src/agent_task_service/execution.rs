@@ -2377,7 +2377,12 @@ fn retryable_cook_attempt(
     let Some(cook_id) = source.metadata["cook_id"].as_str() else {
         return Ok(None);
     };
-    agent_task_lifecycle::reject_retired_run_workspace_evidence(&source.metadata, &source.run_id)?;
+    agent_task_lifecycle::reject_retired_attempt_evidence(
+        lifecycle_store,
+        Some(source),
+        None,
+        &source.run_id,
+    )?;
     super::cook::ensure_cook_attempt_admitted(lifecycle_store, cook_id)?;
     let Some(source_attempt) = source.metadata["cook_attempt"].as_u64() else {
         return Ok(None);
@@ -2406,8 +2411,10 @@ fn retryable_cook_attempt(
             )]),
         ));
     };
-    agent_task_lifecycle::reject_retired_plan_workspace_evidence(
-        &source_recipe_attempt.plan,
+    agent_task_lifecycle::reject_retired_attempt_evidence(
+        lifecycle_store,
+        None,
+        Some(&source_recipe_attempt.plan),
         &source.run_id,
     )?;
     let any_outcome = |matches: fn(&crate::agent_task::AgentTaskOutcome) -> bool| {

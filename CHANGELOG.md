@@ -4,6 +4,39 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.2] - 2026-12-22
+
+### Fixed
+- hold Lab Cooks for their --after prerequisites
+- recover the finished candidate of an attempt from a retired layout
+
+## [0.565.1] - 2026-12-22
+
+### Fixed
+- judge each check by its latest run
+
+## [0.565.0] - 2026-12-22
+
+### Added
+- make one release commit for a components: all run
+
+### Fixed
+- stop the dependency cache evicting itself on every monorepo run
+- reclaim runtime-tmp and controller-scratch with zero free inodes
+- let an operator retire feedback a green candidate already satisfies
+
+## [0.564.0] - 2026-12-22
+
+### Added
+- reclaim dependency trees from finished controller-scratch workspaces and shorten retention under pressure
+
+### Changed
+- runner phase projection as a typed field
+
+### Fixed
+- keep isolated gate temp on disk and report storage failures honestly
+- run cleanup on the host whose worktrees it cleans
+
 ## [0.563.2] - 2026-12-22
 
 ### Changed

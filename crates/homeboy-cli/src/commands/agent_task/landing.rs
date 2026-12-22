@@ -145,10 +145,15 @@ impl Child {
             .iter()
             .any(|e| e["action"] == "rebound" && e["detail"]["new_run"] == self.run.as_str())
     }
+    /// Append a durable event. A wait identical to the last event is the same
+    /// wait seen by another poll, so it is not recorded again.
     fn record(&mut self, action: &str, detail: Value) -> Result<()> {
         let mut event = json!({"action": action, "pr": self.url, "detail": detail});
         if let Some(intent) = &self.ship_intent {
             event["ship_intent"] = json!(intent);
+        }
+        if action == "waiting" && self.events.last() == Some(&event) {
+            return Ok(());
         }
         let store =
             homeboy::agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
@@ -274,6 +279,7 @@ pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
         .max_updates
         .unwrap_or(if args.ordered { children.len() } else { 1 });
     let deadline = Instant::now() + Duration::from_secs(args.timeout_seconds);
+    let mut announced = vec![None; children.len()];
     'poll: loop {
         // Fix the rank for this whole sweep. Once that PR merges, give every
         // remaining child a chance to observe the new base before promoting
@@ -295,6 +301,14 @@ pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
                 if args.ordered && !args.skip_blocked {
                     break 'poll;
                 }
+            }
+            let (state, reason) = child.state();
+            let wait = (state == "waiting").then(|| reason.unwrap_or_default().to_string());
+            if wait != announced[index] {
+                if let Some(reason) = &wait {
+                    eprintln!("ship: {} waiting: {reason}", child.url);
+                }
+                announced[index] = wait;
             }
         }
         if children.iter().all(|c| c.merged || c.reason.is_some()) {
@@ -478,6 +492,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
     }
     let checks = pr["statusCheckRollup"]
         .as_array()
+        .map(|rollup| homeboy_core::git::latest_checks(rollup))
         .ok_or_else(|| Error::internal_unexpected("missing check rollup"))?;
     // Replacing a head restarts its CI, so a behind head is left alone (`None`)
     // until its checks finish, and while a green one waits for its turn; the
@@ -491,7 +506,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
         Some(BehindLanding::Update(
             "a check failed and the head is behind its base".into(),
         ))
-    } else if may_merge && checks_green(&pr, &args.required_checks) {
+    } else if may_merge && checks_green(&checks, &args.required_checks) {
         let branch = pr["baseRefName"].as_str().unwrap_or_default();
         Some(behind::decide(
             behind::requires_up_to_date(&child.repo, branch, &pr["mergeStateStatus"]),
@@ -527,11 +542,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
         return Ok(());
     }
     if checks.is_empty() || checks.iter().any(pending) {
-        let names = checks
-            .iter()
-            .filter(|c| pending(c))
-            .map(check_name)
-            .collect::<Vec<_>>();
+        let names = sorted_names(checks.iter().filter(|c| pending(c)));
         let reason = if checks.is_empty() {
             "required check rollup empty".to_string()
         } else {
@@ -542,13 +553,18 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             json!({"reason": reason, "checks": names, "sha": sha}),
         );
     }
-    for required in &args.required_checks {
-        if !checks.iter().any(|c| check_name(c) == required) {
-            return child.record(
-                "waiting",
-                json!({"reason": "required check missing", "check": required, "sha": sha}),
-            );
-        }
+    let missing = args
+        .required_checks
+        .iter()
+        .filter(|required| !checks.iter().any(|c| check_name(c) == *required))
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !missing.is_empty() {
+        return child.record(
+            "waiting",
+            json!({"reason": format!("required check missing: {missing}"), "check": missing, "sha": sha}),
+        );
     }
     if checks.iter().all(green) {
         if !may_merge {
@@ -603,7 +619,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             .as_array()
             .into_iter()
             .flatten()
-            .find(|r| r["name"] == check_name(check));
+            .find(|r| is_run_of(r, check));
         let check_repair = |lead: &str| Repair::check(&child.repo, check, run, lead);
         let Some(run) = run else {
             let repair_request = check_repair("Landing check failed. Diagnose and repair it.");
@@ -639,15 +655,20 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
         }
     }
     // A failed run is acted on once per observed check set, not once per poll.
-    let fingerprint = serde_json::to_string(checks).unwrap_or_default();
+    let fingerprint = serde_json::to_string(&checks).unwrap_or_default();
     if child
         .events
         .iter()
         .any(|e| e["detail"]["fingerprint"] == fingerprint)
     {
+        let names = sorted_names(checks.iter().filter(|c| !green(c)));
+        let reason = format!(
+            "check set already acted on; awaiting new results: {}",
+            names.join(", ")
+        );
         return child.record(
             "waiting",
-            json!({"reason": "check set already acted on; awaiting new results", "sha": sha}),
+            json!({"reason": reason, "checks": names, "sha": sha}),
         );
     }
     let failures = failures.into_iter().collect::<BTreeSet<_>>();
@@ -806,10 +827,7 @@ fn validate_head_with(
 }
 
 /// Every check is green and every required check is present.
-fn checks_green(pr: &Value, required: &[String]) -> bool {
-    let Some(checks) = pr["statusCheckRollup"].as_array() else {
-        return false;
-    };
+fn checks_green(checks: &[Value], required: &[String]) -> bool {
     !checks.is_empty()
         && checks.iter().all(green)
         && required
@@ -821,6 +839,19 @@ fn check_name(c: &Value) -> &str {
         .as_str()
         .or_else(|| c["context"].as_str())
         .unwrap_or_default()
+}
+/// Names in a stable order, so a reordered rollup is not a new wait.
+fn sorted_names<'a>(checks: impl Iterator<Item = &'a Value>) -> Vec<&'a str> {
+    let mut names = checks.map(check_name).collect::<Vec<_>>();
+    names.sort_unstable();
+    names
+}
+/// Whether a REST check run is the very run a rollup entry reports. The name
+/// alone also matches older runs and other workflows' jobs; the URL does not.
+fn is_run_of(run: &Value, check: &Value) -> bool {
+    run["name"] == check_name(check)
+        && run["details_url"].as_str().unwrap_or_default()
+            == check["detailsUrl"].as_str().unwrap_or_default()
 }
 fn green(c: &Value) -> bool {
     c["conclusion"] == "SUCCESS"

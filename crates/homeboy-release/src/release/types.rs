@@ -420,6 +420,10 @@ pub struct ReleasePipelineOptions {
     /// This is derived from local and remote Git state; it is not a CLI option.
     #[serde(skip)]
     pub protected_branch_resume: bool,
+    /// Stop after the local release commit and tag. The caller owns syncing
+    /// the branch before and pushing it afterwards (`--single-push`).
+    #[serde(skip)]
+    pub prepare_only: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -936,6 +940,10 @@ pub struct BatchReleaseSummary {
     /// Not a failure and not a skip: a batch of only CI-owned components exits 0.
     #[serde(default)]
     pub ci_owned: u32,
+    /// Components whose release and tag were pushed by `--single-push`
+    /// and still need `--head` to publish.
+    #[serde(default)]
+    pub pushed: u32,
 }
 
 #[cfg(test)]

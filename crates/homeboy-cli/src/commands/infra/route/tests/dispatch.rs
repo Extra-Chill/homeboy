@@ -3389,6 +3389,56 @@ fn cook_admission_and_handoff_validate_before_destination_io() {
     });
 }
 
+/// The Lab route enters `run_cook` directly, so the `--after` wait must hold it
+/// there too (#20963). A prerequisite that cannot succeed proves the wait ran.
+#[test]
+fn a_lab_cook_waits_for_its_after_prerequisites() {
+    crate::test_support::with_isolated_home(|_| {
+        let cli = Cli::parse_from([
+            "homeboy",
+            "agent-task",
+            "cook",
+            "--backend",
+            "fixture",
+            "--prompt",
+            "fix",
+            "--to-worktree",
+            "fixture@missing",
+            "--no-finalize",
+            "--run-id",
+            "agent-task-lab-after",
+            "--after",
+            "agent-task-missing-upstream",
+        ]);
+        let error = run_split_placement_cook_with_runtime(
+            &cli,
+            None,
+            &crate::cli_runtime::placement_directive(&cli, Some("fixture-lab"), false),
+            None,
+            None,
+            None,
+        )
+        .expect_err("an unmet prerequisite stops the Lab Cook");
+        assert!(
+            error
+                .message
+                .contains("Cook blocked: prerequisite agent-task-missing-upstream failed"),
+            "{}",
+            error.message
+        );
+        let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+        let wait = homeboy::agents::agent_task_prerequisites::read_cook_prerequisites(
+            &store,
+            "agent-task-lab-after",
+        )
+        .expect("the Lab Cook records its wait");
+        assert_eq!(
+            wait.state,
+            homeboy::agents::agent_task_prerequisites::PrerequisiteWaitState::Blocked
+        );
+    });
+}
+
 #[test]
 fn unmaterialized_cook_admission_maps_runner_readiness_to_honest_states() {
     let readiness = |state: &str, reasons: &[&str]| {

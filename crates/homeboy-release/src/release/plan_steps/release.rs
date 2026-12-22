@@ -161,6 +161,11 @@ pub(in crate::release) fn build_release_steps_with_reconciliation(
     // about its source (version, commit) names the commit the tag points at.
     // A package failure here is still before tag and push, and the release
     // checkout guard rolls the unpushed commit back.
+    //
+    // `--head` packages from the pushed tag, so a prepare-only run packages
+    // here only when declared gates need an artifact to block the tag.
+    let package_step_needed = package_step_needed
+        && (!options.pipeline.prepare_only || !component.release.gates.is_empty());
     let artifact_need = if package_step_needed {
         steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "package",
@@ -227,6 +232,19 @@ pub(in crate::release) fn build_release_steps_with_reconciliation(
         vec![tag_needs],
         string_config("name", tag_name),
     ));
+
+    if options.pipeline.prepare_only {
+        if package_step_needed {
+            steps.push(homeboy_core::plan::PlanStep::ready_labeled(
+                "cleanup",
+                "cleanup",
+                "Clean up release artifacts",
+                vec!["git.tag".to_string()],
+                StepConfig::new(),
+            ));
+        }
+        return Ok(steps);
+    }
 
     // A non-git component has no history to check; planning still names the
     // default branch so the plan stays renderable.

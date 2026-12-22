@@ -27,9 +27,9 @@ use homeboy_core::Result;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    cleanup_lifecycle_block_reason, git_safety_path, read_index_at_unlocked, with_index_lock,
-    write_index_at_unlocked, ControllerScratchCleanupOptions, ControllerScratchResource,
-    RecoveryRetention,
+    cleanup_lifecycle_block_reason, git_safety_path, read_index_at_unlocked, unless_full,
+    with_index_lock, write_index_at_unlocked, ControllerScratchCleanupOptions,
+    ControllerScratchResource, RecoveryRetention,
 };
 use crate::agent_task_lifecycle::{live_cook_use, AgentTaskLifecycleStore, LiveCookUse};
 use crate::agent_task_process_sweep::ProcessTable;
@@ -322,7 +322,8 @@ pub(super) fn reclaim(
                     resource.size_bytes = None;
                 }
                 resource.dependency_trees = Some(state);
-                write_index_at_unlocked(index_path, &index)?;
+                // Progress only: losing it costs the next pass a rescan.
+                unless_full(index_path, write_index_at_unlocked(index_path, &index))?;
             }
             if paused {
                 pass.report.complete = false;

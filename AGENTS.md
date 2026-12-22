@@ -34,6 +34,14 @@ question answered in two places that drifted apart.
    rewording, refactors, renamed helpers, and formatting changes in untouched
    code for their own change, and keep existing flag and field names.
 
+## Current pause: new Cook features
+
+No new Cook features until the deletion wave
+([#21059](https://github.com/Extra-Chill/homeboy/issues/21059)) lands. Fixes,
+refactors, deletions, tests, and performance work continue. A fix should remove
+the state that allowed the failure before it adds another recovery path. File
+feature ideas as issues. Remove this section when #21059 closes.
+
 ## Proving a change
 
 - A fix comes with a test that fails before the fix and passes after it,

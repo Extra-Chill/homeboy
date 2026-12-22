@@ -24,6 +24,11 @@ const DEFAULT_DECLARED_BASE_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// so a slow but live fetch of a large repository under load still finishes.
 const DECLARED_BASE_GIT_CEILING: Duration = Duration::from_secs(10 * 60);
 const DECLARED_BASE_GIT_TIMEOUT_ENV: &str = "HOMEBOY_GIT_BASE_PREFLIGHT_TIMEOUT_SECS";
+/// Overrides the in-place transport retry window, in milliseconds, in unit
+/// tests about what follows an outage rather than about riding one out.
+#[cfg(test)]
+pub(crate) const TEST_DECLARED_BASE_RETRY_WINDOW_MS_ENV: &str =
+    "HOMEBOY_TEST_DECLARED_BASE_RETRY_WINDOW_MS";
 const DECLARED_BASE_GIT_HEARTBEAT: Duration = Duration::from_secs(1);
 const PROXY_ENV_KEYS: [&str; 6] = [
     "HTTPS_PROXY",
@@ -853,17 +858,23 @@ fn promote_with_provider_and_checkpoint_internal(
         );
     }
 
+    let mut options = options;
+    let harvested_base = release_destination_for_own_candidate(&options, &outcome)?;
+    if harvested_base.is_some() {
+        options.task_base_sha.clone_from(&harvested_base);
+    }
     // Adoption supplies an immutable commit candidate. It intentionally bypasses
     // provider artifact selection, but still uses the ordinary promotion/gates
     // implementation and durable checkpoint.
-    let committed_patch = adopted_commit(&options)?.ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "candidate_ref",
-            "candidate revision contains no changes after the recorded task base",
-            options.candidate_ref.clone(),
-            None,
-        )
-    })?;
+    let committed_patch =
+        adopted_commit(&options, harvested_base.as_deref())?.ok_or_else(|| {
+            Error::validation_invalid_argument(
+                "candidate_ref",
+                "candidate revision contains no changes after the recorded task base",
+                options.candidate_ref.clone(),
+                None,
+            )
+        })?;
     promote_committed_changes(
         &options,
         checkpoint,
@@ -873,6 +884,29 @@ fn promote_with_provider_and_checkpoint_internal(
         None,
         committed_patch,
     )
+}
+
+/// The base of the adopted commit when this attempt itself harvested it. The
+/// outcome records that base, so adoption needs no other base evidence, and a
+/// superseded attempt's candidate still on the checkout is released exactly as
+/// ordinary promotion releases it. Any other commit is the operator's own.
+fn release_destination_for_own_candidate(
+    options: &AgentTaskPromotionRequest,
+    outcome: &AgentTaskOutcome,
+) -> Result<Option<String>> {
+    let (Some(candidate), Some(path)) = (
+        outcome.candidate.as_ref().filter(|candidate| {
+            options.candidate_ref.as_deref() == Some(candidate.candidate_sha.as_str())
+        }),
+        options.source_worktree_path.as_deref(),
+    ) else {
+        return Ok(None);
+    };
+    super::destination::check_run(path, options.source_run_id.as_deref())?;
+    if align_superseded_head(path, options, outcome, candidate, None)?.is_none() {
+        release_base_residue(path, options, outcome, candidate)?;
+    }
+    Ok(Some(candidate.base_sha.clone()))
 }
 
 fn promote_candidate(
@@ -5193,7 +5227,7 @@ fn fetch_declared_base_sha(
 /// (`run_declared_base_git` retries within three stall deadlines, and a
 /// progressing attempt runs up to the overall ceiling).
 fn declared_base_authority_wait(timeout: Duration) -> Duration {
-    declared_base_git_ceiling(timeout) + timeout * 3
+    declared_base_git_ceiling(timeout) + declared_base_retry_window(timeout)
 }
 
 /// The wall-clock ceiling for one preflight Git command; never shorter than
@@ -5300,6 +5334,19 @@ fn phase_gerund(phase: &str) -> &'static str {
     }
 }
 
+/// How long transient transport failures of one preflight Git command are
+/// retried in place: three stall deadlines.
+fn declared_base_retry_window(timeout: Duration) -> Duration {
+    #[cfg(test)]
+    if let Some(window) = std::env::var(TEST_DECLARED_BASE_RETRY_WINDOW_MS_ENV)
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        return Duration::from_millis(window);
+    }
+    timeout * 3
+}
+
 /// `timeout` is a no-progress deadline: an attempt fails once Git stays silent
 /// that long (fetches run with `--progress`), and otherwise runs up to the
 /// overall ceiling. A transient transport failure (stall, ceiling, spawn,
@@ -5318,7 +5365,8 @@ fn run_declared_base_git(
     // too. Rejected credentials or agent refusals are not healed by waiting,
     // so they reach the caller's classification at once.
     let mut transport_failure = None;
-    homeboy_core::worktree::convergence::retry_fetch_within(timeout * 3, || {
+    let window = declared_base_retry_window(timeout);
+    homeboy_core::worktree::convergence::retry_fetch_within(window, || {
         let output = run_declared_base_git_once(
             worktree_path,
             git,

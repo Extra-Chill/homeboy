@@ -2920,9 +2920,9 @@ pub fn load_plan_for_execution_in_store(
 ) -> Result<AgentTaskPlan> {
     let run_id = resolve_run_id_in_store(lifecycle_store, run_id)?;
     let record = lifecycle_store.read_record_bounded(&run_id)?;
-    super::reject_retired_run_workspace_evidence(&record.metadata, &run_id)?;
+    super::reject_retired_attempt_evidence(lifecycle_store, Some(&record), None, &run_id)?;
     let plan = lifecycle_store.read_controller_plan(&run_id)?;
-    super::reject_retired_plan_workspace_evidence(&plan, &run_id)?;
+    super::reject_retired_attempt_evidence(lifecycle_store, None, Some(&plan), &run_id)?;
     Ok(plan)
 }
 
@@ -6970,7 +6970,7 @@ fn substantive_candidate_from_aggregate(
     })
 }
 
-fn substantive_candidate_in_store(
+pub(crate) fn substantive_candidate_in_store(
     run_id: &str,
     lifecycle_store: Option<&AgentTaskLifecycleStore>,
 ) -> Option<(String, String)> {

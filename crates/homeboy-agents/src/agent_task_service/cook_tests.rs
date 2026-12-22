@@ -4353,6 +4353,173 @@ fn dirty_destination_recovery_actions_commit_review_and_adopt_through_publicatio
     });
 }
 
+/// #21056: a Cook in flight across an upgrade left an attempt written with the
+/// retired workspace layout and a finished candidate. Nothing interprets the
+/// retired values: the refusal names the candidate and a command, and that
+/// command gates and publishes the candidate.
+#[test]
+fn retired_layout_attempt_with_finished_candidate_recovers_through_adoption() {
+    // Recovery, adoption and its remediation nest in one call, which
+    // unoptimized frames cannot fit in a test thread's default stack.
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(retired_layout_attempt_recovers)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn retired_layout_attempt_recovers() {
+    use crate::agent_task_service::{
+        recover_cook, CookRecoveryPerformer, CookRecoveryRequest, CookRecoveryStep,
+    };
+    struct Adopter<'a>(&'a CandidateAdoptionFixture, Mutex<CaptureBackend>);
+    impl CookRecoveryPerformer for Adopter<'_> {
+        fn preflight_continue_cook(&self, _: &str, _: bool) -> Result<(Value, i32)> {
+            panic!("a retired attempt cannot continue")
+        }
+        fn retry(&self, _: &str) -> Result<(Value, i32)> {
+            panic!("a finished candidate must not be cooked again")
+        }
+        fn reconcile(&self, _: &str) -> Result<(Value, i32)> {
+            panic!("a finished attempt needs no reconciliation")
+        }
+        fn adopt(&self, run_id: &str, candidate_ref: &str) -> Result<(Value, i32)> {
+            assert_eq!(
+                (run_id, candidate_ref),
+                (&*self.0.run_id, &*self.0.candidate)
+            );
+            let result = self.0.adopt(
+                |_| Ok(None),
+                Arc::new(ReviewFormOnlyExecutor),
+                &mut self.1.lock().unwrap(),
+            )?;
+            Ok((
+                serde_json::to_value(result.value).unwrap(),
+                result.exit_code,
+            ))
+        }
+    }
+
+    for (finished, gate) in [(true, "true"), (true, "false"), (false, "true")] {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let mut fixture = CandidateAdoptionFixture::new_without_recovery(
+                "cook-21056-retired",
+                2,
+                1,
+                false,
+                None,
+            );
+            let git = |args: &[&str]| homeboy_test_support::git::output(&fixture.source, args);
+            let base = git(&["rev-parse", "HEAD^"]);
+            // The candidate exists only as a commit: the checkout is at its base,
+            // and the candidate spans two commits.
+            std::fs::write(fixture.source.join("second.txt"), "second\n").unwrap();
+            git(&["add", "second.txt"]);
+            git(&["commit", "-qm", "second"]);
+            let candidate = git(&["rev-parse", "HEAD"]);
+            let tree = git(&["rev-parse", "HEAD^{tree}"]);
+            git(&["reset", "-q", "--hard", &base]);
+            fixture.candidate = candidate.clone();
+
+            // A recipe attempt is immutable, so the retired plan is its own Cook.
+            fixture.cook_id = "cook-21056-in-flight".into();
+            fixture.run_id = format!("{}-attempt-1", fixture.cook_id);
+            fixture.options.identity.cook_id = fixture.cook_id.clone();
+            fixture.options.identity.initial_run_id = fixture.run_id.clone();
+            fixture.options.gates.verify = vec![gate.into()];
+            // Values no reader may use: resolving any of them would fail.
+            let plan = &mut fixture.options.identity.initial_plan;
+            plan.metadata["cook_prepared_base_sha"] = "retired".into();
+            plan.metadata["cook_workspace_base"] = serde_json::json!({"head": "retired"});
+            plan.tasks[0].metadata = serde_json::json!({
+                "verified_cook_baseline": {"sha": "retired"},
+                "cook_initial_candidate_baseline": {"sha": "retired"},
+            });
+            persist_initial_recipe(&fixture.options).unwrap();
+            let store = test_lifecycle_store();
+            let plan = &fixture.options.identity.initial_plan;
+            submit_plan_in_test_store(&store, plan, Some(&fixture.run_id)).unwrap();
+            store
+                .record_cook_attempt(&fixture.cook_id, 1, &fixture.run_id)
+                .unwrap();
+            seed_candidate_commit_aggregate(
+                &fixture.run_id,
+                plan,
+                &fixture._temp.path().join("seed"),
+            );
+            let mut aggregate = store.read_aggregate(&fixture.run_id).unwrap();
+            aggregate.outcomes[0].candidate =
+                finished.then(|| crate::agent_task::AgentTaskCandidate {
+                    base_sha: base.clone(),
+                    candidate_sha: candidate.clone(),
+                    tree_sha: tree,
+                    excluded_dependency_paths: 0,
+                });
+            store
+                .record_run_aggregate(&fixture.run_id, plan, &aggregate)
+                .unwrap();
+
+            let refusal =
+                agent_task_lifecycle::load_plan_for_execution_in_store(&store, &fixture.run_id)
+                    .unwrap_err();
+            assert!(refusal.message.contains("retired workspace evidence"));
+            let step = crate::agent_task_service::plan_cook_recovery(&fixture.cook_id)
+                .unwrap()
+                .step;
+            if !finished {
+                assert!(refusal.details["candidate_sha"].is_null());
+                assert!(
+                    matches!(step, CookRecoveryStep::NotRecoverable { .. }),
+                    "{step:?}"
+                );
+                return;
+            }
+            let command = format!("homeboy agent-task recover {}", fixture.run_id);
+            assert!(refusal.message.contains(&candidate), "{refusal:?}");
+            assert!(refusal.message.contains(&command), "{refusal:?}");
+            assert_eq!(
+                step,
+                CookRecoveryStep::Adopt {
+                    candidate_ref: candidate.clone()
+                }
+            );
+
+            let performer = Adopter(
+                &fixture,
+                Mutex::new(CaptureBackend {
+                    hydrate_run_id: Some(fixture.run_id.clone()),
+                    ..Default::default()
+                }),
+            );
+            let (report, exit_code) =
+                recover_cook(&fixture.run_id, CookRecoveryRequest::default(), &performer).unwrap();
+            assert_eq!(exit_code == 0, gate == "true", "{report:#?}");
+            assert_eq!(performer.1.lock().unwrap().created, gate == "true");
+            let recipe = super::super::load_recipe(&fixture.cook_id).unwrap();
+            if gate == "false" {
+                // Red gates remediate in a fresh attempt that carries nothing
+                // retired, so the Cook is not stopped by the old layout again.
+                let successor = recipe.attempts.last().unwrap();
+                assert_ne!(successor.run_id, fixture.run_id);
+                agent_task_lifecycle::load_plan_for_execution_in_store(&store, &successor.run_id)
+                    .map(|_| ())
+                    .or_else(|error| {
+                        assert!(!error.message.contains("retired"), "{error:?}");
+                        Ok::<_, Error>(())
+                    })
+                    .unwrap();
+                assert!(!format!("{report:?}").contains("retired workspace evidence"));
+            }
+            let promotion = persisted_promotion_for_attempt(&fixture.run_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(promotion.changed_files, ["lib.rs", "second.txt"]);
+            assert_eq!(promotion.candidate.unwrap().candidate_sha, candidate);
+        });
+    }
+}
+
 #[test]
 fn cleared_reserve_pressure_cook_context_offers_retry() {
     homeboy_core::test_support::with_isolated_home(|_| {
@@ -20525,7 +20692,7 @@ fn declared_base_admission_requeues_until_origin_recovers_or_budget_exhausts() {
         );
         let _real_git = EnvVarGuard::set("COOK_TEST_REAL_GIT", real_git);
         let _outage = EnvVarGuard::set("COOK_TEST_OUTAGE", &outage);
-        let _timeout = EnvVarGuard::set("HOMEBOY_GIT_BASE_PREFLIGHT_TIMEOUT_SECS", "1");
+        let _no_retry = without_in_place_base_retries();
         let store = test_lifecycle_store();
         let observation = store.open_observation_initialized().unwrap();
         // Exhaustion first so the successful Cook's workspace ownership cannot
@@ -20618,6 +20785,7 @@ fn cook_base_pin_requires_reachable_origin_even_with_cached_ref() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let temp = tempfile::tempdir().expect("temporary repository");
         let (repository, _) = unreachable_origin_repository(temp.path(), true);
+        let _no_retry = without_in_place_base_retries();
 
         let mut options = batch_cook_options(
             "cook-base-transport-fallback",
@@ -20659,6 +20827,16 @@ fn cook_base_pin_keeps_checkout_boundary_when_no_origin_is_configured() {
             assert!(options.identity.initial_plan.cook_workspace_base.is_none());
         }
     });
+}
+
+/// A base preflight retries a refused connection in place for 90 seconds.
+/// `declared_base_rides_out_a_resolver_outage` covers those retries; admission
+/// tests only need the failure that follows them.
+fn without_in_place_base_retries() -> homeboy_core::test_support::EnvVarGuard {
+    homeboy_core::test_support::EnvVarGuard::set(
+        crate::agent_task_promotion::TEST_DECLARED_BASE_RETRY_WINDOW_MS_ENV,
+        "0",
+    )
 }
 
 /// Build a checkout whose `origin` is unreachable, optionally retaining the
@@ -21766,6 +21944,28 @@ fn gated_candidate_feedback_recovery_reserves_a_revision_or_names_the_handoff() 
                     .legal_actions
                     .iter()
                     .any(|action| action.command == command));
+
+                // The operator vouches that the green candidate already
+                // covers the finding: it publishes instead of being recooked.
+                let candidate = super::super::cook_feedback::delivery_candidate(
+                    &store.read_record(run_id).unwrap(),
+                )
+                .expect("retained candidate");
+                let resolve = |candidate: &str| {
+                    super::super::resolve_cook_feedback(cook_id, "late", candidate, "operator")
+                };
+                assert!(resolve("0000000").is_err(), "another commit is refused");
+                assert_eq!(
+                    feedback.list(cook_id).unwrap()[1].state,
+                    FeedbackState::Pending
+                );
+                let receipt = resolve(&candidate).unwrap();
+                assert_eq!(receipt["state"], "superseded", "{receipt}");
+                assert_eq!(resolve(&candidate).unwrap(), receipt);
+                assert_eq!(
+                    super::super::plan_cook_recovery(cook_id).unwrap().step,
+                    CookRecoveryStep::Publish
+                );
                 return;
             }
 

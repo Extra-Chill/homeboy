@@ -24,6 +24,9 @@ use super::workflow_recover::{diagnose_orphan_tag, reconcile_release_branch};
 /// `status: "skipped"` + `skipped_reason` + an actionable force hint (issue #4316).
 pub const SKIPPED_RELEASE_EXIT_CODE: i32 = 5;
 
+/// Status of a component whose release and tag `--single-push` pushed.
+pub(super) const PUSHED_STATUS: &str = "pushed";
+
 pub(super) fn release_execution_plan(input: &ReleaseCommandInput) -> ReleaseExecutionPlan {
     input
         .execution
@@ -1356,6 +1359,7 @@ enum BatchStatusBucket {
     Released,
     Skipped,
     CiOwned,
+    Pushed,
     Failed,
 }
 
@@ -1368,6 +1372,7 @@ fn batch_status_bucket(status: &str) -> BatchStatusBucket {
         "released" => BatchStatusBucket::Released,
         "skipped" => BatchStatusBucket::Skipped,
         super::ci_ownership::CI_OWNED_STATUS => BatchStatusBucket::CiOwned,
+        PUSHED_STATUS => BatchStatusBucket::Pushed,
         _ => BatchStatusBucket::Failed,
     }
 }
@@ -1381,10 +1386,6 @@ pub fn run_batch(
     input_template: &ReleaseCommandInput,
 ) -> BatchReleaseResult {
     let mut results = Vec::new();
-    let mut released: u32 = 0;
-    let mut skipped: u32 = 0;
-    let mut failed: u32 = 0;
-    let mut ci_owned: u32 = 0;
 
     for component_id in component_ids {
         homeboy_core::log_status!(
@@ -1417,30 +1418,15 @@ pub fn run_batch(
 
         match run_command(input) {
             Ok((result, _exit_code)) => {
-                // Roll up the authoritative per-component status rather than
-                // assuming a non-skipped `Ok` means "released". A component can
-                // return `Ok` with a nested status of failed/missing/partial
-                // (e.g. a dependency release failed), and counting that as
-                // `released` produced a misleading `{released, failed}` summary
-                // (issue #6916).
-                let status = result.status.clone();
-                match batch_status_bucket(&status) {
-                    BatchStatusBucket::Skipped => skipped += 1,
-                    BatchStatusBucket::Released => released += 1,
-                    BatchStatusBucket::CiOwned => ci_owned += 1,
-                    BatchStatusBucket::Failed => failed += 1,
-                }
-
                 results.push(BatchReleaseComponentResult {
                     component_id: component_id.clone(),
-                    status,
+                    status: result.status.clone(),
                     error: None,
                     result: Some(result),
                 });
             }
             Err(e) => {
                 homeboy_core::log_status!("release", "Failed to release '{}': {}", component_id, e);
-                failed += 1;
                 results.push(BatchReleaseComponentResult {
                     component_id: component_id.clone(),
                     status: "failed".to_string(),
@@ -1451,32 +1437,50 @@ pub fn run_batch(
         }
     }
 
-    let total = results.len() as u32;
+    summarize_batch(results)
+}
 
-    // Log summary
-    if total > 1 {
+/// Count and log the outcomes of a batch.
+///
+/// Rolls up the authoritative per-component status rather than assuming a
+/// non-skipped `Ok` means "released". A component can return `Ok` with a nested
+/// status of failed/missing/partial (e.g. a dependency release failed), and
+/// counting that as `released` produced a misleading `{released, failed}`
+/// summary (issue #6916).
+pub(super) fn summarize_batch(results: Vec<BatchReleaseComponentResult>) -> BatchReleaseResult {
+    let mut summary = BatchReleaseSummary {
+        total: results.len() as u32,
+        released: 0,
+        skipped: 0,
+        failed: 0,
+        ci_owned: 0,
+        pushed: 0,
+    };
+    for result in &results {
+        match batch_status_bucket(&result.status) {
+            BatchStatusBucket::Skipped => summary.skipped += 1,
+            BatchStatusBucket::Released => summary.released += 1,
+            BatchStatusBucket::CiOwned => summary.ci_owned += 1,
+            BatchStatusBucket::Pushed => summary.pushed += 1,
+            BatchStatusBucket::Failed => summary.failed += 1,
+        }
+    }
+
+    if summary.total > 1 {
         homeboy_core::log_status!("release", "--- Batch summary ---");
         homeboy_core::log_status!(
             "release",
-            "{} component(s): {} released, {} skipped, {} ci-owned, {} failed",
-            total,
-            released,
-            skipped,
-            ci_owned,
-            failed
+            "{} component(s): {} released, {} pushed, {} skipped, {} ci-owned, {} failed",
+            summary.total,
+            summary.released,
+            summary.pushed,
+            summary.skipped,
+            summary.ci_owned,
+            summary.failed
         );
     }
 
-    BatchReleaseResult {
-        results,
-        summary: BatchReleaseSummary {
-            total,
-            released,
-            skipped,
-            failed,
-            ci_owned,
-        },
-    }
+    BatchReleaseResult { results, summary }
 }
 
 #[cfg(test)]
@@ -2216,6 +2220,11 @@ mod tests {
         for (subject, tag, orphan) in [
             ("Update h2bc bundle to v0.6.14", "v0.7.6", true),
             ("release: v0.7.4", "v0.7.4", false),
+            (
+                "release: a v0.7.4, b v1.0.0\n\n- a v0.7.4 (a-v0.7.4)\n- b v1.0.0 (b-v1.0.0)",
+                "b-v1.0.0",
+                false,
+            ),
         ] {
             let temp = tempfile::tempdir().expect("tempdir");
             let dir = temp.path();

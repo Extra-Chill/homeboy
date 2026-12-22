@@ -447,7 +447,14 @@ pub(crate) fn cook_recovery_step(inputs: &CookRecoveryInputs<'_>) -> CookRecover
     {
         return step;
     }
-    match (inputs.no_progress, step.action_name()) {
+    block_repeated_step(step, inputs.no_progress)
+}
+
+fn block_repeated_step(
+    step: CookRecoveryStep,
+    no_progress: Option<&CookRecoveryNoProgress>,
+) -> CookRecoveryStep {
+    match (no_progress, step.action_name()) {
         // A reproduced deterministic blocker blocks every step that would act
         // on the same candidate again; only reconciling a held claim is not a
         // repeat of the recovery (#19788).
@@ -475,11 +482,7 @@ fn decide_cook_recovery_step(inputs: &CookRecoveryInputs<'_>) -> CookRecoverySte
     // A live driver owns every transition of its Cook; any step recovery
     // took would race it, and `diagnose` reports the same Cook as running.
     if inputs.live_driver {
-        return CookRecoveryStep::none(
-format!(
-            "A live Cook driver is running this Cook; watch it with `homeboy agent-task status {} --watch` instead.",
-            inputs.run_id
-        ));
+        return CookRecoveryStep::none(live_driver_reason(inputs.run_id));
     }
     if inputs.record.is_some_and(removed_runner_attempt) {
         return CookRecoveryStep::Reconcile;
@@ -1774,7 +1777,7 @@ fn finish_without_step(mut report: CookRecoveryReport) -> (CookRecoveryReport, i
     if let CookRecoveryStep::FeedbackHandoff { command } = &report.step {
         report.failure = Some(serde_json::json!({
             "code": "cook_feedback.attempt_budget_exhausted",
-            "message": format!("The Cook has used its attempt budget. Apply the pending feedback with a new Cook: `{command}`."),
+            "message": format!("The Cook has used its attempt budget. Apply the pending feedback with a new Cook: `{command}`. If the candidate already satisfies a finding, retire it with `homeboy agent-task cook-feedback {} --resolve <feedback-id> --candidate <sha>`, then recover again.", homeboy_core::error::posix_quote_arg(&report.cook_id)),
             "next_command": command,
         }));
         return (report, 1);
@@ -2189,28 +2192,30 @@ fn plan_cook_recovery_for_cook(
         .to_string();
     let pending_feedback = crate::agent_task_feedback::has_pending(store, &recipe.cook_id);
     let publication = published_pull_request(&record);
-    let workspace_check =
-        agent_task_lifecycle::reject_retired_run_workspace_evidence(&record.metadata, &run_id)
-            .and_then(|()| {
-                for attempt in &recipe.attempts {
-                    agent_task_lifecycle::reject_retired_plan_workspace_evidence(
-                        &attempt.plan,
-                        &attempt.run_id,
-                    )?;
-                }
-                Ok(())
-            });
-    if let Err(error) = workspace_check {
+    let recipe_plan = recipe
+        .attempts
+        .iter()
+        .find(|attempt| attempt.run_id == run_id)
+        .map(|attempt| &attempt.plan);
+    if let Err(error) = agent_task_lifecycle::reject_retired_attempt_evidence(
+        store,
+        Some(&record),
+        recipe_plan,
+        &run_id,
+    ) {
+        let step = retired_attempt_step(
+            store,
+            &recipe.cook_id,
+            &record,
+            publication.as_deref(),
+            pending_feedback,
+            error,
+        );
         return Ok(CookRecoveryPlan {
             cook_id: recipe.cook_id,
             run_id,
             status,
-            step: CookRecoveryStep::NotRecoverable {
-                reason: error.message,
-                operator_step:
-                    "Preserve the existing checkout and start a fresh Cook with the current binary."
-                        .into(),
-            },
+            step,
         });
     }
     let step = if publication.is_some() && pending_feedback {
@@ -2235,10 +2240,7 @@ fn plan_cook_recovery_for_cook(
     } else if agent_task_lifecycle::cook_continuation_stall(&record).is_some() {
         CookRecoveryStep::Continue { rearm: false }
     } else if super::live_cook_continuation(&record).is_some() {
-        let id = homeboy_core::error::posix_quote_arg(&run_id);
-        CookRecoveryStep::none(format!(
-            "The current attempt has a live terminal continuation. Watch with `homeboy agent-task status {id} --watch` or stop it with `homeboy agent-task recover {id} --cancel-step`."
-        ))
+        CookRecoveryStep::none(live_continuation_reason(&run_id))
     } else if let Some(pr) = publication.as_deref() {
         // A recorded publication is the Cook's delivery, whatever gate or
         // continuation status the attempt last recorded: re-running gates or
@@ -2320,6 +2322,63 @@ fn plan_cook_recovery_for_cook(
     })
 }
 
+/// The step for an attempt whose retired workspace evidence no current step may
+/// interpret. Its finished candidate is an immutable commit, so adoption gates
+/// and publishes that commit against a base it resolves itself.
+fn retired_attempt_step(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+    publication: Option<&str>,
+    pending_feedback: bool,
+    refusal: Error,
+) -> CookRecoveryStep {
+    if super::cook_recipe::CookRecipeStore::for_lifecycle_store(store)
+        .foreign_cook_driver(cook_id)
+        .is_ok_and(|driver| driver.is_some())
+    {
+        return CookRecoveryStep::none(live_driver_reason(&record.run_id));
+    }
+    if !pending_feedback {
+        if let Some(pr) = publication {
+            return CookRecoveryStep::none(format!(
+                "The Cook is published as {pr}; review it there."
+            ));
+        }
+        if let Some(gate) = agent_task_lifecycle::live_gate_owner(record) {
+            return CookRecoveryStep::none(live_gate_reason(&gate, cook_id));
+        }
+        if super::live_cook_continuation(record).is_some()
+            && agent_task_lifecycle::cook_continuation_stall(record).is_none()
+        {
+            return CookRecoveryStep::none(live_continuation_reason(&record.run_id));
+        }
+        if agent_task_lifecycle::CookRunState::of(record)
+            .status
+            .cook_status()
+            .as_ref()
+            .is_some_and(status_is_settled)
+        {
+            return CookRecoveryStep::none("The Cook's candidate is already delivered or settled.");
+        }
+        if let Some(candidate) =
+            agent_task_lifecycle::finished_attempt_candidate(store, &record.run_id)
+        {
+            return block_repeated_step(
+                CookRecoveryStep::Adopt {
+                    candidate_ref: candidate.candidate_sha,
+                },
+                matching_no_progress(store, cook_id, Some(record)).as_ref(),
+            );
+        }
+    }
+    CookRecoveryStep::NotRecoverable {
+        reason: refusal.message,
+        operator_step:
+            "Preserve the existing checkout and start a fresh Cook with the current binary.".into(),
+    }
+}
+
 fn refused_recovery_step(error: Error, live_probes: bool) -> Result<CookRecoveryStep> {
     if error.details["failure"].as_str() == Some(super::cook_published_workspace::BLOCKER) {
         Ok(CookRecoveryStep::none(error.message))
@@ -2332,6 +2391,19 @@ fn refused_recovery_step(error: Error, live_probes: bool) -> Result<CookRecovery
     } else {
         Ok(CookRecoveryStep::none(error.message))
     }
+}
+
+fn live_driver_reason(run_id: &str) -> String {
+    format!(
+        "A live Cook driver is running this Cook; watch it with `homeboy agent-task status {run_id} --watch` instead."
+    )
+}
+
+fn live_continuation_reason(run_id: &str) -> String {
+    let id = homeboy_core::error::posix_quote_arg(run_id);
+    format!(
+        "The current attempt has a live terminal continuation. Watch with `homeboy agent-task status {id} --watch` or stop it with `homeboy agent-task recover {id} --cancel-step`."
+    )
 }
 
 fn live_gate_reason(gate: &agent_task_lifecycle::LiveGateOwner, cook_id: &str) -> String {

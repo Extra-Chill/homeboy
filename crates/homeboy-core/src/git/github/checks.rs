@@ -88,7 +88,7 @@ pub(in crate::git) fn classify_check(check: &Value) -> CheckClass {
 /// check: per `(workflowName, name)` for check runs, per `context` for legacy
 /// status contexts. A run that has not started yet is newer than any started
 /// run; otherwise the later `startedAt` wins, then the later rollup position.
-pub(in crate::git) fn latest_checks(checks: &[Value]) -> Vec<Value> {
+pub fn latest_checks(checks: &[Value]) -> Vec<Value> {
     let key = |check: &Value| {
         let field = |name: &str| check.get(name).and_then(Value::as_str).unwrap_or_default();
         (
