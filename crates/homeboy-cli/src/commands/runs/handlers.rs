@@ -343,8 +343,8 @@ fn run_id_or_label_contains(run: &RunRecord, fragment: &str) -> bool {
                 "/agent_task_run/run_id",
                 "/agent_task_run/plan_id",
                 "/agent_task_aggregate/plan_id",
-                "/agent_task_run/metadata/runner_id",
-                "/agent_task_run/metadata/runner_job_id",
+                "/agent_task_run/runner_binding/runner_id",
+                "/agent_task_run/runner_binding/job_id",
                 "/agent_task_run/lab_handoff/runner_id",
                 "/agent_task_run/lab_handoff/runner_job_id",
             ],
@@ -380,7 +380,7 @@ fn run_workspace_contains(run: &RunRecord, needle: &str) -> bool {
                 "/agent_task_run/workspace_identity/locator",
                 "/agent_task_run/workspace_claim/workspace/locator",
                 "/agent_task_run/workspace_owner_lease/workspace/locator",
-                "/agent_task_run/metadata/remote_workspace",
+                "/agent_task_run/remote_workspace",
                 "/remote_workspace",
                 "/lab/remote_workspace",
             ],
@@ -434,8 +434,8 @@ fn run_correlates_with(run: &RunRecord, correlation: &str) -> bool {
         &[
             "/agent_task_run/plan_id",
             "/agent_task_aggregate/plan_id",
-            "/agent_task_run/metadata/runner_id",
-            "/agent_task_run/metadata/runner_job_id",
+            "/agent_task_run/runner_binding/runner_id",
+            "/agent_task_run/runner_binding/job_id",
             "/agent_task_run/lab_handoff/runner_id",
             "/agent_task_run/lab_handoff/runner_job_id",
         ],
@@ -672,6 +672,30 @@ mod runner_enrichment_tests {
             metadata_json: metadata,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn run_filters_match_the_serialized_runner_binding() {
+        let mut record: homeboy::agents::agent_task_lifecycle::AgentTaskRunRecord =
+            serde_json::from_value(serde_json::json!({
+                "schema": "homeboy/agent-task-run/v1", "run_id": "typed-run", "plan_id": "plan",
+                "state": "running", "submitted_at": "2026-10-08T00:00:00Z",
+                "plan_path": "/plan.json", "remote_workspace": "/runner/workspace",
+            }))
+            .expect("run record");
+        record.set_runner_binding_for_test(Some("bound-lab"), Some("daemon-job"));
+        assert_eq!(record.remote_workspace(), Some("/runner/workspace"));
+        let run = RunRecord {
+            id: "row".to_string(),
+            metadata_json: serde_json::json!({ "agent_task_run": record }),
+            ..Default::default()
+        };
+
+        for id in ["bound-lab", "daemon-job"] {
+            assert!(run_id_or_label_contains(&run, id), "{id}");
+            assert!(run_correlates_with(&run, id), "{id}");
+        }
+        assert!(run_workspace_contains(&run, "/runner/workspace"));
     }
 
     #[test]
