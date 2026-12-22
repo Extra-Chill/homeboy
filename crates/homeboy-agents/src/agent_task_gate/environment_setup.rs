@@ -228,6 +228,14 @@ pub(super) fn select_gate_environment(
                 cache_root.display().to_string(),
             );
         }
+        // The redirected data root is too deep for a socket-safe temp owner.
+        // Name the host's root so nested bulk temp stays on its data volume.
+        if let Some(root) = homeboy_core::engine::temp::host_runtime_tmp_root() {
+            values.insert(
+                homeboy_core::engine::temp::HOST_RUNTIME_TMPDIR_ENV.to_string(),
+                root.display().to_string(),
+            );
+        }
     }
     let input_store = if policy.data_inputs.is_empty() {
         None

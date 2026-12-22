@@ -2168,6 +2168,24 @@ impl AgentTaskGateReport {
             })
     }
 
+    /// Whether the gate produced no verdict because storage ran out, either
+    /// before the command started or while it ran.
+    pub(crate) fn storage_unavailable(&self) -> bool {
+        let exhausted = failure_evidence::gate_storage_failure(&self.stdout, &self.stderr);
+        match self.status {
+            AgentTaskGateStatus::Failed => {
+                exhausted && self.termination == AgentTaskGateTermination::Completed
+            }
+            AgentTaskGateStatus::Unavailable => self.lab_receipt.as_ref().is_some_and(|receipt| {
+                receipt["executed"] == false
+                    && (exhausted
+                        || receipt["error_code"]
+                            == homeboy_core::ErrorCode::StorageExhausted.as_str())
+            }),
+            _ => false,
+        }
+    }
+
     /// Classify a supervision stop as unavailable verification: the candidate
     /// stays unverified, not rejected, and the Cook stops at
     /// `gate_environment_unavailable` with a re-gate next step instead of

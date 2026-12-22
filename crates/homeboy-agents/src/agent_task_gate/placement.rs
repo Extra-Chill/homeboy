@@ -2322,10 +2322,7 @@ fn execute_with_context_and_resources(
         })
     };
     let result = result.and_then(|report| {
-        if report.status == AgentTaskGateStatus::Failed
-            && report.termination == AgentTaskGateTermination::Completed
-            && super::failure_evidence::gate_storage_failure(&report.stdout, &report.stderr)
-        {
+        if report.storage_unavailable() {
             return Err(Error::storage_exhausted("Lab gate ran out of space", None));
         }
         Ok(report)

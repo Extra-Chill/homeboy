@@ -244,6 +244,19 @@ matching the remote-shell protocol's `$HOMEBOY_DATA_DIR/runtime/tmp`, so an
 operator who moves storage to a large volume also moves the bytes that grow.
 `HOMEBOY_RUNTIME_TMPDIR` is the highest-precedence override; see [Configuration Reference](reference/configuration.md#storage-locations).
 
+The real path of an exported `TMPDIR` must leave room for a Unix socket name.
+When the runtime temp root is too deep for that, as it is inside an isolated
+gate home, the entry goes to the host's runtime temp root, which the isolating
+process passes in `HOMEBOY_HOST_RUNTIME_TMPDIR`. The host's normal runtime-temp
+sweep reclaims it. Only when no such root fits does the entry go under the
+short invocation runtime root (`/tmp/hb-<uid>` by default), which is often
+memory-backed. The entry's owner record names either fallback in `placement`.
+
+The invocation runtime root also holds each invocation's state and artifact
+directories. Teardown removes them. If the process was killed first, the
+daemon's maintenance pass removes them once they expire and the invocation has
+no live lease or temp owner.
+
 Entries an older binary left under the config root are not orphaned. They are
 tracked by owner metadata and are only ever reclaimed by the runtime-temp sweep,
 so `homeboy cleanup --include runtime-tmp` — and the aggregate `homeboy cleanup`
