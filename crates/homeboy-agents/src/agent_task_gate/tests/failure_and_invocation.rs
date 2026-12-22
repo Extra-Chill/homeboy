@@ -555,6 +555,47 @@ fn infrastructure_output_is_not_a_candidate_verdict() {
     );
 }
 
+/// #21044: one gate log holds a failed dependency download, a later successful
+/// resolution, and the suite's failing tests. The executed suite is the
+/// verdict; the setup error alone still is not one.
+#[cfg(unix)]
+#[test]
+fn failing_tests_outrank_a_dependency_setup_error() {
+    const HYDRATION: &str =
+        "Error: WordPress validation dependency hydration failed during dependency resolution.";
+    let setup =
+        format!("curl: (22) The requested URL returned error: 502\n{HYDRATION}\nResolved dependency 'bbpress'\n");
+    let failures: String = (0..20)
+        .map(|index| {
+            format!("[test-failure] {{\"id\":\"ForumTest::case_{index}\",\"message\":\"boom\"}}\n")
+        })
+        .collect();
+    let temp = tempfile::tempdir().unwrap();
+    let run = |log: String| {
+        std::fs::write(temp.path().join("gate.log"), log).unwrap();
+        run_gate_command(temp.path(), 1, "cat gate.log >&2; exit 1").unwrap()
+    };
+
+    let report = run(format!("{setup}{failures}"));
+    assert!(!report.environment_unavailable());
+    let evidence = report.failure_evidence.unwrap();
+    assert_eq!(
+        evidence.classification,
+        AgentTaskGateFailureClassification::CandidateCode
+    );
+    assert_eq!(evidence.failed_tests.len(), 20);
+    assert!(evidence.agent_feedback.contains("ForumTest::case_0"));
+    // The 20-line tail holds only test failures, so the feedback names it.
+    assert!(!evidence.stderr_tail.contains(HYDRATION));
+    assert!(evidence.agent_feedback.contains(HYDRATION));
+
+    let report = run(setup);
+    assert!(report.environment_unavailable());
+    let evidence = report.failure_evidence.unwrap();
+    assert!(evidence.failed_tests.is_empty());
+    assert!(evidence.summary.contains(HYDRATION));
+}
+
 #[test]
 fn missing_gate_executables_are_environment_failures() {
     for (command, code, stdout, stderr, bin) in [

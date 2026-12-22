@@ -16709,6 +16709,8 @@ fn green_cook_with_missing_review_runs_review_continuation_or_stops_review_missi
     for (case, outputs) in [
         ("reviewed", test_review_form_outputs()),
         ("empty", serde_json::json!({})),
+        // #20972: the continuation is a provider session on this host.
+        ("denied", test_review_form_outputs()),
     ] {
         homeboy_core::test_support::with_isolated_home(|_| {
             let cook_id = format!("cook-20482-{case}");
@@ -16750,6 +16752,15 @@ fn green_cook_with_missing_review_runs_review_continuation_or_stops_review_missi
                 requests: requests.clone(),
             }));
 
+            let policy = target.path().join("policy.json");
+            std::fs::write(&policy, r#"{"placement":{"local":"denied"}}"#).unwrap();
+            let _policy = (case == "denied").then(|| {
+                homeboy_core::test_support::EnvVarGuard::set(
+                    homeboy_core::placement_policy::HOST_POLICY_PATH_ENV,
+                    &policy,
+                )
+            });
+
             let outcome = crate::agent_task_service::recover_cook(
                 &cook_id,
                 crate::agent_task_service::CookRecoveryRequest::default(),
@@ -16757,12 +16768,16 @@ fn green_cook_with_missing_review_runs_review_continuation_or_stops_review_missi
             );
 
             let requests = requests.lock().unwrap();
-            assert_eq!(requests.len(), 1, "{case}: one review-only continuation");
-            let review = &requests[0];
-            assert_eq!(review.policy.write, "none", "{case}");
-            assert!(review.policy.permits_workspace_read_tool(), "{case}");
-            assert!(review.expected_artifacts.is_empty(), "{case}");
-            assert_eq!(review.inputs["cook_loop"]["review_continuation"], true);
+            if case == "denied" {
+                assert!(requests.is_empty(), "no provider runs on a denying host");
+            } else {
+                assert_eq!(requests.len(), 1, "{case}: one review-only continuation");
+                let review = &requests[0];
+                assert_eq!(review.policy.write, "none", "{case}");
+                assert!(review.policy.permits_workspace_read_tool(), "{case}");
+                assert!(review.expected_artifacts.is_empty(), "{case}");
+                assert_eq!(review.inputs["cook_loop"]["review_continuation"], true);
+            }
             match case {
                 "reviewed" => {
                     let (report, exit_code) = outcome.expect("recover publishes the review");

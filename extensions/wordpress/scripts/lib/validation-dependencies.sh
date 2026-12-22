@@ -197,6 +197,43 @@ _homeboy_clone_catalog_github_dependency() {
     printf '%s\n' "$clone_path"
 }
 
+# Download a dependency archive, retrying transient failures (connection errors,
+# HTTP 429 and 5xx) with exponential backoff. Any other failure, such as a 404,
+# is permanent and fails at once.
+_homeboy_download_validation_dependency() {
+    local url="${1:-}"
+    local destination="${2:-}"
+    local max_attempts=5 attempt=1 delay=2
+    local http_status curl_exit transient
+
+    while :; do
+        curl_exit=0
+        http_status=$(curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 60 \
+            -w '%{http_code}' -o "$destination" "$url") || curl_exit=$?
+        [ "$curl_exit" -ne 0 ] || return 0
+
+        transient=0
+        case "$http_status" in
+            429|5??) transient=1 ;;
+        esac
+        # DNS, connect, HTTP/2, partial transfer, timeout, TLS connect, empty
+        # reply, send, receive, and HTTP/2 stream errors.
+        case "$curl_exit" in
+            5|6|7|16|18|28|35|52|55|56|92) transient=1 ;;
+        esac
+
+        if [ "$transient" -eq 0 ] || [ "$attempt" -ge "$max_attempts" ]; then
+            rm -f "$destination"
+            echo "Error: Could not download WordPress validation dependency from ${url}: HTTP status ${http_status:-000}, curl exit ${curl_exit}, after ${attempt} attempt(s)" >&2
+            return 1
+        fi
+        echo "Dependency download attempt ${attempt}/${max_attempts} failed (HTTP status ${http_status:-000}, curl exit ${curl_exit}); retrying in ${delay}s: ${url}" >&2
+        sleep "$delay"
+        attempt=$((attempt + 1))
+        delay=$((delay * 2))
+    done
+}
+
 _homeboy_materialize_wordpress_org_zip_dependency() {
     local slug="${1:-}"
     local version="${2:-}"
@@ -221,7 +258,7 @@ _homeboy_materialize_wordpress_org_zip_dependency() {
     [ -n "$url" ] || url=$(_homeboy_wordpress_org_plugin_zip_url "$slug" "$version")
     rm -rf "$target_dir"
     mkdir -p "$target_dir"
-    curl -fsSL "$url" -o "$zip_file" || return 1
+    _homeboy_download_validation_dependency "$url" "$zip_file" || return 1
     unzip -q "$zip_file" -d "$target_dir" || return 1
     rm -f "$zip_file"
 

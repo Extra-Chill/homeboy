@@ -13,6 +13,9 @@ use homeboy_core::local_gate_admission::{
 pub const LOCAL_DISPATCH_QUEUED_PHASE: &str = "queued_local_pressure";
 
 /// Hold a host slot only for the provider attempt, never across its gates.
+/// Every attempt admitted here runs on this host, so a host that denies local
+/// placement refuses it before the provider starts, whichever command or
+/// recovery step dispatched it (#20972).
 pub(super) fn admit_local_provider_attempt(
     lifecycle_store: &AgentTaskLifecycleStore,
     observer: Option<&CookProgressObserver<'_>>,
@@ -21,6 +24,11 @@ pub(super) fn admit_local_provider_attempt(
     attempt: u32,
     timeout: Duration,
 ) -> Result<Option<LocalGatePermit>> {
+    crate::agent_task_provider::enforce_agent_task_local_execution_policy(
+        homeboy_core::placement_policy::local_denial().as_ref(),
+        None,
+    )
+    .map_err(|error| with_pre_execution_phase(error, "local_dispatch_admission"))?;
     // Unit tests that exercise real admission bind a deterministic load reading.
     #[cfg(test)]
     if std::env::var_os(homeboy_core::host_load::TEST_LOAD_AVERAGES_ENV).is_none() {
@@ -92,4 +100,37 @@ pub(super) fn admit_local_provider_attempt(
         }
     };
     admission().map_err(|error| with_pre_execution_phase(error, "local_dispatch_admission"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #20972: no command refuses a recovery step up front, so the local
+    /// provider attempt it reaches must refuse a denying host itself.
+    #[test]
+    fn denying_host_refuses_a_local_provider_attempt() {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let policy = home.path().join("policy.json");
+            std::fs::write(&policy, r#"{"placement":{"local":"denied"}}"#).unwrap();
+            let _policy = homeboy_core::test_support::EnvVarGuard::set(
+                homeboy_core::placement_policy::HOST_POLICY_PATH_ENV,
+                &policy,
+            );
+            let error = admit_local_provider_attempt(
+                &AgentTaskLifecycleStore::from_environment().unwrap(),
+                None,
+                "cook",
+                "cook-attempt-2",
+                2,
+                Duration::from_secs(1),
+            )
+            .err()
+            .expect("a denying host runs no provider attempt");
+            assert_eq!(
+                error.code,
+                homeboy_core::ErrorCode::PlacementLocalDeniedByHost
+            );
+        });
+    }
 }

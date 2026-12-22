@@ -952,10 +952,15 @@ fn gate_failure(
         .as_ref()
         .map(|evidence| evidence.stderr_tail.clone())
         .unwrap_or_else(|| text_tail(&gate.stderr, 20));
+    // The tails are a cut of the full output, so they decide only without it:
+    // a cut can drop the failing tests that outrank a setup error.
+    let (stdout, stderr) = if gate.stdout.is_empty() && gate.stderr.is_empty() {
+        (&stdout_tail, &stderr_tail)
+    } else {
+        (&gate.stdout, &gate.stderr)
+    };
     let environment_error =
-        crate::agent_task_gate::gate_environment_error(&gate.stdout, &gate.stderr)
-            .or_else(|| crate::agent_task_gate::gate_environment_error(&stdout_tail, &stderr_tail))
-            .map(str::to_owned);
+        crate::agent_task_gate::gate_environment_error(stdout, stderr).map(str::to_owned);
     let summary = gate
         .failure_evidence
         .as_ref()
@@ -1781,6 +1786,14 @@ mod tests {
             (
                 "Lab workspace dependency hydration failed: provider `pnpm` exited 1 (stderr: ERR_PNPM_OUTDATED_LOCKFILE) in `/runner/workspace`",
                 true,
+            ),
+            (
+                "Error: WordPress validation dependency hydration failed during dependency resolution.",
+                true,
+            ),
+            (
+                "Error: WordPress validation dependency hydration failed during dependency resolution.\n[test-failure] {\"id\":\"ForumTest::test_reply\",\"message\":\"expected 1\"}",
+                false,
             ),
             ("gh: HTTP 401: Bad credentials", true),
             ("workspace staging failed: connection closed", true),
