@@ -1,5 +1,6 @@
 //! Resolve a published Cook's missing checkout without treating its old path as authority.
 
+use crate::agent_task::WorkspaceEvidence;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -82,7 +83,7 @@ impl PublishedWorkspace<'_> {
             // scratch baseline or a patch replay from that baseline.
             if let Some(metadata) = task.metadata.as_object_mut() {
                 metadata.remove("cook_initial_candidate_baseline");
-                metadata.remove("cook_continuation_workspace");
+                WorkspaceEvidence::Continuation.remove(metadata);
             }
             if let Some(cook_loop) = task
                 .inputs
@@ -91,7 +92,7 @@ impl PublishedWorkspace<'_> {
             {
                 cook_loop.remove("artifact_provenance");
             }
-            task.metadata["cook_workspace_identity"] = identity.clone();
+            WorkspaceEvidence::Identity.set(&mut task.metadata, identity.clone());
         }
         Ok(())
     }

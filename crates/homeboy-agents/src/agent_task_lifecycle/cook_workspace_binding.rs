@@ -1,0 +1,124 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub(crate) fn reject_retired_run_workspace_evidence(
+    annotations: &serde_json::Value,
+    run_id: &str,
+) -> homeboy_core::Result<()> {
+    reject_retired_workspace_evidence(
+        annotations,
+        run_id,
+        &[
+            "cook_workspace_identity",
+            "cook_workspace_identity_predecessor",
+            "cook_workspace_base",
+            "cook_workspace_base_snapshot",
+            "cook_attempt_workspace_identity",
+            "cook_continuation_workspace",
+            "caller_workspace",
+            "logical_workspace_branch",
+            "superseded_by_run_id",
+            "superseded_by_active_cook",
+            "superseded_candidate",
+        ],
+    )
+}
+
+pub(crate) fn reject_retired_plan_workspace_evidence(
+    annotations: &serde_json::Value,
+    run_id: &str,
+) -> homeboy_core::Result<()> {
+    reject_retired_workspace_evidence(annotations, run_id, &["cook_workspace_base"])
+}
+
+/// Reject the old layout without interpreting or transferring any old value.
+fn reject_retired_workspace_evidence(
+    annotations: &serde_json::Value,
+    run_id: &str,
+    retired: &[&str],
+) -> homeboy_core::Result<()> {
+    if annotations
+        .as_object()
+        .is_some_and(|object| retired.iter().any(|key| object.contains_key(*key)))
+    {
+        let id = homeboy_core::error::posix_quote_arg(run_id);
+        return Err(homeboy_core::Error::validation_invalid_argument(
+            "cook_workspace_binding",
+            "Cook attempt carries retired workspace evidence; refusing to guess its binding",
+            Some(run_id.to_owned()),
+            Some(vec![format!("homeboy agent-task recover {id}")]),
+        ));
+    }
+    Ok(())
+}
+
+/// Controller-owned workspace facts. Request metadata still carries workspace
+/// instructions and attestations across the scheduler and Lab wire boundary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CookWorkspaceBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_base: Option<CookWorkspaceBase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_snapshot: Option<CookWorkspaceBaseSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_workspace: Option<CallerWorkspace>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub caller_checkout_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by_active_cook: Option<ActiveCookWorkspaceOwner>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_candidate: Option<SupersededCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallerWorkspace {
+    pub repository: String,
+    pub working_directory: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveCookWorkspaceOwner {
+    pub cook_id: String,
+    pub worktree: String,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupersededCandidate {
+    pub superseded_run_id: String,
+    pub preserved_ref: String,
+    pub stash_oid: String,
+    pub workspace: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CookWorkspaceBase {
+    pub base: String,
+    pub sha: String,
+    pub provenance: String,
+    pub remote_freshness: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CookWorkspaceBaseSnapshot {
+    pub base: String,
+    pub resolved_base: String,
+    pub destination_head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_only_commits: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_only_commits: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivery_repair: bool,
+}
+
+impl CookWorkspaceBaseSnapshot {
+    pub(crate) fn request_evidence(&self) -> serde_json::Value {
+        let mut evidence = serde_json::json!(self);
+        evidence["schema"] = "homeboy/cook-workspace-base-snapshot/v1".into();
+        evidence["mode"] = "isolated_attempt_snapshot".into();
+        evidence
+    }
+}
