@@ -21,6 +21,7 @@
 //! | 13 | Daemon process-group SIGKILL with Cook step held; adopt once | `execution_step_chaos::execution_step_survives_daemon_process_group_sigkill` |
 //! | 14 | Daemon stop/start with Cook step held; resume once | `execution_step_chaos::execution_step_survives_daemon_stop_start` |
 //! | 15 | Host reboot kills the daemon; `workflow status` reads without starting one (#20091) | `workflow_status_after_a_killed_daemon_reads_without_starting_one` |
+//! | 16 | Binary replaced under a chain that never goes idle (#20827) | `binary_replacement_under_a_self_admitting_workflow_chain` |
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -257,6 +258,14 @@ fn daemon_pid(data: &serde_json::Value) -> i64 {
     data["daemon"]["pid"].as_i64().unwrap_or_default()
 }
 
+/// Copy a binary this test will run. A child does the writing: a write handle
+/// in this process could be inherited by another test's concurrent fork, and
+/// running the copy would then fail with "Text file busy".
+fn copy_executable(source: &Path, target: &Path) {
+    let copied = Command::new("cp").arg(source).arg(target).status();
+    assert!(copied.expect("run cp").success(), "copy to {target:?}");
+}
+
 fn start_on_demand(bin: &Path, home: &Path, reaper: &mut Reaper) -> serde_json::Value {
     let started = homeboy_at(bin, home)
         .args(["daemon", "ensure-running"])
@@ -290,7 +299,7 @@ fn replaced_binary_under_an_idle_daemon_converges() {
     let home = tempfile::tempdir().expect("home");
     let bin_dir = tempfile::tempdir().expect("bin dir");
     let installed = bin_dir.path().join("homeboy");
-    std::fs::copy(homeboy_bin(), &installed).expect("install copy");
+    copy_executable(homeboy_bin().as_ref(), &installed);
     let mut reaper = Reaper::default();
 
     let current = start_on_demand(&installed, home.path(), &mut reaper);
@@ -299,7 +308,7 @@ fn replaced_binary_under_an_idle_daemon_converges() {
 
     // Installers stage a new file and rename it over the path.
     let staged = bin_dir.path().join(".homeboy.new");
-    std::fs::copy(homeboy_bin(), &staged).expect("stage replacement");
+    copy_executable(homeboy_bin().as_ref(), &staged);
     std::fs::rename(&staged, &installed).expect("replace binary");
 
     // The lifetime monitor notices the swap without waiting for idle.
@@ -717,6 +726,35 @@ fn binary_replacement_readopts_in_flight_workflow_cook() {
     workflow_cook_restart_case(1, true);
 }
 
+/// How long a busy daemon may take to be replaced once its binary is. The live
+/// work in these cases never ends on its own, so waiting for idle exceeds it.
+#[cfg(unix)]
+const REPLACEMENT_BOUND: Duration = Duration::from_secs(10);
+
+/// `command`'s environment, run from the installed copy a case can replace.
+#[cfg(unix)]
+fn at_installed_path(command: &Command, installed: &Path) -> Command {
+    let mut at_path = Command::new(installed);
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => at_path.env(key, value),
+            None => at_path.env_remove(key),
+        };
+    }
+    at_path
+}
+
+/// Installers stage a new file and rename it over the path. Returns when the
+/// rename landed.
+#[cfg(unix)]
+fn replace_installed_binary(source: &Path, installed: &Path) -> Instant {
+    let staged = installed.with_extension("new");
+    copy_executable(source, &staged);
+    let swapped_at = Instant::now();
+    std::fs::rename(staged, installed).unwrap();
+    swapped_at
+}
+
 #[cfg(unix)]
 fn workflow_cook_restart_case(restarts: usize, swap_binary: bool) {
     use homeboy::agents::agent_task_lifecycle::{AgentTaskLifecycleStore, RunOwnerRole};
@@ -741,20 +779,12 @@ fn workflow_cook_restart_case(restarts: usize, swap_binary: bool) {
     let fixture = context.binary_path(TestBinary::HomeboyFixture);
     let installed = context.root().join("homeboy");
     if swap_binary {
-        std::fs::copy(&fixture, &installed).unwrap();
+        copy_executable(&fixture, &installed);
     }
     let command = || {
         let fixture_command = context.command(TestBinary::HomeboyFixture);
         let mut cmd = if swap_binary {
-            let mut cmd = Command::new(&installed);
-            for (key, value) in fixture_command.get_envs() {
-                if let Some(value) = value {
-                    cmd.env(key, value);
-                } else {
-                    cmd.env_remove(key);
-                }
-            }
-            cmd
+            at_installed_path(&fixture_command, &installed)
         } else {
             fixture_command
         };
@@ -854,16 +884,17 @@ fn workflow_cook_restart_case(restarts: usize, swap_binary: bool) {
     for _ in 0..restarts {
         if swap_binary {
             let old_pid = daemon_pid(&run(&["daemon", "status"])["data"]);
-            let staged = context.root().join("homeboy.new");
-            std::fs::copy(&fixture, &staged).unwrap();
-            let swapped_at = Instant::now();
-            std::fs::rename(staged, &installed).unwrap();
+            let swapped_at = replace_installed_binary(&fixture, &installed);
             let successor = run(&["daemon", "ensure-running"]);
             assert_ne!(
                 successor["data"]["pid"].as_i64().expect("successor PID"),
                 old_pid
             );
-            assert!(swapped_at.elapsed() < Duration::from_secs(20));
+            let elapsed = swapped_at.elapsed();
+            assert!(
+                elapsed < REPLACEMENT_BOUND,
+                "replacing a daemon with a live Cook took {elapsed:?}"
+            );
         } else {
             run(&["daemon", "stop"]);
             run(&["daemon", "ensure-running"]);
@@ -926,5 +957,172 @@ fn workflow_cook_restart_case(restarts: usize, swap_binary: bool) {
     assert_eq!(
         output["exit_code"], 0,
         "Cook's actual command result: {output}"
+    );
+}
+
+/// Case 16 (#17723, #20827): every pass of the chain admits the next from its
+/// own step, so the daemon always has live work and never goes idle. The chain
+/// only ends once the test releases it, after the replacement is serving.
+#[cfg(target_os = "linux")]
+#[test]
+fn binary_replacement_under_a_self_admitting_workflow_chain() {
+    use homeboy_core::test_support::{
+        HermeticDaemonGuard, HermeticTestContext, TestBinary, TEST_KEEP_DAEMON_IN_PROCESS_GROUP_ENV,
+    };
+    use serde_json::{json, Value};
+
+    let context = HermeticTestContext::new();
+    let fixture = context.binary_path(TestBinary::HomeboyFixture);
+    let installed = context.root().join("homeboy");
+    copy_executable(&fixture, &installed);
+    let fixture_command = context.command(TestBinary::HomeboyFixture);
+    let run = |args: &[&str]| -> Value {
+        let output = at_installed_path(&fixture_command, &installed)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    // Each admitting step records `<pass> <exit code>`, then the release file
+    // ends the chain. Failure releases it too, before the daemon is stopped, so
+    // no step revives the daemon after teardown.
+    let ledger = context.root().join("admissions");
+    let release = context.root().join("release");
+    struct Release<'a>(&'a Path);
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::write(self.0, "");
+        }
+    }
+    let _daemon = HermeticDaemonGuard::new(&context, TestBinary::HomeboyFixture);
+    let _release = Release(&release);
+
+    // Steps start from an empty environment; admit the hermetic one so a
+    // step's `workflow run` reaches this test's daemon.
+    let public: Vec<_> = fixture_command
+        .get_envs()
+        .filter(|(_, value)| value.is_some())
+        .map(|(key, _)| key.to_str().unwrap())
+        // A step runs in its own session, so a daemon it starts cannot join
+        // the test runner's process group.
+        .filter(|key| *key != TEST_KEEP_DAEMON_IN_PROCESS_GROUP_ENV)
+        .chain(["PATH"])
+        .collect();
+    let definition = context.root().join("chain.json");
+    let admit_next = r#"
+        if [ -e "$2" ]; then exit 0; fi
+        "$3" workflow run "$4" --input pass=$(($1 + 1)) >"$5.$1.log" 2>&1
+        code=$?
+        echo "$1 $code" >>"$5"
+        exit $code"#;
+    std::fs::write(
+        &definition,
+        json!({
+            "schema": "homeboy/workflow/v1", "id": "self-admitting-chain",
+            "inputs": {"pass": {"default": "1"}},
+            "env": {"public": public},
+            "steps": [
+                {"id": "work", "exec": {"program": "sleep", "args": ["0.2"]}},
+                {"id": "admit", "needs": ["work"], "exec": {"program": "sh", "args": [
+                    "-c", admit_next, "admit", "{{inputs.pass}}",
+                    release, installed, definition, ledger
+                ]}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Every admission so far, each of which must have been accepted.
+    let admissions = || -> usize {
+        let recorded = std::fs::read_to_string(&ledger).unwrap_or_default();
+        for (index, line) in recorded.lines().enumerate() {
+            let pass = index + 1;
+            assert_eq!(
+                line,
+                format!("{pass} 0"),
+                "pass {pass}'s step must admit the next pass once: {}",
+                std::fs::read_to_string(format!("{}.{pass}.log", ledger.display()))
+                    .unwrap_or_default()
+            );
+        }
+        recorded.lines().count()
+    };
+    let wait_admissions = |what: &str, count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while admissions() < count {
+            assert!(
+                Instant::now() < deadline,
+                "{what}: {} of {count} admissions; daemon: {}",
+                admissions(),
+                run(&["daemon", "status"])
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    run(&["daemon", "ensure-running"]);
+    let admitted = run(&["workflow", "run", definition.to_str().unwrap()]);
+    let first = admitted["data"]["instance"].as_str().unwrap().to_string();
+    wait_admissions("the chain runs before the swap", 2);
+
+    // Only observe: the daemon and the chain converge without the test
+    // starting a replacement.
+    let old_pid = daemon_pid(&run(&["daemon", "status"])["data"]);
+    assert!(pid_alive(old_pid));
+    let swapped_at = replace_installed_binary(&fixture, &installed);
+    let new_pid = loop {
+        let current = run(&["daemon", "status"]);
+        let pid = daemon_pid(&current["data"]);
+        if serving_and_admitting(&current["data"]) && pid != old_pid {
+            break pid;
+        }
+        admissions();
+        let elapsed = swapped_at.elapsed();
+        assert!(
+            elapsed < REPLACEMENT_BOUND,
+            "daemon {old_pid} not replaced under the chain after {elapsed:?}: {current}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(!pid_alive(old_pid), "the replaced daemon must exit");
+
+    // The successor drives the chain on, then to its end.
+    wait_admissions("the chain continues after the swap", admissions() + 2);
+    std::fs::write(&release, "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut instance = first;
+    let mut passes = 1;
+    loop {
+        let shown = run(&["runs", "show", &instance]);
+        let data = &shown["data"];
+        if data["status"] != "succeeded" {
+            assert!(
+                data["status"] == "running" && Instant::now() < deadline,
+                "pass {passes} completes: {shown}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        for step in ["work", "admit"] {
+            assert_eq!(data["steps"][step]["attempt"], 1, "pass {passes}: {shown}");
+        }
+        let children = data["children"].as_array().cloned().unwrap_or_default();
+        assert!(children.len() <= 1, "one next pass per pass: {shown}");
+        let Some(child) = children.first() else { break };
+        instance = child.as_str().unwrap().to_string();
+        passes += 1;
+    }
+    assert_eq!(passes, admissions() + 1, "the chain lost a pass");
+    assert_eq!(
+        daemon_pid(&run(&["daemon", "status"])["data"]),
+        new_pid,
+        "one replacement finishes the chain"
     );
 }
