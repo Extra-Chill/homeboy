@@ -4146,9 +4146,7 @@ fn execute_admission_fixture(cook_id: &str) {
         }
     }
     let record = agent_task_lifecycle::exact_record(cook_id).unwrap();
-    let id = record.metadata["execution_scheduling"]["current_intent_id"]
-        .as_str()
-        .unwrap();
+    let id = record.current_execution_intent_id().unwrap();
     let transport = CountedAdmission(std::cell::Cell::new(0));
     for _ in 0..2 {
         let exit = crate::agents::agent_task_service::execute_execution_step(

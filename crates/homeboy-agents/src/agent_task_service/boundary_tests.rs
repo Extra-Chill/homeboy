@@ -78,7 +78,7 @@ fn agent_task_execution_wait_blockers_and_budget() {
                 let resumed =
                     agent_task_lifecycle::rearm_unmaterialized_cook_admission(&subject).unwrap();
                 assert_eq!(
-                    resumed.metadata["execution_step_resume_probe"]["reason"],
+                    serde_json::to_value(&resumed.execution_step().resume_probe).unwrap()["reason"],
                     reason
                 );
                 let prepared = StepJobDriver
@@ -950,8 +950,8 @@ fn execution_step_runner_ineligible_then_eligible_across_daemon_restart_executes
         );
         assert_eq!(current_intent(&store, subject).intent_id, intent.intent_id);
         assert_eq!(
-            store.read_record(subject).unwrap().metadata["execution_scheduling"]
-                ["recovery_failures"],
+            serde_json::to_value(store.read_record(subject).unwrap().execution_scheduling())
+                .unwrap()["recovery_failures"],
             0
         );
         eligible.store(true, Ordering::SeqCst);

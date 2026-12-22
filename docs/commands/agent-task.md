@@ -1889,6 +1889,12 @@ review <run-id>`, then run the emitted `agent-task recover <cook-id>
 commit through the recorded gates and finalization policy; it does not create or
 apply provider patch content.
 
+`--candidate-ref` adopts a source worktree that is clean at the recorded base by
+fast-forwarding it onto the candidate. A source that holds the exact candidate
+tree uncommitted on that base is adopted with a mixed reset. Any other dirty
+source is refused, and the refusal lists the paths that differ from the
+candidate tree.
+
 ### Publication recovery
 
 When recovery selects `publish`, `recover`

@@ -559,13 +559,13 @@ pub fn reconcile_stale_active_runs(dry_run: bool) -> Result<AgentTaskReconcileRe
     // (#7505).
     let lifecycle_store = LifecycleStore::from_environment()?;
     if !dry_run {
-        // A Cook admitted for a task whose launcher died before recording it
-        // gets its terminal record here, not only on the next launch (#20791).
+        // Hand recorded Cooks over to lifecycle history and leave a terminal
+        // record for abandoned launches (#20791).
         if let Err(error) =
-            super::task_cook_reservation::settle_abandoned_task_cook_reservations(&lifecycle_store)
+            super::task_cook_reservation::settle_task_cook_reservations(&lifecycle_store)
         {
             eprintln!(
-                "homeboy: could not settle abandoned Cook admissions: {}",
+                "homeboy: could not sweep Cook reservations: {}",
                 error.message
             );
         }
@@ -1182,8 +1182,7 @@ mod tests {
                     "",
                     serde_json::json!({}),
                 );
-                record.metadata["execution_scheduling"] =
-                    serde_json::json!({ "current_intent_id": "intent-1" });
+                record.set_current_execution_intent_for_test("intent-1");
             })
             .expect("orphaned admission");
             let record = agent_task_lifecycle::exact_record(run_id).expect("record");
@@ -1217,8 +1216,7 @@ mod tests {
                     "",
                     serde_json::json!({}),
                 );
-                record.metadata["execution_scheduling"] =
-                    serde_json::json!({ "current_intent_id": "intent-1" });
+                record.set_current_execution_intent_for_test("intent-1");
             })
             .expect("admitted handoff parent");
             agent_task_lifecycle::submit_plan(&plan, Some(child_id)).expect("child");

@@ -1586,8 +1586,9 @@ mod tests {
         let job = jobs.create_running("recovery-step");
         let mut record = record(
             RunExecutionState::CandidateRecoverable,
-            serde_json::json!({"execution_scheduling": {"current_intent_id": "current"}}),
+            serde_json::json!({}),
         );
+        record.set_current_execution_intent_for_test("current");
         for (intent, expected) in [("superseded", false), ("current", true)] {
             record.set_run_owner_for_test(StoredRunOwner::job(
                 RunOwnerRole::RecoveryStep,

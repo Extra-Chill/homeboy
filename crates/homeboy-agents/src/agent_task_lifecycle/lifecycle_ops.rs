@@ -189,6 +189,11 @@ pub fn record_detached_cook_handoff_parent_in_store(
     let mut plan = AgentTaskPlan::new(format!("detached-cook-handoff-{cook_id}"), Vec::new());
     plan.metadata["caller_workspace"] = Value::Null;
     let mut handoff = DetachedHandoff::new(DetachedAdmission::PreSupervisor);
+    handoff.task_slice = crate::agent_task_service::task_cook_reservation::handoff_task_slice(
+        lifecycle_store,
+        &cook_id,
+    )?
+    .map(Box::new);
     record_launcher_custody(&mut handoff);
     let record = submit_plan_with_runtime_admission_in_store_optional::<fn(&str) -> Result<Value>>(
         lifecycle_store,
@@ -200,6 +205,7 @@ pub fn record_detached_cook_handoff_parent_in_store(
         None,
         None,
         Some(handoff),
+        None,
     )?;
     record_cook_progress_in_store(
         lifecycle_store,
@@ -436,6 +442,7 @@ fn submit_unmaterialized_cook_root(
         None,
         Some(|_: &str| Ok(homeboy_core::controller_runtime::current())),
         Some(handoff),
+        None,
     )
 }
 
@@ -482,16 +489,17 @@ fn unmaterialized_admission(
 /// `binding` (its task refs make it visible to `history`), failed with
 /// `reason` so `status` and `diagnose` explain it and the terminal
 /// notification fires. A Cook that has a record by now keeps it untouched.
-pub fn record_abandoned_cook_admission_in_store(
+pub(crate) fn record_abandoned_cook_admission_in_store(
     store: &AgentTaskLifecycleStore,
     cook_id: &str,
     binding: Value,
     reason: &str,
-) -> Result<AgentTaskRunRecord> {
+) -> Result<()> {
     let cook_id = sanitize_run_id(cook_id);
     let created = store.with_store_lock(|| {
-        if let Ok(existing) = store.read_record(&cook_id) {
-            return Ok(Err(existing));
+        let observations = store.open_observation_without_repair()?;
+        if AgentTaskLifecycleStore::record_exists_in_observations(&observations, &cook_id, true)? {
+            return Ok(false);
         }
         // Inputs are never published, so no scheduler can act on the root
         // before it is failed.
@@ -501,13 +509,13 @@ pub fn record_abandoned_cook_admission_in_store(
             UnmaterializedAdmissionState::Queued,
             reason,
         );
-        submit_unmaterialized_cook_root(store, &cook_id, admission, serde_json::Map::new(), None)
-            .map(Ok)
+        submit_unmaterialized_cook_root(store, &cook_id, admission, serde_json::Map::new(), None)?;
+        Ok(true)
     })?;
-    match created {
-        Ok(_) => fail_detached_cook_handoff_parent_in_store(store, &cook_id, reason),
-        Err(existing) => Ok(existing),
+    if created {
+        fail_detached_cook_handoff_parent_in_store(store, &cook_id, reason)?;
     }
+    Ok(())
 }
 
 /// An unmaterialized admission has no executable task plan. It can progress
@@ -799,15 +807,17 @@ pub fn rearm_unmaterialized_cook_admission(cook_id: &str) -> Result<AgentTaskRun
             let jobs = homeboy_core::api_jobs::JobStore::open_without_reconciliation(
                 homeboy_core::paths::observation_db()?,
             )?;
-            let key = current.metadata["execution_scheduling"]["current_intent_id"]
-                .as_str()
+            let key = current
+                .current_execution_intent_id()
                 .expect("live step has an intent");
             let observation = jobs.recheck_step_runner_wait(key)?;
             let reason = observation.as_ref().map(|wait| wait["reason"].clone());
-            let updated = store.mutate_record(&cook_id, |record| {
-                record.metadata["execution_step_resume_probe"] = json!({
-                    "runner_id": runner, "reason": reason,
-                    "checked_at": chrono::Utc::now().to_rfc3339(),
+            let kind = AgentTaskAdvance::ProviderExecution;
+            let updated = store.advance_when(&cook_id, kind, |record, write| {
+                record.execution_step_mut(write).resume_probe = Some(ExecutionStepResumeProbe {
+                    runner_id: runner.to_string(),
+                    reason: reason.clone(),
+                    checked_at: chrono::Utc::now().to_rfc3339(),
                 });
                 true
             })?;
@@ -931,7 +941,7 @@ pub fn update_unmaterialized_cook_placement_in_store(
                 "confirmed_at": now_timestamp(),
                 "preserved_identity": true,
             });
-            if let Err(error) = crate::agent_task_service::prepare_execution_intent(store, record, None) {
+            if let Err(error) = crate::agent_task_service::prepare_execution_intent(store, record, write, None) {
                 intent_error = Some(error);
                 return false;
             }
@@ -1493,7 +1503,7 @@ pub fn has_orphaned_unmaterialized_cook_admission(record: &AgentTaskRunRecord) -
         handoff.admission == DetachedAdmission::Unmaterialized
             && handoff.materializing_attempt_run_id.is_none()
     }) && record.state() == RunExecutionState::Running
-        && record.metadata["execution_scheduling"]["current_intent_id"].is_string()
+        && record.current_execution_intent_id().is_some()
         && !record.has_live_execution_step_owner()
         && !record.owner_process_is_running()
 }
@@ -1534,6 +1544,7 @@ pub fn requeue_orphaned_unmaterialized_cook_admission_in_store(
         if let Err(error) = crate::agent_task_service::prepare_execution_intent(
             lifecycle_store,
             &mut prepared,
+            write,
             not_before,
         ) {
             intent_error = Some(error);
@@ -2156,6 +2167,7 @@ where
         admission_status,
         Some(admit_runtime),
         None,
+        None,
     )
 }
 
@@ -2184,6 +2196,7 @@ where
         mission_placement,
         admission_status,
         Some(admit_runtime),
+        None,
         None,
     )
 }
@@ -2222,6 +2235,7 @@ fn submit_plan_with_runtime_admission_in_store_without_runtime(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -2236,6 +2250,7 @@ fn submit_plan_with_runtime_admission_in_store_optional<F>(
     admission_status: Option<&dyn Fn(&str) -> Option<Value>>,
     admit_runtime: Option<F>,
     detached_handoff: Option<DetachedHandoff>,
+    retry_preparation: Option<crate::agent_task_service::RetryPreparation>,
 ) -> Result<AgentTaskRunRecord>
 where
     F: FnOnce(&str) -> Result<Value>,
@@ -2266,8 +2281,7 @@ where
         .map(sanitize_run_id)
         .unwrap_or_else(default_run_id);
     if let Ok(existing) = lifecycle_store.read_record_bounded(&run_id) {
-        if existing.metadata["execution_scheduling"].is_object() && !existing.state().is_terminal()
-        {
+        if existing.execution_scheduling().is_some() && !existing.state().is_terminal() {
             let current_job = std::env::var(homeboy_core::daemon::step_job::STEP_JOB_ID_ENV).ok();
             let pid = std::process::id();
             let authorized = if let Some(owner) = existing.current_execution_step_process() {
@@ -2468,9 +2482,6 @@ where
     let mut controller_pre_execution_recovery = false;
     let mut keeps_lab_handoff = false;
     if let Some(existing) = &existing {
-        if let Some(scheduling) = existing.metadata.get("execution_scheduling") {
-            record.metadata["execution_scheduling"] = scheduling.clone();
-        }
         // The submission replaces exactly this record: it is fenced at the
         // revision the merge below reads from (#15718).
         record.revision = existing.revision;
@@ -2616,11 +2627,19 @@ where
             // `mark_running`.
             record.record_runner_metadata(write, false);
         }
+        if let Some(preparation) = retry_preparation.clone() {
+            record.execution_step_mut(write).retry_preparation = Some(preparation);
+        }
         // Retry intents derive their runner from the adopted placement.
-        if record.metadata.get("execution_scheduling").is_none()
+        if record.execution_scheduling().is_none()
             && (is_unmaterialized_cook_admission(record) || record.metadata["retry_of"].is_string())
         {
-            crate::agent_task_service::prepare_execution_intent(lifecycle_store, record, None)?;
+            crate::agent_task_service::prepare_execution_intent(
+                lifecycle_store,
+                record,
+                write,
+                None,
+            )?;
         }
         Ok(())
     };
@@ -2958,7 +2977,7 @@ pub fn mark_running_in_store(
             let mut prepared = stored.clone();
             let record = &mut prepared;
             if record.state() == RunExecutionState::Queued
-                && record.metadata["execution_scheduling"].is_object()
+                && record.execution_scheduling().is_some()
             {
                 error = Some(Error::validation_invalid_argument(
                     "run_id",
@@ -3022,7 +3041,12 @@ fn advance_detached_handoff_with_execution_intent(
         let mut prepared = stored.clone();
         let accepted = mutate(&mut prepared, write).and_then(|accepted| {
             if accepted {
-                crate::agent_task_service::prepare_execution_intent(store, &mut prepared, None)?;
+                crate::agent_task_service::prepare_execution_intent(
+                    store,
+                    &mut prepared,
+                    write,
+                    None,
+                )?;
                 prepared.updated_at = Some(now_timestamp());
             }
             Ok(accepted)
@@ -3077,15 +3101,19 @@ pub(crate) fn requeue_cook_runtime_admission(
                 return false;
             }
             if let Some((delivery, recovery_failures, limit)) = interruption {
-                let key = record.metadata["execution_scheduling"]["current_intent_id"].as_str();
-                let failures = record.metadata["execution_scheduling"]["recovery_failures"]
-                    .as_u64()
-                    .unwrap_or(0)
+                let key = record.current_execution_intent_id();
+                let failures = record
+                    .execution_scheduling()
+                    .map_or(0, |scheduling| scheduling.recovery_failures)
                     .max(recovery_failures);
                 if key.is_some_and(|key| key != delivery.key) || failures + 1 >= limit {
                     return false;
                 }
-                record.metadata["execution_scheduling"]["recovery_failures"] = json!(failures + 1);
+                record
+                    .execution_step_mut(write)
+                    .scheduling
+                    .get_or_insert_with(Default::default)
+                    .recovery_failures = failures + 1;
                 record.hand_run_owner(
                     write,
                     super::StoredRunOwner::job(
@@ -3104,18 +3132,21 @@ pub(crate) fn requeue_cook_runtime_admission(
             if let Err(error) = crate::agent_task_service::prepare_execution_intent(
                 lifecycle_store,
                 record,
+                write,
                 not_before,
             ) {
                 intent_error = Some(error);
                 return false;
             }
+            let step = record.execution_step_mut(write);
+            let scheduling = step.scheduling.get_or_insert_with(Default::default);
             if let Some(retry) = &retry {
-                record.metadata[crate::agent_task_service::PENDING_EXECUTION_INTENT]["retry"] =
-                    json!(retry);
-                record.metadata["execution_scheduling"]["transport_attempts"] =
-                    json!(retry.attempts);
+                scheduling.transport_attempts = Some(retry.attempts);
+                if let Some(intent) = step.pending_intent.as_mut() {
+                    intent.retry = Some(retry.clone());
+                }
             }
-            record.metadata["execution_scheduling"]["runtime_deferred"] = json!(true);
+            scheduling.runtime_deferred = true;
             true
         })?;
     if let Some(error) = intent_error {
@@ -5789,13 +5820,20 @@ pub(crate) fn retry_with_force_in_store(
     )
 }
 
+/// A recipe-owned retry's reservation: the successor's submission metadata and
+/// the preparation frozen against its source attempt.
+pub(crate) struct RetryReservation {
+    pub metadata: serde_json::Map<String, Value>,
+    pub preparation: crate::agent_task_service::RetryPreparation,
+}
+
 /// Reserve a retry after revalidating the action while the lineage lock is held.
 pub(crate) fn retry_with_force_and_metadata_and_preflight_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
     requested_run_id: Option<&str>,
     force: bool,
-    metadata: serde_json::Map<String, Value>,
+    reservation: RetryReservation,
     preflight: &dyn Fn(&AgentTaskPlan) -> Result<()>,
 ) -> Result<AgentTaskRunRecord> {
     retry_with_force_inner_in_store(
@@ -5804,7 +5842,7 @@ pub(crate) fn retry_with_force_and_metadata_and_preflight_in_store(
         requested_run_id,
         force,
         true,
-        Some(metadata),
+        Some(reservation),
         Some(preflight),
     )
 }
@@ -5833,7 +5871,7 @@ fn retry_with_force_inner_in_store(
     requested_run_id: Option<&str>,
     force: bool,
     enforce_lineage_reservation: bool,
-    reservation_metadata: Option<serde_json::Map<String, Value>>,
+    reservation: Option<RetryReservation>,
     preflight: Option<&dyn Fn(&AgentTaskPlan) -> Result<()>>,
 ) -> Result<AgentTaskRunRecord> {
     retry_with_runtime_admission_with_metadata_in_store(
@@ -5842,7 +5880,7 @@ fn retry_with_force_inner_in_store(
         requested_run_id,
         force,
         enforce_lineage_reservation,
-        reservation_metadata,
+        reservation,
         preflight,
         None,
         |_| Ok(homeboy_core::controller_runtime::current()),
@@ -5902,7 +5940,7 @@ fn retry_with_runtime_admission_with_metadata_in_store<F>(
     requested_run_id: Option<&str>,
     force: bool,
     enforce_lineage_reservation: bool,
-    reservation_metadata: Option<serde_json::Map<String, Value>>,
+    reservation: Option<RetryReservation>,
     preflight: Option<&dyn Fn(&AgentTaskPlan) -> Result<()>>,
     admission_status: Option<&dyn Fn(&str) -> Option<Value>>,
     admit_runtime: F,
@@ -5914,11 +5952,7 @@ where
     if let Some(cook_id) = source.metadata["cook_id"].as_str() {
         let recipes =
             crate::agent_task_service::CookRecipeStore::for_lifecycle_store(lifecycle_store);
-        if recipes.recipe_exists(cook_id)
-            && reservation_metadata
-                .as_ref()
-                .is_none_or(|metadata| !metadata.contains_key("execution_retry_preparation"))
-        {
+        if recipes.recipe_exists(cook_id) && reservation.is_none() {
             let command = format!("homeboy agent-task recover {cook_id}");
             return Err(Error::validation_invalid_argument(
                 "retry_preparation",
@@ -5984,17 +6018,12 @@ where
             return Err(terminal_retry_successor_error(&source.run_id, &root_run_id));
         }
     }
-    let frozen_preparation = reservation_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("execution_retry_preparation"));
+    let (reservation_metadata, retry_preparation) = reservation
+        .map(|reservation| (reservation.metadata, reservation.preparation))
+        .unzip();
+    let frozen_preparation = retry_preparation.as_ref();
     let mut plan = match frozen_preparation {
-        Some(preparation) => {
-            serde_json::from_value::<crate::agent_task_service::RetryPreparation>(
-                preparation.clone(),
-            )
-            .map_err(|error| Error::internal_json(error.to_string(), None))?
-            .plan
-        }
+        Some(preparation) => preparation.plan.clone(),
         None => load_controller_plan_in_store(lifecycle_store, &source.run_id)?,
     };
     // Both restorations below are filesystem work on the plan value rather than
@@ -6104,6 +6133,7 @@ where
         admission_status,
         Some(admit_runtime),
         None,
+        retry_preparation,
     )?;
     if let Some(mut acceptance) = source.acceptance.clone() {
         // A repair is a new candidate, but it retains the rejected verdict and

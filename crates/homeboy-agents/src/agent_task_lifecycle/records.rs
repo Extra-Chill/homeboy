@@ -75,8 +75,11 @@ pub(crate) const METADATA_KEY_CANCELLED_STALE_RUNNING: &str = "cancelled_stale_r
 #[cfg(test)]
 pub(crate) fn record_execution_step_fixture(record: &mut AgentTaskRunRecord, cook_id: &str) {
     record.metadata["cook_id"] = json!(cook_id);
-    record.metadata["execution_scheduling"] =
-        json!({"epoch": 1, "current_intent_id": "fixture-step", "recovery_failures": 0});
+    record.execution_step_for_test().scheduling = Some(ExecutionScheduling {
+        epoch: 1,
+        current_intent_id: Some("fixture-step".into()),
+        ..Default::default()
+    });
     record.execution_custody_mut(&SealedWrite::for_test()).step = Some(ExecutionStepProcess {
         intent_id: "fixture-step".into(),
         job_id: Some("fixture-job".into()),
@@ -86,13 +89,16 @@ pub(crate) fn record_execution_step_fixture(record: &mut AgentTaskRunRecord, coo
     });
 }
 
-/// The process claim and supervisor binding for the current execution step.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// The process claim and supervisor binding for the current execution step,
+/// and the scheduling intents that authorize it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub(crate) struct ExecutionCustody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<ExecutionStepProcess>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor: Option<ExecutionSupervisor>,
+    #[serde(default, skip_serializing_if = "super::ExecutionStepState::is_empty")]
+    pub intents: Box<super::ExecutionStepState>,
 }
 
 /// Whether the policy-selected Lab runner accepted a Cook before provisioning.
@@ -1161,7 +1167,7 @@ impl AgentTaskRunRecord {
     }
 
     pub(crate) fn current_execution_step_process(&self) -> Option<&ExecutionStepProcess> {
-        let intent = self.metadata["execution_scheduling"]["current_intent_id"].as_str()?;
+        let intent = self.current_execution_intent_id()?;
         self.execution_step_process()
             .filter(|step| step.intent_id == intent)
     }
@@ -1468,6 +1474,62 @@ impl AgentTaskRunRecord {
         self.execution_custody.as_ref()
     }
 
+    /// The execution step's scheduling intents and receipts.
+    pub fn execution_step(&self) -> &super::ExecutionStepState {
+        static EMPTY: std::sync::OnceLock<super::ExecutionStepState> = std::sync::OnceLock::new();
+        self.execution_custody
+            .as_ref()
+            .map(|custody| &*custody.intents)
+            .unwrap_or_else(|| EMPTY.get_or_init(Default::default))
+    }
+
+    pub(crate) fn execution_step_mut(
+        &mut self,
+        write: &SealedWrite,
+    ) -> &mut super::ExecutionStepState {
+        &mut self.execution_custody_mut(write).intents
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn execution_step_for_test(&mut self) -> &mut super::ExecutionStepState {
+        self.execution_step_mut(&SealedWrite::for_test())
+    }
+
+    /// Seed a scheduling fence authorizing `intent_id`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_current_execution_intent_for_test(&mut self, intent_id: &str) {
+        self.execution_step_for_test().scheduling = Some(super::ExecutionScheduling {
+            current_intent_id: Some(intent_id.to_string()),
+            ..Default::default()
+        });
+    }
+
+    pub fn execution_scheduling(&self) -> Option<&super::ExecutionScheduling> {
+        self.execution_step().scheduling.as_ref()
+    }
+
+    /// Consume the draft intent the write commits to the outbox.
+    pub(crate) fn take_pending_execution_intent(
+        &mut self,
+        _: &SealedWrite,
+    ) -> Option<homeboy_core::observation::WorkIntent> {
+        self.execution_custody
+            .as_mut()?
+            .intents
+            .pending_intent
+            .take()
+    }
+
+    /// The redacted cause of the latest failed or requeued execution step.
+    pub fn execution_step_failure(&self) -> Option<&Value> {
+        self.execution_step().failure.as_ref()
+    }
+
+    /// The execution intent the scheduling fence currently authorizes.
+    pub fn current_execution_intent_id(&self) -> Option<&str> {
+        self.execution_scheduling()?.current_intent_id()
+    }
+
     /// Keep the stored record's execution custody, detached handoff and Cook
     /// continuation on a record about to replace it. Only a typed transition
     /// changes those, so a replacement that is not one carries them forward.
@@ -1505,6 +1567,9 @@ impl AgentTaskRunRecord {
         if let Some(supervisor) = existing.execution_supervisor() {
             self.execution_custody_mut(write).supervisor = Some(supervisor.clone());
         }
+        if let Some(scheduling) = existing.execution_scheduling() {
+            self.execution_step_mut(write).scheduling = Some(scheduling.clone());
+        }
         if existing.lab_preacceptance.is_some() {
             self.lab_preacceptance = existing.lab_preacceptance.clone();
         }
@@ -1525,7 +1590,7 @@ impl AgentTaskRunRecord {
     pub(crate) fn clear_execution_step_process(&mut self, _: &SealedWrite) {
         if let Some(custody) = &mut self.execution_custody {
             custody.step = None;
-            if custody.supervisor.is_none() {
+            if custody.supervisor.is_none() && custody.intents.is_empty() {
                 self.execution_custody = None;
             }
         }

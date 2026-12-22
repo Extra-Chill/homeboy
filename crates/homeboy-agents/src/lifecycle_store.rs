@@ -257,7 +257,7 @@ impl AgentTaskLifecycleStore {
         ObservationStore::open_lifecycle_reader_in_roots(&self.roots)
     }
 
-    fn open_observation_without_repair(&self) -> Result<ObservationStore> {
+    pub(crate) fn open_observation_without_repair(&self) -> Result<ObservationStore> {
         count_observation_open();
         ObservationStore::open_readonly_in_roots(&self.roots)
     }
@@ -344,7 +344,7 @@ impl AgentTaskLifecycleStore {
         plan: &AgentTaskPlan,
     ) -> Result<Option<AgentTaskRunRecord>> {
         self.bind_controller_plan_and_claim_queued_run_when(run_id, plan, |record| {
-            !record.metadata["execution_scheduling"].is_object()
+            record.execution_scheduling().is_none()
         })
     }
 
@@ -367,9 +367,7 @@ impl AgentTaskLifecycleStore {
             super::start_run(&mut record);
             self.advance_record(&mut record, AgentTaskAdvance::Start, |record, write| {
                 record.record_runner_metadata(write, false);
-                if let Some(intent_id) =
-                    record.metadata["execution_scheduling"]["current_intent_id"].as_str()
-                {
+                if let Some(intent_id) = record.current_execution_intent_id() {
                     let step = execution_step_process(intent_id)?;
                     record.execution_custody_mut(write).step = Some(step);
                 }
@@ -1052,12 +1050,22 @@ impl AgentTaskLifecycleStore {
     /// snapshot, would otherwise claim lifecycle ownership. A record exists
     /// exactly when [`parse_record_from_run`] has something to decode.
     pub fn record_exists_readonly(&self, run_id: &str) -> Result<bool> {
-        Ok(self
-            .open_observation_without_repair()?
-            .get_run(run_id)?
-            .is_some_and(|run| {
-                run.kind == "agent-task" && run.metadata_json.get("agent_task_run").is_some()
-            }))
+        Self::record_exists_in_observations(&self.open_observation_without_repair()?, run_id, false)
+    }
+
+    /// Check lifecycle row existence on a shared reader, optionally following
+    /// the Cook alias. Do not select an attempt or hydrate any payloads.
+    pub(crate) fn record_exists_in_observations(
+        observations: &ObservationStore,
+        id: &str,
+        follow_cook_alias: bool,
+    ) -> Result<bool> {
+        observations.run_has_metadata(
+            id,
+            "agent-task",
+            "$.agent_task_run",
+            follow_cook_alias.then_some("agent_task_run"),
+        )
     }
 
     /// This store's bounded page of raw durable agent-task observation rows.
@@ -1609,7 +1617,12 @@ impl AgentTaskLifecycleStore {
 
             let mut rebound = record.clone();
             seal(&mut rebound, &SealedWrite(()))?;
+            // The submission's execution intents replace the terminal record's.
+            let intents = rebound.execution_step().clone();
             rebound.keep_sealed_state_from(&SealedWrite(()), Some(&existing));
+            if !intents.is_empty() || !rebound.execution_step().is_empty() {
+                *rebound.execution_step_mut(&SealedWrite(())) = intents;
+            }
             // Explicit recovery starts a new execution; the ledger keeps the old receipt.
             rebound.set_cancellation(&SealedWrite(()), None);
             rebound.metadata["pre_execution_recovery"] = serde_json::json!({
@@ -2363,13 +2376,7 @@ fn prepare_record_write(
         }
     }
     let mut record = record.clone();
-    let execution_intent = record
-        .metadata
-        .as_object_mut()
-        .and_then(|metadata| metadata.remove(crate::agent_task_service::PENDING_EXECUTION_INTENT))
-        .map(serde_json::from_value::<homeboy_core::observation::WorkIntent>)
-        .transpose()
-        .map_err(|error| Error::internal_json(error.to_string(), None))?;
+    let execution_intent = record.take_pending_execution_intent(&SealedWrite(()));
     if let Some(intent) = &execution_intent {
         intent.validate(&record.run_id)?;
         let execution = crate::agent_task_service::ExecutionStepIntent::parse(&intent.payload)?;
