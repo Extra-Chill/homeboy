@@ -226,6 +226,15 @@ fn regate_host_placement_denial_preserves_latest_promotion() {
             homeboy_core::ErrorCode::PlacementLocalDeniedByHost
         );
         assert!(error.message.contains("local execution is denied"));
+        // A gate with no Lab runner is refused where it would execute, so a
+        // step admitted without a placement cannot run it here (#20972).
+        let error =
+            crate::agent_task_gate::run_gate_command(&target, 0, "touch gate-ran").unwrap_err();
+        assert_eq!(
+            error.code,
+            homeboy_core::ErrorCode::PlacementLocalDeniedByHost
+        );
+        assert!(!target.join("gate-ran").exists());
         assert_eq!(
             serde_json::to_value(persisted_promotion_for_attempt(run).unwrap().unwrap()).unwrap(),
             serde_json::to_value(failed).unwrap()

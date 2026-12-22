@@ -21,7 +21,7 @@
 //! - `retry --run` — `AdmittedWorkload`, otherwise `LocalControl`
 //! - Cook discovery (`runs list --kind agent-task`) — `BoundedMetadataRead`
 //! - `reconcile --apply` — `LocalControl`, otherwise `BoundedMetadataRead`
-//! - `recover --preflight` — `BoundedMetadataRead`, otherwise `AdmittedWorkload`
+//! - `recover --preflight` — `BoundedMetadataRead`, otherwise `StepCoordination`
 //! - `fanout cook-batch --dry-run` — `is_plan_only_command` below
 //!
 //! `path_safety` resolves one entry per path, so each of these pairs would
@@ -45,6 +45,10 @@ pub(super) enum AgentTaskResourceBehavior {
     BoundedMetadataRead,
     AdmittedWorkload,
     LocalControl,
+    /// Controller coordination that starts a recorded step. The command itself
+    /// is not a workload; `--placement` names where the step runs, and the step
+    /// resolves and enforces that placement itself.
+    StepCoordination,
 }
 
 /// Classify every `agent-task` subcommand before consulting its portability
@@ -93,13 +97,14 @@ pub(super) fn agent_task_resource_behavior(
         }
         agent_task::AgentTaskCommand::Retry(_) => AgentTaskResourceBehavior::LocalControl,
         // `recover --preflight` only reads durable Cook state to name its step
-        // and validate continuation or publication admission read-only. Every
-        // step it performs (continuation, `retry --run`, replacement gates,
-        // publication) is an admitted workload, like the handlers it calls.
+        // and validate continuation or publication admission read-only.
+        // Without it, `recover` coordinates on the controller: the provider
+        // attempts and gates of the step it starts are admitted, and placed
+        // under host policy, where they execute (#20972).
         agent_task::AgentTaskCommand::Recover(recover) if recover.preflight => {
             AgentTaskResourceBehavior::BoundedMetadataRead
         }
-        agent_task::AgentTaskCommand::Recover(_) => AgentTaskResourceBehavior::AdmittedWorkload,
+        agent_task::AgentTaskCommand::Recover(_) => AgentTaskResourceBehavior::StepCoordination,
         agent_task::AgentTaskCommand::Status(_)
         | agent_task::AgentTaskCommand::ValidatePlan(_)
         | agent_task::AgentTaskCommand::ActiveScope(_)
@@ -202,6 +207,13 @@ pub(super) fn is_bounded_agent_task_metadata_read(command: &Commands) -> bool {
 /// whatever Lab contract its reads carry.
 pub(super) fn is_agent_task_local_control(command: &Commands) -> bool {
     agent_task_resource_behavior(command) == Some(AgentTaskResourceBehavior::LocalControl)
+}
+
+/// Controller coordination whose `--placement` belongs to the step it starts.
+/// It never enters resource admission, but an explicit local placement is
+/// still a request to run that step's work on this host.
+pub(crate) fn is_step_coordination(command: &Commands) -> bool {
+    agent_task_resource_behavior(command) == Some(AgentTaskResourceBehavior::StepCoordination)
 }
 
 /// Local registry/source-state management (`rig install|update|sync|sources`)

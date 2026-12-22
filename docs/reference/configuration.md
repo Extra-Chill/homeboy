@@ -99,6 +99,7 @@ one swept, and any residue under the config root is reported by
 - every workload (lint, test, build, bench, fuzz, trace, workload, review in every shape, agent-task Cook and its gates) resolves to Lab.
 - `--placement local` and `--placement lab-or-local` are refused.
 - Lab-provenance environment markers do not exempt a process running on this host.
+- `agent-task recover` coordinates on this host and is not refused itself. The step it starts places its provider attempt and gates on Lab, or fails where they would run locally.
 - if no Lab runner is ready, the command fails before spawning anything with `placement.local_denied_by_host`. The error names the policy source and points to `homeboy runner doctor <runner> --repair` / `homeboy runner connect <runner>`.
 
 Resolution order:

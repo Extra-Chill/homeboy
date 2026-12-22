@@ -555,8 +555,9 @@ mod release_deadline_tests {
 /// The host placement policy, when it denies local execution and this command
 /// is a workload (lint, test, build, bench, fuzz, trace, workload, review in
 /// every shape, Cook). Read-only and controller-owned commands are not
-/// workloads. No environment marker exempts a process: a denying host never
-/// runs workloads, so a process on it is on the controller.
+/// workloads; neither is `agent-task recover`, whose step enforces the policy
+/// where its work executes. No environment marker exempts a process: a denying
+/// host never runs workloads, so a process on it is on the controller.
 fn host_placement_denial(
     cli: &Cli,
 ) -> Option<crate::core::placement_policy::EffectivePlacementPolicy> {
@@ -568,23 +569,32 @@ fn host_placement_denial(
 /// host placement policy forbids: an explicit local placement, and a workload
 /// shape with no Lab route. Lab-routable workloads continue with a required
 /// Lab placement that fails with the same error when no runner is ready.
+/// `agent-task recover` is not a workload, but its placement is the step's, so
+/// only an explicit local one is refused here.
 fn enforce_host_placement_policy(cli: &Cli) -> crate::core::Result<()> {
-    let Some(denial) = host_placement_denial(cli) else {
+    let hot = resource_policy::hot_command_for_cli(cli);
+    let label = match &hot {
+        Some(hot) => hot.label,
+        None if resource_policy::is_step_coordination(&cli.command) => "agent-task recover",
+        None => return Ok(()),
+    };
+    let Some(denial) = crate::core::placement_policy::local_denial() else {
         return Ok(());
     };
-    let hot = resource_policy::hot_command_for_cli(cli)
-        .expect("a host placement denial applies only to workloads");
     if matches!(
         cli.placement,
         crate::cli_surface::Placement::Local | crate::cli_surface::Placement::LabOrLocal
     ) {
         return Err(crate::core::placement_policy::local_denied_by_host_error(
             &denial,
-            &format!("`{}`: the requested local placement is refused", hot.label),
+            &format!("`{label}`: the requested local placement is refused"),
             cli.runner.as_deref(),
             None,
         ));
     }
+    let Some(hot) = hot else {
+        return Ok(());
+    };
     if !hot.lab_offload_supported {
         return Err(crate::core::placement_policy::local_denied_by_host_error(
             &denial,
@@ -4610,6 +4620,115 @@ mod tests {
                 "{args:?}"
             );
         }
+    }
+
+    /// #20972: on a host that denies local placement, `agent-task recover`
+    /// passes preflight whether or not the controller owns the Cook, while an
+    /// explicit local placement and a workload without an admitted runner stay
+    /// refused.
+    #[test]
+    fn denying_host_admits_recover_coordination_and_refuses_workloads() {
+        use crate::core::parsed_command_preflight::{
+            resolve_with_local_execution_policy, ParsedCommandPolicySnapshot,
+            ResourceAdmissionEvidence, ResourceHeat,
+        };
+
+        crate::test_support::with_isolated_home(|home| {
+            let policy = home.path().join("policy.json");
+            std::fs::write(&policy, r#"{"placement":{"local":"denied"}}"#).unwrap();
+            let _policy = crate::test_support::EnvVarGuard::set(
+                crate::core::placement_policy::HOST_POLICY_PATH_ENV,
+                policy.to_str().unwrap(),
+            );
+            crate::agents::agent_task_lifecycle::prepare_unmaterialized_cook_admission(
+                "owned-cook",
+                serde_json::json!({ "request_ref": "sha256:fixture" }),
+                "blocked_runner_unavailable",
+                "runner disconnected",
+            )
+            .expect("record a controller-owned Cook");
+            // The configured runner is known but was never admitted.
+            let preflight = |args: &[&str]| {
+                let argv: Vec<String> = ["homeboy"]
+                    .iter()
+                    .chain(args)
+                    .map(|arg| arg.to_string())
+                    .collect();
+                let cli = Cli::parse_from(&argv);
+                enforce_host_placement_policy(&cli)?;
+                let input = resource_policy::parsed_command_preflight_input(&cli, &argv);
+                let (_, selected) = parsed_command_runner_evidence(
+                    &cli,
+                    &input,
+                    |_| {
+                        Ok(lab_readiness(
+                            crate::runner::runners::LabRunnerReadinessState::Disconnected,
+                        ))
+                    },
+                    || Ok(Some("lab-a".to_string())),
+                );
+                resolve_with_local_execution_policy(
+                    argv,
+                    input,
+                    ParsedCommandPolicySnapshot {
+                        resource_admission_evidence: ResourceAdmissionEvidence::Observed {
+                            pressure: ResourceHeat::None,
+                        },
+                        resource_policy: None,
+                        lab_readiness: None,
+                        selected_runner_id: selected.clone(),
+                        generic_route: generic_route_policy_snapshot(&cli, selected),
+                        deferred_pressure_refusal: false,
+                        runner_admitted: false,
+                        auto_local_capacity_fallback: false,
+                    },
+                    host_placement_denial(&cli).as_ref(),
+                )
+            };
+
+            for (cook, runner) in [("owned-cook", None), ("lab-owned-cook", Some("lab-a"))] {
+                for flags in [
+                    &[][..],
+                    &["--placement", "lab"],
+                    &["--regate"],
+                    &["--regate", "--placement", "lab"],
+                    &["--publish-partial"],
+                ] {
+                    let args = [&["agent-task", "recover", cook], flags].concat();
+                    let result = preflight(&args)
+                        .unwrap_or_else(|error| panic!("{args:?} was refused: {error}"));
+                    assert_eq!(
+                        result.generic_route_runner_id.as_deref(),
+                        runner,
+                        "{args:?}"
+                    );
+                }
+            }
+            for args in [
+                &[
+                    "agent-task",
+                    "recover",
+                    "owned-cook",
+                    "--placement",
+                    "local",
+                ][..],
+                &[
+                    "agent-task",
+                    "recover",
+                    "owned-cook",
+                    "--placement",
+                    "lab-or-local",
+                ],
+                &["review", "test", "fixture"],
+            ] {
+                let error = preflight(args).expect_err("local execution stays denied");
+                assert_eq!(
+                    error.code.as_str(),
+                    "placement.local_denied_by_host",
+                    "{args:?}"
+                );
+            }
+        });
     }
 
     /// #18334: Auto Cook resolves its placement from live Lab evidence. A ready

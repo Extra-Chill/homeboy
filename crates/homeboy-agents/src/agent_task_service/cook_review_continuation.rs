@@ -26,8 +26,10 @@ pub(super) const REVIEW_CONTINUATION_SOURCE: &str = "review_continuation";
 
 /// Run the review continuation for `run_id` when its green candidate has no
 /// usable review, and record the form it returns. Returns whether the run now
-/// has a usable review. A failed continuation is not an error: publication
-/// reports the missing review as `review_missing`.
+/// has a usable review. The continuation is a provider session on this host, so
+/// a host that denies local placement refuses it. A refused or failed
+/// continuation is not an error: publication reports the missing review as
+/// `review_missing`.
 pub(super) fn continue_missing_review(
     lifecycle_store: &AgentTaskLifecycleStore,
     executor: SharedAgentTaskExecutor,
@@ -91,6 +93,11 @@ fn run_review_continuation(
     else {
         return Ok(false);
     };
+
+    crate::agent_task_provider::enforce_agent_task_local_execution_policy(
+        homeboy_core::placement_policy::local_denial().as_ref(),
+        None,
+    )?;
 
     let mut request = source.clone();
     request.task_id = format!("{}-review", source.task_id);
