@@ -4,6 +4,36 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.6] - 2026-12-22
+
+### Changed
+- make progress saves cheap and skip unchanged ones
+- drop recovery for old Lab Git label refusals
+
+### Fixed
+- give cancelled workloads their full shutdown grace
+- let a starting step finish launching before the daemon stops
+
+## [0.565.5] - 2026-12-22
+
+### Changed
+- drop redundant checks from the reconcile sweep
+
+### Fixed
+- run the full suite when the test harness changes
+
+## [0.565.4] - 2026-12-22
+
+### Changed
+- drop test-only disconnect parameters and generation selection
+- recover one runner-exec source per child
+- remove run-dir recovery from observation reconcile
+- retry lineage as typed fields
+
+### Fixed
+- use synchronous=NORMAL on every observation store connection
+- settle task worktree records when their run ends
+
 ## [0.565.3] - 2026-12-22
 
 ### Changed

@@ -2544,6 +2544,30 @@ mod tests {
         }
     }
 
+    /// Runs the wrapper's own regression script, so the normal test run cannot
+    /// skip it. Under `bash` because the script reads its evidence files with
+    /// `$(<file)`, which a POSIX `/bin/sh` such as dash expands to nothing.
+    #[cfg(unix)]
+    #[test]
+    fn hermetic_runner_passes_its_own_regression_script() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let output = Command::new("bash")
+            .arg(workspace.join("scripts/test-hermetic-test-runner.sh"))
+            .output()
+            .expect("run the hermetic test runner's regression script");
+
+        assert!(
+            output.status.success(),
+            "{}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn hermetic_commands_clear_inherited_lab_transport_metadata() {
         let _lock = env_lock();

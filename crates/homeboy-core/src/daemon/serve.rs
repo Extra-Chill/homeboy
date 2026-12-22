@@ -154,6 +154,11 @@ where
         while job_store.has_pending_local_child_spawn() && Instant::now() < drain_deadline {
             std::thread::sleep(SHUTDOWN_POLL);
         }
+        // A successor cannot adopt a step whose child was started but not
+        // recorded, so launches that began before the stop finish first.
+        if !replacement_stop::wait_for_step_spawns(&state.lease_id, drain_deadline) {
+            eprintln!("homeboy daemon: a starting step did not record its child before the drain deadline");
+        }
     }
     let connection_results = if shutdown_requested {
         // A requested stop must not wait on a request still in flight; it ends

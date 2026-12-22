@@ -5909,3 +5909,171 @@ fn foreground_succeeded_result_without_aggregate_is_retained_with_projection_rea
         stdout
     );
 }
+
+/// Drives the shared work-job supervisor through a terminal continuation that
+/// is polled `POLLS` times in each state before the durable record moves on.
+struct PolledContinuation {
+    polls: std::sync::atomic::AtomicUsize,
+}
+
+const POLLS: usize = 4;
+
+impl crate::agent_task_service::WorkJobHandler for PolledContinuation {
+    fn work_type(&self) -> &'static str {
+        "test_polled_continuation"
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn public_request(&self, request: &Value) -> Result<Value> {
+        Ok(request.clone())
+    }
+    fn public_progress(&self, progress: &Value) -> Result<Value> {
+        Ok(progress.clone())
+    }
+    fn public_result(&self, result: &Value) -> Result<Value> {
+        Ok(result.clone())
+    }
+    fn validate_secret_references(&self, _: &Value) -> Result<()> {
+        Ok(())
+    }
+    fn prepare(&self, request: Value) -> Result<Value> {
+        Ok(request)
+    }
+    fn initial_progress(&self, _: &Value) -> Result<Value> {
+        Ok(json!({"phase": "terminal_continuation"}))
+    }
+    fn terminal_result(&self, _: &Value) -> Result<Option<Value>> {
+        Ok(None)
+    }
+    fn cancelled(&self, checkpoint: Value) -> Result<Value> {
+        Ok(checkpoint)
+    }
+    fn cancel(&self, _: &Value) -> Result<()> {
+        Ok(())
+    }
+    fn advance(
+        &self,
+        checkpoint: Value,
+        _: crate::agent_task_service::WorkJobInvocation,
+    ) -> Result<crate::agent_task_service::WorkJobStep> {
+        use crate::agent_task_service::{
+            terminal_cook_supervision_step, terminal_cook_worker_progress, CookRecipeStore,
+            WorkJobStep,
+        };
+        let poll = self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let recipes = CookRecipeStore::from_current_data_root()?;
+        let lifecycle = recipes.lifecycle_store();
+        let stage = match poll / POLLS {
+            // A live worker, observed a second later on each poll.
+            0 => {
+                let live = cook_live_phase_at(
+                    &lifecycle.read_record("polled")?,
+                    chrono::Utc::now() + chrono::Duration::seconds(poll as i64),
+                )
+                .expect("claimed continuation is live");
+                return Ok(WorkJobStep::Continue {
+                    progress: terminal_cook_worker_progress(
+                        self.initial_progress(&checkpoint)?,
+                        &live,
+                    ),
+                    checkpoint,
+                    wait: std::time::Duration::ZERO,
+                });
+            }
+            1 => None,
+            2 => Some(CookContinuationStage::Pending {
+                next_attempt_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                diagnostic: None,
+            }),
+            _ => Some(CookContinuationStage::Completed),
+        };
+        if let Some(stage) = stage.filter(|_| poll % POLLS == 0) {
+            lifecycle.mutate_record("polled", |record| {
+                let mut continuation = record.cook_continuation().cloned().unwrap();
+                continuation.work.as_mut().unwrap().stage = stage;
+                record.set_cook_continuation_for_test(Some(continuation));
+                true
+            })?;
+        }
+        Ok(
+            match terminal_cook_supervision_step(&recipes, "polled-cook", "polled")?
+                .expect("continuation is held, backing off or settled")
+            {
+                WorkJobStep::Continue { progress, .. } => WorkJobStep::Continue {
+                    checkpoint,
+                    progress,
+                    wait: std::time::Duration::ZERO,
+                },
+                done => done,
+            },
+        )
+    }
+}
+
+/// #21074: a quiet continuation is polled without saving an event, and each
+/// change of what it waits on is still saved.
+#[test]
+fn polled_continuation_saves_progress_only_when_it_changes() {
+    use crate::agent_task_service::{
+        register_work_job_handler, work_job_submission, WorkJobDriver,
+    };
+    use homeboy_core::daemon::controller_job_driver::ControllerJobDriver;
+
+    with_isolated_home(|_| {
+        let lifecycle = test_lifecycle_store();
+        lifecycle
+            .submit_plan_with_runtime_admission(&test_plan(), "polled", |_| Ok(json!({})))
+            .unwrap();
+        lifecycle
+            .mutate_record("polled", |record| {
+                record.set_cook_continuation_for_test(Some(
+                    CookContinuation::claimed_by_this_process_for_test("polled-cook"),
+                ));
+                true
+            })
+            .unwrap();
+        let handler = Arc::new(PolledContinuation {
+            polls: Default::default(),
+        });
+        register_work_job_handler(handler.clone()).unwrap();
+        let request = work_job_submission(handler.as_ref(), "polled".into(), json!({})).unwrap()
+            ["request"]
+            .clone();
+        let harness = homeboy_core::test_support::ControllerJobHarness::new(
+            Arc::new(WorkJobDriver),
+            request.clone(),
+        )
+        .unwrap();
+        WorkJobDriver
+            .execute(WorkJobDriver.prepare(request).unwrap(), harness.handle())
+            .unwrap();
+
+        assert_eq!(
+            handler.polls.load(std::sync::atomic::Ordering::SeqCst),
+            3 * POLLS + 1
+        );
+        let saved: Vec<_> = harness
+            .events()
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == JobEventKind::Progress)
+            .map(|event| {
+                let data = event.data.unwrap();
+                (
+                    data["live_phase"]["phase"].clone(),
+                    data["waiting_for"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            saved,
+            [
+                (Value::Null, Value::Null),
+                (json!("continuing"), Value::Null),
+                (Value::Null, json!("cook_driver_or_claim")),
+                (Value::Null, json!("retry_backoff")),
+            ]
+        );
+    });
+}

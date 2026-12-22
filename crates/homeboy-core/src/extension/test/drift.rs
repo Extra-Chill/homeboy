@@ -506,7 +506,7 @@ pub fn is_source_relevant_change(opts: &DriftOptions, path: &str) -> bool {
     matches_any_pattern(path, &opts.source_patterns)
         || matches_any_pattern(path, &opts.test_patterns)
         || is_test_path(path)
-        || is_test_harness_config_path(path)
+        || is_test_harness_config_path(&opts.root, path)
 }
 
 /// True when `path` configures how tests are discovered, provisioned, or run.
@@ -516,9 +516,17 @@ pub fn is_source_relevant_change(opts: &DriftOptions, path: &str) -> bool {
 /// test harness itself select zero tests and pass, which is the one change for
 /// which a green run proves the least: the harness was never exercised.
 ///
+/// `path` is relative to the component `root`, whose Cargo config names the
+/// runner that every Cargo test binary is launched through.
+///
 /// Deliberately narrow. Only the files that define test execution qualify, not
 /// configuration generally — a component's application config stays inert.
-pub fn is_test_harness_config_path(path: &str) -> bool {
+pub fn is_test_harness_config_path(root: &Path, path: &str) -> bool {
+    // Cargo and nextest read these from the workspace root only.
+    if path == ".config/nextest.toml" || path == CARGO_CONFIG_PATH {
+        return true;
+    }
+
     let lower = path.to_lowercase();
     let file_name = lower.rsplit('/').next().unwrap_or(&lower);
 
@@ -543,6 +551,40 @@ pub fn is_test_harness_config_path(path: &str) -> bool {
         || file_name.starts_with("playwright.config.")
         || file_name == "phpunit.xml"
         || file_name == "phpunit.xml.dist"
+        || is_cargo_runner(root, path)
+}
+
+const CARGO_CONFIG_PATH: &str = ".cargo/config.toml";
+
+/// True when `path` is a runner program declared by the component's Cargo
+/// config, under `target.<triple>.runner` or `target.'cfg(..)'.runner`.
+///
+/// Follows Cargo's own resolution: a string is split on whitespace and an array
+/// is taken as is, the first element is the program, and a program containing
+/// a slash is relative to the directory that holds `.cargo`. A bare name is
+/// looked up on `PATH`, so it names no component file. A missing or unparsable
+/// config declares no runner.
+fn is_cargo_runner(root: &Path, path: &str) -> bool {
+    let Some(config) = std::fs::read_to_string(root.join(CARGO_CONFIG_PATH))
+        .ok()
+        .and_then(|contents| contents.parse::<toml::Table>().ok())
+    else {
+        return false;
+    };
+    let Some(targets) = config.get("target").and_then(toml::Value::as_table) else {
+        return false;
+    };
+
+    let changed = root.join(path);
+    targets
+        .values()
+        .filter_map(|target| match target.get("runner")? {
+            toml::Value::String(command) => command.split_whitespace().next(),
+            toml::Value::Array(command) => command.first()?.as_str(),
+            _ => None,
+        })
+        .filter(|program| program.contains('/'))
+        .any(|program| root.join(program) == changed)
 }
 
 /// Documentation, config, and other non-source file suffixes/paths that are
@@ -618,8 +660,8 @@ impl DriftOptions {
 /// source-relevant, plus recognized test paths. This fails closed: an
 /// unconfigured component still flags real source changes instead of silently
 /// passing a zero-test scope. (#8927)
-pub fn is_source_relevant_change_unconfigured(path: &str) -> bool {
-    is_test_path(path) || is_test_harness_config_path(path) || !is_docs_or_config_path(path)
+pub fn is_source_relevant_change_unconfigured(root: &Path, path: &str) -> bool {
+    is_test_path(path) || is_test_harness_config_path(root, path) || !is_docs_or_config_path(path)
 }
 
 /// Defined symbol names (fn/struct/enum/trait/method/class) added and removed
@@ -1130,24 +1172,31 @@ mod tests {
     fn unconfigured_relevance_flags_source_but_not_docs() {
         // #8927: with no drift patterns, the conservative fallback must treat
         // real source as relevant (fail closed) and docs/config as irrelevant.
-        assert!(is_source_relevant_change_unconfigured("src/lib.rs"));
+        let root = Path::new("/nonexistent");
+        assert!(is_source_relevant_change_unconfigured(root, "src/lib.rs"));
         assert!(is_source_relevant_change_unconfigured(
+            root,
             "crates/foo/src/x.rs"
         ));
         assert!(is_source_relevant_change_unconfigured(
+            root,
             "tests/thing_test.rs"
         ));
 
-        assert!(!is_source_relevant_change_unconfigured("README.md"));
-        assert!(!is_source_relevant_change_unconfigured("docs/guide.md"));
-        assert!(!is_source_relevant_change_unconfigured("Cargo.toml"));
-        assert!(!is_source_relevant_change_unconfigured("Cargo.lock"));
-        assert!(!is_source_relevant_change_unconfigured("LICENSE"));
+        assert!(!is_source_relevant_change_unconfigured(root, "README.md"));
+        assert!(!is_source_relevant_change_unconfigured(
+            root,
+            "docs/guide.md"
+        ));
+        assert!(!is_source_relevant_change_unconfigured(root, "Cargo.toml"));
+        assert!(!is_source_relevant_change_unconfigured(root, "Cargo.lock"));
+        assert!(!is_source_relevant_change_unconfigured(root, "LICENSE"));
 
         // A CI workflow is not inert: it decides which suites run and against what, so a
         // zero-test pass on a workflow change evidences nothing about the
         // change itself. See test_harness_config_is_source_relevant.
         assert!(is_source_relevant_change_unconfigured(
+            root,
             ".github/workflows/ci.yml"
         ));
     }
@@ -1156,6 +1205,7 @@ mod tests {
     fn test_harness_config_is_source_relevant() {
         // Config by extension, so no source pattern matches these; they must
         // still count as source-relevant so a change here selects tests.
+        let root = Path::new("/nonexistent");
         for path in [
             ".github/workflows/homeboy.yml",
             ".github/workflows/booking-attachment-mysql.yml",
@@ -1164,13 +1214,15 @@ mod tests {
             "phpunit-booking-mysql.xml.dist",
             "jest.config.js",
             "vitest.config.ts",
+            ".config/nextest.toml",
+            ".cargo/config.toml",
         ] {
             assert!(
-                is_test_harness_config_path(path),
+                is_test_harness_config_path(root, path),
                 "expected {path} to be treated as test-harness config"
             );
             assert!(
-                is_source_relevant_change_unconfigured(path),
+                is_source_relevant_change_unconfigured(root, path),
                 "expected {path} to be source-relevant without drift patterns"
             );
         }
@@ -1184,11 +1236,55 @@ mod tests {
             "package.json",
             "src/config/app-settings.json",
             ".editorconfig",
+            "Cargo.toml",
+            "config/nextest.toml",
         ] {
             assert!(
-                !is_test_harness_config_path(path),
+                !is_test_harness_config_path(root, path),
                 "expected {path} not to be treated as test-harness config"
             );
+        }
+    }
+
+    /// The runner comes from the component's own Cargo config, in every shape
+    /// Cargo accepts, so no script name is known to the engine.
+    #[test]
+    fn declared_cargo_runner_is_test_harness_config() {
+        for (config, is_harness) in [
+            (Some("[target.'cfg(unix)']\nrunner = 'ci/wrap.sh'"), true),
+            (
+                Some("[target.'cfg(unix)']\nrunner = './ci/wrap.sh --flag'"),
+                true,
+            ),
+            (
+                Some("[target.x86_64-unknown-linux-gnu]\nrunner = ['ci/wrap.sh', '--flag']"),
+                true,
+            ),
+            // Every declared target counts, not only the first.
+            (
+                Some("[target.a]\nrunner = 'qemu'\n[target.b]\nrunner = 'ci/wrap.sh'"),
+                true,
+            ),
+            // A bare name is a PATH lookup, and only the first word is the program.
+            (Some("[target.a]\nrunner = 'wrap.sh'"), false),
+            (Some("[target.a]\nrunner = 'qemu ci/wrap.sh'"), false),
+            (Some("[target.a]\nlinker = 'ci/wrap.sh'"), false),
+            (Some("[target.a]\nrunner = []"), false),
+            (Some("[target.a\nrunner = 'ci/wrap.sh'"), false),
+            (None, false),
+        ] {
+            let root = tempfile::tempdir().expect("component root");
+            if let Some(config) = config {
+                std::fs::create_dir(root.path().join(".cargo")).expect("cargo config directory");
+                std::fs::write(root.path().join(".cargo/config.toml"), config)
+                    .expect("cargo config");
+            }
+            assert_eq!(
+                is_test_harness_config_path(root.path(), "ci/wrap.sh"),
+                is_harness,
+                "{config:?}"
+            );
+            assert!(!is_test_harness_config_path(root.path(), "wrap.sh"));
         }
     }
 

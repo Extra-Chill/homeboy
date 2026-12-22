@@ -4087,7 +4087,7 @@ fn reconciliation_postcondition_names_an_unresolved_runner_projection() {
         .expect("terminal controller projection");
         let record = agent_task_lifecycle::exact_record(run_id).expect("queued record");
 
-        let error = super::reconcile::verify_reconciled_postcondition(&record, false, false)
+        let error = super::reconcile::verify_reconciled_postcondition(&record, false)
             .expect_err("an unresolved runner projection cannot report reconciliation success");
         assert!(error.message.contains(run_id));
         assert!(error.message.contains("durable state is cancelled"));

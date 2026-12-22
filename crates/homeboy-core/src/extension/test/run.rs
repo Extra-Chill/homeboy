@@ -1402,25 +1402,25 @@ pub fn run_main_test_workflow(
 /// Returns `(changed_scope, receipt)`: `changed_scope` is the scope the run
 /// executes as a changed-scope run (`None` once widened, so the run takes the
 /// same path as `--scope full`), and `receipt` is the scope recorded on the
-/// result. Widen when source or harness files changed but no tests were
-/// selected. Inventory mode already enumerates the full inventory.
+/// result. Widen when a harness file changed, whatever tests were selected,
+/// or when source changed but no tests were selected. Inventory mode already
+/// enumerates the full inventory.
 fn plan_changed_scope_widening(
+    component: &Component,
     planned: Option<TestScopeOutput>,
     inventory_mode: bool,
 ) -> (Option<TestScopeOutput>, Option<TestScopeOutput>) {
     let Some(scope) = planned else {
         return (None, None);
     };
-    if inventory_mode
-        || !scope.selected_files.is_empty()
-        || scope.source_changes_without_tests.is_empty()
-    {
+    if inventory_mode || scope.source_changes_without_tests.is_empty() {
         return (Some(scope.clone()), Some(scope));
     }
+    let root = super::component_source_path(component);
     let harness_files: Vec<String> = scope
         .source_changes_without_tests
         .iter()
-        .filter(|file| crate::extension::test::drift::is_test_harness_config_path(file))
+        .filter(|file| crate::extension::test::drift::is_test_harness_config_path(&root, file))
         .cloned()
         .collect();
     use homeboy_extension_contract::test_result::{
@@ -1457,17 +1457,18 @@ fn run_main_test_workflow_inner(
     };
     let inventory_mode = test_inventory_mode(&args.ci_env);
 
-    // Missing test mappings are not evidence. Run the full suite through the
-    // same path as `--scope full` instead of failing before the runner starts.
+    // Missing test mappings are not evidence, and neither is a partial run of a
+    // changed harness. Run the full suite through the same path as
+    // `--scope full` instead of failing before the runner starts.
     let (changed_scope, test_scope_receipt) =
-        plan_changed_scope_widening(planned_changed_scope, inventory_mode);
+        plan_changed_scope_widening(component, planned_changed_scope, inventory_mode);
     if let Some(widened) = test_scope_receipt
         .as_ref()
         .filter(|scope| scope.widened_from.is_some())
     {
         homeboy_core::log_status!(
             "test",
-            "changed scope selected zero tests since {} ({}); running the full suite: {}",
+            "changed scope since {} widened to the full suite ({}): {}",
             widened.changed_since.as_deref().unwrap_or("unknown"),
             widened.widening_reason.as_deref().unwrap_or("unknown"),
             widened.widening_files.join(", ")
@@ -2062,7 +2063,7 @@ fn run_main_test_workflow_inner(
         .filter(|scope| scope.widened_from.is_some())
     {
         hints.push(format!(
-            "Changed scope selected zero tests since {} ({}); ran the full suite instead: {}.",
+            "Changed scope since {} widened to the full suite ({}): {}.",
             widened.changed_since.as_deref().unwrap_or("unknown"),
             widened.widening_reason.as_deref().unwrap_or("unknown"),
             widened.widening_files.join(", ")
@@ -4642,7 +4643,8 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
             };
             let mut args = fixture_workflow_args(&component);
             args.changed_since = Some("base".to_string());
-            args.precomputed_changed_files = Some(vec!["README.md".to_string()]);
+            args.precomputed_changed_files =
+                Some(vec!["README.md".to_string(), "Cargo.toml".to_string()]);
 
             let result = run_main_test_workflow(
                 &component,
@@ -4699,24 +4701,26 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
         }
     }
 
-    /// A `--changed-since` scope that touches only a test-harness config file
-    /// (e.g. `.github/workflows/ci.yml`) selects zero tests, but a zero-test
-    /// run cannot evidence a harness change. Instead of refusing, the run is
-    /// re-planned as a full-suite run through the same path `--scope full`
-    /// uses: the runner executes with no changed-scope env, the receipt
-    /// records the widening, and no zero-selection finding is emitted.
-    /// Extra-Chill/homeboy#16237.
+    /// A `--changed-since` scope that touches a test-harness file cannot be
+    /// evidenced by zero tests, nor by only the tests that changed beside it.
+    /// The run is re-planned as a full-suite run through the same path
+    /// `--scope full` uses: the runner executes with no changed-scope env, and
+    /// the receipt records the widening and the harness files that caused it.
+    /// Extra-Chill/homeboy#16237, Extra-Chill/homeboy#21078.
     #[cfg(unix)]
     #[test]
-    fn zero_selection_for_a_harness_only_change_widens_to_the_full_suite() {
+    fn a_harness_change_widens_to_the_full_suite_whatever_else_changed() {
         homeboy_core::test_support::with_isolated_home(|home| {
             let source = tempfile::tempdir().expect("source workspace");
             let marker = source.path().join("runner-ran");
             let component =
                 zero_scope_fixture_component(home.path(), source.path(), "zero-scope-harness");
-            let mut args = fixture_workflow_args(&component);
-            args.changed_since = Some("base".to_string());
-            args.precomputed_changed_files = Some(vec![".github/workflows/ci.yml".to_string()]);
+            std::fs::create_dir(source.path().join(".cargo")).expect("cargo config directory");
+            std::fs::write(
+                source.path().join(".cargo/config.toml"),
+                "[target.'cfg(unix)']\nrunner = \"ci/wrap.sh\"\n",
+            )
+            .expect("cargo config");
             // CI exports changed-scope env for the whole job; a widened run
             // must scrub it rather than inherit it.
             let _scope = homeboy_core::test_support::EnvVarGuard::set("SCOPE_MODE", "changed");
@@ -4729,34 +4733,53 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
                 "ambient/test.rs",
             );
 
-            let result = run_main_test_workflow(
-                &component,
-                source.path(),
-                args,
-                &RunDir::create().expect("run directory"),
-            )
-            .expect("harness-only zero selection widens to a full-suite run");
+            for (changed, harness_file) in [
+                (
+                    &[".github/workflows/ci.yml"][..],
+                    ".github/workflows/ci.yml",
+                ),
+                (&["ci/wrap.sh"], "ci/wrap.sh"),
+                (&["ci/wrap.sh", "tests/some_test.rs"], "ci/wrap.sh"),
+                (
+                    &[".config/nextest.toml", "tests/some_test.rs"],
+                    ".config/nextest.toml",
+                ),
+            ] {
+                let _ = std::fs::remove_file(&marker);
+                let mut args = fixture_workflow_args(&component);
+                args.changed_since = Some("base".to_string());
+                args.precomputed_changed_files =
+                    Some(changed.iter().map(|file| file.to_string()).collect());
 
-            assert!(
-                marker.exists(),
-                "a widened run must invoke the runner for the full suite"
-            );
-            let env = std::fs::read_to_string(&marker).expect("runner env record");
-            assert!(env.contains("SCOPE_MODE=unset"), "{env}");
-            assert!(env.contains("HOMEBOY_CHANGED_SINCE=unset"), "{env}");
-            assert!(env.contains("HOMEBOY_CHANGED_TEST_FILES=unset"), "{env}");
-            assert!(result.runner_exit_code.is_some());
+                let result = run_main_test_workflow(
+                    &component,
+                    source.path(),
+                    args,
+                    &RunDir::create().expect("run directory"),
+                )
+                .expect("a harness change widens to a full-suite run");
 
-            let scope = result.test_scope.expect("widened scope receipt");
-            assert_eq!(scope.mode, "full");
-            assert_eq!(scope.widened_from.as_deref(), Some("changed"));
-            assert_eq!(scope.widening_reason.as_deref(), Some("harness_changed"));
-            assert_eq!(
-                scope.widening_files,
-                vec![".github/workflows/ci.yml".to_string()]
-            );
-            assert_eq!(scope.changed_since.as_deref(), Some("base"));
-            assert_eq!(scope.selected_count, 0);
+                let env = std::fs::read_to_string(&marker)
+                    .expect("a widened run must invoke the runner for the full suite");
+                assert!(env.contains("SCOPE_MODE=unset"), "{changed:?}: {env}");
+                assert!(
+                    env.contains("HOMEBOY_CHANGED_SINCE=unset"),
+                    "{changed:?}: {env}"
+                );
+                assert!(
+                    env.contains("HOMEBOY_CHANGED_TEST_FILES=unset"),
+                    "{changed:?}: {env}"
+                );
+                assert!(result.runner_exit_code.is_some());
+
+                let scope = result.test_scope.expect("widened scope receipt");
+                assert_eq!(scope.mode, "full", "{changed:?}");
+                assert_eq!(scope.widened_from.as_deref(), Some("changed"));
+                assert_eq!(scope.widening_reason.as_deref(), Some("harness_changed"));
+                assert_eq!(scope.widening_files, [harness_file]);
+                assert_eq!(scope.changed_since.as_deref(), Some("base"));
+                assert_eq!(scope.selected_count, 0);
+            }
         });
     }
 

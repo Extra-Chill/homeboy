@@ -2417,26 +2417,23 @@ fn retryable_cook_attempt(
         Some(&source_recipe_attempt.plan),
         &source.run_id,
     )?;
-    let any_outcome = |matches: fn(&crate::agent_task::AgentTaskOutcome) -> bool| {
-        lifecycle_store
-            .read_aggregate(&source.run_id)
-            .is_ok_and(|aggregate| aggregate.outcomes.iter().any(matches))
-    };
     // A failure before any provider execution holds no candidate, so the
     // durable recipe replays it as the same attempt whatever its transient
     // classification (#16441).
-    let rejected_lab_label = source.state()
-        == homeboy_lifecycle_contract::RunExecutionState::Failed
-        && source.provider_executions_consumed() == 0
-        && !source.has_harvested_candidate()
-        && any_outcome(crate::agent_task::AgentTaskOutcome::rejected_lab_git_materialization_label);
     let credentials_rejected = source.state()
         == homeboy_lifecycle_contract::RunExecutionState::Failed
         && !source.has_harvested_candidate()
-        && any_outcome(crate::agent_task_provider::credentials_rejected);
-    let replaces_source_attempt = rejected_lab_label
-        || super::cook_pre_execution::can_replace_pre_execution_attempt(source)
-        || credentials_rejected;
+        && lifecycle_store
+            .read_aggregate(&source.run_id)
+            .is_ok_and(|aggregate| {
+                aggregate
+                    .outcomes
+                    .iter()
+                    .any(crate::agent_task_provider::credentials_rejected)
+            });
+    let replaces_source_attempt =
+        super::cook_pre_execution::can_replace_pre_execution_attempt(source)
+            || credentials_rejected;
     let retryable_pre_execution_failure =
         replaces_source_attempt || super::retryable_pre_execution_failure(source);
     agent_task_lifecycle::admit_lab_pre_execution_replay(source, &source_recipe_attempt.plan)?;

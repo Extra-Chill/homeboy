@@ -346,8 +346,11 @@ local component.
   (branch, tag, or SHA). Triple-dot diff against `HEAD`, excludes deletes, and
   handles shallow CI clones automatically. Mutually exclusive with `--changed-only`.
   Rust test-support files such as `src/test_support.rs` select the owning crate's
-  tests. When changed source or test-harness files map to no tests, `review test`
-  runs the full suite instead. Changes that don't affect source, tests, or the
+  tests. When changed source maps to no tests, `review test` runs the full suite
+  instead. A changed test-harness file always runs the full suite, whatever else
+  changed: CI workflows, `homeboy.json`, PHPUnit/Jest/Vitest/Playwright configs,
+  `.config/nextest.toml`, `.cargo/config.toml`, and the `target.*.runner` program
+  that Cargo config declares. Changes that don't affect source, tests, or the
   test harness can still skip test execution.
 - `--changed-only`: Run against files modified in the working tree (staged,
   unstaged, untracked). **Only the lint stage scopes natively** — test

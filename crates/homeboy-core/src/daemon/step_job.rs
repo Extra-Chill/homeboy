@@ -1235,6 +1235,12 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
         .map(JobCgroup::cpu_grant)
         .unwrap_or_default();
 
+    // A stopping daemon leaves the step waiting for its successor to launch.
+    // Returning releases the capacity and cgroup acquired above.
+    let Some(spawn) = super::replacement_stop::begin_step_spawn(job.job()) else {
+        job.yield_for_recovery(to_value(&checkpoint)?)?;
+        return Ok(Value::Null);
+    };
     let scratch = WorkloadScratch::allocate(&job_id, STEP_SCRATCH_PURPOSE)?;
     checkpoint.scratch_path = Some(scratch.path().to_path_buf());
     checkpoint.phase = StepPhase::Spawning;
@@ -1296,6 +1302,9 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
             error
         })?;
     let mut process = crate::child_reaper::ReapingChild::from(process);
+    // Test-support fault boundary: hold a started child before it is recorded.
+    #[cfg(feature = "test-support")]
+    let _ = crate::test_support::wait_at_file_gate("HOMEBOY_TEST_STEP_SPAWN_GATE");
     // Capture the start identity while the child is still unreaped.
     let start_identity = match crate::process::process_start_identity(process.id()) {
         Ok(Some(identity)) => identity,
@@ -1323,7 +1332,7 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
     let step = launched
         .processes(cgroup.as_ref())
         .expect("launched step has a child");
-    let result = supervise_launched(checkpoint, &step, &mut process, job);
+    let result = supervise_launched(checkpoint, spawn, &step, &mut process, job);
     if !step.ended() {
         scratch.into_lease();
     }
@@ -1331,9 +1340,11 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
 }
 
 /// Supervise a child this daemon spawned until its step ends. The child is
-/// reaped only then, so its PID keeps naming the step's process group.
+/// reaped only then, so its PID keeps naming the step's process group. `spawn`
+/// ends once the child is recorded, or stopped because it could not be.
 fn supervise_launched(
     mut checkpoint: StepJobCheckpoint,
+    spawn: super::replacement_stop::StepSpawn,
     step: &StepProcesses,
     process: &mut std::process::Child,
     job: &ControllerJobHandle,
@@ -1346,6 +1357,7 @@ fn supervise_launched(
         error.details["step_child"] = to_value(step.child)?;
         return Err(error);
     }
+    drop(spawn);
     let mut progress = checkpoint.progress();
     progress["cpu_grant"] = json!(cpu_grant());
     job.progress(progress)?;
@@ -3150,6 +3162,83 @@ mod tests {
         });
     }
 
+    /// #21071: a step that reaches its launch after the stop began is left
+    /// waiting, releases its slot, and is run once by the next daemon.
+    #[test]
+    fn a_step_reaching_launch_after_the_stop_began_is_run_once_by_the_successor() {
+        with_isolated_home(|home| {
+            let ran = home.path().join("ran");
+            let mut request = request(
+                &format!("echo ran >> {}", ran.display()),
+                EnvMaterializationPlan::default(),
+            );
+            request
+                .env
+                .public_env
+                .insert("HOMEBOY_LAB_CONCURRENCY_LIMIT".into(), "1".into());
+            register_step_job_driver();
+            let path = home.path().join("step-jobs.sqlite");
+            let lease = format!("stopping-lease-{}", uuid::Uuid::new_v4());
+            let harness = ControllerJobHarness::durable_queued(
+                Arc::new(StepJobDriver),
+                to_value(&request).unwrap(),
+                &path,
+                &lease,
+            )
+            .unwrap();
+            let slot = |wait: bool| {
+                crate::lab_capacity::acquire_step(
+                    Some(1),
+                    crate::lab_capacity::StepClaim::owner("stop-test"),
+                    |_, _| Ok(wait),
+                )
+                .unwrap()
+            };
+
+            // The step queues for the held slot; the stop begins before it
+            // gets one.
+            let held = slot(true).unwrap();
+            harness.start_via_controller_boundary().unwrap();
+            wait_until("the step queues for capacity", || {
+                crate::lab_capacity::queued_steps() > 0
+            });
+            super::super::replacement_stop::mark_lease_stopping(&lease);
+            drop(held);
+            let job_id = harness.job().unwrap().id;
+            let runtime = super::super::controller_job_runtime_key(harness.store(), job_id);
+            wait_until("the stopping daemon lets go of the step", || {
+                !super::super::controller_job_runtimes()
+                    .lock()
+                    .unwrap()
+                    .contains_key(&runtime)
+            });
+
+            assert!(!ran.exists(), "a stopping daemon launched a step");
+            let (status, _, checkpoint) =
+                crate::api_jobs::JobStore::controller_checkpoint_at_path(&path, job_id)
+                    .unwrap()
+                    .unwrap();
+            assert!(!status.is_terminal(), "the step ended as {status:?}");
+            let checkpoint = StepJobCheckpoint::parse(&checkpoint).unwrap();
+            assert_eq!(checkpoint.phase, StepPhase::Waiting);
+            assert!(checkpoint.scratch_path.is_none());
+            assert!(harness
+                .store()
+                .pending_step_terminal_deliveries()
+                .unwrap()
+                .is_empty());
+            assert!(slot(false).is_some(), "the refused step kept its slot");
+
+            let successor = harness.reopen(&path, "successor").unwrap();
+            successor.recover_after_restart();
+            assert_eq!(
+                successor.wait_until_terminal().unwrap().status,
+                crate::api_jobs::JobStatus::Succeeded
+            );
+            assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
+        });
+    }
+
     /// #18449: a cancelled step stops its whole cgroup, so a `setsid`-detached
     /// descendant that left the step's session and process tree dies too.
     #[cfg(target_os = "linux")]
@@ -3998,6 +4087,13 @@ mod tests {
                 );
                 let pending = harness.store().pending_step_terminal_deliveries().unwrap();
                 assert_eq!(pending.len(), 1);
+                assert!(
+                    super::super::replacement_stop::wait_for_step_spawns(
+                        harness.store().daemon_lease_id().unwrap(),
+                        Instant::now(),
+                    ),
+                    "a failed launch must not hold up a stop"
+                );
                 assert!(pending[0].child.is_none());
                 assert_eq!(pending[0].outcome, StepTerminalOutcome::Failed);
                 assert!(pending[0].error.is_some());

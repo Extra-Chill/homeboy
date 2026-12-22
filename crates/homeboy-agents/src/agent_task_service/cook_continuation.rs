@@ -307,6 +307,22 @@ pub fn announce_failed_terminal_continuation(
     crate::agent_task_notify::cook_continuation_failed(cook_id, run_id, &diagnostic);
 }
 
+/// Add what a live worker is doing to its job's progress. The job saves an
+/// event whenever this value changes, so it names the phase, reason and driver
+/// and leaves out clocks; status derives those from the run record on read.
+pub fn terminal_cook_worker_progress(
+    mut progress: serde_json::Value,
+    live: &crate::agent_task_lifecycle::CookLivePhase,
+) -> serde_json::Value {
+    progress["live_phase"] = serde_json::json!({
+        "phase": live.phase, "gate": live.gate, "owner_pid": live.owner_pid,
+    });
+    if let Some(wait) = &live.admission_wait {
+        progress["waiting_for"] = serde_json::json!(wait.waiting_for);
+    }
+    progress
+}
+
 /// Observe a worker's durable handoff without spawning a competing consumer.
 pub fn terminal_cook_supervision_step(
     store: &CookRecipeStore,
@@ -314,19 +330,15 @@ pub fn terminal_cook_supervision_step(
     run_id: &str,
 ) -> Result<Option<super::WorkJobStep>> {
     use super::{CookContinuationState, ScheduledContinuationGate, WorkJobStep};
-    let (reason, wait, next_check) = match store.scheduled_continuation_gate(cook_id, run_id) {
-        ScheduledContinuationGate::RetryAfter(wait) => (
-            "retry_backoff",
-            wait.min(TERMINAL_COOK_RETRY_POLL_MAX),
-            wait,
-        ),
+    let (reason, wait) = match store.scheduled_continuation_gate(cook_id, run_id) {
+        ScheduledContinuationGate::RetryAfter(wait) => {
+            ("retry_backoff", wait.min(TERMINAL_COOK_RETRY_POLL_MAX))
+        }
         // A worker spawned before its checkpoint was persisted (or another
         // consumer) owns the claim. Observe; never start a second consumer.
-        ScheduledContinuationGate::HeldByLiveOwner => (
-            "cook_driver_or_claim",
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        ),
+        ScheduledContinuationGate::HeldByLiveOwner => {
+            ("cook_driver_or_claim", Duration::from_secs(1))
+        }
         ScheduledContinuationGate::Settled(CookContinuationState::Completed) => {
             return Ok(Some(WorkJobStep::Complete(
                 serde_json::json!({ "claimed": false, "completed": true }),
@@ -339,12 +351,11 @@ pub fn terminal_cook_supervision_step(
         }
         ScheduledContinuationGate::Ready => return Ok(None),
     };
-    let next_check_at = chrono::Utc::now() + next_check;
     Ok(Some(WorkJobStep::Continue {
         checkpoint: serde_json::Value::Null,
         progress: serde_json::json!({
             "phase": "terminal_continuation", "cook_id": cook_id, "run_id": run_id,
-            "waiting_for": reason, "next_check_at": next_check_at,
+            "waiting_for": reason,
         }),
         wait,
     }))
