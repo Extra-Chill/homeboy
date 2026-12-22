@@ -37,7 +37,9 @@ const CONTROLLER_LOSS_KILL_GRACE: Duration = Duration::from_millis(400);
 #[cfg(any(unix, windows))]
 const PROCESS_TREE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const CAPTURE_JOIN_GRACE: Duration = Duration::from_secs(2);
-const PROCESS_TREE_CLEANUP_DEADLINE: Duration = Duration::from_secs(4);
+/// Outlasts both graces, so a wait bounded by it sees the final cleanup verdict
+/// instead of timing out while the tree is still being killed.
+const PROCESS_TREE_CLEANUP_DEADLINE: Duration = Duration::from_secs(5);
 #[cfg(target_os = "linux")]
 const EXECUTION_PROTOCOL_IDENTITY_LEN: usize = 16;
 #[cfg(target_os = "linux")]
@@ -797,8 +799,12 @@ impl ControllerChildGuard {
     fn request_drain(&mut self, wait_pid: u32) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
+            // Signal before closing liveness: the supervisor reads a closed
+            // pipe without a pending SIGTERM as controller loss, which cuts
+            // the workload's shutdown grace.
+            let signalled = signal_pid(wait_pid, libc::SIGTERM);
             self.close_liveness_write();
-            signal_pid(wait_pid, libc::SIGTERM)
+            signalled
         }
         #[cfg(all(unix, not(target_os = "linux")))]
         {
@@ -908,10 +914,7 @@ impl ControllerChildGuard {
                 #[cfg(all(unix, not(target_os = "linux")))]
                 let _ = signal_process_group(child.id(), libc::SIGKILL);
                 #[cfg(target_os = "linux")]
-                {
-                    self.close_liveness_write();
-                    let _ = signal_pid(child.id(), libc::SIGTERM);
-                }
+                let _ = self.request_drain(child.id());
                 #[cfg(not(target_os = "linux"))]
                 let _ = child.kill();
                 reap_child_until(child, deadline).map_err(|fallback| {
@@ -2710,12 +2713,12 @@ fn execution_supervisor_loop(
         }
 
         let liveness_closed = supervisor_liveness_closed(&mut liveness_fd);
-        if !tearing_down
-            && (SUPERVISOR_TEARDOWN.load(std::sync::atomic::Ordering::Relaxed) != 0
-                || liveness_closed)
-        {
+        // Read after liveness. A requested drain signals first, so its SIGTERM
+        // is always visible by the time its pipe reads as closed.
+        let drain_requested = SUPERVISOR_TEARDOWN.load(std::sync::atomic::Ordering::Relaxed) != 0;
+        if !tearing_down && (drain_requested || liveness_closed) {
             tearing_down = true;
-            controller_loss = liveness_closed;
+            controller_loss = liveness_closed && !drain_requested;
             kill_phase = false;
             phase_deadline = supervisor_deadline(if controller_loss {
                 CONTROLLER_LOSS_TERM_GRACE
@@ -5140,6 +5143,41 @@ mod tests {
             0,
             "supervisor published its identity before handling SIGTERM"
         );
+    }
+
+    /// A requested drain also closes the liveness pipe. It must not be taken
+    /// for controller loss, whose 200ms grace kills a workload mid-shutdown.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn requested_drain_gives_the_workload_its_full_term_grace() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ready = temp.path().join("ready");
+        let saved = temp.path().join("saved");
+        let quote = |path: &std::path::Path| crate::shell::quote_path(&path.display().to_string());
+        // SIGTERM repeats during the grace, so the handler ignores it first.
+        let script = format!(
+            "trap 'trap \"\" TERM; sleep 0.8; echo saved > {}; exit 0' TERM; \
+             echo ready > {}; while :; do sleep 0.05; done",
+            quote(&saved),
+            quote(&ready)
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]);
+        let mut owner = ExecutionOwner::spawn(&mut command).expect("spawn owner");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "workload never started"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let outcome = owner.drain_and_reap().expect("drain owner");
+
+        assert!(saved.exists(), "workload was killed during its TERM grace");
+        assert_eq!(outcome.cleanup, ExecutionCleanup::Complete);
+        assert_eq!(outcome.root_status.code(), Some(0));
     }
 
     #[cfg(unix)]
