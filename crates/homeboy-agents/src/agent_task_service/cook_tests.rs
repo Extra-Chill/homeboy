@@ -18772,7 +18772,7 @@ fn cook_commit_subject_respects_explicit_message_or_form_title() {
 }
 
 #[test]
-fn cook_preserves_harvest_failure_and_recovery_restages_the_attempt() {
+fn cook_preserves_harvest_failure_and_recovery_respects_the_attempt_budget() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let cook_id = "cook-harvest-mode";
         let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
@@ -18825,11 +18825,16 @@ fn cook_preserves_harvest_failure_and_recovery_restages_the_attempt() {
             &ReplacementOnlyRecoveryPerformer,
         )
         .unwrap();
-        assert_eq!(
-            recovery.step,
-            crate::agent_task_service::CookRecoveryStep::Retry {
-                replaces_checkpoint: false
-            }
+        let crate::agent_task_service::CookRecoveryStep::None { reason } = recovery.step else {
+            panic!(
+                "an exhausted attempt budget has no retry: {:?}",
+                recovery.step
+            );
+        };
+        assert!(
+            reason.contains("Retry admission refused this `pre_execution_failure` attempt")
+                && reason.contains("exceed the durable Cook attempt budget"),
+            "{reason}"
         );
     });
 }

@@ -5622,13 +5622,6 @@ pub(crate) fn cook_failure_context_with_probe_policy(
             })
     });
     let aggregate = lifecycle_store.read_aggregate(record_run_id).ok();
-    let rejected_lab_git_label = provider_executions_consumed == 0
-        && aggregate.as_ref().is_some_and(|aggregate| {
-            aggregate
-                .outcomes
-                .iter()
-                .any(crate::agent_task::AgentTaskOutcome::rejected_lab_git_materialization_label)
-        });
     let pre_provider_cause = aggregate.as_ref().and_then(|aggregate| {
         pre_provider_diagnostic_cause(
             provider_executions_consumed,
@@ -5931,14 +5924,13 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 blocking_claim.is_some(),
                 pending_operator_feedback,
                 feedback_handoff.as_deref(),
-                if provider_outcome_missing || pending_operator_feedback || rejected_lab_git_label {
+                if provider_outcome_missing || pending_operator_feedback {
                     retry_admitted
                 } else {
                     continuation_admitted
                 },
                 retry_refusal.as_deref(),
                 involuntary_cancellation_retry_admitted,
-                rejected_lab_git_label,
                 exact_checkpoint_candidate_mismatch(&diagnostic),
                 settlement.as_ref().is_some_and(|s| s.failed()),
                 settlement.as_ref().is_some_and(|s| s.completed()),
@@ -6729,7 +6721,6 @@ fn cook_recovery_actions(
         retry_admitted,
         None,
         false,
-        false,
         exact_checkpoint_candidate_mismatch,
         false,
         false,
@@ -6759,7 +6750,6 @@ fn cook_recovery_actions_with_prefix(
     retry_admitted: bool,
     retry_refusal: Option<&str>,
     involuntary_cancellation_retry_admitted: bool,
-    rejected_lab_git_label: bool,
     exact_checkpoint_candidate_mismatch: bool,
     continuation_rearm_required: bool,
     continuation_completed: bool,
@@ -6790,7 +6780,6 @@ fn cook_recovery_actions_with_prefix(
             retry_admitted,
             retry_refusal,
             involuntary_cancellation_retry_admitted,
-            rejected_lab_git_label,
             exact_checkpoint_candidate_mismatch,
             continuation_rearm_required,
             continuation_completed,
@@ -7149,7 +7138,6 @@ mod recovery_action_tests {
                 None,
                 true,
                 None,
-                false,
                 false,
                 false,
                 false,

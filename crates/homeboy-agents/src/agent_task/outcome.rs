@@ -159,19 +159,6 @@ impl AgentTaskOutcome {
         })
     }
 
-    /// Historical Lab dispatches refused these Git labels before producing a candidate.
-    pub(crate) fn rejected_lab_git_materialization_label(&self) -> bool {
-        self.committed_harvest_git_failure()
-            .is_some_and(|diagnostic| {
-                diagnostic.data["command"] == "verify Lab snapshot harvest provenance"
-                    && matches!(
-                    diagnostic.data["stderr"].as_str(),
-                    Some("has untrusted workspace materialization mode `controller_bundle`"
-                        | "has untrusted workspace materialization mode `runner_origin_fetch`")
-                )
-            })
-    }
-
     /// The immutable change set recorded by harvest, never inferred from evidence.
     pub fn outcome_candidate(&self) -> Option<&AgentTaskCandidate> {
         self.candidate.as_ref()
