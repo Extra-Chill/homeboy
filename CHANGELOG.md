@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.5] - 2026-12-22
+
+### Changed
+- drop redundant checks from the reconcile sweep
+
+### Fixed
+- run the full suite when the test harness changes
+
 ## [0.565.4] - 2026-12-22
 
 ### Changed
