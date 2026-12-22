@@ -66,14 +66,8 @@ impl TestRunner {
         if report.capture.stdout.truncated || report.capture.stderr.truncated {
             return Err("test output was truncated; failure identities may be incomplete");
         }
-        let mut failures = TestFailures::default();
-        // Vitest and Jest report to stderr in some modes. Preserve ordering
-        // within each stream (in particular, Jest's suite headers).
-        for stream in [&report.stdout, &report.stderr] {
-            let stream = ANSI.replace_all(stream, "");
-            self.parse_stream(&stream, &mut failures);
-        }
-        if succeeded && failures.failed == 0 && !failures.incomplete && failures.passed > 0 {
+        let failures = self.parse(report);
+        if succeeded && failures.failed == 0 && failures.passed > 0 {
             return Ok(failures);
         }
         if succeeded
@@ -84,6 +78,18 @@ impl TestRunner {
             return Err("compile/setup failure or no complete parseable test identities");
         }
         Ok(failures)
+    }
+
+    /// Whatever the output names, comparable or not.
+    pub(crate) fn parse(self, report: &AgentTaskGateReport) -> TestFailures {
+        let mut failures = TestFailures::default();
+        // Vitest and Jest report to stderr in some modes. Preserve ordering
+        // within each stream (in particular, Jest's suite headers).
+        for stream in [&report.stdout, &report.stderr] {
+            let stream = ANSI.replace_all(stream, "");
+            self.parse_stream(&stream, &mut failures);
+        }
+        failures
     }
 
     fn parse_stream(self, stream: &str, failures: &mut TestFailures) {
@@ -100,12 +106,24 @@ impl TestRunner {
                     {
                         failures.ids.insert(id.to_owned());
                     }
-                    if line.starts_with("error:") && !line.starts_with("error: test failed") {
-                        failures.incomplete = true;
+                    // Tests and their children print `error:` lines too. Cargo
+                    // prints its own verdict last, so the last one decides.
+                    if line.starts_with("error:") {
+                        failures.incomplete = match CARGO_FAILED_TARGETS.captures(line) {
+                            // A target that crashed has no failed summary.
+                            Some(targets) => targets[1]
+                                .parse::<u64>()
+                                .map_or(true, |count| count > failures.failed_targets),
+                            None => {
+                                !line.starts_with("error: test failed")
+                                    && !line.starts_with("error: doctest failed")
+                            }
+                        };
                     }
                     if let Some(summary) = super::failure_evidence::cargo_test_summary(line) {
                         failures.passed += summary.passed;
                         failures.failed += summary.failed;
+                        failures.failed_targets += u64::from(summary.failed > 0);
                     }
                 }
                 Self::Vitest | Self::Jest => {
@@ -154,6 +172,8 @@ impl TestRunner {
 
 static ANSI: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap());
+static CARGO_FAILED_TARGETS: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"^error: (\d+) targets? failed:").unwrap());
 static JEST_DURATION: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r" \(\d+(?:\.\d+)? s\)$").unwrap());
 static JS_COUNT: LazyLock<regex::Regex> =
@@ -164,6 +184,8 @@ pub(crate) struct TestFailures {
     pub(crate) ids: BTreeSet<String>,
     pub(crate) passed: u64,
     failed: u64,
+    #[serde(skip)]
+    failed_targets: u64,
     #[serde(skip)]
     incomplete: bool,
 }
@@ -285,6 +307,58 @@ mod tests {
             super::super::AgentTaskGateRevealPolicy::FullEvidence,
             Default::default(),
         )
+    }
+
+    #[test]
+    fn cargo_compares_completed_suites_whatever_their_tests_print() {
+        const RED: &str = "test a ... ok\ntest b ... FAILED\ntest result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+        const GREEN: &str = "test a ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+        const NOISE: &str = "error: the branch 'task' is not fully merged\n";
+        const CLOSING: &str = "error: test failed, to rerun pass `--lib`\n";
+        const COMPILE: &str = "error: expected `;`\nerror: could not compile `x` (lib test) due to 1 previous error\n";
+        for (case, exit, output, expected) in [
+            (
+                "noise beside a real failure",
+                101,
+                format!("{NOISE}{RED}{CLOSING}"),
+                Some(vec!["b"]),
+            ),
+            (
+                "noise in a green suite",
+                0,
+                format!("{NOISE}{GREEN}"),
+                Some(vec![]),
+            ),
+            (
+                "every failed target reported",
+                101,
+                format!("{RED}{CLOSING}error: 1 target failed:\n    `--lib`"),
+                Some(vec!["b"]),
+            ),
+            (
+                "a second target crashed",
+                101,
+                format!("{RED}{CLOSING}{CLOSING}error: 2 targets failed:\n    `--lib`"),
+                None,
+            ),
+            ("compile failure", 101, COMPILE.to_owned(), None),
+            (
+                "compile failure after a red suite",
+                101,
+                format!("{RED}{CLOSING}{COMPILE}"),
+                None,
+            ),
+        ] {
+            let ids = TestRunner::Cargo
+                .failures(&report(exit, &output))
+                .ok()
+                .map(|failures| failures.ids.into_iter().collect::<Vec<_>>());
+            assert_eq!(
+                ids,
+                expected.map(|ids| ids.into_iter().map(String::from).collect()),
+                "{case}"
+            );
+        }
     }
 
     #[test]
