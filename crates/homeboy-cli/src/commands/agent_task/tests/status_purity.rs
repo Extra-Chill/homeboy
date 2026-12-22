@@ -41,7 +41,12 @@ fn agent_task_status_leaves_record_revision_events_and_work_intents_unchanged() 
                 .read_record(&fixture.run_id)
                 .expect("fixture record")
                 .revision;
-            for (full, exact, strict) in [(false, false, false), (true, true, true)] {
+            for (full, exact, strict) in [
+                (false, false, false),
+                (true, false, false),
+                (false, true, false),
+                (true, true, true),
+            ] {
                 status(status_args(&fixture.run_id, full, exact, strict)).unwrap_or_else(|error| {
                     panic!("{}: status failed: {}", fixture.label, error.message)
                 });
