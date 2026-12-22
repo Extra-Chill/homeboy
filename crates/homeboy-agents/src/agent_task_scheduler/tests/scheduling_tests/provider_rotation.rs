@@ -1762,8 +1762,10 @@ mod provider_rotation_tests {
         let mut plan = plan_with_tasks(1);
         // The first worker returns only after the scheduler reaches the normal
         // timeout cancellation path, so test scheduling cannot decide whether
-        // this is a timeout or a successful attempt.
-        plan.tasks[0].limits.timeout_ms = Some(5_000);
+        // this is a timeout or a successful attempt. It waits for the cap, which
+        // defaults to three times the timeout.
+        plan.tasks[0].limits.timeout_ms = Some(2_000);
+        plan.tasks[0].limits.max_timeout_ms = Some(2_000);
         plan.options.rotation = Some(rotation_policy(vec![entry("fallback-backend-a")]));
         enable_rotation(&mut plan);
         crate::agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("durable run record");
