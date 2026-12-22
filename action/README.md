@@ -156,21 +156,44 @@ jobs:
 
 Grant the release workflow's existing write permissions. Every tracked
 `homeboy.json` (including the root) is discovered in sorted path order. Each
-component resolves its own toolchain and runs the existing package/publish and
-GitHub Release pipeline serially in one checkout of the release branch (default
-`main`). Nested components use Homeboy's `<id>-vX.Y.Z` tags and their own artifacts.
-The starting source SHA is checked for staleness once; subsequent releases build
-on earlier bump commits. No releasable commits is a successful skip. Failures do
-not stop later components, but fail the job at the end. Release-commit pushes
-are not filtered in this mode, allowing a later run to catch up missed releases.
-A component whose newest GitHub Release has no assets while the release before
-it did (for example after a transient GitHub error mid-upload) is finished at
-its tag with `release-head` after the other components, and reported with
-`repaired: true`.
-Each release fast-forwards to the branch tip, so a commit that lands mid-run can
-ship in some components before others see it. After the planned components, a
-catch-up pass releases, at that same tip, every component the mid-run commits
-touched. If any component still has changes from mid-run commits that were never
+component resolves its own toolchain and gets its own `<id>-vX.Y.Z` tag
+(`vX.Y.Z` for the root), artifacts and GitHub Release.
+
+A run adds one release commit to the release branch (default `main`) for its
+planned components, so a merge queue is rebuilt once instead of once per
+component:
+
+1. Every planned component is provisioned, then
+   `homeboy release <paths> --single-push` bumps each component locally and
+   puts all version bumps and changelog entries in one commit, such as
+   `release: events v0.191.0, users v0.97.0`. Every released component's tag
+   points at it. A component that fails here leaves no change or tag, and the
+   others still ship.
+2. The commit and tags go out in one atomic push. If the branch moved first,
+   they are recreated on the new tip and pushed again, a bounded number of times.
+3. Each component is packaged, published and verified at its tag
+   (`release-head`), one after another. A failure here is reported as
+   `release-failed` with the pushed tag.
+
+Provisioning of all components happens before step 1, so components that need
+different PHP or Node versions are planned with the last one installed; each is
+packaged with its own. A run with one planned component, a dry run, and a
+Homeboy version without `--single-push` use one full release (own commit and
+push) per component instead. So does a shared push that Homeboy refuses before preparing
+anything, with a warning in the log.
+
+The starting source SHA is checked for staleness once. No releasable commits is a
+successful skip. Failures do not stop other components, but fail the job at the
+end. Release-commit pushes are not filtered in this mode, allowing a later run to
+catch up missed releases. A component whose newest tag has no GitHub Release (it
+failed after the push), or a GitHub Release without assets while the release
+before it had some (for example after a transient GitHub error mid-upload), is
+finished at its tag with `release-head` after the other components, and reported
+with `repaired: true`. Components that never create GitHub Releases are left alone.
+Releasing syncs to the branch tip, so a commit that lands mid-run can ship in
+some components before others see it. After the planned components, a catch-up
+pass releases, at that same tip, every component the mid-run commits touched. It
+adds a push only when there are such commits. If any component still has changes from mid-run commits that were never
 released, it is reported with `skipped_reason: changed-mid-run` and
 `unreleased_commits`, and the job fails. A deploy gated on success never pairs a
 half-released change.

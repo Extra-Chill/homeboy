@@ -278,16 +278,13 @@ fn detect_baseline_with_deadline(
         let current = current_version.ok_or(())?;
         let log = git::run_git_with_env_timeout(
             std::path::Path::new(path),
-            &["log", "-200", "--format=%h|%s"],
+            &["log", "-200", git::RELEASE_LOG_FORMAT],
             "status git version baseline",
             &[],
             local_probe_timeout(timer).ok_or(())?,
         )
         .map_err(|_| ())?;
-        if let Some(reference) = log.lines().find_map(|line| {
-            let (hash, subject) = line.split_once('|')?;
-            subject.contains(current).then(|| hash.to_string())
-        }) {
+        if let Some(reference) = git::find_version_release_in_log(&log, current, tag_prefix) {
             return Ok(git::BaselineInfo {
                 latest_tag: Some(tag),
                 source: Some(git::BaselineSource::VersionCommit),

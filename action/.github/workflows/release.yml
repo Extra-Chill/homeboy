@@ -74,7 +74,7 @@ on:
         type: string
         default: ''
       components:
-        description: 'Set to all for serial monorepo releases; empty preserves single-component mode.'
+        description: 'Set to all to release every monorepo component from one release commit; empty preserves single-component mode.'
         type: string
         default: ''
       prepared-ref:
@@ -192,7 +192,7 @@ on:
 
 jobs:
   monorepo:
-    name: Serial monorepo releases
+    name: Monorepo releases
     if: inputs.components != ''
     runs-on: ubuntu-latest
     outputs:
@@ -227,7 +227,7 @@ jobs:
           RELEASE_BRANCH: ${{ inputs.release-branch || 'main' }}
           SOURCE_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
         run: bash .homeboy-action/scripts/release/resolve-prepared-ref.sh
-      - name: Prepare serial release checkout
+      - name: Prepare monorepo release checkout
         if: steps.source.outputs.stale != 'true'
         shell: bash
         env:
@@ -241,15 +241,17 @@ jobs:
           git checkout -B "${RELEASE_BRANCH#refs/heads/}" "$SOURCE_SHA"
           printf '%s\n' '.homeboy-action/' '.homeboy-monorepo/' '.homeboy-monorepo-catch-up/' >> .git/info/exclude
           python3 .homeboy-action/scripts/release/run-monorepo-releases.py generate
-      - name: Release components serially
+      # Pushes one release commit with every component's tag in one update of
+      # the release branch, then packages and publishes each component at its tag.
+      - name: Release components
         if: steps.source.outputs.stale != 'true'
         uses: ./.homeboy-monorepo
         env:
           MONOREPO_APP_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           MONOREPO_SSH_KEY: ${{ secrets.PUBLISH_SSH_KEY }}
           MONOREPO_NPM_TOKEN: ${{ inputs.dry-run != true && secrets.NPM_TOKEN || '' }}
-      # Each release fast-forwards to the branch tip, so a commit that landed
-      # mid-run may already ship in some components. Release the components it
+      # Releasing syncs to the branch tip, so a commit that landed mid-run may
+      # already ship in some components. Release the components it
       # touched that were planned out before it, at that same tip.
       - name: Plan catch-up releases
         if: ${{ !cancelled() && steps.source.outputs.stale != 'true' }}

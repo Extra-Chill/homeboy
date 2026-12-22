@@ -352,7 +352,8 @@ fn is_release_commit(lower: &str) -> bool {
         return true;
     }
 
-    false
+    // "release: a v0.2.3, b v1.0.0"
+    is_combined_release_subject(lower)
 }
 
 // Lazy regex patterns for release commit detection.
@@ -361,6 +362,7 @@ fn is_release_commit(lower: &str) -> bool {
 use std::sync::LazyLock;
 
 use crate::component::{resolve_component_scope, Component, ScopeCommand};
+use crate::git::combined_release::{combined_release_covers, is_combined_release_subject};
 use crate::git::primitives::{get_component_path_prefix, get_git_root};
 
 /// Matches a subject that is just a version number: "v0.2.3", "0.2.3"
@@ -716,9 +718,18 @@ fn release_scope_matches(subject: &str, prefix: Option<&str>) -> bool {
     }
 }
 
-/// Recognize a release subject, optionally requiring an exact version.
+/// Recognize a release commit from its full message: the component's own, or a
+/// combined one that lists the component. Optionally requires an exact version.
+pub fn matches_release_message(message: &str, version: Option<&str>, prefix: Option<&str>) -> bool {
+    let subject = message.trim().lines().next().unwrap_or_default();
+    matches_release_subject(subject, version, prefix)
+        || combined_release_covers(message, version, prefix)
+}
+
+/// Recognize the subject of a commit that released only this component,
+/// optionally requiring an exact version.
 pub fn matches_release_subject(subject: &str, version: Option<&str>, prefix: Option<&str>) -> bool {
-    if !release_scope_matches(subject, prefix) {
+    if is_combined_release_subject(subject) || !release_scope_matches(subject, prefix) {
         return false;
     }
     let tail = subject.strip_prefix("release:").or_else(|| {
@@ -740,22 +751,30 @@ pub fn find_version_commit(path: &str) -> Result<Option<String>> {
 }
 
 pub fn find_version_commit_with_prefix(path: &str, prefix: Option<&str>) -> Result<Option<String>> {
-    let stdout = command::run_in(path, "git", &["log", "-200", "--format=%h|%s"], "git log")?;
+    let stdout = command::run_in(path, "git", &["log", "-200", RELEASE_LOG_FORMAT], "git log")?;
 
     let version_pattern = Regex::new(
         r"(?i)(?:^v|^version\s+(?:bump\s+(?:to\s+)?)?v?|^bump\s+(?:version\s+)?(?:to\s+)?v?|^(?:chore\([^)]*\):\s*)?release(?:\([^)]*\))?:?\s*v?)(\d+\.\d+(?:\.\d+)?)",
     )
     .expect("Invalid regex pattern");
 
-    for line in stdout.lines() {
-        if let Some((hash, subject)) = line.split_once('|') {
-            if release_scope_matches(subject, prefix) && version_pattern.is_match(subject) {
-                return Ok(Some(hash.to_string()));
-            }
-        }
-    }
+    Ok(find_in_release_log(&stdout, |message, subject| {
+        combined_release_covers(message, None, prefix)
+            || (release_scope_matches(subject, prefix) && version_pattern.is_match(subject))
+    }))
+}
 
-    Ok(None)
+/// `git log` format read by [`find_version_release_in_log`]: the hash and the
+/// whole message, separated by [`FIELD_SEP`] and [`RECORD_SEP`].
+pub const RELEASE_LOG_FORMAT: &str = "--format=%h%x1e%B%x1f";
+
+/// The hash of the first commit whose `(message, subject)` matches.
+fn find_in_release_log(log: &str, matches: impl Fn(&str, &str) -> bool) -> Option<String> {
+    log.split(RECORD_SEP).find_map(|record| {
+        let (hash, message) = record.trim().split_once(FIELD_SEP)?;
+        let subject = message.lines().next().unwrap_or_default();
+        matches(message, subject).then(|| hash.to_string())
+    })
 }
 
 /// Find the commit that released a specific version.
@@ -770,11 +789,20 @@ pub fn find_version_release_commit_with_prefix(
     version: &str,
     prefix: Option<&str>,
 ) -> Result<Option<String>> {
-    let Some(stdout) = command::run_in_optional(path, "git", &["log", "-200", "--format=%h|%s"])
+    let Some(stdout) = command::run_in_optional(path, "git", &["log", "-200", RELEASE_LOG_FORMAT])
     else {
         return Ok(None);
     };
+    Ok(find_version_release_in_log(&stdout, version, prefix))
+}
 
+/// [`find_version_release_commit_with_prefix`] over [`RELEASE_LOG_FORMAT`]
+/// output, for callers that run Git under their own time budget.
+pub fn find_version_release_in_log(
+    log: &str,
+    version: &str,
+    prefix: Option<&str>,
+) -> Option<String> {
     let escaped_version = regex::escape(version);
     let patterns = [
         format!(
@@ -793,22 +821,13 @@ pub fn find_version_release_commit_with_prefix(
         ),
     ];
 
-    for line in stdout.lines() {
-        if let Some((hash, subject)) = line.split_once('|') {
-            if !release_scope_matches(subject, prefix) {
-                continue;
-            }
-            for pattern in &patterns {
-                if Regex::new(pattern)
-                    .map(|re| re.is_match(subject))
-                    .unwrap_or(false)
-                {
-                    return Ok(Some(hash.to_string()));
-                }
-            }
-        }
-    }
-    Ok(None)
+    let patterns: Vec<Regex> = patterns.iter().filter_map(|p| Regex::new(p).ok()).collect();
+
+    find_in_release_log(log, |message, subject| {
+        combined_release_covers(message, Some(version), prefix)
+            || (release_scope_matches(subject, prefix)
+                && patterns.iter().any(|pattern| pattern.is_match(subject)))
+    })
 }
 
 /// Get the last N commits from the repository.
@@ -1737,6 +1756,82 @@ mod tests {
         assert_eq!(
             parse_conventional_commit("release(events): v1.2.3"),
             CommitCategory::Release
+        );
+    }
+
+    #[test]
+    fn combined_release_commits_belong_to_every_listed_component_only() {
+        use crate::git::{combined_release_message, CombinedRelease};
+        use homeboy_test_support::git::{commit_file, output, repo};
+        let releases = |ids: &[&str]| -> Vec<CombinedRelease> {
+            ids.iter()
+                .map(|id| CombinedRelease {
+                    component_id: id.to_string(),
+                    version: "0.97.0".to_string(),
+                    // `site` is the repository root component.
+                    tag: if *id == "site" {
+                        "v0.97.0".to_string()
+                    } else {
+                        format!("{id}-v0.97.0")
+                    },
+                })
+                .collect()
+        };
+        let short = combined_release_message(&releases(&["venues", "site"]));
+        assert_eq!(
+            short,
+            "release: venues v0.97.0, site v0.97.0\n\n\
+             - venues v0.97.0 (venues-v0.97.0)\n- site v0.97.0 (v0.97.0)"
+        );
+        let ids: Vec<String> = (0..9).map(|n| format!("component-{n}")).collect();
+        let mut many: Vec<&str> = ids.iter().map(String::as_str).collect();
+        many.push("site");
+        let long = combined_release_message(&releases(&many));
+        assert_eq!(
+            long.lines().next(),
+            Some("release: component-0 v0.97.0, component-1 v0.97.0 and 8 more")
+        );
+
+        for (message, owner) in [(&short, "venues"), (&long, "component-8")] {
+            let subject = message.lines().next().unwrap();
+            assert_eq!(parse_conventional_commit(subject), CommitCategory::Release);
+            // A combined commit is never one component's own commit to amend.
+            assert!(!matches_release_subject(subject, None, Some(owner)));
+            for (version, prefix, expected) in [
+                (None, Some(owner), true),
+                (Some("0.97.0"), Some(owner), true),
+                (Some("0.97.1"), Some(owner), false),
+                (Some("0.97.0"), None, true),
+                (None, Some("other"), false),
+            ] {
+                assert_eq!(
+                    matches_release_message(message, version, prefix),
+                    expected,
+                    "{subject}: {version:?} {prefix:?}"
+                );
+            }
+        }
+
+        let repo = repo();
+        let path = repo.path().to_str().unwrap();
+        commit_file(repo.path(), "VERSION", "1", &long);
+        let head = output(repo.path(), &["rev-parse", "--short", "HEAD"])
+            .trim()
+            .to_string();
+        commit_file(repo.path(), "VERSION", "2", "fix: later work");
+        for prefix in [Some("component-8"), None] {
+            assert_eq!(
+                find_version_release_commit_with_prefix(path, "0.97.0", prefix).unwrap(),
+                Some(head.clone())
+            );
+            assert_eq!(
+                find_version_commit_with_prefix(path, prefix).unwrap(),
+                Some(head.clone())
+            );
+        }
+        assert_eq!(
+            find_version_commit_with_prefix(path, Some("other")).unwrap(),
+            None
         );
     }
 

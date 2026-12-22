@@ -91,18 +91,31 @@ pub(in crate::release) fn build_preflight_steps(
         vec!["preflight.working_tree".to_string()]
     };
 
-    let mut steps = vec![
-        default_branch_step,
-        working_tree_step,
-        head_identity_step,
-        recovery_artifacts_step,
+    // Earlier components' unpushed release commits are ahead of the remote, so
+    // syncing here would fail as soon as the remote moves.
+    let remote_sync_step = if options.pipeline.prepare_only {
+        disabled_step(
+            "preflight.remote_sync",
+            "preflight.remote_sync",
+            "Validate remote sync",
+            string_config("reason", "single-push-synced"),
+        )
+    } else {
         homeboy_core::plan::PlanStep::ready_labeled(
             "preflight.remote_sync",
             "preflight.remote_sync",
             "Validate remote sync",
             remote_sync_needs,
             StepConfig::new(),
-        ),
+        )
+    };
+
+    let mut steps = vec![
+        default_branch_step,
+        working_tree_step,
+        head_identity_step,
+        recovery_artifacts_step,
+        remote_sync_step,
         build_bump_policy_step(options, semver_recommendation),
     ];
 
