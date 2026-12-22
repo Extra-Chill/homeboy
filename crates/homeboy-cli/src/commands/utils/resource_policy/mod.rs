@@ -9,12 +9,12 @@ use crate::runner::runners::LabRunnerReadiness;
 use crate::commands::resources::{DoctorOutput, ResourceRecommendation};
 use serde::Serialize;
 
-pub(crate) use classification::is_step_coordination;
 use classification::{
     is_agent_task_local_control, is_bounded_agent_task_metadata_read,
     is_controller_owned_fanout_coordination, is_executable_agent_task_retry,
-    is_local_registry_management, is_plan_only_command,
+    is_host_worktree_cleanup, is_local_registry_management, is_plan_only_command,
 };
+pub(crate) use classification::{is_step_coordination, lab_contract_for_cli};
 use messages::{
     append_local_placement, lab_routed_controller_notice, primary_action, severity_str,
     warning_message,
@@ -97,6 +97,7 @@ pub(crate) fn parsed_command_preflight_input(
                 })
             ) || (cli.runner.is_none() && cli.placement != Placement::Lab)))
         || is_local_registry_management(&cli.command)
+        || is_host_worktree_cleanup(cli)
     {
         ControllerExecution::ControllerOnly
     } else if is_lab_preferring_cook(&cli.command)
@@ -144,19 +145,16 @@ pub(crate) fn parsed_command_preflight_input(
     } else {
         RunnerNormalization::None
     };
-    let lab_route = cli
-        .command
-        .lab_contract()
-        .map_or(LabRouteIntent::Unsupported, |contract| {
-            if contract.routing_policy.read_only_polling {
-                LabRouteIntent::ReadPolling
-            } else {
-                LabRouteIntent::Supported {
-                    automatic: is_lab_preferring_cook(&cli.command)
-                        || matches!(contract.portability, LabCommandPortability::Portable),
-                }
+    let lab_route = lab_contract_for_cli(cli).map_or(LabRouteIntent::Unsupported, |contract| {
+        if contract.routing_policy.read_only_polling {
+            LabRouteIntent::ReadPolling
+        } else {
+            LabRouteIntent::Supported {
+                automatic: is_lab_preferring_cook(&cli.command)
+                    || matches!(contract.portability, LabCommandPortability::Portable),
             }
-        });
+        }
+    });
     let deferred_workload = if matches!(
         &cli.command,
         Commands::Review(review)
@@ -561,6 +559,9 @@ pub(crate) fn hot_command(command: &Commands) -> Option<HotCommand> {
 /// not block it. An explicit Lab placement or runner remains an operator-owned
 /// portable routing request and retains the ordinary workload policy.
 pub(crate) fn hot_command_for_cli(cli: &Cli) -> Option<HotCommand> {
+    if is_host_worktree_cleanup(cli) {
+        return None;
+    }
     let local_extension_refresh = matches!(
         &cli.command,
         Commands::Extension(args) if args.refreshes_local_source()

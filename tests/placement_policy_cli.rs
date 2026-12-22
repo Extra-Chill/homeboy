@@ -281,3 +281,142 @@ fn recover_on_a_denying_host_reaches_the_recovery_handler() {
         }
     }
 }
+
+/// #18416: `worktree cleanup` without a runner cleans this host's worktrees, so
+/// neither controller pressure nor a denying host policy may refuse it or send
+/// it to the configured Lab. A runner target and workloads keep their routing.
+#[test]
+fn worktree_cleanup_runs_on_the_host_whose_worktrees_it_cleans() {
+    let context = HermeticTestContext::new();
+    let policy = context.root().join("policy.json");
+    let set_local = |local: &str| {
+        std::fs::write(&policy, format!(r#"{{"placement":{{"local":"{local}"}}}}"#))
+            .expect("write host policy");
+    };
+    set_local("denied");
+    let (_checkout_guard, checkout) =
+        homeboy_core::test_support::shared_committed_git_repo_fixture("fixture");
+    let git = homeboy_core::test_support::run_git_fixture_command;
+    let origin = context.root().join("origin.git");
+    let origin = origin.to_str().unwrap();
+    git(&checkout, &["init", "-q", "--bare", origin]);
+    git(&checkout, &["remote", "add", "origin", origin]);
+    git(&checkout, &["push", "-q", "-u", "origin", "main"]);
+    let registered = run(
+        &context,
+        Some(&policy),
+        &[
+            "component",
+            "create",
+            "--local-path",
+            checkout.to_str().unwrap(),
+        ],
+    );
+    assert!(registered.status.success(), "{}", envelope(&registered));
+    let [merged, dirty, unpushed] = ["merged", "dirty", "unpushed"].map(|branch| {
+        let created = envelope(&run(
+            &context,
+            Some(&policy),
+            &[
+                "worktree",
+                "create",
+                "fixture",
+                "--branch",
+                branch,
+                "--from",
+                "origin/main",
+            ],
+        ));
+        std::path::PathBuf::from(
+            created
+                .pointer("/data/record/worktree_path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_else(|| panic!("no worktree was created: {created}")),
+        )
+    });
+    std::fs::write(dirty.join("notes.txt"), "uncommitted work").expect("dirty worktree");
+    std::fs::write(unpushed.join("work.txt"), "unpushed work").expect("unpushed worktree");
+    git(&unpushed, &["add", "work.txt"]);
+    git(&unpushed, &["commit", "-q", "-m", "unpushed work"]);
+
+    let servers = context.config_dir().join("servers");
+    std::fs::create_dir_all(&servers).expect("servers directory");
+    std::fs::write(
+        servers.join("lab.json"),
+        r#"{"host":"fixture.invalid","user":"fixture","runner":{"workspace_root":"/fixture","homeboy_path":"/fixture/homeboy"}}"#,
+    )
+    .expect("write configured runner");
+
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let warm = format!("{cpus},{cpus},{cpus}");
+    let hot = "100000,100000,100000".to_string();
+    // No CI marker: a non-interactive shell under pressure is refused.
+    let run_loaded = |load: &str, args: &[&str]| {
+        let mut command = context.command(TestBinary::HomeboyFixture);
+        command
+            .env_remove("GITHUB_ACTIONS")
+            .env(HOST_POLICY_PATH_ENV, &policy)
+            .env("HOMEBOY_TEST_LOAD_AVERAGES", load)
+            .args(args);
+        bounded_output(command)
+    };
+    let assert_ran_here = |output: &Output, case: &str| {
+        let result = envelope(output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{case}: {result}\n{stderr}");
+        assert_eq!(
+            result["data"]["worktrees"]["counts"]["candidates"], 1,
+            "{case}: {result}"
+        );
+        assert!(!stderr.contains("Lab"), "{case}: {stderr}");
+    };
+
+    for (local, load) in [
+        ("denied", "0,0,0"),
+        ("allowed", warm.as_str()),
+        ("allowed", hot.as_str()),
+        ("denied", hot.as_str()),
+    ] {
+        set_local(local);
+        for placement in [&[][..], &["--placement", "local"]] {
+            let args = [placement, &["worktree", "cleanup", "--dry-run"]].concat();
+            assert_ran_here(
+                &run_loaded(load, &args),
+                &format!("local {local}, load {load}, {args:?}"),
+            );
+        }
+    }
+
+    // A runner's worktrees are not this host's: the unreachable Lab answers.
+    for target in [&["--runner", "lab"][..], &["--placement", "lab"]] {
+        let args = [target, &["worktree", "cleanup", "--apply"]].concat();
+        let output = run_loaded("0,0,0", &args);
+        let result = envelope(&output);
+        assert!(!output.status.success(), "{args:?}: {result}");
+        assert!(result.to_string().contains("lab"), "{args:?}: {result}");
+        assert!(
+            result.pointer("/data/worktrees").is_none(),
+            "{args:?}: {result}"
+        );
+        assert!(merged.exists(), "{args:?} cleaned this host");
+    }
+    let workload = run_loaded("0,0,0", &["review", "lint", "fixture"]);
+    assert_eq!(
+        error_code(&workload).as_deref(),
+        Some("placement.local_denied_by_host"),
+        "{}",
+        envelope(&workload)
+    );
+
+    // Applying on the denying, hot host removes only the safe worktree.
+    assert_ran_here(
+        &run_loaded(&hot, &["worktree", "cleanup", "--apply"]),
+        "apply",
+    );
+    assert!(!merged.exists(), "the merged worktree was not removed");
+    assert!(dirty.join("notes.txt").exists(), "dirty work was removed");
+    assert!(
+        unpushed.join("work.txt").exists(),
+        "unpushed work was removed"
+    );
+}

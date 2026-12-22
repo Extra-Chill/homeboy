@@ -28,13 +28,13 @@ pub struct WorktreeArgs {
 }
 
 impl WorktreeArgs {
+    pub(crate) fn is_cleanup(&self) -> bool {
+        matches!(self.command, WorktreeCommand::Cleanup { .. })
+    }
+
     pub(crate) fn lab_contract(&self) -> Option<LabCommandContract> {
-        match self.command {
-            WorktreeCommand::Cleanup { .. } => Some(LabCommandContract::runner_resident(
-                WORKTREE_CLEANUP_LAB_LABEL,
-            )),
-            _ => None,
-        }
+        self.is_cleanup()
+            .then(|| LabCommandContract::runner_resident(WORKTREE_CLEANUP_LAB_LABEL))
     }
 }
 
