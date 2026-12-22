@@ -148,6 +148,31 @@ def compared_baseline_drift(command: str, directory: str) -> bool | None:
     return drift if isinstance(drift, bool) else None
 
 
+def lint_tool_error(command: str, directory: str) -> str | None:
+    """Why the candidate's lint has a tool error, or None when it has none.
+
+    An analyzer that never ran measured nothing, so its failure is neither a
+    finding count to compare nor something a red baseline can excuse. An
+    unmeasurable comparison base (`baseline_invalid`) is not a candidate tool
+    error and keeps the count-based verdict. See Extra-Chill/homeboy#20852.
+    """
+    if quality_base_command(command) != "lint":
+        return None
+    data = unwrap(read_json(os.path.join(directory, f"{output_stem(command)}.json")))
+    failure = data.get("failure")
+    failure = failure if isinstance(failure, dict) else {}
+    summary = str(failure.get("summary") or "the lint runner failed")
+    if failure.get("category") == "infrastructure":
+        return summary
+    producers = data.get("producer_summaries")
+    errored = [
+        str(item.get("tool"))
+        for item in (producers if isinstance(producers, list) else [])
+        if isinstance(item, dict) and item.get("status") == "error"
+    ]
+    return f"{', '.join(errored)} did not run: {summary}" if errored else None
+
+
 def base_command_status(command: str, base_dir: str) -> dict[str, Any]:
     status = read_json(os.path.join(base_dir, "baseline-status.json"))
     if not isinstance(status, dict):
@@ -516,6 +541,15 @@ def main() -> int:
         base_metadata = base_command_status(command, base_dir)
         base_failed = command_failed(base_metadata)
         base_structured = base_metadata.get("structured_output") is True
+
+        tool_error = lint_tool_error(command, current_dir) if status == "fail" else None
+        if tool_error:
+            comment_verdicts[command]["reason"] = tool_error
+            print(
+                f"::error::Differential gate kept {command} failed: {tool_error}",
+                file=sys.stderr,
+            )
+            continue
 
         # Explicit execution success is stronger than absent/zero metrics.
         # Do not infer a healthy baseline merely from missing failure evidence.

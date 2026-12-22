@@ -47,6 +47,10 @@ pub enum PhaseStatus {
 pub enum PhaseFailureCategory {
     Findings,
     Infrastructure,
+    /// The comparison base could not be measured, so the candidate's findings
+    /// cannot be told apart from inherited ones. Not a candidate failure.
+    #[serde(rename = "baseline_invalid")]
+    BaselineInvalid,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

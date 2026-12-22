@@ -168,13 +168,9 @@ assert_equals '0' "$(cat "$PHPSTAN_CALLS_FILE")" 'scoper config skips PHPStan ru
 
 run_lint_file 'tools/build-autoloader.php'
 assert_contains '--exclude=WordPress.WP.AlternativeFunctions,WordPress.PHP.DevelopmentFunctions,WordPress.Security.EscapeOutput' "$PHPCS_ARGS_FILE" 'tooling role excludes WordPress runtime-only PHPCS sniffs'
-# Tooling files are plain build-time PHP: PHPStan still runs for them (binary
-# probe + analysis). Only scoper config, smoke harnesses, and PHPUnit tests
-# skip static analysis via phpstan-runner's role gate.
-if [ "$(cat "$PHPSTAN_CALLS_FILE")" = "0" ]; then
-    echo "FAIL: tooling role should still run PHPStan (probe + analysis)" >&2
-    exit 1
-fi
+# tools/ is not a runtime PHPStan target, so the scope is empty and PHPStan is
+# never started for it.
+assert_equals '0' "$(cat "$PHPSTAN_CALLS_FILE")" 'tooling files are outside the PHPStan target set'
 
 run_lint_file 'tests/BFBConversionUnitTest.php'
 assert_equals '0' "$(cat "$PHPSTAN_CALLS_FILE")" 'WordPress PHPUnit test role skips unsupported host PHPStan context'
