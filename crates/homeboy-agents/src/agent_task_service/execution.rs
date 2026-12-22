@@ -1336,7 +1336,7 @@ pub(crate) fn persisted_terminal_run_result(
     run_id: &str,
 ) -> Result<Option<AgentTaskRunResult<AgentTaskAggregate>>> {
     let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
-    // Daemon health asks this of every active job on every refresh; only a
+    // Terminal-evidence reconciliation asks this of every active job; only a
     // run with a terminal result is worth the full record read.
     if !has_terminal_result(lifecycle_store.read_run_state(run_id)?) {
         return Ok(None);
@@ -1345,7 +1345,7 @@ pub(crate) fn persisted_terminal_run_result(
     terminal_run_result_for_record(record, false)
 }
 
-fn has_terminal_result(state: homeboy_lifecycle_contract::RunExecutionState) -> bool {
+pub(crate) fn has_terminal_result(state: homeboy_lifecycle_contract::RunExecutionState) -> bool {
     matches!(
         state,
         homeboy_lifecycle_contract::RunExecutionState::Succeeded

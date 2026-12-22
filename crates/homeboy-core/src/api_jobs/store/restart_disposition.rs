@@ -84,26 +84,32 @@ impl RestartDisposition {
     }
 
     pub(super) fn terminal_evidence(&self, linked_status: Option<JobStatus>) -> Option<JobStatus> {
-        // Only the supervising driver can turn a linked attempt into its
-        // own outcome: its launcher can outlive that attempt.
         self.recorded_result
             .map(|(status, _)| status)
-            .or(if self.ownership.driver_owned {
-                None
-            } else {
-                linked_status
-            })
+            .or(linked_status.filter(|_| self.linked_result_settles()))
+    }
+
+    /// Whether [`Self::terminal_evidence`] would answer, given only whether the
+    /// linked run has a terminal result.
+    fn has_terminal_evidence(&self, linked_result: bool) -> bool {
+        self.recorded_result.is_some() || (linked_result && self.linked_result_settles())
+    }
+
+    /// Only the supervising driver can turn a linked attempt into its own
+    /// outcome: its launcher can outlive that attempt.
+    fn linked_result_settles(&self) -> bool {
+        !self.ownership.driver_owned
     }
 
     pub(super) fn active_recovery_evidence(
         &self,
         current_lease: bool,
         in_scope: bool,
-        terminal_evidence: Option<JobStatus>,
+        linked_result: bool,
         linked_state: Option<DaemonLinkedDurableRunState>,
     ) -> DaemonActiveJobRecoveryDisposition {
         use DaemonActiveJobRecoveryDisposition as Evidence;
-        if terminal_evidence.is_some() {
+        if self.has_terminal_evidence(linked_result) {
             return Evidence::TerminalEvidence;
         }
         if let Some(handoff) = self.replacement_handoff() {

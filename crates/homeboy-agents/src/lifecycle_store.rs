@@ -1412,25 +1412,10 @@ impl AgentTaskLifecycleStore {
         snapshot_from_run(&run)
     }
 
-    /// Read only a run's execution state. The state lives in the record's typed
-    /// lifecycle fields, which content-addressing leaves inline, so this skips
-    /// resolving payloads (promotion reports, diffs) that state probes never
-    /// read. Polled on every daemon health refresh for each active job; a
-    /// record that only decodes once resolved still reads correctly.
+    /// Read only a run's execution state.
     pub fn read_run_state(&self, run_id: &str) -> Result<RunExecutionState> {
-        let store = self.open_observation_readonly()?;
-        let run = store.get_run(run_id)?.ok_or_else(|| {
-            Error::validation_invalid_argument(
-                "run_id",
-                format!("agent-task run record not found: {run_id}"),
-                Some(run_id.to_string()),
-                None,
-            )
-        })?;
-        match snapshot_from_run(&run) {
-            Ok(record) => Ok(record.state()),
-            Err(_) => Ok(snapshot_from_run(&resolve_run_payloads(&store, run)?)?.state()),
-        }
+        run_state_from_observations(&self.open_observation_readonly()?, run_id)
+            .map(|(state, _)| state)
     }
 
     /// Read one record and its mirrored aggregate from the same read-only
@@ -2916,6 +2901,40 @@ pub fn cook_index_from_observations(
         ));
     }
     Ok(Some(index))
+}
+
+/// Read a run's execution state, and whether it has an aggregate, using an
+/// already-open observation store. The state lives in the record's typed
+/// lifecycle fields, which content-addressing leaves inline, so SQLite extracts
+/// it without decoding the record. Polled on every daemon health refresh for
+/// each active job. A row whose state is not readable that way is decoded, so
+/// it still reads correctly or reports why it cannot.
+pub(crate) fn run_state_from_observations(
+    store: &ObservationStore,
+    run_id: &str,
+) -> Result<(RunExecutionState, bool)> {
+    let not_found = || {
+        Error::validation_invalid_argument(
+            "run_id",
+            format!("agent-task run record not found: {run_id}"),
+            Some(run_id.to_string()),
+            None,
+        )
+    };
+    let row = store.agent_task_run_state(run_id)?.ok_or_else(not_found)?;
+    if row.schema.as_deref() == Some(super::records::schemas::RUN) {
+        if let Some(state) = row.state {
+            let state = serde_json::from_value(Value::String(state))
+                .map_err(|error| Error::internal_json(error.to_string(), None))?;
+            return Ok((state, row.has_aggregate));
+        }
+    }
+    let run = store.get_run(run_id)?.ok_or_else(not_found)?;
+    let record = match snapshot_from_run(&run) {
+        Ok(record) => record,
+        Err(_) => snapshot_from_run(&resolve_run_payloads(store, run)?)?,
+    };
+    Ok((record.state(), row.has_aggregate))
 }
 
 /// Claim within one explicitly rooted store. `cook_dir` as a free
