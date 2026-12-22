@@ -7437,9 +7437,6 @@ mod tests {
             }],
             "metadata": {
                 "cook_attempt": 1,
-                "runner_id": "homeboy-lab",
-                "runner_job_id": "job-1",
-                "remote_run_id": "remote-1",
                 "cook_progress": { "phase": "terminal" },
                 "controller_runtime": {
                     "originating": { "build_identity": "homeboy 0.1.0+test" }
@@ -7462,6 +7459,8 @@ mod tests {
             }));
         });
         record.plan_path = "/secret/workspace".to_string();
+        record.set_runner_binding_for_test(Some("homeboy-lab"), Some("job-1"));
+        record.set_remote_run_id("remote-1");
         record
     }
 
@@ -10359,8 +10358,6 @@ mod tests {
             stranded.provider_handles.clear();
             stranded.metadata = json!({
                 "cook_id": "cook-15668",
-                "runner_id": "homeboy-lab",
-                "runner_job_id": "job-1",
             });
             store.write_record(&stranded).expect("record");
             store
