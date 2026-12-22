@@ -12,6 +12,11 @@ pub(crate) fn feedback(args: CookFeedbackArgs) -> CmdResult<Value> {
         return Ok((store.status_value(&args.cook_id)?, 0));
     }
     use homeboy::agents::agent_task_service as service;
+    if let (Some(feedback_id), Some(candidate)) = (&args.resolve, &args.candidate) {
+        let receipt =
+            service::resolve_cook_feedback(&args.cook_id, feedback_id, candidate, &args.author)?;
+        return Ok((receipt, 0));
+    }
     let mut gates = super::args::VerifyGateArgs {
         verify: args.verify,
         verify_file: args.verify_file,
