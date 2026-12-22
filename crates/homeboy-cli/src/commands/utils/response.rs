@@ -1657,25 +1657,42 @@ fn recovery_blocked_failure(data: &Value) -> Option<DeclaredFailure> {
 
 /// A failed control-plane action (for example `agent-task cancel`) carries its
 /// cause in the acknowledgement `message`; surface it instead of a bare exit.
+/// The bounded cancel projection keeps the same outcome and message under
+/// `cancellation`. A cancel can also exit nonzero because it was accepted but
+/// has not settled: that is pending, not failed.
 fn control_plane_action_failure(data: &Value) -> Option<DeclaredFailure> {
     if data.get("schema").and_then(Value::as_str)
         != Some(homeboy_control_plane_contract::CONTROL_PLANE_ACTION_ACKNOWLEDGEMENT_SCHEMA)
-        || data.get("outcome").and_then(Value::as_str) != Some("failed")
     {
         return None;
     }
-    let message = data.get("message").and_then(Value::as_str)?.trim();
+    let (outcome, message, action) = match data.get("cancellation") {
+        Some(cancellation) => (
+            cancellation.get("accepted"),
+            cancellation.get("message"),
+            "cancel",
+        ),
+        None => (
+            data.get("outcome"),
+            data.get("message"),
+            data.get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("action"),
+        ),
+    };
+    let disposition = match outcome.and_then(Value::as_str)? {
+        "failed" => "failed",
+        _ if action == "cancel" => "pending",
+        _ => return None,
+    };
+    let message = message.and_then(Value::as_str)?.trim();
     if message.is_empty() {
         return None;
     }
     let mut object = Map::new();
-    let action = data
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("action");
     object.insert(
         "code".to_string(),
-        Value::String(format!("control_plane.{action}_failed")),
+        Value::String(format!("control_plane.{action}_{disposition}")),
     );
     object.insert("message".to_string(), Value::String(message.to_string()));
     declared_failure_object(&object)
@@ -3616,6 +3633,39 @@ mod tests {
             "agent-task cook exited 1 without reporting a failure cause"
         );
         assert!(value["diagnostics"].get("failure_digest").is_none());
+    }
+
+    /// #21016: a nonzero cancel names its cause in both presentations, even when
+    /// the message is longer than the bounded projection keeps.
+    #[test]
+    fn a_nonzero_cancel_names_its_cause_and_separates_pending_from_failed() {
+        let cause = "not confirmed stopped attempt-1: surviving process IDs: [64936]";
+        for (outcome, exit_code, code) in [
+            ("failed", 1, "control_plane.cancel_failed"),
+            ("accepted_pending", 124, "control_plane.cancel_pending"),
+        ] {
+            let full = json!({
+                "schema": homeboy_control_plane_contract::CONTROL_PLANE_ACTION_ACKNOWLEDGEMENT_SCHEMA,
+                "action": "cancel",
+                "run": "attempt-1",
+                "outcome": outcome,
+                "message": format!("{cause}{}", "; more detail".repeat(80)),
+                "result": { "data": { "disposition": "requested", "terminal": false } },
+            });
+            let bounded = crate::commands::agent_task::status::bounded_cancel_report(full.clone());
+            for data in [full, bounded] {
+                let response = cli_response_for_json_result_for_identity(
+                    &Ok(data),
+                    exit_code,
+                    &CommandIdentity::with_operation("agent-task", "cancel"),
+                    None,
+                );
+                let value = serde_json::to_value(response).expect("serialize response");
+                assert_eq!(value["diagnostics"]["code"], code, "{value}");
+                let summary = value["summary"].as_str().expect("summary");
+                assert!(summary.contains(cause), "{value}");
+            }
+        }
     }
 
     /// #14715: exit 20 is not "no cause" when the connect report already named
