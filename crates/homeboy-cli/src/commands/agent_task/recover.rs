@@ -93,7 +93,7 @@ fn stop_refusal(id: &str) -> Value {
     })
 }
 
-/// `--detach` (#20475): the `cook --detach` contract. The receipt names the
+/// `--detach` (#20475), like the default Cook launch: the receipt names the
 /// durable run the admitted step belongs to and how to follow it.
 fn detached_receipt(mut report: Value, id: &str) -> Value {
     let run_id = report["run_id"].as_str().unwrap_or(id).to_string();

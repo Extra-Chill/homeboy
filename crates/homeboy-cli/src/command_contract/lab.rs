@@ -43,7 +43,6 @@ fn scope_cook_help(command: Command) -> Command {
         "help",
         "help_full",
         "preview",
-        "detach",
         "prompt",
         "goal",
         "repo",
