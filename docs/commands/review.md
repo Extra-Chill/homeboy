@@ -233,7 +233,17 @@ infrastructure (a tool crash, a config error, or a runner that found nothing to
 analyse), it exits `2` with `failure.category: "infrastructure"`, even if the
 underlying runner exited `1`. Cook gates read that as an environment failure, so
 the candidate stays recoverable with `recover --regate` instead of being
-rejected.
+rejected. An analyzer that cannot start is never a finding, so no baseline can
+absorb it; `producer_summaries` names it with `status: "error"` and the cause in
+`metadata.reason`.
+
+With `--changed-since`, the base itself can be unmeasurable, for example when its
+analyzer config is broken. `baseline_provenance.resolution` is then
+`"baseline_invalid"`, and `baseline_provenance.base_failure` holds the cause, the
+config path, and the tail of the base's output. A candidate with no findings
+still passes, with a hint that the base was not compared. A candidate with
+findings exits `2` with `failure.category: "baseline_invalid"`, because its
+findings cannot be told apart from inherited ones.
 
 ### `review test`
 

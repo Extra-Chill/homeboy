@@ -278,12 +278,11 @@ HOMEBOY_SUMMARY_MODE=1 \
 HOMEBOY_LINT_FILE="assets/app.js" \
 "$RUNNER" >"$OUTPUT_FILE"
 
-if [ "$(cat "$CALLS_FILE")" != "1" ]; then
-    echo "FAIL: non-PHP single-file scope should only run the PHPStan integrity probe" >&2
+if [ "$(cat "$CALLS_FILE")" != "0" ]; then
+    echo "FAIL: non-PHP single-file scope should not start PHPStan, not even to probe it" >&2
     exit 1
 fi
 
-assert_contains "--version" "non-PHP single-file scope runs the PHPStan integrity probe"
 assert_not_contains "analyse" "non-PHP single-file scope skips PHPStan analysis"
 assert_file_contains "$OUTPUT_FILE" "no PHP files in requested scope, skipping static analysis" "non-PHP single-file scope reports that PHPStan analysis was skipped"
 
