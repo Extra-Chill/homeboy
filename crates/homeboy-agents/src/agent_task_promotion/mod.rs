@@ -53,7 +53,7 @@ pub use types::{
     AgentTaskPromotionCommandCapture, AgentTaskPromotionCommandReport,
     AgentTaskPromotionNotification, AgentTaskPromotionReport, AgentTaskPromotionRequest,
     AgentTaskPromotionSource, AgentTaskPromotionStatus, AgentTaskPromotionTarget,
-    AgentTaskPromotionVerifiedBase, AGENT_TASK_PROMOTION_REPORT_SCHEMA,
+    AgentTaskPromotionVerifiedBase, GateFeedbackBaseline, AGENT_TASK_PROMOTION_REPORT_SCHEMA,
 };
 
 #[cfg(test)]

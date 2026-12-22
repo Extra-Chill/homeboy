@@ -23,6 +23,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::agents::agent_task::VerifiedCookBaseline;
 use crate::agents::agent_task_service::DerivedCookBaselineCapability;
 use crate::commands::utils::resource_policy;
 use crate::core::io::output_file::write_output_file;
@@ -587,7 +588,11 @@ fn dispatch_materialized_lab_command(
                 .and_then(|handoff| handoff.expected_source_snapshot_identity.as_deref()),
             verified_cook_baseline: retry_handoff
                 .as_ref()
-                .and_then(|handoff| retry_verified_cook_baseline(&handoff.plan)),
+                .and_then(|handoff| retry_verified_cook_baseline(&handoff.plan))
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|error| Error::internal_json(error.to_string(), None))?
+                .as_ref(),
             require_controller_git_bundle: false,
             job_overrides,
         },
@@ -3642,6 +3647,10 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
         if let Some(verified_cook_baseline) = verified_cook_baseline.as_ref() {
             attach_verified_cook_baseline(&mut plan, verified_cook_baseline);
         }
+        let verified_cook_baseline = verified_cook_baseline
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|error| Error::internal_json(error.to_string(), None))?;
         let serialized_plan = serde_json::to_string(&plan).map_err(|error| {
             Error::internal_json(
                 error.to_string(),
@@ -4041,29 +4050,20 @@ fn stage_retry_lab_handoff_before_preacceptance(
 /// the original Cook attempt does, so the runner admits the synced baseline.
 fn retry_verified_cook_baseline(
     plan: &homeboy::agents::agent_task_schedule::AgentTaskPlan,
-) -> Option<&serde_json::Value> {
+) -> Option<&VerifiedCookBaseline> {
     plan.tasks.iter().find_map(|task| {
-        let baseline = task.metadata.get("verified_cook_baseline")?;
-        (baseline["bound_task_id"].as_str() == Some(task.task_id.as_str())).then_some(baseline)
+        task.verified_cook_baseline()
+            .filter(|baseline| baseline.bound_task_id == task.task_id)
     })
 }
 
 fn attach_verified_cook_baseline(
     plan: &mut homeboy::agents::agent_task_schedule::AgentTaskPlan,
-    baseline: &serde_json::Value,
+    baseline: &VerifiedCookBaseline,
 ) {
-    let Some(bound_task_id) = baseline
-        .get("bound_task_id")
-        .and_then(serde_json::Value::as_str)
-    else {
-        return;
-    };
     for task in &mut plan.tasks {
-        if task.task_id == bound_task_id {
-            if !task.metadata.is_object() {
-                task.metadata = serde_json::json!({});
-            }
-            task.metadata["verified_cook_baseline"] = baseline.clone();
+        if task.task_id == baseline.bound_task_id {
+            task.bind_verified_cook_baseline(baseline.clone());
         }
     }
 }

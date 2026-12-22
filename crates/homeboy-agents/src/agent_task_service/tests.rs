@@ -5512,6 +5512,7 @@ fn test_plan() -> AgentTaskPlan {
             runtime_tools: Vec::new(),
             metadata: Value::Null,
             provider_readiness_routing: None,
+            cook_baseline: None,
         }],
     )
 }

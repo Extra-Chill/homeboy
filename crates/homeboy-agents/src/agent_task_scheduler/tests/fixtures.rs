@@ -505,6 +505,7 @@ pub(super) fn request(task_id: &str) -> AgentTaskRequest {
         runtime_tools: Vec::new(),
         metadata: Value::Null,
         provider_readiness_routing: None,
+        cook_baseline: None,
     }
 }
 

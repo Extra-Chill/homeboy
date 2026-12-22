@@ -151,7 +151,7 @@ pub(super) fn restore_follow_up_cook_candidate_workspace_in_root(
             .as_deref()
             .expect("baseline path is assigned"),
     );
-    task.metadata["verified_cook_baseline"] = baseline.capability().verified_baseline_provenance();
+    task.bind_verified_cook_baseline(baseline.capability().verified_baseline_provenance());
     baseline.preserve_for_retry();
     Ok(())
 }
@@ -161,11 +161,7 @@ pub(super) fn restore_follow_up_cook_candidate_workspace_in_root(
 /// the original task workspace remains in metadata for routing and projection.
 pub(super) fn restore_initial_cook_candidate_workspace(plan: &mut AgentTaskPlan) -> Result<()> {
     for task in &mut plan.tasks {
-        if task
-            .metadata
-            .get("cook_initial_candidate_baseline")
-            .is_none()
-        {
+        if task.initial_candidate_baseline().is_none() {
             continue;
         }
         let continuation_root = WorkspaceEvidence::Continuation

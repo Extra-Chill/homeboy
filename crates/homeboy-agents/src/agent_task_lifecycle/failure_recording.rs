@@ -969,6 +969,7 @@ pub(crate) fn build_pre_execution_failure_outcome(
         candidate: None,
         provider_readiness_routing: None,
         provider_readiness_exhaustion: None,
+        gate_feedback_baseline: None,
     }
 }
 
@@ -1180,6 +1181,7 @@ pub fn record_pre_dispatch_failure(
             runtime_tools: Vec::new(),
             metadata: metadata.clone(),
             provider_readiness_routing: None,
+            cook_baseline: None,
         }],
     );
     submit_plan_in_store(lifecycle_store, &plan, Some(&run_id))?;
@@ -1217,6 +1219,7 @@ pub fn record_pre_dispatch_failure(
             candidate: None,
             provider_readiness_routing: None,
             provider_readiness_exhaustion: None,
+            gate_feedback_baseline: None,
         }],
         events: vec![
             AgentTaskProgressEvent {
@@ -1510,6 +1513,7 @@ fn synthetic_remote_dispatch_plan(
                 runtime_tools: Vec::new(),
                 metadata: outcome.metadata.clone(),
                 provider_readiness_routing: None,
+                cook_baseline: None,
             }
         })
         .collect();
@@ -2883,6 +2887,7 @@ mod tests {
             runtime_tools: Vec::new(),
             metadata: Value::Null,
             provider_readiness_routing: None,
+            cook_baseline: None,
         }
     }
 

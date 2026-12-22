@@ -134,15 +134,11 @@ decisional cook_delivery
 decisional cook_dispatch_acceptance_receipts
 decisional cook_id
 decisional cook_index
-decisional cook_initial_candidate_baseline
 decisional cook_loop
 decisional cook_operation_claims
-decisional cook_prepared_base_sha
-decisional cook_prior_attempt_candidate_preservation
 decisional cook_progress
 decisional cook_provider_route_overrides
 decisional cook_repository_identity
-decisional cook_repro_base
 decisional cook_retry_placement
 decisional cook_retry_policy
 decisional cook_retry_recipe_recovery
@@ -158,7 +154,6 @@ decisional explicit_cwd_cleanliness_admission
 decisional fanout
 decisional fresh_attempt_workspace_reset
 decisional gate_contract_validation
-decisional gate_feedback_baseline
 decisional gate_guided_attempt_workspace
 decisional gate_workspace
 decisional generic_lab_command_replay
@@ -197,7 +192,6 @@ decisional phase_started_at
 decisional plan_id
 decisional pre_execution_failure
 decisional pre_execution_recovery
-decisional previous_failure_set
 decisional prompt_input_v1
 decisional provider
 decisional provider_budget_consumed
@@ -244,7 +238,6 @@ decisional terminal_transport_recovery
 decisional timeout_recovery
 decisional transport_follow_up_failure
 decisional transport_recovery
-decisional verified_cook_baseline
 decisional workspace
 decisional workspace_root
 decisional worktree_provision

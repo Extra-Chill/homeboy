@@ -2928,7 +2928,7 @@ pub fn load_plan_for_execution_in_store(
     let record = lifecycle_store.read_record_bounded(&run_id)?;
     super::reject_retired_run_workspace_evidence(&record.metadata, &run_id)?;
     let plan = lifecycle_store.read_controller_plan(&run_id)?;
-    super::reject_retired_plan_workspace_evidence(&plan.metadata, &run_id)?;
+    super::reject_retired_plan_workspace_evidence(&plan, &run_id)?;
     Ok(plan)
 }
 

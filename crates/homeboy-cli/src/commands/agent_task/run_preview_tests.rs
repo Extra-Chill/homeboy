@@ -602,6 +602,7 @@ fn cook_validation_uses_valid_fallback_without_mutating_durable_primary() {
         runtime_tools: Vec::new(),
         metadata: Value::Null,
         provider_readiness_routing: None,
+        cook_baseline: None,
     };
     let mut plan = AgentTaskPlan::new("cook-model-fallback", vec![request]);
     plan.options.rotation = Some(AgentTaskProviderRotationPolicy {

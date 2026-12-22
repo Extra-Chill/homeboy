@@ -774,13 +774,11 @@ pub(super) fn finalize_cook_destination_worktree(
 
 /// The promotion checkpoint captures this before gates run, when it is the only
 /// complete authorization for reusing the dirty managed destination.
-pub(crate) fn gate_feedback_current_diff(promotion: &AgentTaskPromotionReport) -> String {
-    promotion
-        .provenance
-        .pointer("/gate_feedback_baseline/current_diff")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
+pub(crate) fn gate_feedback_current_diff(promotion: &AgentTaskPromotionReport) -> Result<String> {
+    Ok(promotion
+        .recorded_gate_feedback_baseline()?
+        .map(|baseline| baseline.current_diff.clone())
+        .unwrap_or_default())
 }
 
 /// Parse the AI-authored review form off the terminal attempt outcome.

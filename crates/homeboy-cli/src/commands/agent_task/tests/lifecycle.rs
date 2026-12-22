@@ -6249,6 +6249,7 @@ fn submit_run_status_reports_terminal_state() {
                 runtime_tools: Vec::new(),
                 metadata: Value::Null,
                 provider_readiness_routing: None,
+                cook_baseline: None,
             }],
         );
         let plan_file = tempfile::NamedTempFile::new().expect("plan file");
