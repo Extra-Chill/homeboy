@@ -280,9 +280,11 @@ pub(crate) fn recover_runner_exec_jobs(store: &JobStore) -> Result<()> {
     for (job_id, pid, identity) in store.foreign_runner_exec_children() {
         let cause = match RunnerExecCustody::try_acquire(job_id) {
             Ok(Some(custody)) => match store.adopt_runner_exec_job(job_id) {
-                Ok(()) => {
+                Ok(liveness) => {
                     let store = store.clone();
                     std::thread::spawn(move || {
+                        // Held until the supervisor returns or unwinds.
+                        let _liveness = liveness;
                         supervise_adopted(&store, job_id, pid, identity, custody)
                     });
                     continue;
@@ -616,11 +618,31 @@ mod tests {
             );
             assert!(!evidence[0].disposition.blocks_daemon_replacement());
             assert!(child.try_wait().unwrap().is_none());
+            // The supervisor reads the redaction record only after the child
+            // exits and before it settles the job. As a FIFO, that read holds
+            // it in exactly that window until this test writes the record.
+            let redaction = job_dir(job_id).unwrap().join(REDACTION_FILE);
+            let record = fs::read(&redaction).unwrap();
+            fs::remove_file(&redaction).unwrap();
+            assert!(Command::new("mkfifo")
+                .arg(&redaction)
+                .status()
+                .unwrap()
+                .success());
             fs::write(release, "").unwrap();
             // The child's real parent is gone with the daemon; reap it as init would.
-            let reaper = std::thread::spawn(move || child.wait());
+            child.wait().unwrap();
+            // Opening the write end returns once the supervisor is reading.
+            let mut held = OpenOptions::new().write(true).open(&redaction).unwrap();
+            store.reconcile_dead_local_children().unwrap();
+            assert_eq!(
+                store.get(job_id).unwrap().status,
+                JobStatus::Running,
+                "the supervisor still owns the exited child's result (#21039)"
+            );
+            io::Write::write_all(&mut held, &record).unwrap();
+            drop(held);
             let job = wait_terminal(&store, job_id);
-            reaper.join().unwrap().unwrap();
 
             assert_eq!(job.status, JobStatus::Failed);
             let result = result(&store, job_id);
@@ -702,6 +724,11 @@ mod tests {
             let (unrecorded, mut child) = spawn_then_lose_daemon(&path, "true");
             child.wait().unwrap();
             fs::remove_file(job_dir(unrecorded).unwrap().join(EXIT_FILE)).unwrap();
+            let (unsettled, mut child) = spawn_then_lose_daemon(&path, "true");
+            child.wait().unwrap();
+            let unreadable = job_dir(unsettled).unwrap().join(STDERR_FILE);
+            fs::remove_file(&unreadable).unwrap();
+            fs::create_dir(&unreadable).unwrap();
 
             // Both exit while no daemon supervises them (#18109); startup
             // recovery must re-adopt before reconciling the dead lease.
@@ -722,6 +749,20 @@ mod tests {
                 .and_then(|event| event.data)
                 .unwrap();
             assert_eq!(error["reason"], "runner_exec_exit_unrecorded");
+
+            // Unreadable output makes the supervisor leave without settling;
+            // the reconciler then fails the job it no longer owns.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !store.get(unsettled).unwrap().status.is_terminal() {
+                assert!(Instant::now() < deadline, "abandoned job never failed");
+                store.reconcile_dead_local_children().unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(store.get(unsettled).unwrap().status, JobStatus::Failed);
+            assert!(store.events(unsettled).unwrap().iter().any(|event| {
+                event.message.as_deref()
+                    == Some("local child exited without a worker to collect its result")
+            }));
         });
     }
 

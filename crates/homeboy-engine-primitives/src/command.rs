@@ -1660,6 +1660,8 @@ pub fn wait_with_bounded_output_until_cancelled_with_stdout_observer_owned(
     let stderr_handle = stderr
         .map(|stream| thread::spawn(move || capture_command_tail(stream, byte_limit, |_| {})));
 
+    // Short Git commands are often chained: poll quickly at first, then settle.
+    let mut poll = Duration::from_millis(2);
     let status = loop {
         if let Some(outcome) = owner.try_wait_outcome()? {
             break outcome.into_root_status()?;
@@ -1667,7 +1669,8 @@ pub fn wait_with_bounded_output_until_cancelled_with_stdout_observer_owned(
         if is_cancelled() {
             break owner.drain_and_reap()?.into_root_status()?;
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(poll);
+        poll = (poll * 2).min(Duration::from_millis(100));
     };
     let stdout = join_capture(stdout_handle)?;
     let stderr = join_capture(stderr_handle)?;

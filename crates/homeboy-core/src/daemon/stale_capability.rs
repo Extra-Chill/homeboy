@@ -59,6 +59,31 @@ pub fn stale_capability_error(
     error
 }
 
+/// The submitter's own executable was replaced on disk, so no restart can make
+/// the daemon run the submitter's build. Only the installed build can proceed.
+pub(super) fn replaced_submitter_error(
+    daemon_build: &str,
+    submitter_build: &str,
+    installed: &std::path::Path,
+) -> Error {
+    let next_action = format!(
+        "Run the command again; it will use the installed Homeboy at {}",
+        installed.display()
+    );
+    Error::new(
+        ErrorCode::DaemonStaleCapability,
+        format!(
+            "this process runs `{submitter_build}`, which was replaced on disk by an upgrade; the serving daemon runs `{daemon_build}` and was left running"
+        ),
+        json!({
+            "daemon_version": daemon_build,
+            "submitter_version": submitter_build,
+            "next_actions": [next_action],
+        }),
+    )
+    .with_hint(next_action)
+}
+
 /// Daemon side: reclassify an admission failure when the submitter runs a
 /// different build and the request could not be deserialized. A same-build
 /// (or unattributed) submitter keeps the original error unchanged.

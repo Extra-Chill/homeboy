@@ -2,6 +2,11 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.30.2] - 2026-12-22
+
+### Fixed
+- fail when an analyzer cannot start and show why
+
 ## [2.30.1] - 2026-12-22
 
 ### Fixed

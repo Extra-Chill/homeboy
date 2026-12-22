@@ -225,6 +225,7 @@ fn a_client_replaces_a_compatible_daemon_of_another_build_with_work_in_flight() 
         let mut starts = [started(&status), started(&current)].into_iter();
         let mut stopped = Vec::new();
         let result = control::ensure_running_current_build_with(
+            lifetime::running_executable().unwrap(),
             || Ok(starts.next().unwrap()),
             || Ok(reads.next().unwrap()),
             |id| {

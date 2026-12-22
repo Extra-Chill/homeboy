@@ -843,26 +843,6 @@ impl VerifyGateOptions {
             .any(Option::is_some))
     }
 
-    /// Check that every executable the declared gates invoke resolves on the
-    /// gate PATH, without running anything. Part of [`Self::preflight`]; Cook
-    /// preview runs it separately because it defers executing gate probes.
-    pub fn preflight_executables(&self, workspace: &Path) -> Result<()> {
-        let root = homeboy_core::git::repo_root(workspace);
-        preflight::preflight_gate_executables(root.as_deref().unwrap_or(workspace), self)
-            .map(|_| ())
-    }
-
-    /// Check that the declared self-review reviewer runs at the gates'
-    /// placement (#19613). Part of [`Self::preflight`]; Cook preview runs it
-    /// separately from its read-only gate environment compatibility check.
-    pub fn preflight_self_review(&self, workspace: &Path) -> Result<()> {
-        let Some(policy) = &self.self_review else {
-            return Ok(());
-        };
-        let root = homeboy_core::git::repo_root(workspace);
-        policy.preflight(root.as_deref().unwrap_or(workspace), self)
-    }
-
     pub fn gate_timeout(&self) -> Duration {
         Duration::from_secs(self.gate_timeout_seconds.max(1))
     }

@@ -34,7 +34,15 @@ pub(crate) fn resolve_default_branch(
     request: DefaultBranchRequest<'_>,
     repository: Option<(&Path, &Path, &str)>,
 ) -> Result<DefaultBranchResolution> {
-    let started = Instant::now();
+    resolve_default_branch_since(request, repository, Instant::now())
+}
+
+/// `started` is when the resolution budget began.
+fn resolve_default_branch_since(
+    request: DefaultBranchRequest<'_>,
+    repository: Option<(&Path, &Path, &str)>,
+    started: Instant,
+) -> Result<DefaultBranchResolution> {
     let remote_for = |path: &Path| match repository.filter(|(_, root, _)| *root == path) {
         Some((_, _, remote)) => Ok(remote.to_string()),
         None => resolve_default_remote(path, started),
@@ -493,12 +501,14 @@ mod tests {
         );
     }
 
+    /// Every Git call sleeps for 30s with the budget almost spent, so each stage
+    /// must give up on its own; one that waits reports at least 30s elapsed.
     #[cfg(unix)]
     #[test]
-    fn delayed_git_probe_returns_bounded_destination_resolution_evidence() {
+    fn delayed_git_returns_bounded_destination_resolution_evidence() {
         let test_name = homeboy::core::test_support::harness_test_name(
             module_path!(),
-            "delayed_git_probe_returns_bounded_destination_resolution_evidence_child",
+            "delayed_git_returns_bounded_destination_resolution_evidence_child",
         );
         let output = homeboy::core::test_support::run_child_test(
             Command::new(std::env::current_exe().expect("current test executable"))
@@ -509,125 +519,65 @@ mod tests {
         );
         assert!(
             output.status.success(),
-            "delayed probe child failed: {output:?}"
+            "delayed Git child failed: {output:?}"
         );
     }
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "runs under the parent test with an isolated delayed Git probe"]
-    fn delayed_git_probe_returns_bounded_destination_resolution_evidence_child() {
-        let (_fixture, checkout) = default_branch_checkout("main");
+    #[ignore = "runs under the parent test with an isolated delayed Git"]
+    fn delayed_git_returns_bounded_destination_resolution_evidence_child() {
         let bin = tempfile::tempdir().expect("fake git bin");
-        let git = bin.path().join("git");
-        homeboy_test_support::write_executable(&git, "#!/bin/sh\nsleep 30\n", 0o755)
-            .expect("write delayed git");
-
+        let checkout = bin.path();
+        homeboy_test_support::write_executable(
+            &checkout.join("git"),
+            "#!/bin/sh\nsleep 30\nexit 1\n",
+            0o755,
+        )
+        .expect("write delayed git");
+        let path = std::env::var("PATH").unwrap_or_default();
         let _path = homeboy::core::test_support::EnvVarGuard::set(
             "PATH",
-            format!(
-                "{}:{}",
-                bin.path().display(),
-                std::env::var_os("PATH")
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-            ),
+            format!("{}:{path}", checkout.display()),
         );
-
-        let started = Instant::now();
-        let error = resolve_default_branch(
-            DefaultBranchRequest {
+        let nearly_spent =
+            || Instant::now() - (DEFAULT_BRANCH_RESOLUTION_TIMEOUT - Duration::from_millis(200));
+        let resolve = |repository| {
+            let request = DefaultBranchRequest {
                 explicit_base: None,
                 explicit_from: None,
                 workspace: None,
-                component: Some(&checkout),
+                component: Some(checkout),
                 destination: None,
                 remote_url: None,
-            },
-            None,
-        )
-        .expect_err("a delayed Git resolver must not block Cook indefinitely");
+            };
+            resolve_default_branch_since(request, repository, nearly_spent()).map(|_| ())
+        };
 
-        assert!(
-            started.elapsed() < Duration::from_secs(7),
-            "default-base resolution exceeded its bounded budget"
-        );
-        assert_eq!(error.details["destination_resolution"]["dependency"], "git");
-        assert_eq!(
-            error.details["destination_resolution"]["operation"],
-            "repository root"
-        );
-        assert_eq!(
-            error.details["destination_resolution"]["timeout_ms"],
-            serde_json::json!(DEFAULT_BRANCH_RESOLUTION_TIMEOUT.as_millis())
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn delayed_remote_lookup_returns_bounded_destination_resolution_evidence() {
-        let test_name = homeboy::core::test_support::harness_test_name(
-            module_path!(),
-            "delayed_remote_lookup_returns_bounded_destination_resolution_evidence_child",
-        );
-        let output = homeboy::core::test_support::run_child_test(
-            Command::new(std::env::current_exe().expect("current test executable"))
-                .arg("--exact")
-                .arg(&test_name)
-                .arg("--ignored"),
-            &test_name,
-        );
-        assert!(
-            output.status.success(),
-            "delayed remote child failed: {output:?}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[ignore = "runs under the parent test with an isolated delayed Git remote"]
-    fn delayed_remote_lookup_returns_bounded_destination_resolution_evidence_child() {
-        let (_fixture, checkout) = default_branch_checkout("main");
-        let bin = tempfile::tempdir().expect("fake git bin");
-        let git = bin.path().join("git");
-        homeboy_test_support::write_executable(&git, "#!/bin/sh\nif [ \"$1\" = rev-parse ] && [ \"$2\" = --show-toplevel ]; then printf '%s\\n' \"$PWD\"; exit 0; fi\nif [ \"$1\" = remote ]; then sleep 30; exit 0; fi\nPATH=/usr/bin:/bin git \"$@\"\n", 0o755)
-        .expect("write delayed remote git");
-
-        let _path = homeboy::core::test_support::EnvVarGuard::set(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.path().display(),
-                std::env::var_os("PATH")
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_string_lossy()
+        for (result, operation) in [
+            (resolve(None), "repository root"),
+            (
+                resolve(Some((checkout, checkout, "origin"))),
+                "remote default branch",
             ),
-        );
-
-        let started = Instant::now();
-        let error = resolve_default_branch(
-            DefaultBranchRequest {
-                explicit_base: None,
-                explicit_from: None,
-                workspace: None,
-                component: Some(&checkout),
-                destination: None,
-                remote_url: None,
-            },
-            None,
-        )
-        .expect_err("a delayed remote lookup must not block Cook indefinitely");
-
-        assert!(
-            started.elapsed() < Duration::from_secs(7),
-            "remote resolution exceeded its bounded budget"
-        );
-        assert_eq!(
-            error.details["destination_resolution"]["operation"],
-            "remote default branch"
-        );
+            (
+                resolve_default_remote(checkout, nearly_spent()).map(|_| ()),
+                "default remote",
+            ),
+        ] {
+            let error = result.expect_err("a delayed Git call must not block Cook");
+            let evidence = &error.details["destination_resolution"];
+            assert_eq!(evidence["dependency"], "git");
+            assert_eq!(evidence["operation"], operation);
+            assert!(
+                evidence["elapsed_ms"].as_u64().unwrap() < 30_000,
+                "{operation} outlived the delayed Git"
+            );
+            assert_eq!(
+                evidence["timeout_ms"],
+                serde_json::json!(DEFAULT_BRANCH_RESOLUTION_TIMEOUT.as_millis())
+            );
+        }
     }
 
     fn default_branch_checkout(branch: &str) -> (tempfile::TempDir, std::path::PathBuf) {

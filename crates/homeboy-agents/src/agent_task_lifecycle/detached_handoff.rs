@@ -88,6 +88,14 @@ impl DetachedHandoff {
             .or(self.materializing_attempt_run_id.as_deref())
     }
 
+    /// What holds the submitted Cook before its controller step binds.
+    pub fn step_wait(&self) -> Option<(&'static str, &'static str)> {
+        (self.admission == DetachedAdmission::StepAdmitted).then_some((
+            "admission_step",
+            "Waiting for the controller daemon to start Cook admission.",
+        ))
+    }
+
     /// Why this handoff stopped or is waiting: its failure, otherwise the
     /// reason its unmaterialized admission last recorded.
     pub fn reason(&self) -> Option<&str> {

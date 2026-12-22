@@ -89,8 +89,8 @@ longer exists on the remote, or lives in a deleted repository, is refused with
 to is refused with `reason: pr_head_not_pushable`.
 
 A PR-URL Cook reworks the PR's head branch, so that branch must be free. When
-another worktree has it checked out, `--preview`, `--detach` submission and
-synchronous admission all refuse before a task ID is returned, naming the URL,
+another worktree has it checked out, both preview and launch refuse before a
+run is created, naming the URL,
 the branch and the path holding it. To work from a PR without reworking it (for
 example, splitting a spike PR into smaller ones), pass `--head <branch>` naming
 a branch other than the PR head: Cook starts that fresh branch from the
@@ -174,8 +174,8 @@ Fanout workflow Cook steps own their per-item identity and are not checked.
 
 Admissions for one task URL serialize on a per-task-URL lock under the data
 root (`agent-task-task-reservations/`), and each admitted Cook records its head
-and prompt identity there before the submitting process returns, including
-under `--detach`. A second launch seconds later therefore sees the first Cook
+and prompt identity there before the submitting process returns. A second
+launch seconds later therefore sees the first Cook
 before it has any history record. A reservation stops counting once its Cook
 is terminal, or after 15 minutes if the Cook never wrote a lifecycle record.
 
@@ -675,12 +675,18 @@ durable record to converge and then reports one of:
 | --- | --- | --- |
 | `cancelled` | The run is durably cancelled. | `0` |
 | `terminal_without_cancellation` | The run reached another terminal state first; that result is authoritative. | `0` |
-| `deferred_for_terminal_provider` | A provider had already reserved a terminal result, so cancellation was deliberately not applied and the run stays joinable for that import. | `0` |
+| `deferred_for_terminal_provider` | A provider had already reserved a terminal result, so cancelling that one attempt was deliberately not applied and the run stays joinable for that import. | `0` |
 | `cancellation_requested` | Cancellation is durably accepted, but the run had not reached a terminal state when the bound expired. | `124` |
 
 `cancellation_requested` carries the run id, the wait accounting, and a
 `status_command` to check convergence. The bound means `cancel` always returns:
 it never prints a terminal-sounding word and then blocks.
+
+A cancellation that was accepted but has not settled acknowledges
+`accepted_pending`, and its message names what is still pending. `failed` (exit
+`1`) means the cancellation itself failed, and names the cause. Cancelling a
+whole Cook uses the same 15s to let a finished provider's result import, then
+stops the worker that imported it; the candidate is kept.
 
 ### Independent task plans
 
@@ -746,7 +752,7 @@ homeboy agent-task cook --prompt @task.md \
 The standard device paths `/dev/null`, `/dev/stdin`, `/dev/stdout`,
 `/dev/stderr` and `/dev/fd/<n>` exist on every runner, so they are accepted,
 standalone or as a redirect target (`cargo test > /dev/null`). Every
-submission applies this check before any handoff, including `cook --detach`.
+submission applies this check before any handoff.
 
 Every admission path accepts this form, including detached unmaterialized
 admission: it snapshots the `--gate-env` value into the recorded admission
@@ -1578,13 +1584,15 @@ owning admission request) or the actionable lock state.
 For the default handoff and `--wait`, see the [Cook workflow](../workflows/cook-a-change.md#1-start-from-the-issue).
 Runner-owned attempts and controller re-executions do not detach again.
 
-`--preview`, synchronous submission, `cook --detach` and the detached child all
-run one Cook admission validation: argument and gate rules (including the
-inferred test gate), repository/component identity, and the identity of an
-already materialized `--cwd`/`--to-worktree` destination. A Cook that preview
-accepts therefore passes these checks in the child too, and an invalid
-`cook --detach` exits non-zero with preview's error before it returns a task ID
-or writes a lifecycle record.
+A launch runs the preview checks before creating a run. If validation fails,
+it exits nonzero with the preview diagnostic and no launch receipt. A valid
+launch returns one queued receipt with `run_id`, `state`, `waiting_for`,
+`reason`, and `status_command`. The daemon handles admission and
+materialization. `--preview` reports the checks without launching a run.
+A Cook that routing queues for Lab admission (for example `--placement lab`
+with no ready runner yet) is not rejected for the missing runner: preview and
+launch apply the probe-free provider checks, and the launch records the queued
+admission, which selects its placement when it replays.
 
 Before a runner job is accepted, deferred source construction remains
 controller-owned. Status reports `source_materialization`, with checkpoint
@@ -1691,8 +1699,8 @@ admission inputs it is refused with guidance to re-run the original
 Continuation, rearm, and regate are admitted through the durable
 daemon execution outbox; the command promptly returns the run,
 selected step, owning job, and `homeboy agent-task status <id>
---watch`. `--detach` makes that the explicit contract, as for `cook
---detach`: the receipt also carries the durable `run_id`,
+--watch`. For recovery, `--detach` makes that the explicit contract: the
+receipt also carries the durable `run_id`,
 `status_command` and `watch_command` (printed in the human summary),
 and it cannot be combined with `--wait`, `--preflight` or
 `--cancel-step`. `agent-task status <run_id>` follows the step to its
