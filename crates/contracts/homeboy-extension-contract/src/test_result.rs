@@ -30,8 +30,9 @@ pub struct TestScopeOutput {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub selected_files: Vec<String>,
     /// Changed files that are production or test source (per the component's
-    /// drift source/test patterns) yet selected zero tests. A non-empty list
-    /// triggers a full-suite fallback. Documentation/config-only changes that
+    /// drift source/test patterns) yet selected zero tests, plus changed
+    /// test-harness files whatever was selected. A non-empty list triggers a
+    /// full-suite fallback. Documentation/config-only changes that
     /// do not affect the test harness leave this empty.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub source_changes_without_tests: Vec<String>,
@@ -53,8 +54,8 @@ pub struct TestScopeOutput {
 pub const TEST_SCOPE_MODE_FULL: &str = "full";
 /// Scope mode for a changed-since run.
 pub const TEST_SCOPE_MODE_CHANGED: &str = "changed";
-/// Widening reason: a test-harness config file changed and the changed scope
-/// selected zero tests, so only the full suite can evidence the change.
+/// Widening reason: a test-harness file changed, so only the full suite can
+/// evidence the change, whatever tests the changed scope selected.
 pub const TEST_SCOPE_WIDENING_HARNESS_CHANGED: &str = "harness_changed";
 /// Widening reason: changed source did not map to any tests.
 pub const TEST_SCOPE_WIDENING_UNMAPPED_SOURCE: &str = "unmapped_source";

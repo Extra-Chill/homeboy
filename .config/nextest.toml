@@ -14,7 +14,7 @@ test-threads = 8
 slow-timeout = { period = "30s", terminate-after = 4 }
 
 [[profile.default.overrides]]
-filter = 'binary(cook_lab_handoff_test) | binary(execution_step_chaos) | binary(daemon_ensure_running_cli) | test(cli_binary::daemon_chaos::) | test(repository_cleanliness_fixture_cook_leaves_only_the_provider_edit) | test(cook_preview_lifecycle::cook_ship_rearms_after_feedback)'
+filter = 'binary(cook_lab_handoff_test) | binary(execution_step_chaos) | binary(daemon_ensure_running_cli) | test(daemon_chaos::) | test(repository_cleanliness_fixture_cook_leaves_only_the_provider_edit) | test(cook_preview_lifecycle::cook_ship_rearms_after_feedback)'
 test-group = "live-daemons"
 
 # The same-child recovery proof owns two local Cook daemons, a live provider,

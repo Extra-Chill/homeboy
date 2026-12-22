@@ -1618,6 +1618,9 @@ pub fn compute_changed_test_scope_for_files(
     let changed_files = component_relative_changed_files(component, changed_files);
     let selected_files =
         compute_changed_test_files_with_drift_options(component, &changed_files, &opts)?;
+    // The selected tests cannot evidence a harness change, so it is recorded
+    // whether or not anything else in the change selected tests.
+    let is_harness = |file: &String| drift::is_test_harness_config_path(&opts.root, file);
     let source_changes_without_tests = if selected_files.is_empty() {
         // A relocation refactor (symbol moved between files, unchanged name and
         // behavior) is coverage-neutral: it introduces no new untested surface,
@@ -1644,17 +1647,21 @@ pub fn compute_changed_test_scope_for_files(
             );
             changed_files
                 .iter()
-                .filter(|file| drift::is_source_relevant_change_unconfigured(file))
+                .filter(|file| drift::is_source_relevant_change_unconfigured(&opts.root, file))
                 .cloned()
                 .collect()
         };
 
         relevant
             .into_iter()
-            .filter(|file| !relocation_only.contains(file))
+            .filter(|file| is_harness(file) || !relocation_only.contains(file))
             .collect()
     } else {
-        Vec::new()
+        changed_files
+            .iter()
+            .filter(|file| is_harness(file))
+            .cloned()
+            .collect()
     };
 
     Ok(TestScopeOutput {
