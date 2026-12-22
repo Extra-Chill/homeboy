@@ -467,6 +467,9 @@ impl ObservationStore {
     /// Lease one known effect, rather than globally selecting the next pending
     /// effect. Workers can therefore recover only the effect they were asked to
     /// reconcile without racing unrelated action execution.
+    ///
+    /// The effect starts once this returns, so the lease must survive a power
+    /// loss: a lost lease would let the effect be dispatched again.
     pub fn lease_control_plane_effect_by_id(
         &self,
         effect_id: &EffectId,
@@ -474,6 +477,7 @@ impl ObservationStore {
         now: &str,
         expires_at: &str,
     ) -> Result<Option<ControlPlaneEffectStatus>> {
+        self.sync_every_commit()?;
         self.connection
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(sqlite_error("begin targeted control-plane effect lease"))?;
@@ -1019,6 +1023,10 @@ mod tests {
             )
             .unwrap()
             .unwrap();
+        assert!(
+            store.syncs_every_commit(),
+            "a lease must survive a power loss once its effect can start"
+        );
         assert_eq!(first.state, ControlPlaneEffectState::Leased);
         assert!(store
             .lease_control_plane_effect_by_id(

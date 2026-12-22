@@ -428,6 +428,10 @@ fn work_intent_commits_atomically_with_run_and_ack_replays_after_restart() {
     store
         .upsert_imported_run_with_events_and_intents(&run, true, None, None, &[], &[intent.clone()])
         .expect("commit source and intent");
+    assert!(
+        store.syncs_every_commit(),
+        "an accepted intent must survive power loss"
+    );
     let now_ms = chrono::Utc::now().timestamp_millis() as u64;
     assert_eq!(
         store.next_pending_work_intent(now_ms).expect("pending"),

@@ -207,7 +207,12 @@ mod tests {
                 std::thread::spawn(move || {
                     let store = open(&path);
                     barrier.wait();
-                    claim_in(&store, "key", &json!({"argv": ["a"]})).expect("claim")
+                    let claim = claim_in(&store, "key", &json!({"argv": ["a"]})).expect("claim");
+                    assert!(
+                        store.syncs_every_commit(),
+                        "a claim must survive power loss"
+                    );
+                    claim
                 })
             })
             .collect();

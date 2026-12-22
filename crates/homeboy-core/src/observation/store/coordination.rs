@@ -191,6 +191,9 @@ impl ObservationStore {
     /// Write a record when `expected` matches what is stored. Creating needs
     /// [`ExpectedRevision::Absent`]; an expired record counts as absent and is
     /// replaced with the next revision so revisions never repeat.
+    ///
+    /// Synced to disk: these records say who owns a workspace or that an
+    /// external effect has begun, and must survive a power loss.
     pub fn put_coordination_record(
         &self,
         namespace: &'static str,
@@ -198,6 +201,7 @@ impl ObservationStore {
         expected: ExpectedRevision,
         write: RecordWrite<'_>,
     ) -> Result<RecordOutcome> {
+        self.sync_every_commit()?;
         put_record_at(
             &self.connection,
             namespace,
@@ -234,8 +238,10 @@ impl ObservationStore {
     /// Acquire a holder row for `request.key`. Expired holders of the key are
     /// dropped first; admission is then judged against the remaining holders
     /// inside the same IMMEDIATE transaction, so two acquirers cannot both
-    /// pass an exclusive or capacity check.
+    /// pass an exclusive or capacity check. Synced to disk, so a power loss
+    /// cannot make a fence repeat.
     pub fn acquire_coordination_lease(&self, request: LeaseRequest<'_>) -> Result<LeaseAcquire> {
+        self.sync_every_commit()?;
         acquire_lease_at(&self.connection, request, clock_ms() as i64)
     }
 

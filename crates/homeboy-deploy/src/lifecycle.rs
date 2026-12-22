@@ -147,9 +147,11 @@ impl DeployObservation {
 
     /// Persist the multi-target checkpoint on this run's row. Fenced on the
     /// run still being active, so a late writer can never rewrite a run some
-    /// other owner already terminalized.
+    /// other owner already terminalized. Synced to disk, because a target that
+    /// loses its `Running` mark to a power loss would be deployed again.
     pub(crate) fn save_checkpoint(&mut self, checkpoint: &DeployLifecycleRun) -> Result<()> {
         self.metadata[CHECKPOINT_KEY] = checkpoint_value(checkpoint)?;
+        self.store.sync_every_commit()?;
         self.store
             .update_running_run_metadata(&self.run_id, self.metadata.clone())?
             .map(|_| ())
@@ -620,6 +622,10 @@ mod tests {
             observation
                 .save_checkpoint(&run)
                 .expect("persist checkpoint before retryable remote work");
+            assert!(
+                observation.store.syncs_every_commit(),
+                "a running target must survive a power loss"
+            );
             // Process ends mid-target: drop terminalizes the run.
         }
 
