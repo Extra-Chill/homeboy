@@ -37,10 +37,17 @@ question answered in two places that drifted apart.
 ## Proving a change
 
 - A fix comes with a test that fails before the fix and passes after it,
-  through the public interface. Pure refactors show the same test results
-  before and after.
+  through the public interface. Extend an existing table or test that covers
+  the same behavior; add a new test function only when none fits, and say why
+  in the PR. Pure refactors show the same test results before and after.
 - Cover each behavior once. Prefer one end-to-end check over many unit tests
-  that restate the implementation.
+  that restate the implementation. Wait on observed state, not a fixed sleep,
+  and do not assert a tight wall-clock limit. When a change removes a behavior,
+  delete its tests in the same change. To delete or merge a test otherwise, the
+  PR names one of: (1) the production path deleted with it; (2) the surviving
+  test, seen failing with the behavior deliberately broken; or (3) the type that
+  makes the state impossible. Tests for data loss, process ownership,
+  publishing, and merging need (2) or (3).
 - Run the tests CI runs for what you touched before publishing, not just
   `cargo check`: the affected crates' tests (`cargo test -p <crate>`), the
   `tests/` binaries that exercise the command, ratchets such as

@@ -35,6 +35,46 @@ pub enum LintBaselineResolution {
     Unavailable,
     Scoped,
     GitBase,
+    /// The changed-since base could not be measured; see
+    /// [`LintBaselineProvenance::base_failure`].
+    BaselineInvalid,
+}
+
+/// Why a changed-since base, or some of its producers, could not be measured.
+/// Paths are relative to the base checkout, which no longer exists.
+#[derive(Debug, Clone, Serialize)]
+pub struct LintBaseFailure {
+    pub component_path: String,
+    pub exit_code: i32,
+    /// Producers that did not run on the base.
+    pub tools: Vec<String>,
+    /// One `tool: reason` line per producer that did not run. A producer's
+    /// reason names its config path.
+    pub causes: Vec<String>,
+    /// Tail of the base run's stdout and stderr.
+    pub output_tail: String,
+}
+
+impl LintBaseFailure {
+    pub(super) fn summary(&self) -> String {
+        format!(
+            "the base's own lint config or tooling is broken, not this change; {} could not be measured on the base (exit {}): {}",
+            self.component_path,
+            self.exit_code,
+            self.causes.join("; ")
+        )
+    }
+
+    pub(super) fn message(&self) -> String {
+        if self.output_tail.is_empty() {
+            return self.summary();
+        }
+        format!(
+            "{}\nBase output tail:\n{}",
+            self.summary(),
+            self.output_tail
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -44,6 +84,8 @@ pub struct LintBaselineProvenance {
     pub resolution: LintBaselineResolution,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_failure: Option<LintBaseFailure>,
     pub files: Vec<String>,
     pub tools: Vec<String>,
     pub scope: String,
@@ -89,6 +131,7 @@ impl LintBaselineProvenance {
             compared: false,
             resolution: LintBaselineResolution::Unavailable,
             base_ref: None,
+            base_failure: None,
             files,
             tools,
             scope,

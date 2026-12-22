@@ -71,6 +71,21 @@ fn agent_task_status_leaves_record_revision_events_and_work_intents_unchanged() 
             );
         }
 
+        // #18271: a Cook's outcome is the gate verdict on its candidate, not the
+        // later no-change retry that status follows for continuation.
+        let outcome = |run_id: &str, exact| {
+            let (value, _) = status(status_args(run_id, false, exact, false)).unwrap();
+            value["terminal_outcome"].clone()
+        };
+        assert_eq!(
+            outcome("purity-cook-gate-refused", false),
+            json!({"kind": "gate_refused", "gate": "gate-1"})
+        );
+        assert_eq!(
+            outcome("purity-cook-gate-refused-retry", true)["kind"],
+            "no_change"
+        );
+
         // The Cook fixtures were not inert: the explicit owner admits their
         // continuation, which status above did not.
         let (_, exit) = reconcile_run(ReconcileArgs {
