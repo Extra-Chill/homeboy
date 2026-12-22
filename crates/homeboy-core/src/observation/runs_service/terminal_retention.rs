@@ -12,7 +12,8 @@ use super::persisted_cleanup::{
     classify_persisted_artifact, persisted_artifact_path_from_record, symlink_metadata_if_exists,
 };
 use super::terminal_file_state::{
-    cook_retains_run, FileStateCursor, FileStateSweep, TerminalRunFileStateSummary, RUN_STATE_ROOT,
+    cook_retains_run, CookRetentionWalk, FileStateCursor, FileStateSweep,
+    TerminalRunFileStateSummary, RUN_STATE_ROOT,
 };
 use super::{remove_persisted_artifact_bytes, PersistedArtifactCleanupRow};
 use crate::cleanup::path_usage::{measure_path, PathUsageOptions};
@@ -261,7 +262,7 @@ pub fn retain_terminal_runs(
     let lifecycle_root = data_root.join(RUN_STATE_ROOT);
     let mut deleted = Vec::new();
     let mut processed = 0;
-    let ownership_deadline = super::terminal_file_state::ownership_deadline(options.deadline);
+    let mut walk = CookRetentionWalk::new(options.deadline);
     for (index, (key, kind)) in page.iter().enumerate() {
         // The first run of a pass always proceeds, so a pass whose budget
         // is already spent still makes progress.
@@ -287,8 +288,7 @@ pub fn retain_terminal_runs(
         let allowed = !truncated
             && !worktree_owners.contains(&key.id)
             && (!options.apply || store.is_terminal_retention_candidate(key, &cutoffs)?)
-            && (kind != "agent-task"
-                || !cook_retains_run(&store, &data_root, &key.id, ownership_deadline)?);
+            && (kind != "agent-task" || !cook_retains_run(&store, &data_root, &key.id, &mut walk)?);
         if !allowed
             || !process_run(
                 &key.id,
