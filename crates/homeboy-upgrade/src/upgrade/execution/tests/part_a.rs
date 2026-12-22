@@ -467,21 +467,17 @@ fn installer_controller_death_fixture() {
 fn installer_setsid_descendant_fixture() {
     let target = std::env::var("HOMEBOY_INSTALLER_TARGET").expect("target");
     assert_ne!(unsafe { libc::setsid() }, -1, "detach installer descendant");
-    if let Some(pid_file) = std::env::var_os("HOMEBOY_INSTALLER_PID_FILE") {
-        std::fs::write(pid_file, std::process::id().to_string()).expect("publish escaped PID");
-    }
-    if let Some(release_file) = std::env::var_os("HOMEBOY_INSTALLER_RELEASE_FILE") {
-        let release_file = PathBuf::from(release_file);
-        while !release_file.exists() {
-            std::thread::sleep(Duration::from_millis(20));
+    let pid_file = std::env::var_os("HOMEBOY_INSTALLER_PID_FILE").expect("pid file");
+    std::fs::write(pid_file, std::process::id().to_string()).expect("publish escaped PID");
+    let release_file =
+        PathBuf::from(std::env::var_os("HOMEBOY_INSTALLER_RELEASE_FILE").expect("release file"));
+    let workspace = release_file.parent().expect("release directory");
+    while !release_file.exists() {
+        // A failed test removes its workspace; do not outlive it.
+        if !workspace.exists() {
+            return;
         }
-    } else {
-        std::thread::sleep(Duration::from_millis(
-            std::env::var("HOMEBOY_INSTALLER_MUTATION_DELAY_MS")
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(250),
-        ));
+        std::thread::sleep(Duration::from_millis(20));
     }
     std::fs::write(target, b"stale").expect("escaped descendant mutation");
     std::thread::sleep(Duration::from_secs(30));
@@ -590,72 +586,66 @@ fn installer_completion_contains_fast_double_fork_after_inherited_descriptors_cl
     );
 }
 
+/// Time out a command whose descendant escaped with `setsid`, and assert that
+/// cleanup killed the descendant.
+///
+/// The descendant is a second copy of this test binary, so a busy host can
+/// reach a short timeout before it starts. Such a run proves nothing about
+/// cleanup; repeat it with a longer timeout until the descendant has published
+/// its PID. The descendant never exits by itself while the workspace exists.
 #[cfg(unix)]
-#[test]
-fn installer_timeout_kills_setsid_descendant_before_delayed_mutation() {
+fn assert_timeout_kills_setsid_descendant(run: impl Fn(&str, &Path, Duration) -> Error) {
     let workspace = tempfile::tempdir().expect("workspace");
     let test_binary = std::env::current_exe().expect("test executable");
-    let shell = format!(
-        "{} --ignored --exact upgrade::execution::tests::part_a::installer_setsid_descendant_fixture --nocapture & wait",
-        quote_path(&test_binary.display().to_string()),
-    );
-    for attempt in 0..3 {
-        let target = workspace.path().join(format!("homeboy-{attempt}"));
+    let mut last_error = None;
+    for attempt in 0..8 {
         let pid_file = workspace.path().join(format!("descendant-{attempt}.pid"));
-        std::fs::write(&target, b"original").expect("write target");
+        let command = format!(
+            "HOMEBOY_INSTALLER_TARGET={} HOMEBOY_INSTALLER_PID_FILE={} HOMEBOY_INSTALLER_RELEASE_FILE={} {} --ignored --exact upgrade::execution::tests::part_a::installer_setsid_descendant_fixture --nocapture & wait",
+            quote_path(&workspace.path().join("homeboy").display().to_string()),
+            quote_path(&pid_file.display().to_string()),
+            quote_path(&workspace.path().join("never-released").display().to_string()),
+            quote_path(&test_binary.display().to_string()),
+        );
+        let error = run(
+            &command,
+            workspace.path(),
+            Duration::from_millis(250 << attempt),
+        );
+        let descendant_pid = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|pid| pid.parse::<u32>().ok());
+        if let Some(pid) = descendant_pid {
+            homeboy_core::test_support::wait_for_killed_process(pid);
+            return;
+        }
+        last_error = Some(error);
+    }
+    panic!("setsid descendant never started before the timeout: {last_error:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn installer_timeout_kills_setsid_descendant() {
+    assert_timeout_kills_setsid_descendant(|command, _, timeout| {
         supervise_installer_shell_command(
-            &shell,
-            Duration::from_millis(75),
+            command,
+            timeout,
             "setsid descendant installer",
             |_| Ok(()),
-            |command| {
-                command
-                    .env("HOMEBOY_INSTALLER_TARGET", &target)
-                    .env("HOMEBOY_INSTALLER_PID_FILE", &pid_file);
-            },
+            |_| {},
         )
-        .expect_err("installer with escaped descendant times out");
-        let descendant_pid =
-            wait_for_installer_pid(&pid_file, Instant::now() + Duration::from_secs(1));
-        assert_eq!(
-            std::fs::read(&target).expect("read target immediately after timeout"),
-            b"original",
-            "setsid descendant mutated before timeout cleanup returned on attempt {attempt}"
-        );
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(
-            std::fs::read(&target).expect("read target after delayed mutation window"),
-            b"original",
-            "setsid descendant mutated after installer cleanup on attempt {attempt}"
-        );
-        assert!(
-            !homeboy_engine_primitives::command::process_is_running(descendant_pid),
-            "setsid descendant {descendant_pid} remained runnable on attempt {attempt}"
-        );
-    }
+        .expect_err("installer with escaped descendant times out")
+    });
 }
 
 #[cfg(unix)]
 #[test]
 fn source_timeout_kills_setsid_descendant_before_staged_validation() {
-    let workspace = tempfile::tempdir().expect("workspace");
-    let target = workspace.path().join("built-candidate");
-    std::fs::write(&target, b"original").expect("write staged target");
-    let test_binary = std::env::current_exe().expect("test executable");
-    let command = format!(
-        "HOMEBOY_INSTALLER_TARGET={} HOMEBOY_INSTALLER_MUTATION_DELAY_MS=1000 {} --ignored --exact upgrade::execution::tests::part_a::installer_setsid_descendant_fixture --nocapture & wait",
-        quote_path(&target.display().to_string()),
-        quote_path(&test_binary.display().to_string()),
-    );
-
-    run_source_upgrade_command(&command, workspace.path(), Duration::from_millis(250), None)
-        .expect_err("source command with escaped descendant times out");
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(
-        std::fs::read(&target).expect("read staged target"),
-        b"original",
-        "source descendant mutated after guarded cleanup"
-    );
+    assert_timeout_kills_setsid_descendant(|command, workspace, timeout| {
+        run_source_upgrade_command(command, workspace, timeout, None)
+            .expect_err("source command with escaped descendant times out")
+    });
 }
 
 #[cfg(unix)]
@@ -672,33 +662,6 @@ fn wait_for_installer_pid(path: &Path, deadline: Instant) -> u32 {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-}
-
-/// Whether `pid` can still run its own code. Linux closes an exiting process's
-/// descriptors, releasing the admission fence, before it marks the process a
-/// zombie. In between it still reports as running but never returns to user
-/// code, so `PF_EXITING` tells it apart from an installer the fence missed.
-#[cfg(unix)]
-fn can_execute_installer_code(pid: u32) -> bool {
-    if !homeboy_engine_primitives::command::process_is_running(pid) {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        const PF_EXITING: u32 = 0x4;
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            return homeboy_engine_primitives::command::process_is_running(pid);
-        };
-        // `flags` is field 9: the seventh field after the parenthesized name.
-        let flags = stat
-            .rsplit_once(')')
-            .and_then(|(_, fields)| fields.split_whitespace().nth(6))
-            .and_then(|flags| flags.parse::<u32>().ok())
-            .expect("process flags");
-        flags & PF_EXITING == 0
-    }
-    #[cfg(not(target_os = "linux"))]
-    true
 }
 
 #[cfg(unix)]
@@ -742,7 +705,7 @@ fn controller_death_cannot_leave_an_installer_to_mutate_after_successor_handoff(
         )
         .expect("successor acquires only after installer cleanup");
         assert!(
-            !can_execute_installer_code(installer_pid),
+            !homeboy_core::test_support::process_can_run_code(installer_pid),
             "successor acquired while the old installer remained runnable"
         );
         std::fs::write(&target, b"successor").expect("successor mutation");

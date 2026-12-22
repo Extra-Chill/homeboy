@@ -2164,7 +2164,11 @@ mod provider_rotation_tests {
         }
 
         let dispatched_at = Arc::new(Mutex::new(Vec::new()));
-        let reset_at = chrono::Utc::now() + chrono::Duration::milliseconds(1_500);
+        use chrono::SubsecRound;
+        // The router reports whole milliseconds. Enforce the same instant, or a
+        // dispatch at the reported reset can still count as capped.
+        let reset_at =
+            (chrono::Utc::now() + chrono::Duration::milliseconds(1_500)).trunc_subsecs(3);
         let scheduler = AgentTaskScheduler::new(Arc::new(RouterPoolsExecutor {
             dispatched_at: Arc::clone(&dispatched_at),
             reset_at,
