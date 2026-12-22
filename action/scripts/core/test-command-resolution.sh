@@ -87,6 +87,11 @@ prepare_output="$(HOMEBOY_PREPARE_ONLY=true run_resolve "review test")"
 assert_equals "" "$(get_output "${prepare_output}" "resolved-commands")" "prepare-only suppresses quality commands"
 assert_equals "" "$(get_output "${prepare_output}" "release-commands")" "prepare-only suppresses release commands"
 
+provision_output="$(EXTENSION_SETUP_INPUT=always run_resolve "none")"
+assert_equals "" "$(get_output "${provision_output}" "resolved-commands")" "none runs no quality commands"
+assert_equals "" "$(get_output "${provision_output}" "release-commands")" "none runs no release"
+assert_equals "true" "$(get_output "${provision_output}" "extension-setup")" "none can still set up extensions"
+
 review_test_output="$(run_resolve "review test")"
 assert_equals "true" "$(get_output "${review_test_output}" "has-test")" "review test enables the test budget"
 bare_test_output="$(run_resolve "test")"

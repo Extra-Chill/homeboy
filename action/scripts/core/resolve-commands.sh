@@ -16,7 +16,8 @@
 #      They're never auto-inferred — must be explicitly specified.
 #
 # Reads:
-#   COMMANDS_INPUT     — raw input from action consumer (may be empty)
+#   COMMANDS_INPUT     — raw input from action consumer (may be empty; `none`
+#                        provisions without running a command)
 #   SCOPE_CONTEXT      — pr | push | cron | manual (set by scope/resolve.sh)
 #
 # Outputs (GITHUB_ENV + GITHUB_OUTPUT):
@@ -51,6 +52,9 @@ esac
 if [ "${HOMEBOY_PREPARE_ONLY:-false}" = "true" ]; then
   ALL_COMMANDS=""
   echo "Preparing Homeboy without running commands"
+elif [ "${COMMANDS_INPUT}" = "none" ]; then
+  ALL_COMMANDS=""
+  echo "Provisioning only: no commands to run"
 elif [ -n "${COMMANDS_INPUT}" ]; then
   ALL_COMMANDS="${COMMANDS_INPUT}"
   echo "Commands from input: ${ALL_COMMANDS}"

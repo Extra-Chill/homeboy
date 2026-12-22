@@ -13,6 +13,12 @@
 #   RELEASE_DRY_RUN     - if "true", preview without making changes
 #   RELEASE_HEAD        - if "true", finish release at existing HEAD/tag
 #   RELEASE_FROM_ARTIFACTS - artifact directory passed to --from-artifacts
+#   RELEASE_SINGLE_PUSH_PATHS - newline-separated component directories to
+#                         release with one commit and push (`homeboy release --single-push`)
+#                         instead of the one resolved component
+#   RELEASE_SINGLE_PUSH_OUTPUT - file that receives the structured batch result.
+#                         It is not written when the installed Homeboy predates
+#                         --single-push; release per component then.
 #
 # Outputs (GITHUB_OUTPUT):
 #   released:        true|false
@@ -200,10 +206,24 @@ fi
 RELEASE_SKIP_PUBLISH="${RELEASE_SKIP_PUBLISH:-false}"
 RELEASE_SKIP_GITHUB_RELEASE="${RELEASE_SKIP_GITHUB_RELEASE:-false}"
 
+RELEASE_TARGET_ARGS=("${COMP_ID}" --path "${WORKSPACE}")
+if [ -n "${RELEASE_SINGLE_PUSH_PATHS:-}" ]; then
+  # The action bootstraps a published Homeboy that may predate the flag.
+  if ! grep -q -- '--single-push' <<< "$(homeboy release --help 2>/dev/null)"; then
+    echo "::notice::This Homeboy has no release --single-push; releasing one component per push"
+    exit 0
+  fi
+  RELEASE_TARGET_ARGS=()
+  while IFS= read -r component_path; do
+    [ -n "${component_path}" ] || continue
+    RELEASE_TARGET_ARGS+=("${GITHUB_WORKSPACE:-.}/${component_path}")
+  done <<< "${RELEASE_SINGLE_PUSH_PATHS}"
+  RELEASE_TARGET_ARGS+=(--single-push)
+fi
+
 RELEASE_OUTPUT_FILE="$(mktemp)"
 RELEASE_ARGS=(
-  "${COMP_ID}"
-  --path "${WORKSPACE}"
+  "${RELEASE_TARGET_ARGS[@]}"
   --skip-checks
   --git-identity bot
 )
@@ -255,6 +275,11 @@ set +e
 homeboy --output "${RELEASE_OUTPUT_FILE}" release "${RELEASE_ARGS[@]}"
 RELEASE_EXIT=$?
 set -e
+
+if [ -n "${RELEASE_SINGLE_PUSH_PATHS:-}" ]; then
+  mv "${RELEASE_OUTPUT_FILE}" "${RELEASE_SINGLE_PUSH_OUTPUT}"
+  exit "${RELEASE_EXIT}"
+fi
 
 if [ ! -s "${RELEASE_OUTPUT_FILE}" ]; then
   echo "::error::homeboy release did not write structured output to ${RELEASE_OUTPUT_FILE}"

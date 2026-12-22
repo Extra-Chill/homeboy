@@ -3,6 +3,7 @@ pub use publication_candidate::publication_candidate;
 mod changes;
 mod shallow;
 pub use shallow::{deepen_shallow_source, is_shallow_repository, shallow_source_remote};
+mod combined_release;
 mod commits;
 pub(crate) use commits::latest_remote_extension_release;
 mod merge_parents;
@@ -53,6 +54,7 @@ pub use changes::{
     get_dirty_files, get_files_changed_since, get_range_diff, get_uncommitted_changes,
     resolve_merge_base, UncommittedChanges, CHANGED_SINCE_REF_UNRESOLVED,
 };
+pub use combined_release::{combined_release_message, CombinedRelease};
 pub use commits::{
     categorize_commits, find_version_commit, find_version_release_commit, get_commits_in_range,
     get_commits_since_tag, get_commits_since_tag_for_path, get_commits_since_tag_for_paths,
@@ -66,7 +68,8 @@ pub use commits::{
 };
 pub use commits::{
     extract_version_from_tag, find_version_commit_with_prefix,
-    find_version_release_commit_with_prefix, matches_release_subject, release_commit_subject,
+    find_version_release_commit_with_prefix, find_version_release_in_log, matches_release_message,
+    matches_release_subject, release_commit_subject, RELEASE_LOG_FORMAT,
 };
 pub use common_dir::git_common_dir;
 pub use gh_client::{github_cli_env, retry_transient_github_failures, GhClient};
