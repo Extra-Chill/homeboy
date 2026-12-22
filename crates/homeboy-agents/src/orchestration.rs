@@ -2071,7 +2071,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
                 cascade = Some((active, errors));
             }
         }
-        let (outcome, resource, mut result, mut message) = if let Some(reason) =
+        let (mut outcome, mut resource, mut result, mut message) = if let Some(reason) =
             action_unavailability(&record, request.action, fenced)
         {
             (
@@ -2237,7 +2237,11 @@ impl OrchestrationService<LifecycleStoreLookup> {
                         Ok(cancelled) => {
                             let (observed, result) = self.converge_cancellation(&cancelled);
                             let pending = !result.terminal;
-                            let outcome = if pending {
+                            let outcome = if result.disposition
+                                == ControlPlaneCancelDisposition::DeferredForTerminalProvider
+                            {
+                                ControlPlaneActionOutcome::AcceptedPending
+                            } else if pending {
                                 ControlPlaneActionOutcome::Failed
                             } else if result.disposition
                                 == ControlPlaneCancelDisposition::TerminalWithoutCancellation
@@ -2461,26 +2465,47 @@ impl OrchestrationService<LifecycleStoreLookup> {
         };
         if request.action == ControlPlaneAction::Cancel {
             if let Some((active, errors)) = cascade {
-                let mut receipt =
-                    serde_json::from_value::<ControlPlaneCancelResult>(result.data.clone())
-                        .unwrap_or_else(|_| {
-                            cancel_result_for_record(&record, Duration::ZERO, 0, message.clone())
-                        });
+                let applied =
+                    serde_json::from_value::<ControlPlaneCancelResult>(result.data.clone()).ok();
+                let refused = applied.is_none();
+                let mut receipt = applied.unwrap_or_else(|| {
+                    cancel_result_for_record(&record, Duration::ZERO, 0, message.clone())
+                });
                 receipt.cook_id = Some(requested_id.to_string());
                 receipt.cook_stopped = Some(true);
-                receipt.cascaded_attempts = active
-                    .into_iter()
-                    .map(|attempt| attempt.observe(self, &errors))
-                    .collect();
-                if receipt
+                let mut unconfirmed = refused || !errors.is_empty();
+                for attempt in active {
+                    let (attempt, stopped) = attempt.observe(self, &errors);
+                    unconfirmed |= !stopped;
+                    receipt.cascaded_attempts.push(attempt);
+                }
+                let settling = receipt
                     .cascaded_attempts
                     .iter()
-                    .any(|attempt| !attempt.pending.is_empty())
-                    || !errors.is_empty()
-                {
+                    .any(|attempt| !attempt.pending.is_empty());
+                if unconfirmed || settling {
                     receipt.disposition = ControlPlaneCancelDisposition::Requested;
                     receipt.terminal = false;
+                    if !unconfirmed {
+                        outcome = ControlPlaneActionOutcome::AcceptedPending;
+                    } else if outcome == ControlPlaneActionOutcome::AcceptedPending {
+                        outcome = ControlPlaneActionOutcome::Failed;
+                    }
+                } else if !receipt.terminal {
+                    // The last attempt settled while the cascade was observed.
+                    receipt.disposition = ControlPlaneCancelDisposition::Cancelled;
+                    receipt.terminal = true;
+                    receipt.observation_error = None;
+                    outcome = ControlPlaneActionOutcome::Succeeded;
                 }
+                // Attempts can settle while they are observed; report the run
+                // as it is after that, through the same projection they use.
+                let current = self
+                    .lookup
+                    .store
+                    .read_record(&resolved)
+                    .map_err(map_lifecycle_error)?;
+                resource = project_in_store(&self.lookup.store, &current)?;
                 let mut summary = if receipt.terminal {
                     format!("cancelled cook {requested_id} (mission fenced; existing candidates preserved)")
                 } else {
@@ -2494,6 +2519,8 @@ impl OrchestrationService<LifecycleStoreLookup> {
                         } else {
                             "settled"
                         }
+                    } else if outcome == ControlPlaneActionOutcome::AcceptedPending {
+                        "still settling"
                     } else {
                         "not confirmed stopped"
                     };
@@ -2547,6 +2574,9 @@ impl OrchestrationService<LifecycleStoreLookup> {
                         let detail = pending.join("; ");
                         message = message.map(|message| format!("{message}; {detail}"));
                         receipt.observation_error = Some(detail);
+                        if outcome == ControlPlaneActionOutcome::AcceptedPending {
+                            outcome = ControlPlaneActionOutcome::Failed;
+                        }
                         receipt.disposition = ControlPlaneCancelDisposition::Requested;
                         receipt.terminal = false;
                     }
@@ -3849,11 +3879,19 @@ impl CancellationAttempt {
         }
     }
 
+    /// The attempt after the cascade, and whether its work is known to be
+    /// stopped. A finished provider awaiting import, or a settled attempt whose
+    /// process is still exiting, is listed as pending but counts as stopped:
+    /// the mission fence leaves it nothing further to do.
     fn observe(
         self,
         service: &OrchestrationService<LifecycleStoreLookup>,
         errors: &std::collections::BTreeMap<String, homeboy_core::Error>,
-    ) -> homeboy_control_plane_contract::ControlPlaneCascadedAttempt {
+    ) -> (
+        homeboy_control_plane_contract::ControlPlaneCascadedAttempt,
+        bool,
+    ) {
+        let mut settling = Vec::new();
         let mut pending = Vec::new();
         if let Some(error) = errors.get(&self.run_id) {
             pending.push(redacted_bounded(&error.attributed_message(), MESSAGE_BOUND));
@@ -3867,22 +3905,35 @@ impl CancellationAttempt {
                 } else {
                     service.converge_cancellation(&record)
                 };
-                state = serde_json::to_value(record.state())
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or(state);
-                if !result.terminal {
-                    pending.push(
-                        result
-                            .observation_error
-                            .unwrap_or_else(|| "attempt is still active".into()),
-                    );
+                match project_in_store(&service.lookup.store, &record) {
+                    Ok(run) => {
+                        state = serde_json::to_value(run.state)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .unwrap_or(state);
+                    }
+                    Err(error) => pending.push(redacted_bounded(&error.message, MESSAGE_BOUND)),
                 }
-                let mut pids =
+                if !result.terminal {
+                    let deferred = result.disposition
+                        == ControlPlaneCancelDisposition::DeferredForTerminalProvider;
+                    let detail = result
+                        .observation_error
+                        .unwrap_or_else(|| "attempt is still active".into());
+                    if deferred {
+                        settling.push(detail);
+                    } else {
+                        pending.push(detail);
+                    }
+                }
+                let exiting =
                     crate::agent_task_lifecycle::run_owner::surviving_run_processes(&record)
                         .into_iter()
                         .map(|(pid, _)| pid)
                         .collect::<Vec<_>>();
+                // Recorded survivors outlived SIGKILL, so nothing confirms
+                // that they will exit.
+                let mut pids = Vec::new();
                 if let Some(survivors) = record
                     .cancellation()
                     .and_then(|c| c.live.as_ref())
@@ -3895,8 +3946,9 @@ impl CancellationAttempt {
                             .filter_map(|pid| pid.as_u64().and_then(|pid| u32::try_from(pid).ok())),
                     );
                 }
-                pids.sort_unstable();
-                pids.dedup();
+                if !exiting.is_empty() {
+                    settling.push(format!("processes still exiting: {exiting:?}"));
+                }
                 if !pids.is_empty() {
                     pending.push(format!("surviving process IDs: {pids:?}"));
                 }
@@ -3919,14 +3971,19 @@ impl CancellationAttempt {
                 pending.push(redacted_bounded(&error.attributed_message(), MESSAGE_BOUND))
             }
         }
-        homeboy_control_plane_contract::ControlPlaneCascadedAttempt {
-            run_id: self.run_id,
-            phase: self.phase,
-            runner_id: self.runner_id,
-            runner_job_id: self.runner_job_id,
-            state,
-            pending,
-        }
+        let stopped = pending.is_empty();
+        pending.extend(settling);
+        (
+            homeboy_control_plane_contract::ControlPlaneCascadedAttempt {
+                run_id: self.run_id,
+                phase: self.phase,
+                runner_id: self.runner_id,
+                runner_job_id: self.runner_job_id,
+                state,
+                pending,
+            },
+            stopped,
+        )
     }
 }
 
@@ -9780,6 +9837,94 @@ mod tests {
                 );
             });
         }
+    }
+
+    /// #21007: the provider has finished, its process is still exiting and its
+    /// result is not imported yet. The Cook cancel is accepted, not failed, and
+    /// the run and its cascaded attempt report one state.
+    #[cfg(unix)]
+    #[test]
+    fn cook_cancellation_during_provider_exit_is_accepted_and_settling() {
+        with_isolated_home(|_| {
+            let mut exiting = std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("spawn exiting provider owner");
+            let pid = exiting.id();
+            let identity = homeboy_core::process::process_start_identity(pid)
+                .unwrap()
+                .expect("start identity");
+            let store = AgentTaskLifecycleStore::from_environment().expect("store");
+            let cook_id = "cook-cancel-settling";
+            let attempt_id = crate::agent_task_lifecycle::cook_attempt_run_id(cook_id, 1);
+            crate::agent_task_lifecycle::submit_plan_in_store(
+                &store,
+                &AgentTaskPlan::new("cancel-settling", Vec::new()),
+                Some(&attempt_id),
+            )
+            .expect("attempt");
+            store
+                .mutate_record(&attempt_id, |record| {
+                    record.set_state_for_test(RunExecutionState::Running);
+                    record.metadata["cook_id"] = json!(cook_id);
+                    record.metadata["provider_executions"] = json!([{ "state": "succeeded" }]);
+                    record
+                        .execution_custody_mut(&crate::agent_task_lifecycle::SealedWrite::for_test())
+                        .step = Some(crate::agent_task_lifecycle::ExecutionStepProcess {
+                        intent_id: "exiting-step".into(),
+                        job_id: None,
+                        pid,
+                        process_start_identity: Some(identity.clone()),
+                    });
+                    true
+                })
+                .expect("finished provider awaiting import");
+            store
+                .record_cook_attempt(cook_id, 1, &attempt_id)
+                .expect("index");
+
+            let cancelled = OrchestrationService::new(LifecycleStoreLookup::new(store.clone()))
+                .execute_action(
+                    &RunId::new(cook_id).expect("target"),
+                    &ControlPlaneActionRequest {
+                        schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.to_string(),
+                        effect_id: EffectId("test:cancel-settling".to_string()),
+                        action: ControlPlaneAction::Cancel,
+                        idempotency_key: "cancel-settling".to_string(),
+                        actor: "test".to_string(),
+                        expected_updated_at: None,
+                        parameters: ControlPlaneActionPayload {
+                            schema: CONTROL_PLANE_CANCEL_PARAMETERS_SCHEMA.to_string(),
+                            data: json!({ "reason": "operator stop" }),
+                        },
+                        confirmed: true,
+                    },
+                );
+            let _ = exiting.kill();
+            let _ = exiting.wait();
+            let cancelled = cancelled.expect("cancel");
+
+            assert_eq!(
+                cancelled.outcome,
+                ControlPlaneActionOutcome::AcceptedPending,
+                "{cancelled:?}"
+            );
+            let result = &cancelled.result.data;
+            assert_eq!(result["cook_stopped"], true);
+            assert_eq!(result["disposition"], "requested");
+            assert_eq!(result["terminal"], false);
+            let attempt = &result["cascaded_attempts"][0];
+            assert_eq!(attempt["run_id"], attempt_id.as_str());
+            assert_eq!(attempt["state"], json!(cancelled.resource.state));
+            let pending = attempt["pending"].to_string();
+            assert!(pending.contains("awaiting terminal aggregate import"));
+            assert!(pending.contains(&pid.to_string()), "{pending}");
+            // The finished result stays importable.
+            assert_eq!(
+                store.read_record(&attempt_id).unwrap().state(),
+                RunExecutionState::Running
+            );
+        });
     }
 
     /// #19810/#19829: cancelling a Cook whose terminal continuation worker

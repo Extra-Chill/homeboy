@@ -1220,6 +1220,33 @@ mod tests {
             "[REDACTED]"
         );
 
+        // A failed cancel names its cause from the compact stdout too, even
+        // when the cause is longer than one bounded field (#21007).
+        let mut failed = payload.clone();
+        failed["outcome"] = "failed".into();
+        failed["message"] = format!("runner job 7 is still active; {}", "x".repeat(600)).into();
+        let failed = agent_task_command_run(Ok(failed), 1, None, false, Some("cancel"), true);
+        let response = crate::commands::utils::response::cli_response_for_json_result_for_identity(
+            &failed.stdout_result,
+            1,
+            &crate::commands::utils::response::CommandIdentity::with_operation(
+                "agent-task",
+                "cancel",
+            ),
+            None,
+        );
+        let response = serde_json::to_value(response).expect("serialize response");
+        assert_eq!(
+            response["diagnostics"]["code"],
+            "control_plane.cancel_failed"
+        );
+        assert!(
+            response["summary"]
+                .as_str()
+                .is_some_and(|summary| summary.contains("runner job 7 is still active")),
+            "{response}"
+        );
+
         let full = agent_task_command_run(Ok(payload.clone()), 0, None, true, None, true);
         let full = full.stdout_result.as_ref().expect("full stdout");
         assert_eq!(

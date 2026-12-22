@@ -1657,14 +1657,22 @@ fn recovery_blocked_failure(data: &Value) -> Option<DeclaredFailure> {
 
 /// A failed control-plane action (for example `agent-task cancel`) carries its
 /// cause in the acknowledgement `message`; surface it instead of a bare exit.
+/// The bounded cancel projection nests that message under `cancellation`.
 fn control_plane_action_failure(data: &Value) -> Option<DeclaredFailure> {
     if data.get("schema").and_then(Value::as_str)
         != Some(homeboy_control_plane_contract::CONTROL_PLANE_ACTION_ACKNOWLEDGEMENT_SCHEMA)
-        || data.get("outcome").and_then(Value::as_str) != Some("failed")
     {
         return None;
     }
-    let message = data.get("message").and_then(Value::as_str)?.trim();
+    let cancellation = data.get("cancellation");
+    if cancellation.is_none() && data.get("outcome").and_then(Value::as_str) != Some("failed") {
+        return None;
+    }
+    let message = cancellation
+        .unwrap_or(data)
+        .get("message")
+        .and_then(Value::as_str)?
+        .trim();
     if message.is_empty() {
         return None;
     }
@@ -1672,7 +1680,11 @@ fn control_plane_action_failure(data: &Value) -> Option<DeclaredFailure> {
     let action = data
         .get("action")
         .and_then(Value::as_str)
-        .unwrap_or("action");
+        .unwrap_or(if cancellation.is_some() {
+            "cancel"
+        } else {
+            "action"
+        });
     object.insert(
         "code".to_string(),
         Value::String(format!("control_plane.{action}_failed")),

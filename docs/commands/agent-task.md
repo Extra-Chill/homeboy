@@ -656,7 +656,11 @@ not automatically retry the cancelled attempt.
 cancellation). It stops active attempts, including controller-side Lab workspace
 transfers and accepted runner jobs, and prevents new attempts and automatic
 retries. The `cascaded_attempts` list shows the phase and runner/job identity
-when known, the final attempt state, and any work not confirmed stopped. Use
+when known, the attempt state as `status` reports it, and any work still
+pending. When only finished work is left to settle (a provider result awaiting
+import, or a process still exiting), `cancellation.accepted` is
+`accepted_pending` and the command exits `0`. Work that could not be confirmed
+stopped exits nonzero and is named in the failure cause. Use
 `--full` for the complete receipt. Existing candidates keep their state and
 remain reachable for re-gating and publication; `preserved_candidates` lists
 their recovery commands in the full receipt.

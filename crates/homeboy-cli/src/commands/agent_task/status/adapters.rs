@@ -752,6 +752,10 @@ pub(super) fn cancel_exit_code(
     if outcome == homeboy_control_plane_contract::ControlPlaneActionOutcome::Failed {
         return Ok(1);
     }
+    // Recorded, with only finished work left to settle.
+    if outcome == homeboy_control_plane_contract::ControlPlaneActionOutcome::AcceptedPending {
+        return Ok(0);
+    }
     let result: homeboy_control_plane_contract::ControlPlaneCancelResult =
         serde_json::from_value(payload.data.clone()).map_err(|error| {
             homeboy::core::Error::internal_unexpected(format!(
