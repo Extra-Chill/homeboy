@@ -915,6 +915,7 @@ fn admit_cook_spine(
         );
         if let Err(error) = admission {
             let baseline_red = error.details["classification"] == test_base::BASELINE_RED;
+            let storage_unavailable = test_base::storage_unavailable(&error);
             let error = with_pre_execution_phase(error, test_base::PHASE);
             record_pre_execution_failure(
                 lifecycle_store,
@@ -935,6 +936,9 @@ fn admit_cook_spine(
                 report.value.status = CookStatus::BaselineRed;
                 report.value.terminal_failure_classification =
                     Some(test_base::BASELINE_RED.to_string());
+            } else if storage_unavailable {
+                report.value.status = CookStatus::BlockedEnvironment;
+                report.value.terminal_failure_classification = Some("environment".to_string());
             }
             return Ok(ControlFlow::Break(report));
         }

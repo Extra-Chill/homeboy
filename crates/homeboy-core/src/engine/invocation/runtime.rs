@@ -37,8 +37,9 @@
 //!   short. Workloads routinely `realpath()` `$TMPDIR` before binding a socket
 //!   under it, so the durable owner is itself named for the short id and the
 //!   budget is enforced against the resolved path (#14384). When the data
-//!   volume is too deep to host even that, the owner is allocated directly
-//!   under this root and no alias is created.
+//!   volume is too deep to host even that, the owner moves to the host runtime
+//!   temp root an isolating parent named, still behind an alias here. Without
+//!   one it is allocated directly under this root and no alias is created.
 //!
 //! There is no `s/a` subdir layer — that would burn `sockaddr_un` budget for
 //! no isolation gain since the invocation is already 1:1 with a single

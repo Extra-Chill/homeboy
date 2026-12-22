@@ -19190,6 +19190,78 @@ fn cook_test_delta_stops_before_dispatch_when_base_is_not_comparable() {
     }
 }
 
+/// #20914: a full disk says nothing about the base, so it is an environment
+/// failure and never cached as the base's own failures.
+#[test]
+fn cook_test_delta_reports_storage_failure_as_environment() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let (_repo, mut options, dispatches) =
+            repro_cook_fixture("cook-test-delta-storage", "exit 1");
+        options.gates.repro.clear();
+        options.gates.hydrate_dependencies = false;
+        options.gates.verify = vec![r#"
+cargo() {
+    echo 'test fixture::writes ... FAILED'
+    echo 'test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'
+    echo 'write failed: No space left on device (os error 28)' >&2
+    return 101
+}
+cargo test"#
+            .into()];
+        let run_id = options.identity.initial_run_id.clone();
+        let report = run_cook(CookContext::new(options, Arc::new(UnusedExecutor))).unwrap();
+        assert_eq!(report.value.status, CookStatus::BlockedEnvironment);
+        assert_eq!(
+            report.value.terminal_failure_classification.as_deref(),
+            Some("environment")
+        );
+        assert_ne!(report.exit_code, 0);
+        let reason = report.value.stop_reason.unwrap();
+        assert!(reason.contains("ran out of storage"), "{reason}");
+        assert!(reason.contains("homeboy cleanup --apply"), "{reason}");
+        assert!(!reason.contains("baseline_red"), "{reason}");
+        assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+        let recovery = crate::agent_task_service::plan_cook_recovery(&run_id).unwrap();
+        assert!(
+            matches!(recovery.step, CookRecoveryStep::Retry { .. }),
+            "{recovery:?}"
+        );
+    });
+}
+
+#[test]
+fn cook_test_delta_names_the_command_whose_filter_matched_no_tests() {
+    let cargo = "echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s'";
+    for (setup, command) in [
+        (
+            format!("cargo() {{ {cargo}; }}"),
+            "cargo test -p fixture missing_filter",
+        ),
+        (
+            "vitest() { echo 'No test files found, exiting with code 1'; return 1; }".to_string(),
+            "vitest run missing_filter",
+        ),
+    ] {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let (_repo, mut options, dispatches) =
+                repro_cook_fixture("cook-test-delta-zero", "exit 1");
+            options.gates.repro.clear();
+            options.gates.hydrate_dependencies = false;
+            options.gates.verify = vec![format!("{setup}\n{command}")];
+            let report = run_cook(CookContext::new(options, Arc::new(UnusedExecutor))).unwrap();
+            assert_eq!(report.value.status, CookStatus::BaselineRed, "{report:#?}");
+            let reason = report.value.stop_reason.unwrap();
+            assert!(
+                reason.contains("the test filter matched no tests"),
+                "{reason}"
+            );
+            assert!(reason.contains(command), "{reason}");
+            assert!(!reason.contains("compile/setup failure"), "{reason}");
+            assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+        });
+    }
+}
+
 /// #17653: a repro that already passes on the base does not reproduce the
 /// issue, so Cook stops before dispatch with `repro_passes_on_base`.
 #[test]

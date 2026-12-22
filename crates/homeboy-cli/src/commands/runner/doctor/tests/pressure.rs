@@ -56,6 +56,7 @@ fn runner_doctor_json_returns_the_pressure_block_within_its_deadline() {
         assert!(elapsed < Duration::from_secs(60), "doctor took {elapsed:?}");
         assert!(pressure["disk"]["free_bytes"].as_u64().is_some());
         assert!(pressure["disk"]["used_bytes"].as_u64().is_some());
+        assert!(pressure["system_temp"]["free_bytes"].as_u64().is_some());
         let roots = pressure["roots"].as_array().expect("roots");
         let root = |name: &str| {
             roots

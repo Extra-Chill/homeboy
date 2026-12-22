@@ -78,6 +78,10 @@ pub struct LoadUsage {
 pub struct PressureReport {
     pub schema: String,
     pub disk: Option<VolumeUsage>,
+    /// The filesystem holding the system temp directory, often a small tmpfs
+    /// separate from `disk`. Absent from reports older runners serve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_temp: Option<VolumeUsage>,
     pub memory: Option<SystemMemory>,
     pub load: Option<LoadUsage>,
     pub roots: Vec<RootUsage>,
@@ -140,6 +144,7 @@ pub fn pressure_report(
     Ok(PressureReport {
         schema: PRESSURE_SCHEMA.to_string(),
         disk: volume_usage(&data),
+        system_temp: volume_usage(&system_temp_dir()),
         memory: probe_system_memory(),
         load: load_usage(),
         roots: root_sizes(roots, budget, &RECORD),
@@ -258,6 +263,15 @@ fn walk(name: String, root: PathBuf, deadline: Instant) -> RootUsage {
     usage
 }
 
+/// The host-wide temp directory, not this process's job-scoped `TMPDIR`.
+fn system_temp_dir() -> PathBuf {
+    if cfg!(unix) {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    }
+}
+
 fn volume_usage(data: &Path) -> Option<VolumeUsage> {
     // The data root may not exist yet; measure its nearest existing ancestor.
     let probe = data.ancestors().find(|path| path.exists())?;
@@ -298,6 +312,27 @@ fn load_usage() -> Option<LoadUsage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn pressure_report_includes_the_system_temp_filesystem() {
+        crate::test_support::with_isolated_home(|_| {
+            let report = pressure_report(None, Duration::ZERO).unwrap();
+            let mut wire = serde_json::to_value(&report).unwrap();
+            let temp = &wire["system_temp"];
+            assert_eq!(temp["path"], "/tmp");
+            for field in ["total", "used", "free"] {
+                for unit in ["bytes", "inodes"] {
+                    assert!(temp[format!("{field}_{unit}")].is_u64(), "{temp}");
+                }
+            }
+            // Reports from runners that predate the field still parse.
+            wire.as_object_mut().unwrap().remove("system_temp");
+            let older: PressureReport = serde_json::from_value(wire).unwrap();
+            assert!(older.system_temp.is_none());
+        });
+    }
+
     #[cfg(unix)]
     #[test]
     fn walk_does_not_follow_links_and_records_totals() {

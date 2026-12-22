@@ -90,6 +90,11 @@ to default resolution: if `HOMEBOY_RUNTIME_TMPDIR` is set, that root is the only
 one swept, and any residue under the config root is reported by
 `homeboy cleanup retained-storage`.
 
+`HOMEBOY_HOST_RUNTIME_TMPDIR` is set by Homeboy, not operators. An isolated gate
+gets its own data root, which is too deep for a Unix-socket-safe `TMPDIR`, so
+Homeboy names the host's runtime temp root in this variable. See
+[temp placement](../cleanup-retention.md#runtime-temp-root-relocation).
+
 ### `PlacementConfig`
 
 - `local` — Whether workloads may run on this host: `allowed` (default) or `denied`.
