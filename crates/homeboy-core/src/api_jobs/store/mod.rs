@@ -864,26 +864,60 @@ impl JobStore {
         Ok(())
     }
 
-    /// Mutate one exact job, loading retained history only for this operation.
+    /// Mutate one exact job, live or retained, and commit only that job.
+    /// The mutation works on a copy that replaces the live entry once it is
+    /// durable, so a failure needs no rollback.
     pub(super) fn durable_job_transaction<T>(
         &self,
         job_id: Uuid,
-        mutation: impl FnOnce(&mut JobStoreInner) -> Result<T>,
+        mutation: impl FnOnce(&mut StoredJob) -> Result<T>,
     ) -> Result<T> {
-        self.durable_transaction(|inner| {
-            if !inner.jobs.contains_key(&job_id) {
-                let mut stored = self.read_stored_job(inner, job_id, true)?.into_owned();
-                if let Some(persistence) = &self.persistence {
-                    persistence
-                        .synced
-                        .lock()
-                        .expect("store sync mutex poisoned")
-                        .include_job(&mut stored)?;
-                }
-                inner.jobs.insert(job_id, stored);
-            }
-            mutation(inner)
-        })
+        let transaction = self.begin_durable_transaction()?;
+        let mut inner = self.inner.lock().expect("job store mutex poisoned");
+        if let Some(persistence) = &self.persistence {
+            self.reload_durable_snapshot_already_locked(&persistence.path, &mut inner)?;
+        }
+        let mut stored = self.read_stored_job(&inner, job_id, true)?.into_owned();
+        let output = mutation(&mut stored)?;
+        if let Some(persistence) = &self.persistence {
+            #[cfg(test)]
+            self.take_injected_write_failure()?;
+            let terminal_delivery = step_terminal_delivery(&stored)?;
+            sql_store::commit_sql_job(
+                persistence
+                    .connection()?
+                    .as_mut()
+                    .expect("initialized store connection"),
+                &persistence.path,
+                &mut stored,
+                &persistence.synced,
+                terminal_delivery.as_ref(),
+            )?;
+        }
+        if self.persistence.is_some() && stored.job.status.is_terminal() {
+            inner.jobs.remove(&job_id);
+        } else {
+            inner.jobs.insert(job_id, stored);
+        }
+        drop(inner);
+        drop(transaction);
+        self.health_revision.fetch_add(1, Ordering::Release);
+        Ok(output)
+    }
+
+    #[cfg(test)]
+    fn take_injected_write_failure(&self) -> Result<()> {
+        match self.durable_write_failures.fetch_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |remaining| remaining.checked_sub(1),
+        ) {
+            Ok(_) => Err(Error::internal_io(
+                "injected durable store write failure",
+                None,
+            )),
+            Err(_) => Ok(()),
+        }
     }
 
     /// Commit the supplied authoritative in-memory state. The caller holds the
@@ -894,51 +928,15 @@ impl JobStore {
             return Ok(());
         };
         #[cfg(test)]
-        if self
-            .durable_write_failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                remaining.checked_sub(1)
-            })
-            .is_ok()
-        {
-            return Err(Error::internal_io(
-                "injected durable store write failure",
-                None,
-            ));
-        }
+        self.take_injected_write_failure()?;
         // Move the view out instead of cloning it: compaction and the commit
         // work on the owned snapshot, and it is moved back whatever happens.
         // Callers restore their pre-mutation copy when this returns an error.
         // Capture terminal evidence before compaction can remove a newly
         // reconciled row. It commits in the same transaction as that removal.
         let mut terminal_deliveries = Vec::new();
-        for stored in inner
-            .jobs
-            .values()
-            .filter(|stored| stored.job.status.is_terminal())
-        {
-            let Some(controller) = &stored.controller_job else {
-                continue;
-            };
-            if controller.job_type != crate::daemon::step_job::STEP_JOB_TYPE {
-                continue;
-            }
-            let error = (stored.job.status == JobStatus::Failed).then(|| {
-                stored.events.iter().rev().find(|event| event.kind == JobEventKind::Error)
-                    .map(|event| serde_json::json!({"message": event.message, "data": event.data}))
-                    .unwrap_or_else(|| serde_json::json!({"message": "step failed during recovery", "stale_reason": stored.job.stale_reason}))
-            });
-            if let Some(delivery) = crate::daemon::step_job::terminal_delivery(
-                &stored.job.id.to_string(),
-                &controller.request,
-                controller.checkpoint.as_ref(),
-                Some(stored.job.status),
-                error,
-                controller.cancellation_requested || stored.job.status == JobStatus::Cancelled,
-                stored.daemon_scope.as_ref(),
-            )? {
-                terminal_deliveries.push(delivery);
-            }
+        for stored in inner.jobs.values() {
+            terminal_deliveries.extend(step_terminal_delivery(stored)?);
         }
         let mut durable = DurableJobStore {
             jobs: std::mem::take(&mut inner.jobs).into_values().collect(),
@@ -2291,7 +2289,20 @@ impl JobStore {
         job_id: Uuid,
         reason: String,
     ) -> Result<Job> {
-        self.durable_job_transaction(job_id, |inner| {
+        // Settling a parent also cancels its children, so this is not a
+        // one-job transaction. A retained job already holds its answer.
+        self.durable_transaction(|inner| {
+            if !inner.jobs.contains_key(&job_id) {
+                let mut stored = self.read_stored_job(inner, job_id, true)?.into_owned();
+                if let Some(persistence) = &self.persistence {
+                    persistence
+                        .synced
+                        .lock()
+                        .expect("store sync mutex poisoned")
+                        .include_job(&mut stored)?;
+                }
+                inner.jobs.insert(job_id, stored);
+            }
             self.request_controller_cancellation_locked(inner, job_id, reason, false)
         })
     }
@@ -2877,8 +2888,8 @@ impl JobStore {
         message: Option<String>,
         data: Option<Value>,
     ) -> Result<JobEvent> {
-        self.durable_job_transaction(job_id, |inner| {
-            Self::append_event_already_locked(self, inner, job_id, kind, message, data)
+        self.durable_job_transaction(job_id, |stored| {
+            self.append_event_to(stored, kind, message, data)
         })
     }
 
@@ -3084,19 +3095,13 @@ impl JobStore {
         job_id: Uuid,
         recovery: bool,
     ) -> Result<ControllerJobState> {
-        self.durable_job_transaction(job_id, |inner| {
+        self.durable_job_transaction(job_id, |stored| {
             if self.controller_completion_pending(job_id)? {
                 return Err(Error::validation_invalid_argument("job_id", "completed controller execution is awaiting terminal persistence; refusing replay", Some(job_id.to_string()), None));
             }
             let repeat_recovery_is_safe = recovery
-                && inner.jobs.get(&job_id).is_some_and(|stored| {
-                    let ownership = stored_job_execution_liveness(stored, &local_child_liveness);
-                    ownership.allows_repeat_recovery(stored.local_child.is_some())
-                });
-            let stored = inner
-                .jobs
-                .get_mut(&job_id)
-                .ok_or_else(|| job_not_found(job_id))?;
+                && stored_job_execution_liveness(stored, &local_child_liveness)
+                    .allows_repeat_recovery(stored.local_child.is_some());
             let controller = stored.controller_job.as_mut().ok_or_else(|| {
                 Error::validation_invalid_argument(
                     "job_id",
@@ -3151,14 +3156,10 @@ impl JobStore {
         &self,
         job_id: Uuid,
     ) -> Result<ControllerJobStartOutcome> {
-        self.durable_job_transaction(job_id, |inner| {
+        self.durable_job_transaction(job_id, |stored| {
             if self.controller_completion_pending(job_id)? {
                 return Err(Error::validation_invalid_argument("job_id", "completed controller execution is awaiting terminal persistence; refusing replay", Some(job_id.to_string()), None));
             }
-            let stored = inner
-                .jobs
-                .get_mut(&job_id)
-                .ok_or_else(|| job_not_found(job_id))?;
             let controller = stored.controller_job.as_mut().ok_or_else(|| {
                 Error::validation_invalid_argument(
                     "job_id",
@@ -3959,11 +3960,7 @@ impl JobStore {
         message: impl Into<String>,
     ) -> Result<Job> {
         let message = message.into();
-        let terminal_owner_lease = self.durable_job_transaction(job_id, |inner| {
-            let stored = inner
-                .jobs
-                .get_mut(&job_id)
-                .ok_or_else(|| job_not_found(job_id))?;
+        let terminal_owner_lease = self.durable_job_transaction(job_id, |stored| {
             // Cancellation may be retried after the daemon has already recorded it.
             // It is a no-op so callers receive the authoritative terminal job without
             // adding a duplicate cancellation event.
@@ -4003,31 +4000,18 @@ impl JobStore {
             if next_status.is_terminal() {
                 stored.job.finished_at_ms = Some(now);
             }
-            Self::append_event_already_locked(
-                self,
-                inner,
-                job_id,
+            self.append_event_to(
+                stored,
                 JobEventKind::Status,
                 Some(message),
                 Some(serde_json::json!({ "status": next_status })),
             )?;
-            let job = inner
-                .jobs
-                .get(&job_id)
-                .map(|stored| stored.job.clone())
-                .ok_or_else(|| job_not_found(job_id))?;
-            let owner_lease = next_status
-                .is_terminal()
-                .then(|| {
-                    inner.jobs.get(&job_id).and_then(|stored| {
-                        stored
-                            .local_runner
-                            .as_ref()
-                            .and_then(|runner| runner.workspace_owner_lease.clone())
-                    })
-                })
-                .flatten();
-            Ok((job, owner_lease))
+            let owner_lease = stored
+                .local_runner
+                .as_ref()
+                .filter(|_| next_status.is_terminal())
+                .and_then(|runner| runner.workspace_owner_lease.clone());
+            Ok((stored.job.clone(), owner_lease))
         })?;
         // The terminal job is already durable. Cleanup is intentionally best
         // effort so an authority-store I/O failure cannot hide its outcome.
@@ -4596,11 +4580,7 @@ impl JobStore {
         message: Option<String>,
         data: Option<Value>,
     ) -> Result<JobEvent> {
-        self.durable_job_transaction(job_id, |inner| {
-            let stored = inner
-                .jobs
-                .get_mut(&job_id)
-                .ok_or_else(|| job_not_found(job_id))?;
+        self.durable_job_transaction(job_id, |stored| {
             if !stored.job.status.is_terminal() {
                 return Err(Error::validation_invalid_argument(
                     "status",
@@ -4637,6 +4617,17 @@ impl JobStore {
             .jobs
             .get_mut(&job_id)
             .ok_or_else(|| job_not_found(job_id))?;
+        self.append_event_to(stored, kind, message, data)
+    }
+
+    fn append_event_to(
+        &self,
+        stored: &mut StoredJob,
+        kind: JobEventKind,
+        message: Option<String>,
+        data: Option<Value>,
+    ) -> Result<JobEvent> {
+        let job_id = stored.job.id;
         if kind != JobEventKind::Status && stored.job.status.is_terminal() {
             return Err(Error::validation_invalid_argument(
                 "status",
@@ -4672,6 +4663,32 @@ impl JobStore {
         stored.job.updated_at_ms = event.timestamp_ms;
         Ok(event)
     }
+}
+
+/// Terminal evidence a settled step job owes its consumer, if any.
+fn step_terminal_delivery(
+    stored: &StoredJob,
+) -> Result<Option<crate::daemon::step_job::StepTerminalDelivery>> {
+    let Some(controller) = stored.controller_job.as_ref().filter(|controller| {
+        stored.job.status.is_terminal()
+            && controller.job_type == crate::daemon::step_job::STEP_JOB_TYPE
+    }) else {
+        return Ok(None);
+    };
+    let error = (stored.job.status == JobStatus::Failed).then(|| {
+        stored.events.iter().rev().find(|event| event.kind == JobEventKind::Error)
+            .map(|event| serde_json::json!({"message": event.message, "data": event.data}))
+            .unwrap_or_else(|| serde_json::json!({"message": "step failed during recovery", "stale_reason": stored.job.stale_reason}))
+    });
+    crate::daemon::step_job::terminal_delivery(
+        &stored.job.id.to_string(),
+        &controller.request,
+        controller.checkpoint.as_ref(),
+        Some(stored.job.status),
+        error,
+        controller.cancellation_requested || stored.job.status == JobStatus::Cancelled,
+        stored.daemon_scope.as_ref(),
+    )
 }
 
 fn controller_submission_fingerprint(state: &ControllerJobState) -> String {

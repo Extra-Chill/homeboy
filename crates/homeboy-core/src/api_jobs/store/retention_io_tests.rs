@@ -199,8 +199,8 @@ fn retention_io_tracks_changed_jobs_not_protected_payloads() {
         store.compact_retained_history().unwrap()
     });
     store
-        .durable_job_transaction(old.id, |inner| {
-            inner.jobs.get_mut(&old.id).unwrap().job.finished_at_ms = Some(1);
+        .durable_job_transaction(old.id, |stored| {
+            stored.job.finished_at_ms = Some(1);
             Ok(())
         })
         .unwrap();
@@ -232,4 +232,53 @@ fn retention_io_tracks_changed_jobs_not_protected_payloads() {
         sql_store::terminal_totals(connection, &path).unwrap(),
         expected
     );
+}
+
+/// A progress save costs its own job, however many live jobs and submissions
+/// share the store (#21074).
+#[test]
+fn event_append_serializes_only_its_own_job() {
+    const OTHERS: usize = 50;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join(crate::paths::OBSERVATION_DB_FILENAME);
+    let store = JobStore::open_without_reconciliation(&path).unwrap();
+    for n in 0..OTHERS {
+        store.create(format!("live job {n}"));
+    }
+    store
+        .durable_transaction(|inner| {
+            for n in 0..OTHERS {
+                inner.controller_submissions.insert(
+                    format!("submission {n}"),
+                    ControllerJobSubmission {
+                        fingerprint: "fingerprint".into(),
+                        job_id: Uuid::new_v4(),
+                        terminal_job: None,
+                    },
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    let job = store.create("appending job");
+    store.start(job.id).unwrap();
+
+    let before = sql_store::ROWS_SERIALIZED.get();
+    store
+        .append_event(job.id, JobEventKind::Progress, None, None)
+        .unwrap();
+    assert_eq!(sql_store::ROWS_SERIALIZED.get() - before, 1);
+
+    // The narrow commit leaves the other rows and the sync state intact: a
+    // whole-store commit that changes nothing afterwards writes nothing.
+    let committed = sql_store::store_generation_at_path(&path).unwrap();
+    store.durable_transaction(|_| Ok(())).unwrap();
+    assert_eq!(
+        sql_store::store_generation_at_path(&path).unwrap(),
+        committed
+    );
+    let reopened = JobStore::open_without_reconciliation(&path).unwrap();
+    let inner = reopened.inner.lock().unwrap();
+    assert_eq!(inner.jobs.len(), OTHERS + 1);
+    assert_eq!(inner.controller_submissions.len(), OTHERS);
 }

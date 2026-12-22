@@ -10,7 +10,9 @@
 //! `JobStoreInner` stays the in-memory view. [`SqlSyncState`] remembers what
 //! this process last read or wrote (a content digest per job, the event
 //! sequences per job, a digest per submission) so a commit can diff the
-//! in-memory view against the database without re-reading it.
+//! in-memory view against the database without re-reading it. A mutation of
+//! one job commits through [`commit_sql_job`], which diffs only that job;
+//! [`commit_sql_store`] diffs the whole view.
 //!
 //! The v32-to-v33 observation-store upgrade leaves daemon tables and jobs
 //! in place, including jobs that were in flight.
@@ -47,13 +49,7 @@ pub(super) struct SqlSyncState {
 impl SqlSyncState {
     /// Baseline for an exact historical mutation; dropped again after commit.
     pub(super) fn include_job(&mut self, stored: &mut StoredJob) -> Result<()> {
-        self.jobs.insert(
-            stored.job.id,
-            SyncedJob {
-                body_digest: digest(&job_row_body(stored)?),
-                event_sequences: stored.events.iter().map(|event| event.sequence).collect(),
-            },
-        );
+        self.jobs.insert(stored.job.id, SyncedJob::of(stored)?);
         Ok(())
     }
 }
@@ -64,6 +60,22 @@ struct SyncedJob {
     /// Event sequences persisted for this job. Events are append-only apart
     /// from retention, which removes the oldest, so sequences identify them.
     event_sequences: Vec<u64>,
+}
+
+impl SyncedJob {
+    fn of(stored: &mut StoredJob) -> Result<Self> {
+        Ok(Self {
+            body_digest: digest(&job_row_body(stored)?),
+            event_sequences: stored.events.iter().map(|event| event.sequence).collect(),
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Job and submission rows this thread serialized, so tests can bound the
+    /// work of one commit.
+    pub(super) static ROWS_SERIALIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn digest(text: &str) -> u64 {
@@ -83,6 +95,8 @@ fn store_error(path: &Path, operation: &str, error: rusqlite::Error) -> Error {
 /// The row body of a job: the whole `StoredJob` except its events, which are
 /// rows of their own.
 fn job_row_body(stored: &mut StoredJob) -> Result<String> {
+    #[cfg(test)]
+    ROWS_SERIALIZED.with(|rows| rows.set(rows.get() + 1));
     let events = std::mem::take(&mut stored.events);
     let body = serde_json::to_string(&*stored);
     stored.events = events;
@@ -607,6 +621,8 @@ fn compaction_digest(compaction: &Option<JobStoreCompactionEvidence>) -> Result<
 }
 
 fn submission_body<T: serde::Serialize>(submission: &T) -> Result<String> {
+    #[cfg(test)]
+    ROWS_SERIALIZED.with(|rows| rows.set(rows.get() + 1));
     serde_json::to_string(submission).map_err(|error| serialize_error(error, "job submission"))
 }
 
@@ -635,6 +651,105 @@ fn expired_tombstones(durable: &DurableJobStore) -> Vec<ReplayTombstone> {
     tombstones
 }
 
+/// Write one job's row and events where they differ from `prior`, the state
+/// the database holds. Returns the new state and whether anything changed.
+fn write_job(
+    transaction: &Transaction<'_>,
+    path: &Path,
+    stored: &mut StoredJob,
+    prior: Option<&SyncedJob>,
+) -> Result<(SyncedJob, bool)> {
+    let sql =
+        |operation: &'static str| move |error: rusqlite::Error| store_error(path, operation, error);
+    let mut changed = false;
+    let id = stored.job.id;
+    let body = job_row_body(stored)?;
+    let body_digest = digest(&body);
+    let id_text = id.to_string();
+    if prior.map(|prior| prior.body_digest) != Some(body_digest) {
+        if let Some(controller) = &stored.controller_job {
+            if controller.job_type == crate::daemon::step_job::STEP_JOB_TYPE {
+                if let Some(delivery) = crate::daemon::step_job::terminal_delivery(
+                    &id.to_string(),
+                    &controller.request,
+                    controller.checkpoint.as_ref(),
+                    stored.job.status.is_terminal().then_some(stored.job.status),
+                    None,
+                    controller.cancellation_requested,
+                    stored.daemon_scope.as_ref(),
+                )? {
+                    super::store::terminal_delivery::retain_on(transaction, &delivery, false)?;
+                }
+            }
+        }
+        changed = true;
+        transaction
+                .prepare_cached(
+                    "INSERT INTO daemon_jobs (job_id, status, active, created_at_ms, updated_at_ms, body)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(job_id) DO UPDATE SET
+                         status = excluded.status,
+                         active = excluded.active,
+                         created_at_ms = excluded.created_at_ms,
+                         updated_at_ms = excluded.updated_at_ms,
+                         body = excluded.body",
+                )
+                .and_then(|mut statement| {
+                    statement.execute(params![
+                        id_text,
+                        stored.job.status.as_str(),
+                        !stored.job.status.is_terminal() as i64,
+                        stored.job.created_at_ms as i64,
+                        stored.job.updated_at_ms as i64,
+                        body,
+                    ])
+                })
+                .map_err(sql("write daemon job"))?;
+    }
+
+    let sequences: Vec<u64> = stored.events.iter().map(|event| event.sequence).collect();
+    let prior_sequences = prior.map(|prior| prior.event_sequences.as_slice());
+    if prior_sequences != Some(sequences.as_slice()) {
+        changed = true;
+        let persisted: HashSet<u64> = prior_sequences
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .collect();
+        let current: HashSet<u64> = sequences.iter().copied().collect();
+        for event in &stored.events {
+            if persisted.contains(&event.sequence) {
+                continue;
+            }
+            let event_body = serde_json::to_string(event)
+                .map_err(|error| serialize_error(error, "daemon job event"))?;
+            transaction
+                .prepare_cached(
+                    "INSERT INTO daemon_job_events (job_id, sequence, body)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(job_id, sequence) DO UPDATE SET body = excluded.body",
+                )
+                .and_then(|mut statement| {
+                    statement.execute(params![id_text, event.sequence as i64, event_body])
+                })
+                .map_err(sql("insert daemon job event"))?;
+        }
+        for sequence in persisted.difference(&current) {
+            transaction
+                .prepare_cached("DELETE FROM daemon_job_events WHERE job_id = ?1 AND sequence = ?2")
+                .and_then(|mut statement| statement.execute(params![id_text, *sequence as i64]))
+                .map_err(sql("delete daemon job event"))?;
+        }
+    }
+    Ok((
+        SyncedJob {
+            body_digest,
+            event_sequences: sequences,
+        },
+        changed,
+    ))
+}
+
 /// Write the difference between `durable` and the database state described by
 /// `baseline`, then bump the commit generation. Returns the new sync state.
 fn write_changes(
@@ -657,94 +772,9 @@ fn write_changes(
 
     for stored in &mut durable.jobs {
         let id = stored.job.id;
-        let body = job_row_body(stored)?;
-        let body_digest = digest(&body);
-        let prior = baseline.jobs.get(&id);
-        let id_text = id.to_string();
-        if prior.map(|prior| prior.body_digest) != Some(body_digest) {
-            if let Some(controller) = &stored.controller_job {
-                if controller.job_type == crate::daemon::step_job::STEP_JOB_TYPE {
-                    if let Some(delivery) = crate::daemon::step_job::terminal_delivery(
-                        &id.to_string(),
-                        &controller.request,
-                        controller.checkpoint.as_ref(),
-                        stored.job.status.is_terminal().then_some(stored.job.status),
-                        None,
-                        controller.cancellation_requested,
-                        stored.daemon_scope.as_ref(),
-                    )? {
-                        super::store::terminal_delivery::retain_on(transaction, &delivery, false)?;
-                    }
-                }
-            }
-            changed = true;
-            transaction
-                .prepare_cached(
-                    "INSERT INTO daemon_jobs (job_id, status, active, created_at_ms, updated_at_ms, body)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(job_id) DO UPDATE SET
-                         status = excluded.status,
-                         active = excluded.active,
-                         created_at_ms = excluded.created_at_ms,
-                         updated_at_ms = excluded.updated_at_ms,
-                         body = excluded.body",
-                )
-                .and_then(|mut statement| {
-                    statement.execute(params![
-                        id_text,
-                        stored.job.status.as_str(),
-                        !stored.job.status.is_terminal() as i64,
-                        stored.job.created_at_ms as i64,
-                        stored.job.updated_at_ms as i64,
-                        body,
-                    ])
-                })
-                .map_err(sql("write daemon job"))?;
-        }
-
-        let sequences: Vec<u64> = stored.events.iter().map(|event| event.sequence).collect();
-        let prior_sequences = prior.map(|prior| prior.event_sequences.as_slice());
-        if prior_sequences != Some(sequences.as_slice()) {
-            changed = true;
-            let persisted: HashSet<u64> = prior_sequences
-                .unwrap_or_default()
-                .iter()
-                .copied()
-                .collect();
-            let current: HashSet<u64> = sequences.iter().copied().collect();
-            for event in &stored.events {
-                if persisted.contains(&event.sequence) {
-                    continue;
-                }
-                let event_body = serde_json::to_string(event)
-                    .map_err(|error| serialize_error(error, "daemon job event"))?;
-                transaction
-                    .prepare_cached(
-                        "INSERT INTO daemon_job_events (job_id, sequence, body)
-                         VALUES (?1, ?2, ?3)
-                         ON CONFLICT(job_id, sequence) DO UPDATE SET body = excluded.body",
-                    )
-                    .and_then(|mut statement| {
-                        statement.execute(params![id_text, event.sequence as i64, event_body])
-                    })
-                    .map_err(sql("insert daemon job event"))?;
-            }
-            for sequence in persisted.difference(&current) {
-                transaction
-                    .prepare_cached(
-                        "DELETE FROM daemon_job_events WHERE job_id = ?1 AND sequence = ?2",
-                    )
-                    .and_then(|mut statement| statement.execute(params![id_text, *sequence as i64]))
-                    .map_err(sql("delete daemon job event"))?;
-            }
-        }
-        next.jobs.insert(
-            id,
-            SyncedJob {
-                body_digest,
-                event_sequences: sequences,
-            },
-        );
+        let (synced, job_changed) = write_job(transaction, path, stored, baseline.jobs.get(&id))?;
+        changed |= job_changed;
+        next.jobs.insert(id, synced);
     }
 
     for id in baseline.jobs.keys() {
@@ -880,6 +910,64 @@ pub(super) fn commit_sql_store(
     durable.expired_submission_keys.clear();
     durable.expired_controller_submissions.clear();
     *synced.lock().expect("store sync mutex poisoned") = next;
+    Ok(())
+}
+
+/// Commit one job as one SQLite transaction, leaving every other row alone.
+/// `synced` advances with the commit while it still describes the database.
+/// When another process has written since, the job's prior state is re-read
+/// here and the sync state is invalidated, so the next transaction reloads.
+/// On error neither the database nor `synced` changes.
+pub(super) fn commit_sql_job(
+    connection: &mut Connection,
+    path: &Path,
+    stored: &mut StoredJob,
+    synced: &std::sync::Mutex<SqlSyncState>,
+    terminal_delivery: Option<&crate::daemon::step_job::StepTerminalDelivery>,
+) -> Result<()> {
+    let mut synced = synced.lock().expect("store sync mutex poisoned");
+    let id = stored.job.id;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| store_error(path, "begin daemon job commit", error))?;
+    let read_generation = || {
+        read_store_generation(&transaction)
+            .map_err(|error| store_error(path, "read daemon job store generation", error))
+    };
+    let current = synced.generation.is_some() && synced.generation == read_generation()?;
+    let reread;
+    let prior = match synced.jobs.get(&id).filter(|_| current) {
+        Some(prior) => Some(prior),
+        None => {
+            reread = read_job_readonly(&transaction, path, id, true)?
+                .map(|mut stored| SyncedJob::of(&mut stored))
+                .transpose()?;
+            reread.as_ref()
+        }
+    };
+    if let Some(delivery) = terminal_delivery {
+        super::store::terminal_delivery::retain_on(&transaction, delivery, false)?;
+    }
+    let (next, changed) = write_job(&transaction, path, stored, prior)?;
+    if changed {
+        transaction
+            .execute(
+                "UPDATE daemon_store_state SET generation = generation + 1 WHERE id = 1",
+                [],
+            )
+            .map_err(|error| store_error(path, "advance daemon job store generation", error))?;
+    }
+    let generation = read_generation()?;
+    transaction
+        .commit()
+        .map_err(|error| store_error(path, "commit daemon job", error))?;
+    synced.generation = generation.filter(|_| current);
+    // Terminal rows remain durable, but are no longer part of the live baseline.
+    if stored.job.status.is_terminal() {
+        synced.jobs.remove(&id);
+    } else {
+        synced.jobs.insert(id, next);
+    }
     Ok(())
 }
 

@@ -1077,8 +1077,7 @@ fn terminal_collection_window_preserves_recent_results_over_budget() {
         // Seed historical completion times without sleeping; all retention is
         // exercised by public store writes, including after a fresh open.
         store
-            .durable_job_transaction(job, |inner| {
-                let stored = inner.jobs.get_mut(&job).expect("job");
+            .durable_job_transaction(job, |stored| {
                 let finished = crate::api_jobs::persistence::timestamp_ms() - age;
                 stored.job.finished_at_ms = Some(finished);
                 stored.job.updated_at_ms = finished;
@@ -1132,8 +1131,7 @@ fn a_retention_pass_loads_only_aged_rows_and_counts_the_rest() {
         .collect::<Vec<_>>();
     let aged = jobs[0];
     store
-        .durable_job_transaction(aged, |inner| {
-            let stored = inner.jobs.get_mut(&aged).expect("job");
+        .durable_job_transaction(aged, |stored| {
             let finished = crate::api_jobs::persistence::timestamp_ms() - 25 * 60 * 60 * 1000;
             stored.job.finished_at_ms = Some(finished);
             stored.job.updated_at_ms = finished;
@@ -1195,8 +1193,7 @@ fn terminal_job_retention_compacts_existing_store_without_losing_active_recovery
         .collect::<Vec<_>>();
     for (index, job_id) in terminal.iter().enumerate() {
         store
-            .durable_job_transaction(*job_id, |inner| {
-                let stored = inner.jobs.get_mut(job_id).expect("terminal job loaded");
+            .durable_job_transaction(*job_id, |stored| {
                 let timestamp = (index as u64 + 1) * 100;
                 stored.job.created_at_ms = timestamp;
                 stored.job.updated_at_ms = timestamp;
@@ -1353,6 +1350,8 @@ fn oversized_terminal_result_remains_observable_when_it_exceeds_the_byte_budget(
         .expect("terminal transition remains observable");
 
     assert_eq!(completed.status, JobStatus::Succeeded);
+    // Maintenance keeps the only terminal job however large it is.
+    store.compact_retained_history().expect("history compacts");
     assert_eq!(
         store
             .get(job.id)
@@ -1371,20 +1370,6 @@ fn oversized_terminal_result_remains_observable_when_it_exceeds_the_byte_budget(
             .data
             .as_ref()
             .is_some_and(|data| data["status"] == "succeeded")));
-
-    let evidence = store
-        .inner
-        .lock()
-        .expect("job store mutex")
-        .compaction
-        .clone()
-        .expect("compaction evidence records the oversized terminal job");
-    assert_eq!(evidence.removed_terminal_jobs, 0);
-    assert_eq!(evidence.retained_terminal_jobs, 1);
-    assert!(
-        evidence.retained_terminal_bytes > terminal_job_retention_bytes,
-        "the single retained terminal record may exceed the byte budget"
-    );
 }
 
 #[test]

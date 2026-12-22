@@ -2338,11 +2338,9 @@ fn supervise_terminal_cook_worker(
                 let mut progress = progress;
                 if let Ok(record) = agent_task_lifecycle::exact_record(&request.run_id) {
                     if let Some(live) = agent_task_lifecycle::cook_live_phase(&record) {
-                        progress["live_phase"] = serde_json::json!(live);
-                        if let Some(wait) = live.admission_wait {
-                            progress["waiting_for"] = serde_json::json!(wait.waiting_for);
-                            progress["next_check_at"] = serde_json::json!(wait.next_check_at);
-                        }
+                        progress = crate::agents::agent_task_service::terminal_cook_worker_progress(
+                            progress, &live,
+                        );
                     }
                 }
                 return Ok(WorkJobStep::Continue {
