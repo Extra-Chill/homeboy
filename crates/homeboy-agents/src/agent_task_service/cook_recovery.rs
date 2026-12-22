@@ -2031,10 +2031,8 @@ fn capacity_stopped_cook(record: &agent_task_lifecycle::AgentTaskRunRecord) -> b
     record.state() == homeboy_lifecycle_contract::RunExecutionState::Failed
         && record.metadata["cook_id"].is_string()
         && homeboy_core::admission_verdict::AdmissionVerdict::for_refusal(
-            record.metadata["pre_execution_failure"]["error_code"]
-                .as_str()
-                .unwrap_or_default(),
-            &record.metadata["pre_execution_failure"]["details"],
+            record.runner_phase().failure_code().unwrap_or_default(),
+            &record.runner_phase().failure()["details"],
         )
         .is_wait()
 }
@@ -2270,10 +2268,8 @@ fn plan_cook_recovery_for_cook(
     let step = match step {
         CookRecoveryStep::None { reason }
             if homeboy_core::admission_verdict::AdmissionVerdict::for_refusal(
-                record.metadata["pre_execution_failure"]["error_code"]
-                    .as_str()
-                    .unwrap_or_default(),
-                &record.metadata["pre_execution_failure"]["details"],
+                record.runner_phase().failure_code().unwrap_or_default(),
+                &record.runner_phase().failure()["details"],
             )
             .is_wait() =>
         {
@@ -5787,11 +5783,12 @@ mod tests {
             homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
             serde_json::json!({
                 "cook_id": "cook-17384",
-                "kind": "lab_offload_controller_proxy",
-                "phase": "retry",
                 "cook_progress": { "phase": "terminal" },
             }),
         );
+        let phase = record.runner_phase_for_test();
+        phase.kind = Some(crate::agent_task_lifecycle::LabRecordKind::LabOffloadControllerProxy);
+        phase.phase = Some("retry".into());
         record.set_runner_binding_for_test(Some("homeboy-lab"), Some("job-17384-transport-retry"));
         use homeboy_control_plane_contract::{ControlPlaneAction, ControlPlaneActionAvailability};
         let resume = eligibility(&record, ControlPlaneAction::Recover);
@@ -5884,13 +5881,17 @@ mod tests {
                 serde_json::json!({"runner_availability": {"reasons": ["capacity_reached"]}}),
             )).unwrap();
             store
-                .mutate_record(run_id, |record| {
+                .advance_runner_phase(run_id, |record, write| {
                     record.metadata["cook_id"] = serde_json::json!("capacity-stopped-cook");
-                    // Simulate a failure written by the old controller.
-                    record.metadata["pre_execution_failure"]["retryable"] =
-                        serde_json::json!(false);
-                    record.metadata["pre_execution_failure"]["failure_classification"] =
-                        serde_json::json!("invalid_input");
+                    // A capacity refusal an earlier controller classified as
+                    // invalid input.
+                    let failure = record
+                        .runner_phase_mut(write)
+                        .pre_execution_failure
+                        .as_mut()
+                        .unwrap();
+                    failure["retryable"] = serde_json::json!(false);
+                    failure["failure_classification"] = serde_json::json!("invalid_input");
                     true
                 })
                 .unwrap();

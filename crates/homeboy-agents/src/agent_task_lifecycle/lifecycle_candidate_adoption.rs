@@ -509,11 +509,15 @@ pub fn candidate_adoption_recovery_outcome(
             && record.latest_executor_evidence.is_none()
             && record.lab_handoff_validation_error().is_none()
             && handoff.runner_job_id.is_none()
-            && record.metadata["phase"] == "handoff_rejected"
+            && record.runner_phase().phase.as_deref() == Some("handoff_rejected")
             && record.provider_executions_consumed() == 0
-            && record.metadata["managed_recovery"]["reason"] == EXPIRED_LAB_HANDOFF_REASON
+            && record
+                .runner_phase()
+                .managed_recovery
+                .as_ref()
+                .is_some_and(|recovery| recovery.reason == EXPIRED_LAB_HANDOFF_REASON)
     });
-    let failure = &record.metadata["pre_execution_failure"];
+    let failure = record.runner_phase().failure();
     let recovery_matches_failure =
         match candidate_adoption_recovery_eligibility(&failure["candidate_adoption_recovery"]) {
             Some(CandidateAdoptionRecoveryEligibility::PreProviderTransportFailure) => matches!(

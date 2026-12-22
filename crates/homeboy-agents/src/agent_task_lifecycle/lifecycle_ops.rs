@@ -1734,7 +1734,7 @@ pub fn transition_execution_placement_for_continuation_in_store(
                 None,
             )
         })?;
-    let pre_provider_failure = record.metadata["pre_execution_failure"].is_object()
+    let pre_provider_failure = record.runner_phase().failure().is_object()
         && record.metadata["provider_executions"]
             .as_array()
             .is_none_or(Vec::is_empty);
@@ -3831,7 +3831,7 @@ pub fn record_provider_execution_terminal_with_model_in_store(
     let run_id = sanitize_run_id(run_id);
     let execution_key = format!("{task_id}:{attempt}");
     let mut found = false;
-    let record = lifecycle_store.mutate_record(&run_id, |record| {
+    let record = lifecycle_store.advance_runner_phase(&run_id, |record, write| {
         let cancelled = record.state() == RunExecutionState::Cancelled;
         let Some(execution) = record
             .ensure_metadata_object()
@@ -3863,13 +3863,9 @@ pub fn record_provider_execution_terminal_with_model_in_store(
         }
         let now = now_timestamp();
         execution["finished_at"] = json!(now);
-        let metadata = record.ensure_metadata_object();
-        metadata.insert("phase".to_string(), json!("provider_done"));
-        metadata.insert(
-            "phase_activity".to_string(),
-            json!("provider exited; harvesting candidate"),
-        );
-        metadata.insert("phase_started_at".to_string(), json!(now));
+        let phase = record.runner_phase_mut(write);
+        phase.enter("provider_done", "provider exited; harvesting candidate");
+        phase.phase_started_at = Some(now);
         found = true;
         true
     })?;
@@ -4855,7 +4851,7 @@ fn candidate_adoption_terminal_state_is_known(
     record: &AgentTaskRunRecord,
 ) -> bool {
     if !CookRunState::of(record).recoverable
-        || record.metadata.get("pre_execution_failure").is_none()
+        || record.runner_phase().pre_execution_failure.is_none()
     {
         return false;
     }
@@ -6038,21 +6034,22 @@ where
             serde_json::to_value(route).expect("notification route is serializable"),
         );
     }
-    let mut retry_origin = ["remote_command", "pre_execution_failure"]
-        .into_iter()
-        .filter_map(|key| {
-            source
-                .metadata
-                .get(key)
-                .map(|value| (key.to_string(), value.clone()))
-        })
-        .chain(source.runner_job_terminal().map(|terminal| {
-            (
-                super::runner_job_terminal::RUNNER_JOB_TERMINAL_KEY.to_string(),
-                serde_json::to_value(terminal).expect("runner job terminal serializes"),
-            )
-        }))
-        .collect::<serde_json::Map<_, _>>();
+    let mut retry_origin = [
+        ("remote_command", source.metadata.get("remote_command")),
+        (
+            "pre_execution_failure",
+            source.runner_phase().pre_execution_failure.as_ref(),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| value.map(|value| (key.to_string(), value.clone())))
+    .chain(source.runner_job_terminal().map(|terminal| {
+        (
+            super::runner_job_terminal::RUNNER_JOB_TERMINAL_KEY.to_string(),
+            serde_json::to_value(terminal).expect("runner job terminal serializes"),
+        )
+    }))
+    .collect::<serde_json::Map<_, _>>();
     for (key, value) in [
         ("runner_id", source.runner_id()),
         ("runner_job_id", source.runner_job_id()),
@@ -6392,12 +6389,10 @@ pub fn artifacts_in_store(
     let latest_executor_evidence = record.latest_executor_evidence.as_ref();
     let mut evidence_refs = aggregate_evidence_refs(aggregate.as_ref(), latest_executor_evidence);
     if aggregate.is_none()
-        && (record.metadata.get("kind").and_then(Value::as_str)
-            == Some("lab_offload_pre_dispatch_failure")
-            || record
-                .tasks
-                .iter()
-                .any(|task| task.task_id == "agent-task-predispatch"))
+        && record
+            .tasks
+            .iter()
+            .any(|task| task.task_id == "agent-task-predispatch")
     {
         evidence_refs.insert(
             0,

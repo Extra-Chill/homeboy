@@ -389,7 +389,10 @@ fn in_flight_daemon_disconnect_outcome_marks_durable_run_detached() {
             .expect("inspectable agent-task record");
         assert_eq!(record.runner_id(), Some("homeboy-lab"));
         assert_eq!(record.runner_job_id(), Some("job-123"));
-        assert_eq!(record.metadata["phase"], "awaiting_runner_result");
+        assert_eq!(
+            record.runner_phase().phase.as_deref(),
+            Some("awaiting_runner_result")
+        );
         assert!(
             homeboy_agents::agent_task_lifecycle::accepted_lab_runner_job_identity("run-123")
                 .expect("read accepted identity")

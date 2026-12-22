@@ -181,7 +181,7 @@ pub(crate) fn recorded_cook_input_error(record: &AgentTaskRunRecord) -> Option<C
 /// The structured errors a failed Cook record carries: its pre-execution
 /// failure and its execution-step (admission) failure.
 fn recorded_errors(record: &AgentTaskRunRecord) -> impl Iterator<Item = (&str, &Value)> {
-    let pre_execution = &record.metadata["pre_execution_failure"];
+    let pre_execution = record.runner_phase().failure();
     static NO_FAILURE: Value = Value::Null;
     let step = record.execution_step_failure().unwrap_or(&NO_FAILURE);
     let step_diagnostic = &step["diagnostic"];

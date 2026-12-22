@@ -116,12 +116,9 @@ fn disconnected_runner_recovery_adopts_terminal_evidence_without_dispatch() {
         let run_id = "agent-task-disconnected-child";
         let mut record = accepted_detached_handoff(run_id);
         record.set_state_for_test(RunExecutionState::Failed);
-        record.ensure_metadata_object().insert(
-            "pre_execution_failure".into(),
-            json!({
-                "error_code": "runner.controller_disconnected", "phase": "lab_handoff"
-            }),
-        );
+        record.runner_phase_for_test().pre_execution_failure = Some(json!({
+            "error_code": "runner.controller_disconnected", "phase": "lab_handoff"
+        }));
         let store = test_lifecycle_store();
         store.write_record(&record).unwrap();
         assert!(disconnected_runner_recovery_available(&record));
@@ -151,12 +148,8 @@ fn disconnected_runner_recovery_preserves_failure_when_unreachable() {
         let run_id = "agent-task-disconnected-child";
         let mut record = accepted_detached_handoff(run_id);
         record.set_state_for_test(RunExecutionState::Failed);
-        record.ensure_metadata_object().insert(
-            "pre_execution_failure".into(),
-            json!({
-                "error_code": "runner.controller_disconnected"
-            }),
-        );
+        record.runner_phase_for_test().pre_execution_failure =
+            Some(json!({"error_code": "runner.controller_disconnected"}));
         let store = test_lifecycle_store();
         store.write_record(&record).unwrap();
         let _provider = RunnerContinuationTestGuard::install(Box::new(ReconciliationProvider {
@@ -265,9 +258,9 @@ fn agent_task_service_harvests_candidate_after_observation_write_loss() {
             if already_failed {
                 rewrite_record_for_test(&record.run_id, |record| {
                     record.set_state_for_test(RunExecutionState::Failed);
-                    record.metadata["pre_execution_failure"] = json!({
+                    record.runner_phase_for_test().pre_execution_failure = Some(json!({
                         "phase": "lab_staging_controller", "message": "database is locked"
-                    });
+                    }));
                 })
                 .unwrap();
             } else {
@@ -280,9 +273,13 @@ fn agent_task_service_harvests_candidate_after_observation_write_loss() {
                 )
                 .unwrap();
                 assert_eq!(preserved.state(), RunExecutionState::Running);
-                assert!(preserved.metadata["pre_execution_failure"].is_null());
+                assert!(preserved.runner_phase().failure().is_null());
                 assert_eq!(
-                    preserved.metadata["transport_follow_up_failure"]["retryable"],
+                    preserved
+                        .runner_phase()
+                        .transport_follow_up_failure
+                        .as_ref()
+                        .unwrap()["retryable"],
                     true
                 );
             }
@@ -319,10 +316,12 @@ fn agent_task_service_harvests_candidate_after_observation_write_loss() {
                 "complete"
             );
             assert_eq!(harvested.outcomes[0].artifacts[0].id, "workspace-diff");
-            assert!(
-                store.read_record(&record.run_id).unwrap().metadata["pre_execution_failure"]
-                    .is_null()
-            );
+            assert!(store
+                .read_record(&record.run_id)
+                .unwrap()
+                .runner_phase()
+                .failure()
+                .is_null());
         });
     }
 }
@@ -542,8 +541,11 @@ fn durable_terminal_run_preserves_parent_mission_and_explicit_handoff_identity()
         let persisted = store.read_record(&record.run_id).unwrap();
         assert_eq!(persisted.state(), RunExecutionState::Failed);
         assert_eq!(
-            persisted.metadata["terminal_transport_recovery"]["execution_context"]["context"]
-                ["accepted_handoff_id"],
+            persisted
+                .runner_phase()
+                .terminal_transport_recovery
+                .as_ref()
+                .unwrap()["execution_context"]["context"]["accepted_handoff_id"],
             "explicit-handoff"
         );
     });
@@ -1281,7 +1283,10 @@ fn detached_cook_attempt_proxy_advances_after_daemon_acceptance() {
     .expect("pre-acceptance attempt record");
 
     assert_eq!(queued.state(), RunExecutionState::Queued);
-    assert_eq!(queued.metadata["phase"], "materializing");
+    assert_eq!(
+        queued.runner_phase().phase.as_deref(),
+        Some("materializing")
+    );
     assert!(queued.runner_job_id().is_none());
 
     let accepted = record_detached_lab_run_in_store(
@@ -1298,10 +1303,13 @@ fn detached_cook_attempt_proxy_advances_after_daemon_acceptance() {
 
     assert_eq!(accepted.run_id, attempt_run_id);
     assert_eq!(accepted.state(), RunExecutionState::Running);
-    assert_eq!(accepted.metadata["phase"], "awaiting_runner_result");
     assert_eq!(
-        accepted.metadata["phase_activity"],
-        "controller handoff complete; awaiting authoritative runner daemon result"
+        accepted.runner_phase().phase.as_deref(),
+        Some("awaiting_runner_result")
+    );
+    assert_eq!(
+        accepted.runner_phase().phase_activity.as_deref(),
+        Some("controller handoff complete; awaiting authoritative runner daemon result")
     );
     assert!(!accepted.state().is_terminal());
     assert!(accepted.metadata.get("runner_queue").is_none());
@@ -1371,15 +1379,18 @@ fn reconcile_accepted_handoff_fails_after_typed_ledger_absence() {
         let terminal = test_lifecycle_store().read_record(run_id).unwrap();
 
         assert_eq!(terminal.state(), RunExecutionState::Failed);
-        assert_eq!(terminal.metadata["phase"], "accepted_lab_runner_job_lost");
         assert_eq!(
-            terminal.metadata["pre_execution_failure"]["error_code"],
+            terminal.runner_phase().phase.as_deref(),
+            Some("accepted_lab_runner_job_lost")
+        );
+        assert_eq!(
+            terminal.runner_phase().failure()["error_code"],
             "runner.job_lost"
         );
         assert!(disconnected_runner_recovery_available(&terminal));
         assert_eq!(status(run_id).expect("pure status"), terminal);
         assert_eq!(
-            terminal.metadata["reconciliation"]["reason"],
+            terminal.runner_phase().reconciliation.as_ref().unwrap()["reason"],
             "runner_job_absent"
         );
         assert_eq!(terminal.provider_executions_consumed(), 0);
@@ -1421,7 +1432,7 @@ fn reconcile_typed_absence_settles_fenced_handoff_as_cancelled() {
         let terminal = test_lifecycle_store().read_record(&record.run_id).unwrap();
         assert_eq!(terminal.state(), RunExecutionState::Cancelled);
         assert_eq!(
-            terminal.metadata["reconciliation"]["reason"],
+            terminal.runner_phase().reconciliation.as_ref().unwrap()["reason"],
             "runner_job_absent"
         );
     });
@@ -1831,7 +1842,7 @@ fn missing_lab_attempt_plan_is_recovered_before_handoff_or_terminalized() {
     .record;
     assert_eq!(terminal.state(), RunExecutionState::Failed);
     assert_eq!(
-        terminal.metadata["pre_execution_failure"]["phase"],
+        terminal.runner_phase().failure()["phase"],
         "lab_attempt_plan_recovery"
     );
     assert!(terminal.runner_job_id().is_none());
@@ -2013,7 +2024,7 @@ fn reachable_running_child_clears_disconnected_liveness_and_refreshes_heartbeat(
         &stub_lab_offload_submission,
     )
     .expect("running proxy");
-    record.annotate_runner_disconnected();
+    record.annotate_runner_disconnected(&SealedWrite::for_test());
     let disconnected_updated_at = record.updated_at.clone();
 
     let mut snapshot = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
@@ -2025,7 +2036,7 @@ fn reachable_running_child_clears_disconnected_liveness_and_refreshes_heartbeat(
     assert_eq!(record.state(), RunExecutionState::Running);
     assert!(!record.runner_disconnected());
     assert!(!record.is_stale_running());
-    assert!(record.metadata.get("retryable").is_none());
+    assert!(record.runner_phase().retryable.is_none());
     assert_ne!(record.updated_at, disconnected_updated_at);
 }
 
@@ -2072,7 +2083,7 @@ fn running_child_snapshot_persists_provider_handle_and_live_log_progress() {
     reconcile_runner_job_snapshot_in_store(&lifecycle_store, &mut record, &snapshot)
         .expect("live reconciliation");
 
-    assert_eq!(record.metadata["phase"], "executing");
+    assert_eq!(record.runner_phase().phase.as_deref(), Some("executing"));
     assert_eq!(record.metadata["provider_state"], "active");
     assert_eq!(record.provider_handles.len(), 1);
     assert_eq!(
@@ -2368,8 +2379,8 @@ fn remote_dispatch_failure_preserves_structured_outcome_details() {
         assert_eq!(loaded.state(), RunExecutionState::Failed);
         assert_eq!(loaded.tasks[0].task_id, "task-a");
         assert_eq!(
-            loaded.metadata["kind"],
-            "lab_offload_remote_dispatch_failure"
+            loaded.runner_phase().kind,
+            Some(LabRecordKind::LabOffloadRemoteDispatchFailure)
         );
         assert_eq!(loaded.runner_id().unwrap_or_default(), "lab-a");
         assert!(std::path::Path::new(&loaded.plan_path).is_file());

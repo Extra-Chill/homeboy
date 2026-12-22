@@ -515,7 +515,8 @@ fn legacy_cached_outcome_is_ignored_when_loading_record() {
     let store = AgentTaskLifecycleStore::new(context.path_roots());
     let mut cook = record(&store, "legacy-outcome", "legacy");
     cook.set_state_for_test(RunExecutionState::Cancelled);
-    cook.metadata["pre_execution_failure"] = json!({"error_code": "transport.disconnected"});
+    cook.runner_phase_for_test().pre_execution_failure =
+        Some(json!({"error_code": "transport.disconnected"}));
     let mut fixture = serde_json::to_value(cook).unwrap();
     fixture["terminal_outcome"] = json!({"kind": "no_change"});
     fixture["recoverable"] = json!(true);

@@ -696,7 +696,7 @@ pub(crate) fn settle_undriven_cook(
     let failed = record.state() != homeboy_lifecycle_contract::RunExecutionState::Succeeded;
     let mut report =
         crate::agent_task_notify::terminal_attempt_report(cook_id, &record.run_id, status);
-    report.stop_reason = record.metadata["pre_execution_failure"]["message"]
+    report.stop_reason = record.runner_phase().failure()["message"]
         .as_str()
         .or_else(|| {
             record
@@ -923,7 +923,7 @@ pub(super) fn run_cook_reported(
                     record =
                         lifecycle_store.read_record(&failure_options.identity.initial_run_id)?;
                 }
-                if record.metadata.get("pre_execution_failure").is_some() {
+                if record.runner_phase().pre_execution_failure.is_some() {
                     return Ok(pre_execution_failure_report(
                         stores,
                         failure_options.identity.cook_id.clone(),

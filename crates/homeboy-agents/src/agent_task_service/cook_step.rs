@@ -399,10 +399,11 @@ pub(super) fn workflow_cook_progress(cook_id: &str) -> Option<Value> {
         "run_id": record.run_id,
         "state": state,
         "phase": record
-            .metadata
-            .get("phase")
-            .or_else(|| record.metadata.get("current_phase"))
-            .cloned()
+            .runner_phase()
+            .phase
+            .as_ref()
+            .map(|phase| json!(phase))
+            .or_else(|| record.metadata.get("current_phase").cloned())
             .unwrap_or_else(|| json!(state)),
         "updated_at": record.updated_at,
         "provider": record.provider_handles.last().map(|handle| &handle.backend),

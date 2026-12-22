@@ -638,16 +638,20 @@ pub fn feedback_delivery(
 
 /// The attempt's recorded failure, bounded for a one-line blocker.
 pub(crate) fn attempt_diagnostic(record: &AgentTaskRunRecord) -> String {
-    let recorded = ["pre_execution_failure", "transport_follow_up_failure"]
-        .into_iter()
-        .find_map(|key| {
-            let failure = &record.metadata[key];
-            let message = failure["message"].as_str()?;
-            Some(match failure["phase"].as_str() {
-                Some(phase) => format!("{phase}: {message}"),
-                None => message.to_string(),
-            })
-        });
+    let phase = record.runner_phase();
+    let recorded = [
+        &phase.pre_execution_failure,
+        &phase.transport_follow_up_failure,
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|failure| {
+        let message = failure["message"].as_str()?;
+        Some(match failure["phase"].as_str() {
+            Some(phase) => format!("{phase}: {message}"),
+            None => message.to_string(),
+        })
+    });
     let state = serde_json::to_value(record.state())
         .ok()
         .and_then(|state| state.as_str().map(str::to_string))
