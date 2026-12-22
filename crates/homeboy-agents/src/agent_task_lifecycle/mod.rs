@@ -50,6 +50,7 @@ mod detached_handoff;
 mod durable_progress;
 #[cfg(any(test, feature = "test-support"))]
 mod durable_state_probe;
+mod execution_step_state;
 mod failure_recording;
 pub(crate) mod gate_logs;
 mod gate_replacement;
@@ -114,6 +115,9 @@ pub use durable_progress::{
 #[doc(hidden)]
 pub use durable_state_probe::{
     durable_state_for_test, seed_status_purity_fixtures_for_test, StatusPurityFixture,
+};
+pub use execution_step_state::{
+    ExecutionScheduling, ExecutionStepResumeProbe, ExecutionStepState, RecoveryStepTerminal,
 };
 pub use failure_recording::canonical_runner_artifact_ref;
 pub use failure_recording::*;

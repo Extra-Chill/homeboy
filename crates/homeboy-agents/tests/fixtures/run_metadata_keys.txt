@@ -52,8 +52,6 @@ annotation descendant_run_evidence
 annotation env_resolution
 annotation environment_setup_failure
 annotation evidence_source
-annotation execution_step_failure
-annotation execution_step_resume_probe
 annotation failure_progression
 annotation finalization_error
 annotation invalid_event_lines
@@ -165,8 +163,6 @@ decisional execution_placement_invalidated
 decisional execution_placement_outcome
 decisional execution_placement_transition
 decisional execution_provider
-decisional execution_retry_preparation
-decisional execution_scheduling
 decisional executor
 decisional executor_artifact_finalized
 decisional exit_code
@@ -213,7 +209,6 @@ decisional operator_acceptance
 decisional optional_failure
 decisional parent_run_id
 decisional partial_delivery
-decisional pending_execution_intent
 decisional pending_operator_feedback
 decisional phase
 decisional phase_started_at
@@ -240,7 +235,6 @@ decisional reclaimed_stale_running
 decisional reconciliation
 decisional recovered_controller_disconnect
 decisional recovery_review_form
-decisional recovery_step_terminal
 decisional remote_plan_path
 decisional remote_run_id
 decisional remote_workspace

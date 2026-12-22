@@ -363,8 +363,7 @@ impl From<&ExecutionStepProcess> for ProcessOwner {
 
 pub(crate) fn has_live_execution_step_owner(record: &AgentTaskRunRecord) -> bool {
     use homeboy_lifecycle_contract::RunExecutionState;
-    let scheduling = &record.metadata["execution_scheduling"];
-    if !scheduling["current_intent_id"].is_string()
+    if record.current_execution_intent_id().is_none()
         || record.lifecycle.execution.state == RunExecutionState::Cancelled
     {
         return false;

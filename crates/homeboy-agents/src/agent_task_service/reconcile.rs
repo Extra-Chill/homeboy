@@ -1182,8 +1182,7 @@ mod tests {
                     "",
                     serde_json::json!({}),
                 );
-                record.metadata["execution_scheduling"] =
-                    serde_json::json!({ "current_intent_id": "intent-1" });
+                record.set_current_execution_intent_for_test("intent-1");
             })
             .expect("orphaned admission");
             let record = agent_task_lifecycle::exact_record(run_id).expect("record");
@@ -1217,8 +1216,7 @@ mod tests {
                     "",
                     serde_json::json!({}),
                 );
-                record.metadata["execution_scheduling"] =
-                    serde_json::json!({ "current_intent_id": "intent-1" });
+                record.set_current_execution_intent_for_test("intent-1");
             })
             .expect("admitted handoff parent");
             agent_task_lifecycle::submit_plan(&plan, Some(child_id)).expect("child");

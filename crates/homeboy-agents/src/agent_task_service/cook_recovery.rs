@@ -5806,11 +5806,11 @@ mod tests {
         .unwrap();
         store
             .mutate_record(cook_id, |record| {
-                record.metadata["execution_step_failure"] = serde_json::json!({
+                record.execution_step_for_test().failure = Some(serde_json::json!({
                     "message": "failed to read admission inputs after upgrade",
                     "code": code,
                     "classification": "failed",
-                });
+                }));
                 record.set_state_for_test(state);
                 true
             })

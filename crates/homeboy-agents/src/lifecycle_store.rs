@@ -344,7 +344,7 @@ impl AgentTaskLifecycleStore {
         plan: &AgentTaskPlan,
     ) -> Result<Option<AgentTaskRunRecord>> {
         self.bind_controller_plan_and_claim_queued_run_when(run_id, plan, |record| {
-            !record.metadata["execution_scheduling"].is_object()
+            record.execution_scheduling().is_none()
         })
     }
 
@@ -367,9 +367,7 @@ impl AgentTaskLifecycleStore {
             super::start_run(&mut record);
             self.advance_record(&mut record, AgentTaskAdvance::Start, |record, write| {
                 record.record_runner_metadata(write, false);
-                if let Some(intent_id) =
-                    record.metadata["execution_scheduling"]["current_intent_id"].as_str()
-                {
+                if let Some(intent_id) = record.current_execution_intent_id() {
                     let step = execution_step_process(intent_id)?;
                     record.execution_custody_mut(write).step = Some(step);
                 }
@@ -1619,7 +1617,12 @@ impl AgentTaskLifecycleStore {
 
             let mut rebound = record.clone();
             seal(&mut rebound, &SealedWrite(()))?;
+            // The submission's execution intents replace the terminal record's.
+            let intents = rebound.execution_step().clone();
             rebound.keep_sealed_state_from(&SealedWrite(()), Some(&existing));
+            if !intents.is_empty() || !rebound.execution_step().is_empty() {
+                *rebound.execution_step_mut(&SealedWrite(())) = intents;
+            }
             // Explicit recovery starts a new execution; the ledger keeps the old receipt.
             rebound.set_cancellation(&SealedWrite(()), None);
             rebound.metadata["pre_execution_recovery"] = serde_json::json!({
@@ -2373,13 +2376,7 @@ fn prepare_record_write(
         }
     }
     let mut record = record.clone();
-    let execution_intent = record
-        .metadata
-        .as_object_mut()
-        .and_then(|metadata| metadata.remove(crate::agent_task_service::PENDING_EXECUTION_INTENT))
-        .map(serde_json::from_value::<homeboy_core::observation::WorkIntent>)
-        .transpose()
-        .map_err(|error| Error::internal_json(error.to_string(), None))?;
+    let execution_intent = record.take_pending_execution_intent(&SealedWrite(()));
     if let Some(intent) = &execution_intent {
         intent.validate(&record.run_id)?;
         let execution = crate::agent_task_service::ExecutionStepIntent::parse(&intent.payload)?;

@@ -1379,8 +1379,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn queued_record(scheduling: Value) -> AgentTaskRunRecord {
-        serde_json::from_value(json!({
+    fn queued_record(current_intent_id: Option<&str>) -> AgentTaskRunRecord {
+        let mut record: AgentTaskRunRecord = serde_json::from_value(json!({
             "schema": "homeboy/agent-task-run/v1",
             "run_id": "retry-attempt",
             "plan_id": "plan",
@@ -1388,12 +1388,18 @@ mod tests {
             "submitted_at": "2026-01-01T00:00:00Z",
             "updated_at": "2026-01-01T00:00:00Z",
             "plan_path": "plan.json",
-            "metadata": {
-                "cook_id": "cook",
-                "execution_scheduling": scheduling,
-            },
+            "metadata": {"cook_id": "cook"},
         }))
-        .expect("queued record")
+        .expect("queued record");
+        if let Some(intent) = current_intent_id {
+            record.execution_step_for_test().scheduling =
+                Some(crate::agent_task_lifecycle::ExecutionScheduling {
+                    epoch: 1,
+                    current_intent_id: Some(intent.to_string()),
+                    ..Default::default()
+                });
+        }
+        record
     }
 
     #[test]
@@ -1401,14 +1407,10 @@ mod tests {
         let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:01:00Z")
             .expect("timestamp")
             .with_timezone(&chrono::Utc);
-        let stepped = queued_record(json!({
-            "epoch": 1,
-            "current_intent_id": "agent-task-exec:retry-attempt:1:0",
-            "recovery_failures": 0,
-        }));
-        let mut retry = queued_record(json!({}));
+        let stepped = queued_record(Some("agent-task-exec:retry-attempt:1:0"));
+        let mut retry = queued_record(None);
         retry.metadata["retry_of"] = json!("source-attempt");
-        let unowned = queued_record(json!({}));
+        let unowned = queued_record(None);
 
         for (label, record, at, expected) in [
             ("durable step", &stepped, now, AgentTaskLiveness::Active),
@@ -1431,7 +1433,7 @@ mod tests {
 
     #[test]
     fn discovery_deduplicates_replayed_control_plane_records_by_run_id() {
-        let record = queued_record(json!({}));
+        let record = queued_record(None);
         let report = discovery_report(
             AgentTaskDiscoveryFilter::All,
             AgentTaskDiscoveryOptions::default(),
@@ -1504,7 +1506,7 @@ mod tests {
             state: Some("running".to_string()),
             ..Default::default()
         };
-        let queued = queued_record(json!({}));
+        let queued = queued_record(None);
 
         assert!(
             !matches_discovery_options(&queued, &options, None),

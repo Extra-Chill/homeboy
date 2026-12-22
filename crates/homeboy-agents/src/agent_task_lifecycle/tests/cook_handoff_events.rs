@@ -202,7 +202,7 @@ fn unmaterialized_admission_authority_table() {
         let handoff = record.detached_handoff_for_test();
         handoff.admission = phase.clone();
         handoff.materializing_attempt_run_id = reserved.map(str::to_string);
-        record.metadata["execution_scheduling"] = json!({ "current_intent_id": "intent-1" });
+        record.set_current_execution_intent_for_test("intent-1");
         let label = format!("{state:?} {phase:?} {sub_state:?} {reserved:?}");
 
         let wire = serde_json::to_value(&record).unwrap();
