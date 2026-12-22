@@ -1566,6 +1566,36 @@ impl BoundedCommandOutput {
     }
 }
 
+/// Sleep for `interval` between supervision passes, waking as soon as `child`
+/// exits. Call it only after `try_wait` returned `None`: the child is then
+/// unreaped, so its pid cannot have been reused. A wake reaps nothing; the
+/// caller's next `try_wait` does.
+fn wait_for_exit(child: &Child, interval: Duration) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        // SAFETY: pidfd_open takes a pid and flags, and touches no memory.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) };
+        if fd >= 0 {
+            // SAFETY: the call above returned a new descriptor nothing else owns.
+            let pidfd = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
+            let mut exited = libc::pollfd {
+                fd: pidfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `exited` is one valid pollfd for the length of the call.
+            unsafe { libc::poll(&mut exited, 1, interval.as_millis() as libc::c_int) };
+            return;
+        }
+    }
+    // No pidfd (not Linux, or a kernel or sandbox that refuses it).
+    #[cfg(not(target_os = "linux"))]
+    let _ = child;
+    thread::sleep(interval);
+}
+
 pub fn wait_with_bounded_output(
     mut child: Child,
     byte_limit: usize,
@@ -1616,9 +1646,7 @@ pub fn wait_with_bounded_output_until_cancelled_with_stdout_observer(
         if is_cancelled() {
             break terminate_process_tree_and_reap(child)?;
         }
-        // Short Git probes are often chained; avoid adding 100ms per probe
-        // to otherwise concurrent source refreshes.
-        thread::sleep(Duration::from_millis(10));
+        wait_for_exit(child, Duration::from_millis(10));
     };
     let stdout = join_capture(stdout_handle)?;
     let stderr = join_capture(stderr_handle)?;
@@ -2079,7 +2107,7 @@ pub fn wait_with_bounded_output_supervised_with_progress_and_passthrough(
             }
             last_heartbeat = std::time::Instant::now();
         }
-        thread::sleep(Duration::from_millis(50));
+        wait_for_exit(child, Duration::from_millis(50));
     };
     let stdout = join_capture(stdout_handle)?;
     let stderr = join_capture(stderr_handle)?;
@@ -2235,7 +2263,7 @@ pub fn wait_with_bounded_output_supervised_with_progress_owned(
             }
             last_heartbeat = std::time::Instant::now();
         }
-        thread::sleep(Duration::from_millis(50));
+        wait_for_exit(&owner.child, Duration::from_millis(50));
     };
     let (stdout, stderr) = join_capture_pair(
         stdout_handle,
@@ -5013,6 +5041,19 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         panic!("release mutation descendant {descendant_pid} survived controller loss");
+    }
+
+    /// The supervised loops wait out their poll interval only while the child
+    /// runs. The interval here is far longer than any healthy exit takes to
+    /// arrive, so sleeping through the exit fails without a tight time limit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervision_wait_wakes_when_the_child_exits() {
+        let mut child = Command::new("true").spawn().expect("spawn child");
+        let started = std::time::Instant::now();
+        wait_for_exit(&child, Duration::from_secs(60));
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(child.try_wait().expect("poll child").is_some());
     }
 
     #[cfg(unix)]
