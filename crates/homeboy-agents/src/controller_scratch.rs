@@ -211,6 +211,11 @@ pub fn release_attempt(
             resource.lease_id == allocation.lease_id
                 && Path::new(&resource.path) == allocation.path.as_path()
         }) else {
+            // Cleanup drops the row of a finalized lease once its directory is
+            // gone, so a late release of one has nothing left to record.
+            if !allocation.path.exists() {
+                return Ok(());
+            }
             return Err(Error::validation_invalid_argument(
                 "controller_scratch.lease_id",
                 "allocated scratch lease is not registered",
@@ -443,13 +448,28 @@ fn prune_stranded_worktree_registration(registration: &ControllerScratchGitWorkt
     if directory.join("locked").exists() {
         return false;
     }
-    let Ok(recorded) = fs::read_to_string(directory.join("gitdir")) else {
-        return false;
-    };
-    if Path::new(recorded.trim()) != worktree.join(".git") {
+    if registered_git_file(registration) != Some(worktree.join(".git")) {
         return false;
     }
     fs::remove_dir_all(directory).is_ok()
+}
+
+/// The `<worktree>/.git` path a registration directory currently names.
+fn registered_git_file(registration: &ControllerScratchGitWorktree) -> Option<PathBuf> {
+    fs::read_to_string(Path::new(&registration.registration).join("gitdir"))
+        .ok()
+        .map(|recorded| PathBuf::from(recorded.trim()))
+}
+
+/// Whether Git may still hold this worktree's registration. Git reuses freed
+/// registration ids, so one that now names another worktree is not ours. A
+/// registration that cannot be read counts as remaining.
+fn worktree_registration_remains(registration: &ControllerScratchGitWorktree) -> bool {
+    Path::new(&registration.registration)
+        .try_exists()
+        .unwrap_or(true)
+        && registered_git_file(registration)
+            .is_none_or(|git_file| git_file == Path::new(&registration.path).join(".git"))
 }
 
 /// Unregister every linked Git worktree inside a scratch lease using Git's own
@@ -553,11 +573,6 @@ struct ControllerScratchIndex {
     schema: String,
     #[serde(default)]
     resources: Vec<ControllerScratchResource>,
-    /// Where the last cursorless apply stopped in the lease or recovery walk.
-    /// Automatic retention and bare `--apply` resume instead of restarting
-    /// behind the same prefix of removed or retained rows.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    walk_resume: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -569,7 +584,7 @@ pub struct ControllerScratchCleanupOutput {
     /// inventory until their lease converges.
     pub registered_worktree_count: usize,
     /// Leases whose directory is already gone. Each may hold a Git registration
-    /// stranded in a shared repository, and an index row nothing else reaps.
+    /// stranded in a shared repository, which keeps its index row.
     pub stale_registration_count: usize,
     /// Stranded registrations removed by identity during this apply.
     pub stale_registrations_pruned: usize,
@@ -756,6 +771,14 @@ pub fn retained_storage_inventory() -> Result<Vec<ControllerScratchRetainedResou
 /// Artifact-root subtree of terminal workspace recoveries, one directory per
 /// run. Run finalization writes it and this module owns its retention.
 const RECOVERY_DIR: &str = "controller-scratch-recovery";
+
+/// Where one lease's recovery artifacts are written.
+fn lease_recovery_dir(resource: &ControllerScratchResource, artifact_root: &Path) -> PathBuf {
+    artifact_root
+        .join(RECOVERY_DIR)
+        .join(paths::sanitize_path_segment(&resource.run_id))
+        .join(paths::sanitize_path_segment(&resource.lease_id))
+}
 
 /// One run's recovery directory and what retention decides for it.
 #[derive(Debug, Clone, Serialize)]
@@ -1186,6 +1209,9 @@ fn finalize_run_unlocked(
 /// retained leases it walks past to find them; `deadline` bounds that walk.
 /// When the deadline is spent the pass stops at a resource boundary and
 /// reports `has_more` with a resumable cursor.
+///
+/// An apply pass first drops converged rows from the index, whatever the walk
+/// position (see [`resource_converged`]).
 pub fn cleanup(
     options: ControllerScratchCleanupOptions,
     cursor: Option<&str>,
@@ -1234,63 +1260,55 @@ fn cleanup_unlocked(
         ));
     }
     let mut index = read_index_at_unlocked(index_path)?;
+    if options.apply {
+        let registered = index.resources.len();
+        let now = chrono::Utc::now();
+        index
+            .resources
+            .retain(|resource| !resource_converged(resource, recovery, now));
+        // Persist before the walk, so a pass its supervisor reaps still shrinks
+        // the index.
+        if index.resources.len() != registered {
+            write_index_at_unlocked(index_path, &index)?;
+        }
+    }
     // Cursorless apply resumes either phase; dry runs and explicit cursors
     // never alter the saved walk position.
     let resumes_walk = cursor.is_none() && options.apply;
-    let resume_key = resumes_walk.then(|| index.walk_resume.clone()).flatten();
-    let cursor = cursor.or_else(|| resume_key.as_deref().filter(|key| key.contains(':')));
-    let recovery_cursor =
-        cursor.and_then(|value| value.strip_prefix("controller-scratch-recovery:"));
-    let cursor_key = cursor
+    let mut saved_position = resumes_walk
+        .then(|| read_walk_position(index_path))
+        .flatten();
+    let resumed_cursor = saved_position.clone();
+    let cursor = cursor.or(resumed_cursor.as_deref());
+    let recovery_cursor = cursor.and_then(|value| value.strip_prefix(RECOVERY_CURSOR_PREFIX));
+    let lease_cursor = cursor
         .filter(|_| recovery_cursor.is_none())
         .map(|cursor| {
-            cursor
-                .strip_prefix("controller-scratch:")
-                .filter(|key| {
-                    key.len() == 64
-                        && key
-                            .bytes()
-                            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-                })
-                .ok_or_else(|| {
-                    Error::validation_invalid_argument(
-                        "controller_scratch.cursor",
-                        "expected a controller-scratch continuation cursor",
-                        Some(cursor.to_string()),
-                        None,
-                    )
-                })
+            LeasePosition::parse(cursor).ok_or_else(|| {
+                Error::validation_invalid_argument(
+                    "controller_scratch.cursor",
+                    "expected a controller-scratch continuation cursor",
+                    Some(cursor.to_string()),
+                    None,
+                )
+            })
         })
         .transpose()?;
-    // Older indexes store the lease digest without the cursor prefix.
-    let cursor_key = cursor_key.or_else(|| resume_key.as_deref().filter(|key| !key.contains(':')));
     // Enumerate identity only before walking. Filesystem walks, Git probes and
-    // lifecycle lookups happen only for resources the walk reaches. Oldest
-    // creation time wins, with path as a deterministic tie-breaker. The cursor
-    // identifies a durable row (removal retains it), not a mutable offset.
+    // lifecycle lookups happen only for resources the walk reaches. The cursor
+    // is a place in creation order, so it outlives the row it was taken from.
     let mut ordered: Vec<_> = index
         .resources
         .iter()
         .enumerate()
-        .map(|(position, resource)| (sha256(resource.path.as_bytes()), position))
+        .map(|(position, resource)| (LeasePosition::of(resource), position))
         .collect();
-    ordered.sort_by(|(_, left), (_, right)| {
-        index.resources[*left]
-            .created_at
-            .cmp(&index.resources[*right].created_at)
-            .then_with(|| {
-                index.resources[*left]
-                    .path
-                    .cmp(&index.resources[*right].path)
-            })
-    });
     if recovery_cursor.is_some() {
         ordered.clear();
-    } else if let Some(key) = cursor_key {
-        if let Some(position) = ordered.iter().position(|(digest, _)| digest == key) {
-            ordered.drain(..=position);
-        }
+    } else if let Some(resume) = &lease_cursor {
+        ordered.retain(|(lease, _)| lease > resume);
     }
+    ordered.sort();
     // Only durably registered resources are cleanup candidates. In particular,
     // do not infer ownership by scanning a shared system temporary directory.
     let mut skipped = Vec::new();
@@ -1308,7 +1326,7 @@ fn cleanup_unlocked(
     let mut default_policy_eligible_bytes: u64 = 0;
     let now = chrono::Utc::now();
     let mut eligible = Vec::new();
-    let mut reconciled = false;
+    let mut index_changed = false;
     // Leases whose bytes are already gone but whose Git registration is not.
     // Nothing else in this function can see them: the loop below skips a
     // missing path entirely, so a registration deleted behind Git stayed
@@ -1332,7 +1350,7 @@ fn cleanup_unlocked(
     });
     let mut sizing = ScratchSizing::new(walk_deadline);
     let mut last_checkpoint = Instant::now();
-    for (digest, position) in &ordered {
+    for (lease, position) in &ordered {
         let position = *position;
         if eligible.len() >= options.limit
             || (inspected_count > 0
@@ -1377,11 +1395,15 @@ fn cleanup_unlocked(
         if retry_recovery && options.apply {
             let resource = &mut index.resources[position];
             let evidence = recover_authoritative_workspace(resource, &recovery.artifact_root);
-            resource
+            let recorded = &mut resource
                 .terminal_evidence
-                .get_or_insert_with(|| serde_json::json!({}))["workspace_recovery"] = evidence;
+                .get_or_insert_with(|| serde_json::json!({}))["workspace_recovery"];
             // Persist recovery before any removal, under the cleanup index lock.
-            write_index_at_unlocked(index_path, &index)?;
+            // A retry that ends the same way has nothing new to persist.
+            if *recorded != evidence {
+                *recorded = evidence;
+                write_index_at_unlocked(index_path, &index)?;
+            }
         }
         let resource = &index.resources[position];
         let recovery_pending = retry_recovery
@@ -1433,8 +1455,8 @@ fn cleanup_unlocked(
             // the supervisor deadline. Never advance past an admitted lease
             // until the mutation phase has settled it.
             if resumes_walk && eligible.is_empty() && last_checkpoint.elapsed().as_secs() >= 1 {
-                index.walk_resume = Some(format!("controller-scratch:{digest}"));
-                write_index_at_unlocked(index_path, &index)?;
+                saved_position = Some(lease.cursor());
+                write_walk_position(index_path, saved_position.as_deref())?;
                 last_checkpoint = Instant::now();
             }
             continue;
@@ -1478,8 +1500,8 @@ fn cleanup_unlocked(
         });
     }
     let uninspected_resource_count = ordered.len().saturating_sub(inspected_count);
-    let mut next_cursor = (uninspected_resource_count > 0)
-        .then(|| format!("controller-scratch:{}", ordered[inspected_count - 1].0));
+    let mut next_cursor =
+        (uninspected_resource_count > 0).then(|| ordered[inspected_count - 1].0.cursor());
     let stale_registration_count = stranded.len();
     let mut stale_registrations_pruned = 0;
     if options.apply {
@@ -1489,11 +1511,11 @@ fn cleanup_unlocked(
                 continue;
             };
             if prune_stranded_worktree_registration(registration) {
-                // Converged. Clearing the record keeps the lifecycle row as
-                // evidence without re-reporting a registration that is gone.
+                // Clearing the record stops re-reporting a registration that is
+                // gone and lets the row converge.
                 resource.git_worktree = None;
                 stale_registrations_pruned += 1;
-                reconciled = true;
+                index_changed = true;
             }
         }
     }
@@ -1517,17 +1539,14 @@ fn cleanup_unlocked(
         if options.apply && attempted > 0 && deadline.is_some_and(|end| Instant::now() >= end) {
             // Resume just before the first unremoved candidate so the next
             // pass revisits it rather than walking past it. The walk began
-            // after `cursor_key`, which is therefore the fallback.
+            // after `cursor`, which is therefore the fallback.
             let digest = sha256(candidate.path.as_bytes());
-            let resume = ordered
+            next_cursor = ordered
                 .iter()
-                .position(|(key, _)| *key == digest)
+                .position(|(lease, _)| lease.digest == digest)
                 .and_then(|position| position.checked_sub(1))
-                .map(|position| ordered[position].0.clone())
-                .or_else(|| cursor_key.map(str::to_string));
-            next_cursor = resume
-                .as_ref()
-                .map(|key| format!("controller-scratch:{key}"));
+                .map(|position| ordered[position].0.cursor())
+                .or_else(|| cursor.map(str::to_string));
             has_more = true;
             break;
         }
@@ -1543,13 +1562,15 @@ fn cleanup_unlocked(
             let removal = match removal {
                 Ok(removal) => removal,
                 Err(error) => {
-                    write_index_at_unlocked(index_path, &index)?;
+                    if index_changed {
+                        write_index_at_unlocked(index_path, &index)?;
+                    }
                     return Err(error);
                 }
             };
-            reconciled = true;
             match removal {
                 ScratchRemoval::Removed => {
+                    index_changed = true;
                     applied_count += 1;
                     unknown_reclaimed_size_count += usize::from(candidate.size_bytes.is_none());
                     let bytes = candidate.size_bytes.unwrap_or(0);
@@ -1614,7 +1635,7 @@ fn cleanup_unlocked(
     let recoveries = if has_more {
         Vec::new()
     } else if inspected_count > 0 && deadline.is_some_and(|end| Instant::now() >= end) {
-        next_cursor = Some("controller-scratch-recovery:".to_string());
+        next_cursor = Some(RECOVERY_CURSOR_PREFIX.to_string());
         has_more = true;
         Vec::new()
     } else {
@@ -1629,7 +1650,7 @@ fn cleanup_unlocked(
             &mut sizing,
         )?;
         if let Some(continuation) = continuation {
-            next_cursor = Some(format!("controller-scratch-recovery:{continuation}"));
+            next_cursor = Some(format!("{RECOVERY_CURSOR_PREFIX}{continuation}"));
             has_more = true;
         }
         rows
@@ -1658,7 +1679,7 @@ fn cleanup_unlocked(
         let mut resume = recovery_cursor.unwrap_or_default();
         for (attempted, candidate) in recovery_candidates.iter().enumerate() {
             if attempted > 0 && deadline.is_some_and(|end| Instant::now() >= end) {
-                next_cursor = Some(format!("controller-scratch-recovery:{resume}"));
+                next_cursor = Some(format!("{RECOVERY_CURSOR_PREFIX}{resume}"));
                 has_more = true;
                 break;
             }
@@ -1679,12 +1700,11 @@ fn cleanup_unlocked(
                 .unwrap_or_default();
         }
     }
-    if resumes_walk && index.walk_resume != next_cursor {
-        index.walk_resume.clone_from(&next_cursor);
-        reconciled = true;
-    }
-    if reconciled {
+    if index_changed {
         write_index_at_unlocked(index_path, &index)?;
+    }
+    if resumes_walk && saved_position != next_cursor {
+        write_walk_position(index_path, next_cursor.as_deref())?;
     }
     let recovery_candidate_count = recovery_candidates.len();
     let (recovery_candidates, recovery_candidate_detail) = present_detail(
@@ -2205,6 +2225,56 @@ fn resource_retention_window_expired(
     }
 }
 
+/// Whether nothing needs this row any more: its owner finalized the lease, the
+/// default retention window has expired, and the lease directory, its Git
+/// worktree registration and its recovery artifacts are all gone.
+/// `--older-than-days` does not apply; it exists to free bytes, and these rows
+/// hold none.
+///
+/// Costs a few `stat` calls at most, so every row can be asked on every pass.
+/// Anything that cannot be read keeps the row.
+fn resource_converged(
+    resource: &ControllerScratchResource,
+    recovery: &RecoveryRetention,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let path = Path::new(&resource.path);
+    resource.finalized_at.is_some()
+        && matches!(path.try_exists(), Ok(false))
+        && resource_retention_window_expired(resource, None, path, now, recovery.released_min_age)
+        && !resource
+            .git_worktree
+            .as_ref()
+            .is_some_and(worktree_registration_remains)
+        && !recovery_artifact_remains(resource, &recovery.artifact_root)
+}
+
+/// Whether any recovery artifact of this lease survives, either where recovery
+/// writes it or at a path the evidence recorded.
+fn recovery_artifact_remains(resource: &ControllerScratchResource, artifact_root: &Path) -> bool {
+    let remains = |path: &Path| path.try_exists().unwrap_or(true);
+    if remains(&lease_recovery_dir(resource, artifact_root)) {
+        return true;
+    }
+    let Some(evidence) = resource
+        .terminal_evidence
+        .as_ref()
+        .and_then(|evidence| evidence.get("workspace_recovery"))
+    else {
+        return false;
+    };
+    [
+        "/patch/path",
+        "/candidate_patch/path",
+        "/commits_patch/path",
+        "/bundle/path",
+        "/omitted_untracked/list/path",
+    ]
+    .iter()
+    .filter_map(|pointer| evidence.pointer(pointer)?.as_str())
+    .any(|path| remains(Path::new(path)))
+}
+
 fn retention_expired(
     finalized_at: Option<&str>,
     retention: &str,
@@ -2313,10 +2383,9 @@ fn remove_candidate_from_index(
             )
         })?;
     }
-    // The row itself is deliberately retained as terminal lifecycle evidence.
-    // Its Git registration is not: that registration no longer exists, and
-    // leaving the record behind would keep re-reporting a stranded registration
-    // that has already converged.
+    // The row stays until `resource_converged` drops it. Its Git registration
+    // no longer exists, and leaving the record behind would keep re-reporting a
+    // stranded registration that has already converged.
     index.resources[position].git_worktree = None;
     prune_reclaimed_attempt_dirs(index, position);
     Ok(ScratchRemoval::Removed)
@@ -2799,10 +2868,7 @@ fn recover_authoritative_workspace_inner(
     let (mut patches, omitted) = recovery_patches(&workspace, &["HEAD", base])?;
     let candidate_patch = patches.pop().unwrap_or_default();
     let patch = patches.pop().unwrap_or_default();
-    let recovery_root = artifact_root
-        .join(RECOVERY_DIR)
-        .join(paths::sanitize_path_segment(&resource.run_id))
-        .join(paths::sanitize_path_segment(&resource.lease_id));
+    let recovery_root = lease_recovery_dir(resource, artifact_root);
     fs::create_dir_all(&recovery_root).map_err(|error| {
         Error::internal_io(
             error.to_string(),
@@ -3031,6 +3097,64 @@ fn recovered_workspace_matches(resource: &ControllerScratchResource, workspace: 
 
 use homeboy_engine_primitives::content_hash::{sha256_file as file_sha256, sha256_hex as sha256};
 
+const LEASE_CURSOR_PREFIX: &str = "controller-scratch:";
+const RECOVERY_CURSOR_PREFIX: &str = "controller-scratch-recovery:";
+
+/// A lease's place in the cleanup walk: oldest creation time first, with the
+/// path digest as a deterministic tie-breaker.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct LeasePosition {
+    created_at: String,
+    digest: String,
+}
+
+impl LeasePosition {
+    fn of(resource: &ControllerScratchResource) -> Self {
+        Self {
+            created_at: resource.created_at.clone(),
+            digest: sha256(resource.path.as_bytes()),
+        }
+    }
+
+    fn cursor(&self) -> String {
+        format!("{LEASE_CURSOR_PREFIX}{}@{}", self.digest, self.created_at)
+    }
+
+    fn parse(cursor: &str) -> Option<Self> {
+        let (digest, created_at) = cursor.strip_prefix(LEASE_CURSOR_PREFIX)?.split_once('@')?;
+        (digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()))
+        .then(|| Self {
+            created_at: created_at.to_string(),
+            digest: digest.to_string(),
+        })
+    }
+}
+
+/// The cursor the last cursorless apply stopped at, in the lease or recovery
+/// walk. It lives beside the index so that advancing it does not rewrite every
+/// row. A missing or unreadable position restarts the walk.
+fn read_walk_position(index_path: &Path) -> Option<String> {
+    fs::read_to_string(walk_position_path(index_path))
+        .ok()
+        .filter(|cursor| {
+            cursor.starts_with(RECOVERY_CURSOR_PREFIX) || LeasePosition::parse(cursor).is_some()
+        })
+}
+
+fn write_walk_position(index_path: &Path, cursor: Option<&str>) -> Result<()> {
+    write_atomically(
+        &walk_position_path(index_path),
+        cursor.unwrap_or_default().as_bytes(),
+    )
+}
+
+fn walk_position_path(index_path: &Path) -> PathBuf {
+    index_path.with_extension("walk")
+}
+
 fn cleanup_page_command(options: ControllerScratchCleanupOptions, cursor: Option<&str>) -> String {
     match cursor {
         Some(cursor) => format!(
@@ -3206,7 +3330,6 @@ fn read_index_at_unlocked(path: &Path) -> Result<ControllerScratchIndex> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ControllerScratchIndex {
             schema: schema(),
             resources: Vec::new(),
-            walk_resume: None,
         }),
         Err(error) => Err(Error::internal_io(
             error.to_string(),
@@ -3242,7 +3365,6 @@ fn read_or_recover_index_at_unlocked(path: &Path) -> Result<ControllerScratchInd
             Ok(ControllerScratchIndex {
                 schema: schema(),
                 resources: Vec::new(),
-                walk_resume: None,
             })
         }
     }
@@ -3305,7 +3427,6 @@ fn salvage_compatible_resources(
             .map(str::to_string)
             .unwrap_or_else(schema),
         resources: compatible_resources,
-        walk_resume: None,
     })
 }
 
@@ -3325,7 +3446,6 @@ fn quarantine_incompatible_index(
     Ok(ControllerScratchIndex {
         schema: schema(),
         resources: Vec::new(),
-        walk_resume: None,
     })
 }
 
@@ -3353,13 +3473,17 @@ fn preserve_index_bytes(path: &Path, classification: &str) -> Result<PathBuf> {
 }
 
 fn write_index_at_unlocked(path: &Path, index: &ControllerScratchIndex) -> Result<()> {
+    let raw = serde_json::to_vec_pretty(index)
+        .map_err(|error| Error::internal_json(error.to_string(), None))?;
+    write_atomically(path, &raw)
+}
+
+fn write_atomically(path: &Path, raw: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| {
             Error::internal_io(error.to_string(), Some(parent.display().to_string()))
         })?;
     }
-    let raw = serde_json::to_vec_pretty(index)
-        .map_err(|error| Error::internal_json(error.to_string(), None))?;
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     fs::write(&temporary, raw).map_err(|error| Error::internal_io(error.to_string(), None))?;
     fs::rename(&temporary, path).map_err(|error| Error::internal_io(error.to_string(), None))
@@ -3650,7 +3774,6 @@ mod tests {
             &ControllerScratchIndex {
                 schema: schema(),
                 resources: vec![fixture],
-                walk_resume: None,
             },
         );
 
@@ -3695,7 +3818,6 @@ mod tests {
             &ControllerScratchIndex {
                 schema: schema(),
                 resources: vec![aged],
-                walk_resume: None,
             },
         );
         let output = cleanup_at(
@@ -3792,7 +3914,6 @@ mod tests {
             &ControllerScratchIndex {
                 schema: schema(),
                 resources: vec![orphan],
-                walk_resume: None,
             },
         );
 
@@ -4125,7 +4246,6 @@ mod tests {
                 &ControllerScratchIndex {
                     schema: schema(),
                     resources: vec![resource],
-                    walk_resume: None,
                 },
             );
             let output = cleanup_at(
@@ -4495,7 +4615,6 @@ mod tests {
                 &ControllerScratchIndex {
                     schema: schema(),
                     resources: vec![resource],
-                    walk_resume: None,
                 },
             );
             for apply in [false, true] {
@@ -4771,7 +4890,6 @@ mod tests {
             &ControllerScratchIndex {
                 schema: schema(),
                 resources: vec![live_lease],
-                walk_resume: None,
             },
         );
 
@@ -5171,7 +5289,6 @@ mod tests {
             &ControllerScratchIndex {
                 schema: schema(),
                 resources: vec![legacy],
-                walk_resume: None,
             },
         );
 
@@ -5307,7 +5424,6 @@ mod tests {
             &ControllerScratchIndex {
                 schema: schema(),
                 resources,
-                walk_resume: None,
             },
         );
 
@@ -5394,7 +5510,6 @@ mod tests {
             &ControllerScratchIndex {
                 schema: schema(),
                 resources,
-                walk_resume: None,
             },
         );
 
@@ -5473,7 +5588,6 @@ mod tests {
             &ControllerScratchIndex {
                 schema: schema(),
                 resources: vec![retained, reclaimable],
-                walk_resume: None,
             },
         );
         let pass = |deadline| {
@@ -5533,7 +5647,6 @@ mod tests {
             &ControllerScratchIndex {
                 schema: schema(),
                 resources: vec![newest.clone(), oldest.clone()],
-                walk_resume: None,
             },
         );
         let pass = || {
@@ -5586,7 +5699,6 @@ mod tests {
             &ControllerScratchIndex {
                 schema: schema(),
                 resources: vec![resource],
-                walk_resume: None,
             },
         );
 
@@ -5665,7 +5777,6 @@ mod tests {
             &ControllerScratchIndex {
                 schema: schema(),
                 resources: vec![resource],
-                walk_resume: None,
             },
         );
 
@@ -5702,13 +5813,9 @@ mod tests {
         assert_eq!(applied.applied_count, 1);
         assert_eq!(applied.reclaimed_bytes, inventory.estimated_bytes);
         assert!(!scratch.exists());
-        let retained = read_index_at(data_root.path())
-            .resources
-            .into_iter()
-            .find(|resource| resource.path == scratch.display().to_string())
-            .expect("retained lifecycle evidence");
-        assert_eq!(retained.lifecycle_state, "released");
-        assert_eq!(retained.path, scratch.display().to_string());
+        let lease_rows = || read_index_at(data_root.path()).resources.len();
+        assert_eq!(lease_rows(), 1, "the row still leads to its recovery");
+        fs::remove_dir_all(data_root.path().join("artifacts")).expect("reclaim recovery");
 
         let repeated = cleanup_at(
             data_root.path(),
@@ -5722,6 +5829,7 @@ mod tests {
         );
         assert_eq!(repeated.applied_count, 0);
         assert_eq!(repeated.candidate_count, 0);
+        assert_eq!(lease_rows(), 0, "nothing needs the row any more");
     }
 
     #[test]
@@ -5738,7 +5846,6 @@ mod tests {
             &ControllerScratchIndex {
                 schema: schema(),
                 resources: vec![stored],
-                walk_resume: None,
             },
         );
 
@@ -5762,7 +5869,6 @@ mod tests {
             &ControllerScratchIndex {
                 schema: schema(),
                 resources: vec![resource.clone()],
-                walk_resume: None,
             },
         );
 
@@ -6049,7 +6155,6 @@ mod tests {
             &ControllerScratchIndex {
                 schema: schema(),
                 resources: vec![stored],
-                walk_resume: None,
             },
         );
 
@@ -6114,7 +6219,6 @@ mod tests {
             &ControllerScratchIndex {
                 schema: schema(),
                 resources,
-                walk_resume: None,
             },
         );
         let output = cleanup_at(
@@ -6173,7 +6277,6 @@ mod tests {
             &ControllerScratchIndex {
                 schema: schema(),
                 resources,
-                walk_resume: None,
             },
         );
         let options = ControllerScratchCleanupOptions {
@@ -6264,7 +6367,6 @@ mod tests {
         let index = ControllerScratchIndex {
             schema: schema(),
             resources,
-            walk_resume: None,
         };
         write_index_at_unlocked(&index_path, &index).unwrap();
         let observation = ObservationStore::open_initialized().unwrap();
@@ -6354,6 +6456,274 @@ mod tests {
             None
         )
         .is_err());
+    }
+
+    /// A row leaves the index only once nothing needs it, and one pass drops
+    /// every such row whatever its walk budget.
+    #[test]
+    fn apply_drops_converged_rows_and_keeps_every_row_still_needed() {
+        let data_root = tempfile::tempdir().expect("data root");
+        let (_observation_root, observation) = observation_store();
+        let root = tempfile::tempdir().expect("root");
+        let index_path = data_root.path().join("controller-scratch/resources.json");
+        // Ten days old: past the interrupted window, inside a 14-day one.
+        let aged = (chrono::Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+        let row = |name: &str| {
+            let mut row = resource(&root.path().join(name), root.path());
+            row.lease_id = name.to_string();
+            row.run_id = format!("run-{name}");
+            row.lifecycle_state = "interrupted".to_string();
+            row.finalized_at = Some(aged.clone());
+            row
+        };
+
+        let mut unfinalized = row("unfinalized");
+        unfinalized.lifecycle_state = "active".to_string();
+        unfinalized.finalized_at = None;
+        let mut within_retention = row("within-retention");
+        within_retention.lifecycle_state = "released".to_string();
+        let live = row("live");
+        fs::create_dir(&live.path).expect("live lease");
+
+        // A registration Git still holds, locked so the pass cannot prune it.
+        let mut stranded = row("stranded");
+        let (_source, worktree) = attempt_worktree(root.path(), Path::new(&stranded.path));
+        let registration = linked_worktree_registration(&worktree).expect("registration");
+        fs::write(Path::new(&registration.registration).join("locked"), "held").expect("lock");
+        fs::remove_dir_all(&stranded.path).expect("delete worktree behind git");
+        // The same registration id, since reused by another worktree.
+        let mut recycled = row("recycled");
+        recycled.git_worktree = Some(ControllerScratchGitWorktree {
+            path: format!("{}/workspace", recycled.path),
+            ..registration.clone()
+        });
+        stranded.git_worktree = Some(registration);
+
+        // Recovery written under the current artifact root, and recovery only
+        // the row's evidence still points at.
+        let recovered = row("recovered");
+        let recovery_dir = lease_recovery_dir(&recovered, &data_root.path().join("artifacts"));
+        fs::create_dir_all(&recovery_dir).expect("recovery");
+        let artifact = root.path().join("elsewhere.patch");
+        fs::write(&artifact, "patch").expect("artifact");
+        let evidence = serde_json::json!({
+            "workspace_recovery": { "state": "recovered", "patch": { "path": artifact } },
+        });
+        let mut recovered_elsewhere = row("recovered-elsewhere");
+        recovered_elsewhere.terminal_evidence = Some(evidence);
+
+        let kept = [
+            unfinalized,
+            within_retention,
+            live,
+            stranded,
+            recovered,
+            recovered_elsewhere,
+        ];
+        let expected: Vec<_> = kept.iter().map(|row| row.lease_id.clone()).collect();
+        let mut resources: Vec<_> = (0..500)
+            .map(|number| row(&format!("dead-{number}")))
+            .collect();
+        resources.push(recycled);
+        resources.extend(kept);
+        write_index_at(
+            data_root.path(),
+            &ControllerScratchIndex {
+                schema: schema(),
+                resources,
+            },
+        );
+        let retention = RecoveryRetention {
+            released_min_age: std::time::Duration::from_secs(14 * 86_400),
+            ..test_recovery_retention(data_root.path())
+        };
+        let pass = |apply, deadline| {
+            cleanup_at_index(
+                &index_path,
+                &observation,
+                &retention,
+                ControllerScratchCleanupOptions {
+                    apply,
+                    limit: 1,
+                    full: false,
+                    retention_override_seconds: None,
+                },
+                None,
+                deadline,
+            )
+            .expect("cleanup pass")
+        };
+        let rows = || -> Vec<_> {
+            read_index_at(data_root.path())
+                .resources
+                .into_iter()
+                .map(|row| row.lease_id)
+                .collect()
+        };
+
+        pass(false, None);
+        assert_eq!(rows().len(), 507, "a dry run drops nothing");
+        pass(true, Some(Instant::now()));
+        assert_eq!(rows(), expected);
+    }
+
+    #[test]
+    fn late_release_and_finalize_of_a_dropped_lease_are_harmless() {
+        let data_root = tempfile::tempdir().expect("data root");
+        let (_observation_root, observation) = observation_store();
+        let allocation = allocate_at(data_root.path(), "late-run", "plan", "task", 1);
+        release_aged_attempt_by_exited_owner_for_test(&allocation).expect("release");
+        fs::remove_dir_all(&allocation.path).expect("lease directory is gone");
+        cleanup_at(
+            data_root.path(),
+            &observation,
+            ControllerScratchCleanupOptions {
+                apply: true,
+                limit: 10,
+                full: false,
+                retention_override_seconds: None,
+            },
+        );
+        assert!(read_index_at(data_root.path()).resources.is_empty());
+
+        release_attempt(&allocation, "late", serde_json::Value::Null).expect("late release");
+        finalize_run_at(data_root.path(), "late-run").expect("late finalize");
+        assert!(read_index_at(data_root.path()).resources.is_empty());
+
+        // An unregistered lease that still has bytes is not a dropped one.
+        fs::create_dir_all(&allocation.path).expect("lease directory");
+        assert!(release_attempt(&allocation, "late", serde_json::Value::Null).is_err());
+    }
+
+    /// The saved position is a place in creation order, so the walk resumes
+    /// there after the row it names has left the index.
+    #[test]
+    fn walk_resumes_in_creation_order_after_its_row_is_dropped() {
+        let data_root = tempfile::tempdir().expect("data root");
+        let (_observation_root, observation) = observation_store();
+        let root = tempfile::tempdir().expect("root");
+        let lease = |name: &str, day: u32| {
+            let path = root.path().join(name);
+            fs::create_dir(&path).expect("lease");
+            let mut row = resource(&path, root.path());
+            row.lease_id = name.to_string();
+            row.lifecycle_state = "released".to_string();
+            row.ephemeral = true;
+            row.created_at = format!("2024-01-0{day}T00:00:00Z");
+            row
+        };
+        let mut retained = lease("retained", 1);
+        retained.owner_pid = std::process::id();
+        let rows = vec![
+            lease("last", 4),
+            lease("named", 2),
+            retained,
+            lease("next", 3),
+        ];
+        write_index_at(
+            data_root.path(),
+            &ControllerScratchIndex {
+                schema: schema(),
+                resources: rows,
+            },
+        );
+        let pass = || {
+            cleanup_at(
+                data_root.path(),
+                &observation,
+                ControllerScratchCleanupOptions {
+                    apply: true,
+                    limit: 1,
+                    full: true,
+                    retention_override_seconds: None,
+                },
+            )
+        };
+
+        let first = pass();
+        assert!(first.candidates[0].path.ends_with("named"));
+        let second = pass();
+        assert!(
+            !read_index_at(data_root.path())
+                .resources
+                .iter()
+                .any(|row| row.lease_id == "named"),
+            "the row the saved position names was dropped"
+        );
+        assert_eq!(second.inspected_count, 1, "the retained head was revisited");
+        assert!(second.candidates[0].path.ends_with("next"));
+    }
+
+    /// Neither an idle pass nor one that only advances the walk rewrites the
+    /// index, including one that retries a recovery it still cannot complete.
+    #[test]
+    fn passes_that_change_no_row_leave_the_index_file_untouched() {
+        let data_root = tempfile::tempdir().expect("data root");
+        let (_observation_root, observation) = observation_store();
+        let root = tempfile::tempdir().expect("root");
+        let index_path = data_root.path().join("controller-scratch/resources.json");
+        let mut resources = Vec::new();
+        for name in ["first", "second"] {
+            let path = root.path().join(name);
+            fs::create_dir(&path).expect("lease");
+            let mut row = resource(&path, root.path());
+            row.owner_pid = std::process::id();
+            resources.push(row);
+        }
+        // Submodules are never recovered, so this lease is retried every pass.
+        let remote = root.path().join("remote.git");
+        run_git(root.path(), &["init", "--bare", remote.to_str().unwrap()]);
+        let checkout = clean_checkout(root.path(), &remote, "submodule");
+        let gitlink = format!("160000,{},vendor", "1".repeat(40));
+        run_git(
+            &checkout,
+            &["update-index", "--add", "--cacheinfo", &gitlink],
+        );
+        let mut unrecoverable = resource(&checkout, root.path());
+        unrecoverable.lifecycle_state = "released".to_string();
+        resources.push(unrecoverable);
+        write_index_at(
+            data_root.path(),
+            &ControllerScratchIndex {
+                schema: schema(),
+                resources,
+            },
+        );
+        let pass = |deadline| {
+            cleanup_at_index(
+                &index_path,
+                &observation,
+                &test_recovery_retention(data_root.path()),
+                ControllerScratchCleanupOptions {
+                    apply: true,
+                    limit: 10,
+                    full: false,
+                    retention_override_seconds: None,
+                },
+                None,
+                deadline,
+            )
+            .expect("cleanup pass")
+        };
+        // The first pass records why the submodule checkout is retained.
+        assert_eq!(pass(None).skipped_count, 3);
+        // Every write replaces the file, so an unchanged mtime means no write.
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        File::options()
+            .write(true)
+            .open(&index_path)
+            .and_then(|file| file.set_modified(old))
+            .expect("age index");
+
+        assert_eq!(pass(None).skipped_count, 3);
+        let bounded = pass(Some(Instant::now()));
+        assert_eq!((bounded.inspected_count, bounded.has_more), (1, true));
+        assert_eq!(pass(None).inspected_count, 2, "the position was saved");
+        assert_eq!(
+            fs::metadata(&index_path).unwrap().modified().unwrap(),
+            old,
+            "the index was rewritten"
+        );
     }
 
     /// A registration whose worktree directory is already gone is pruned by

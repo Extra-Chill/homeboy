@@ -368,3 +368,21 @@ pub(in crate::commands::agent_task) fn run_next_queued(
         None => (serde_json::json!({ "claimed": false }), 0),
     })
 }
+
+/// Store `count` more runs like `run_id`, as `<run_id>-<n>`, by copying its row.
+/// Filling a page this way skips the fsyncs and process scans of real admission.
+pub(super) fn copy_run_rows(run_id: &str, count: usize) {
+    let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+    let copied = rusqlite::Connection::open(store.observation_db_path())
+        .unwrap()
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+             INSERT INTO runs (id, kind, started_at, status, metadata_json)
+             SELECT id || '-' || i, kind, started_at, status,
+                 json_set(metadata_json, '$.agent_task_run.run_id', id || '-' || i)
+             FROM runs, n WHERE id = ?1",
+            rusqlite::params![run_id, count],
+        )
+        .unwrap();
+    assert_eq!(copied, count);
+}
