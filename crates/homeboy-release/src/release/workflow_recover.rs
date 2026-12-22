@@ -938,12 +938,12 @@ fn require_interrupted_release_lineage(
     tag_commit: &str,
     head_commit: &str,
 ) -> Result<()> {
-    let subject = git::execute_git_for_release(path, &["log", "-1", "--format=%s", tag_commit])?;
-    let subject = String::from_utf8_lossy(&subject.stdout).trim().to_string();
+    let message = git::execute_git_for_release(path, &["log", "-1", "--format=%B", tag_commit])?;
+    let message = String::from_utf8_lossy(&message.stdout);
     let prefix = tag_name.strip_suffix(&format!("-v{version}"));
     let parent = git::execute_git_for_release(path, &["rev-parse", &format!("{tag_commit}^")])?;
     let parent = String::from_utf8_lossy(&parent.stdout).trim().to_string();
-    let shares_branch_lineage = git::matches_release_subject(&subject, Some(version), prefix)
+    let shares_branch_lineage = git::matches_release_message(&message, Some(version), prefix)
         && !parent.is_empty()
         && git::is_ancestor(path, &parent, head_commit)?;
     if shares_branch_lineage {
@@ -1299,18 +1299,17 @@ fn latest_release_tag(release_scope: &ReleaseScope) -> Option<String> {
 /// state to origin.
 pub(super) fn diagnose_orphan_tag(local_path: &str, tag: &str) -> Option<String> {
     let tag_commit = git::get_tag_commit(local_path, tag).ok()?;
-    let subject_output =
-        git::execute_git_for_release(local_path, &["log", "-1", "--format=%s", &tag_commit])
+    let message_output =
+        git::execute_git_for_release(local_path, &["log", "-1", "--format=%B", &tag_commit])
             .ok()?;
-    if !subject_output.status.success() {
+    if !message_output.status.success() {
         return None;
     }
-    let subject = String::from_utf8_lossy(&subject_output.stdout)
-        .trim()
-        .to_string();
+    let message = String::from_utf8_lossy(&message_output.stdout);
+    let subject = message.trim().lines().next().unwrap_or_default();
 
     let prefix = tag.rsplit_once("-v").map(|(prefix, _)| prefix);
-    if git::matches_release_subject(&subject, None, prefix) {
+    if git::matches_release_message(&message, None, prefix) {
         return None;
     }
 

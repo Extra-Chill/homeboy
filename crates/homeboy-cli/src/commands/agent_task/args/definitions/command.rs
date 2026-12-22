@@ -355,6 +355,14 @@ pub struct CookFeedbackArgs {
     /// Read the durable feedback ledger instead of submitting a finding.
     #[arg(long)]
     pub status: bool,
+    /// Retire a pending finding that the Cook's latest candidate, named by `--candidate`, already satisfies.
+    #[arg(
+        long,
+        value_name = "FEEDBACK_ID",
+        requires = "candidate",
+        conflicts_with_all = ["text", "file", "stdin", "verify", "verify_file", "idempotency_key", "status"]
+    )]
+    pub resolve: Option<String>,
 }
 
 #[derive(Args, Debug)]

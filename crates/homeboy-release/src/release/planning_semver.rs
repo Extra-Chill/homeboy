@@ -283,16 +283,15 @@ pub(super) fn authoritative_descendant_release_tag(
         return Ok(None);
     }
 
-    let subject =
-        git::execute_git_for_release(&scope.git_root, &["log", "-1", "--format=%s", &tag_commit])?;
-    if !subject.status.success()
-        || !matches!(
-            String::from_utf8_lossy(&subject.stdout).trim(),
-            value if value == format!("release: {tag}")
-                || value == format!("release:{tag}")
-                || git::matches_release_subject(value, Some(&tag_version.to_string()), scope.tag_prefix())
-        )
-    {
+    let message =
+        git::execute_git_for_release(&scope.git_root, &["log", "-1", "--format=%B", &tag_commit])?;
+    let message = String::from_utf8_lossy(&message.stdout).trim().to_string();
+    if !matches!(
+        message.lines().next().unwrap_or_default(),
+        subject if subject == format!("release: {tag}")
+            || subject == format!("release:{tag}")
+            || git::matches_release_message(&message, Some(&tag_version.to_string()), scope.tag_prefix())
+    ) {
         return Ok(None);
     }
 

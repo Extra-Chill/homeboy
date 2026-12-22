@@ -663,20 +663,35 @@ pub(crate) fn open_initialized_connection(path: &Path) -> Result<Connection> {
     // lives in a differently named store file, never in place under this path.
     if initialized.contains(&canonical) {
         let connection = open_connection(path)?;
+        if !wal_path(path).exists() {
+            // SQLite creates the WAL on first use. Do that here, where a full
+            // filesystem can still be told apart from a damaged store.
+            connection
+                .query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))
+                .map_err(sqlite_error("open observation store WAL"))
+                .map_err(|error| classify_storage_exhaustion(path, error))?;
+        }
         #[cfg(any(test, feature = "test-support"))]
         skip_disk_sync(&connection)?;
         return Ok(connection);
     }
     let connection = with_initialization_lock(path, || {
         let connection = open_connection(path)?;
-        check_schema_initialization(&connection, path)?;
-        ensure_incremental_auto_vacuum(&connection)?;
-        ensure_wal_journal_mode(&connection)?;
-        ensure_schema(&connection, path)?;
+        check_schema_initialization(&connection, path)
+            .and_then(|_| ensure_incremental_auto_vacuum(&connection))
+            .and_then(|()| ensure_wal_journal_mode(&connection))
+            .and_then(|()| ensure_schema(&connection, path))
+            .map_err(|error| classify_storage_exhaustion(path, error))?;
         Ok(connection)
     })?;
     initialized.insert(canonical);
     Ok(connection)
+}
+
+fn wal_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push("-wal");
+    PathBuf::from(name)
 }
 
 pub(super) fn canonical_database_path(path: &Path) -> Result<PathBuf> {
@@ -764,6 +779,7 @@ pub(crate) fn open_connection(path: &Path) -> Result<Connection> {
     )))?;
     super::install_control_plane_busy_wait(&connection)?;
     enforce_foreign_keys(&connection)?;
+    keep_wal_files(&connection)?;
     Ok(connection)
 }
 
@@ -774,6 +790,49 @@ fn skip_disk_sync(connection: &Connection) -> Result<()> {
     connection
         .pragma_update(None, "synchronous", "OFF")
         .map_err(sqlite_error("set test observation store synchronous mode"))
+}
+
+/// Leave the `-wal` and `-shm` files in place when the last connection closes.
+///
+/// SQLite normally deletes both, so the next open has to create them, and a
+/// store on a filesystem without free inodes could not be opened by the cleanup
+/// that would free some. The size limit makes the last close truncate the kept
+/// WAL to nothing, and keeps a burst from pinning its peak size.
+fn keep_wal_files(connection: &Connection) -> Result<()> {
+    const WAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+    connection
+        .pragma_update(None, "journal_size_limit", WAL_SIZE_LIMIT_BYTES)
+        .map_err(sqlite_error("limit observation store WAL size"))?;
+    let mut keep: std::os::raw::c_int = 1;
+    // SAFETY: the handle is live for the borrow, and SQLite reads and writes
+    // only the integer. A database without a WAL ignores the request.
+    unsafe {
+        rusqlite::ffi::sqlite3_file_control(
+            connection.handle(),
+            c"main".as_ptr(),
+            rusqlite::ffi::SQLITE_FCNTL_PERSIST_WAL,
+            std::ptr::from_mut(&mut keep).cast(),
+        );
+    }
+    Ok(())
+}
+
+/// SQLite reports a WAL it could not create as "unable to open database file"
+/// and retries read-only, which replaces the errno. Ask the directory instead.
+fn classify_storage_exhaustion(path: &Path, error: crate::Error) -> crate::Error {
+    if error.is_storage_exhausted() || wal_path(path).exists() {
+        return error;
+    }
+    let probe = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")));
+    match probe {
+        Err(cause) if crate::error::io_error_is_storage_exhausted(&cause) => {
+            crate::Error::storage_exhausted(
+                format!("{}: {cause}", error.message),
+                Some(format!("open observation store {}", path.display())),
+            )
+        }
+        _ => error,
+    }
 }
 
 /// Request incremental auto-vacuum so retention can return freed pages to the
@@ -1220,6 +1279,18 @@ mod tests {
                 "refusing a version {version} store must not modify it"
             );
         }
+    }
+
+    /// #20938: reopening must not need the inodes cleanup is trying to free.
+    #[test]
+    fn closing_the_last_connection_keeps_an_empty_wal() {
+        let root = tempfile::tempdir().expect("root");
+        let path = root.path().join("homeboy.sqlite");
+        drop(open_initialized_connection(&path).expect("open store"));
+
+        let wal = std::fs::metadata(wal_path(&path)).expect("WAL survives the last close");
+        assert_eq!(wal.len(), 0);
+        assert!(path.with_extension("sqlite-shm").exists());
     }
 
     #[test]

@@ -87,6 +87,16 @@ extension_identity() {
   printf 'present'
 }
 
+# Prints the active versions of the runtimes a marker declares.
+runtime_versions() {
+  if [ -n "$(marker_field portable-php "$1")" ]; then
+    printf 'php:%s;' "$(php -r 'echo PHP_VERSION;' 2>/dev/null || true)"
+  fi
+  if [ -n "$(marker_field portable-node "$1")" ]; then
+    printf 'node:%s;' "$(node --version 2>/dev/null || true)"
+  fi
+}
+
 # Confirms the recorded provisioning still exists. A step between invocations
 # may have removed or replaced any of it.
 live_state_matches() {
@@ -124,6 +134,12 @@ live_state_matches() {
 
   if [ -n "$(marker_field portable-node "${marker}")" ] && ! command -v node >/dev/null 2>&1; then
     echo "node is no longer on PATH"
+    return 1
+  fi
+
+  # Another component's invocation may have selected a different runtime.
+  if [ "$(runtime_versions "${marker}")" != "$(marker_field runtime-versions "${marker}")" ]; then
+    echo "the active php or node version changed"
     return 1
   fi
 }
@@ -181,6 +197,7 @@ record() {
     printf 'portable-node=%s\n' "${PORTABLE_NODE_OUTPUT:-}"
     printf 'extension-setup=%s\n' "${EXTENSION_SETUP:-true}"
   } > "${tmp}"
+  printf 'runtime-versions=%s\n' "$(runtime_versions "${tmp}")" >> "${tmp}"
   mv "${tmp}" "${marker_dir}/${PROVISIONING_KEY}"
   echo "Recorded provisioning for reuse by later invocations in this job."
 }

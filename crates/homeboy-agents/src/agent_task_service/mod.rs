@@ -82,7 +82,7 @@ mod cook_feedback;
 mod cook_feedback_work;
 mod cook_steer;
 pub use cook_feedback::{
-    submit_cook_feedback, submit_cook_gate_feedback, CookFeedbackSubmission,
+    resolve_cook_feedback, submit_cook_feedback, submit_cook_gate_feedback, CookFeedbackSubmission,
     COOK_FEEDBACK_RESULT_SCHEMA,
 };
 pub use cook_feedback_work::register_cook_feedback_work;

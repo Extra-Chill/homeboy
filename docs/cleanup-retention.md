@@ -39,6 +39,35 @@ controller job retains the full category evidence; normal submission and status
 responses deliberately report only totals and retrieval commands. The
 `runner-downloads` category remains explicit opt-in in durable applies.
 
+## Cleanup without free inodes
+
+`runtime-tmp` and `controller-scratch` cleanup delete eligible entries on a
+filesystem that cannot create a file, from both `homeboy cleanup --apply` and
+the daemon maintenance pass.
+
+- **Submission.** When a durable job cannot be submitted because storage is
+  exhausted, the requested categories run synchronously in the calling process.
+  The output's `execution.durable` is `false`. If the observation store cannot
+  open either, only the store-free categories run.
+- **Runtime temp lock.** The lock is the directory `.cleanup.lock`. When it
+  cannot be created, the first entry due for deletion is renamed onto that path,
+  which takes the lock before anything is removed and never replaces a held one.
+  Older builds see the same directory and wait. The owner record is written once
+  a removal frees an inode. A lock left without one by a crash is reclaimed after
+  the 300-second lease; a recorded owner that has exited is reclaimed at once.
+  This needs a no-replace rename, available on Linux and macOS.
+- **Controller-scratch index.** A missing lock file is hard-linked from the
+  index. Index updates that no deletion relies on are skipped with a log line,
+  so the next pass repeats part of the walk.
+- **Guards.** A deletion whose safety depends on a write or a store read keeps
+  the entry and reports why: scratch whose workspace recovery could not be
+  recorded, and runtime temp that names a run the store cannot confirm has ended.
+
+The observation store keeps its `-wal` and `-shm` files after the last
+connection closes, because reopening it would otherwise need two free inodes. A
+store last closed by an older build has neither file; until an inode is free it
+cannot open, and `controller-scratch` cleanup cannot run.
+
 ## Terminal-run pages and recovery
 
 Each page selects at most 1,000 terminal runs and fetches their dependent
@@ -214,8 +243,10 @@ Lab dependency hydration restores completed, lockfile-keyed installs into privat
 workspaces. Runner archives expire after seven idle days, including interrupted
 archive publications; hydration sweeps them without deleting entries in use.
 The gate output cache and prepared-source cache also expire idle trees after
-seven days and retain their existing entry-count bounds. Manager download caches
-are separate and remain warm across lockfile changes.
+seven days and have entry-count bounds. The gate output cache keeps up to 256
+installs, shared by every component on the host, and drops to the 8 most recently
+used while less than a quarter of its volume is free. Manager download caches are
+separate and remain warm across lockfile changes.
 
 Workspace copies of `node_modules` and `vendor` are removed with their owning
 workspaces, not independently while a Cook or a gate might still use them. The

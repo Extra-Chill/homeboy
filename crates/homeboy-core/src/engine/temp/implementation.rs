@@ -5,6 +5,7 @@ use crate::paths;
 use homeboy_engine_primitives::fs_index_lock::{FsIndexLock, FsIndexLockConfig};
 use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::env;
 use std::fs;
@@ -353,6 +354,10 @@ struct ManagedRunInspection {
 struct RuntimeTempCleanupLock {
     path: PathBuf,
     token: String,
+    /// The owner record still to be published because the filesystem was full.
+    /// Until then nothing is locked and nothing has been deleted; see
+    /// [`inode_free_lock`].
+    pending: RefCell<Option<RuntimeTempCleanupLockOwner>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -375,13 +380,30 @@ struct RuntimeTempCleanupLockOwner {
     progress: u64,
 }
 
+impl RuntimeTempCleanupLockOwner {
+    fn renew_lease(&mut self) {
+        self.heartbeat_unix_ms = unix_time_ms();
+        self.lease_deadline_unix_ms = self
+            .heartbeat_unix_ms
+            .saturating_add(CLEANUP_LOCK_STALE_AFTER.as_millis() as u64);
+    }
+}
+
 impl Drop for RuntimeTempCleanupLock {
     fn drop(&mut self) {
+        if self.pending.get_mut().is_some() {
+            return;
+        }
         let Some(root) = self.path.parent() else {
             return;
         };
-        let Ok(_claim) = FsIndexLock::acquire_in(root, CLEANUP_LOCK_CLAIM) else {
-            return;
+        // The claim guards against a concurrent reclaim, which a live owner is
+        // not subject to. Keeping the lock because the claim cannot be created
+        // would block every later pass for as long as this process lives.
+        let _claim = match claim_cleanup_lock(root) {
+            Ok(claim) => Some(claim),
+            Err(error) if error.is_storage_exhausted() => None,
+            Err(_) => return,
         };
         let owner_path = self.path.join(CLEANUP_LOCK_OWNER_FILE);
         let owned = fs::read_to_string(&owner_path)
@@ -396,7 +418,29 @@ impl Drop for RuntimeTempCleanupLock {
 }
 
 impl RuntimeTempCleanupLock {
+    /// Remove one entry the sweep decided to delete, taking the lock with it if
+    /// the filesystem was too full to take it up front.
+    fn remove_entry(
+        &self,
+        path: &Path,
+        metadata: &fs::Metadata,
+        remover: RuntimeTempEntryRemover,
+    ) -> std::io::Result<()> {
+        let mut pending = self.pending.borrow_mut();
+        let Some(owner) = pending.as_mut() else {
+            return remover(path, metadata);
+        };
+        owner.renew_lease();
+        if inode_free_lock::remove_entry_as_lock(&self.path, path, metadata, owner)? {
+            *pending = None;
+        }
+        Ok(())
+    }
+
     fn heartbeat(&self) -> Result<()> {
+        if self.pending.borrow().is_some() {
+            return Ok(());
+        }
         let owner_path = self.path.join(CLEANUP_LOCK_OWNER_FILE);
         let mut owner: RuntimeTempCleanupLockOwner =
             serde_json::from_slice(&fs::read(&owner_path).map_err(|error| {
@@ -413,12 +457,18 @@ impl RuntimeTempCleanupLock {
                 "runtime cleanup lock ownership changed during cleanup",
             ));
         }
-        owner.heartbeat_unix_ms = unix_time_ms();
-        owner.lease_deadline_unix_ms = owner
-            .heartbeat_unix_ms
-            .saturating_add(CLEANUP_LOCK_STALE_AFTER.as_millis() as u64);
+        owner.renew_lease();
         owner.progress = owner.progress.saturating_add(1);
-        write_cleanup_lock_owner(&owner_path, &owner)
+        match write_cleanup_lock_owner(&owner_path, &owner) {
+            Err(error) if error.is_storage_exhausted() => {
+                let raw = serde_json::to_vec(&owner)
+                    .map_err(|error| Error::from_json_error(&error, None))?;
+                inode_free_lock::renew_owner_in_place(&self.path, &raw).map_err(|error| {
+                    Error::from_io_error(&error, Some("renew runtime cleanup lock".to_string()))
+                })
+            }
+            result => result,
+        }
     }
 }
 
@@ -871,13 +921,19 @@ mod owner_support {
             return Some(format!("invocation lease {invocation_id} is active"));
         }
         if let Some(run_id) = owner.run_id.as_deref() {
-            let running = crate::observation::ObservationStore::open_initialized()
+            match crate::observation::ObservationStore::open_initialized()
                 .and_then(|store| store.get_run(run_id))
-                .ok()
-                .flatten()
-                .is_some_and(|run| run.status == "running");
-            if running {
-                return Some(format!("persisted run {run_id} is active"));
+            {
+                Ok(Some(run)) if run.status == "running" => {
+                    return Some(format!("persisted run {run_id} is active"));
+                }
+                Err(error) if error.is_storage_exhausted() => {
+                    return Some(format!(
+                        "cannot confirm that run {run_id} has ended: {}",
+                        error.message
+                    ));
+                }
+                _ => {}
             }
         }
         None
@@ -990,6 +1046,7 @@ mod owner_support {
 }
 use owner_support::*;
 
+mod inode_free_lock;
 pub(super) mod scratch;
 #[cfg(unix)]
 pub(super) mod shared_cache;
@@ -1880,7 +1937,7 @@ fn cleanup_runtime_tmp_root(
                         continue;
                     }
                 };
-                if let Err(error) = remover(&inspection.path, &metadata) {
+                if let Err(error) = lock.remove_entry(&inspection.path, &metadata, remover) {
                     record_removal_failure(&mut row, &inspection.path, &error);
                     output.rows.push(row);
                     continue;
@@ -1996,6 +2053,7 @@ fn cleanup_runtime_tmp_root(
                         options.apply,
                         &mut row,
                         &mut output,
+                        &lock,
                         remover,
                     )?;
                 }
@@ -2011,6 +2069,7 @@ fn cleanup_runtime_tmp_root(
                 options.apply,
                 &mut row,
                 &mut output,
+                &lock,
                 remover,
             )?;
         }
@@ -2105,103 +2164,71 @@ mod cleanup_support {
         attempts: usize,
         stale_after: Duration,
     ) -> Result<RuntimeTempCleanupLock> {
+        let path = root.join(CLEANUP_LOCK_DIR);
+        let token = uuid::Uuid::new_v4().to_string();
+        let lock = |pending| RuntimeTempCleanupLock {
+            path: path.clone(),
+            token: token.clone(),
+            pending: RefCell::new(pending),
+        };
+        // A full filesystem cannot hold the lock yet; the first removal takes it.
+        let deferred = || {
+            lock(Some(cleanup_lock_owner(
+                token.clone(),
+                operation,
+                stale_after,
+            )))
+        };
         fs::create_dir_all(root).map_err(|error| {
             Error::internal_io(
                 error.to_string(),
                 Some(format!("create {}", root.display())),
             )
         })?;
-        let path = root.join(CLEANUP_LOCK_DIR);
-        let token = uuid::Uuid::new_v4().to_string();
+        inode_free_lock::clear_interrupted_reclaim(root);
         for _ in 0..attempts {
-            let _claim = FsIndexLock::acquire_in(root, CLEANUP_LOCK_CLAIM).map_err(|error| {
-                Error::internal_unexpected(format!(
-                    "claim runtime cleanup lock {}: {error}",
-                    root.display()
-                ))
-            })?;
+            let _claim = match claim_cleanup_lock(root) {
+                Ok(claim) => claim,
+                Err(error) if error.is_storage_exhausted() => {
+                    if fs::symlink_metadata(&path).is_err() {
+                        return Ok(deferred());
+                    }
+                    if !inode_free_lock::reclaim_without_claim(root, &path, stale_after) {
+                        std::thread::sleep(CLEANUP_LOCK_SLEEP);
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    return Err(Error::internal_unexpected(format!(
+                        "claim runtime cleanup lock {}: {error}",
+                        root.display()
+                    )))
+                }
+            };
             match fs::create_dir(&path) {
                 Ok(()) => {
-                    let acquired_unix_ms = unix_time_ms();
-                    let owner = RuntimeTempCleanupLockOwner {
-                        schema: "homeboy/runtime-temp-cleanup-lock-owner/v1".to_string(),
-                        token: token.clone(),
-                        pid: std::process::id(),
-                        linux_starttime_ticks: crate::process::linux_process_starttime_ticks(
-                            std::process::id(),
-                        )
-                        .ok()
-                        .flatten(),
-                        process_start_identity: crate::process::process_start_identity(
-                            std::process::id(),
-                        )
-                        .ok()
-                        .flatten(),
-                        operation: operation.to_string(),
-                        acquired_unix_ms,
-                        heartbeat_unix_ms: acquired_unix_ms,
-                        lease_deadline_unix_ms: acquired_unix_ms
-                            .saturating_add(stale_after.as_millis() as u64),
-                        progress: 0,
-                    };
+                    let owner = cleanup_lock_owner(token.clone(), operation, stale_after);
                     if let Err(error) =
                         write_cleanup_lock_owner(&path.join(CLEANUP_LOCK_OWNER_FILE), &owner)
                     {
                         let _ = fs::remove_dir_all(&path);
+                        if error.is_storage_exhausted() {
+                            return Ok(deferred());
+                        }
                         return Err(error);
                     }
-                    return Ok(RuntimeTempCleanupLock {
-                        path,
-                        token: token.clone(),
-                    });
+                    return Ok(lock(None));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let owner = fs::read_to_string(path.join(CLEANUP_LOCK_OWNER_FILE))
-                        .ok()
-                        .and_then(|raw| {
-                            serde_json::from_str::<RuntimeTempCleanupLockOwner>(&raw).ok()
-                        });
-                    // An owner whose recorded process identity has demonstrably
-                    // exited holds nothing: there is no process left to finish
-                    // the operation or release the directory. Requiring its
-                    // lease to *also* expire made the documented reclaim
-                    // unreachable in the case it exists for. The lease is 300s
-                    // but acquisition only retries for ~2s, so a dead owner's
-                    // lock could never be reclaimed by any invocation — every
-                    // run timed out and leaked another dead-owner lock on top
-                    // of it, permanently blocking the category (#14221).
-                    //
-                    // The lease still governs the *unverifiable* case, where
-                    // the identity can be neither confirmed live nor proven
-                    // dead. There, expiry is the only evidence available.
-                    let stale = owner.as_ref().is_some_and(|owner| {
-                        process_identity_is_stale(owner)
-                            || (process_identity_is_unverifiable(owner)
-                                && unix_time_ms().saturating_sub(owner.heartbeat_unix_ms)
-                                    > stale_after.as_millis() as u64)
-                    }) || owner.is_none()
-                        && fs::metadata(&path)
-                            .ok()
-                            .and_then(|metadata| metadata.modified().ok())
-                            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-                            .is_some_and(|age| age > stale_after);
-                    if stale {
-                        let observed_token = owner
-                            .as_ref()
-                            .map(|owner| owner.token.as_str())
-                            .unwrap_or("malformed");
-                        let quarantine = root.join(format!(
-                            ".cleanup.lock.stale-{}-{}",
-                            paths::sanitize_path_segment(observed_token),
-                            uuid::Uuid::new_v4()
-                        ));
-                        if fs::rename(&path, &quarantine).is_ok() {
-                            let _ = fs::remove_dir_all(quarantine);
-                        }
+                    if cleanup_lock_is_abandoned(&path, stale_after) {
+                        inode_free_lock::discard_abandoned_lock(root, &path);
                     } else {
                         drop(_claim);
                         std::thread::sleep(CLEANUP_LOCK_SLEEP);
                     }
+                }
+                Err(error) if crate::error::io_error_is_storage_exhausted(&error) => {
+                    return Ok(deferred());
                 }
                 Err(error) => {
                     return Err(Error::internal_io(
@@ -2212,6 +2239,67 @@ mod cleanup_support {
             }
         }
         Err(cleanup_lock_timeout(&path, stale_after))
+    }
+
+    pub(super) fn claim_cleanup_lock(root: &Path) -> Result<FsIndexLock> {
+        #[cfg(test)]
+        inode_free_lock::test_seam::check()?;
+        FsIndexLock::acquire_in(root, CLEANUP_LOCK_CLAIM)
+    }
+
+    fn cleanup_lock_owner(
+        token: String,
+        operation: &str,
+        stale_after: Duration,
+    ) -> RuntimeTempCleanupLockOwner {
+        let pid = std::process::id();
+        let acquired_unix_ms = unix_time_ms();
+        RuntimeTempCleanupLockOwner {
+            schema: "homeboy/runtime-temp-cleanup-lock-owner/v1".to_string(),
+            token,
+            pid,
+            linux_starttime_ticks: crate::process::linux_process_starttime_ticks(pid)
+                .ok()
+                .flatten(),
+            process_start_identity: crate::process::process_start_identity(pid).ok().flatten(),
+            operation: operation.to_string(),
+            acquired_unix_ms,
+            heartbeat_unix_ms: acquired_unix_ms,
+            lease_deadline_unix_ms: acquired_unix_ms.saturating_add(stale_after.as_millis() as u64),
+            progress: 0,
+        }
+    }
+
+    /// Whether nothing holds the lock at `path` any more.
+    ///
+    /// An owner whose recorded process identity has demonstrably exited holds
+    /// nothing: there is no process left to finish the operation or release the
+    /// directory. Requiring its lease to *also* expire made the documented
+    /// reclaim unreachable in the case it exists for. The lease is 300s but
+    /// acquisition only retries for ~2s, so a dead owner's lock could never be
+    /// reclaimed by any invocation — every run timed out and leaked another
+    /// dead-owner lock on top of it, permanently blocking the category (#14221).
+    ///
+    /// The lease still governs the *unverifiable* case, where the identity can
+    /// be neither confirmed live nor proven dead. There, expiry is the only
+    /// evidence available. A lock without a readable owner is judged by mtime.
+    pub(super) fn cleanup_lock_is_abandoned(path: &Path, stale_after: Duration) -> bool {
+        let owner = fs::read_to_string(path.join(CLEANUP_LOCK_OWNER_FILE))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<RuntimeTempCleanupLockOwner>(&raw).ok());
+        match owner {
+            Some(owner) => {
+                process_identity_is_stale(&owner)
+                    || (process_identity_is_unverifiable(&owner)
+                        && unix_time_ms().saturating_sub(owner.heartbeat_unix_ms)
+                            > stale_after.as_millis() as u64)
+            }
+            None => fs::metadata(path)
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                .is_some_and(|age| age > stale_after),
+        }
     }
 
     fn cleanup_lock_timeout(path: &Path, stale_after: Duration) -> Error {
@@ -2347,7 +2435,10 @@ mod cleanup_support {
         let raw = serde_json::to_vec(owner).map_err(|error| {
             Error::internal_json(error.to_string(), Some("runtime cleanup lock".to_string()))
         })?;
+        #[cfg(test)]
+        inode_free_lock::test_seam::check()?;
         fs::write(&temporary, raw).map_err(|error| {
+            let _ = fs::remove_file(&temporary);
             Error::internal_io(
                 error.to_string(),
                 Some("write runtime cleanup lock".to_string()),
@@ -2369,6 +2460,7 @@ mod cleanup_support {
         apply: bool,
         row: &mut RuntimeTempCleanupRow,
         output: &mut RuntimeTempCleanupOutput,
+        lock: &RuntimeTempCleanupLock,
         remover: RuntimeTempEntryRemover,
     ) -> Result<()> {
         if metadata.modified().is_ok_and(|modified| modified > cutoff) {
@@ -2422,7 +2514,7 @@ mod cleanup_support {
                 }
             }
             let available_before = filesystem_available_bytes(path);
-            if let Err(error) = remover(path, metadata) {
+            if let Err(error) = lock.remove_entry(path, metadata, remover) {
                 record_removal_failure(row, path, &error);
                 return Ok(());
             }

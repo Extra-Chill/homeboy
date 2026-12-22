@@ -41,10 +41,13 @@ pub(super) fn guard_prepared_untagged_release(
         return Ok(());
     }
 
-    let subject = git::execute_git_for_release(&scope.git_root, &["log", "-1", "--format=%s"])?;
-    if !subject.status.success()
-        || String::from_utf8_lossy(&subject.stdout).trim()
-            != git::release_commit_subject(version, scope.tag_prefix())
+    let message = git::execute_git_for_release(&scope.git_root, &["log", "-1", "--format=%B"])?;
+    if !message.status.success()
+        || !git::matches_release_message(
+            &String::from_utf8_lossy(&message.stdout),
+            Some(version),
+            scope.tag_prefix(),
+        )
     {
         return Ok(());
     }

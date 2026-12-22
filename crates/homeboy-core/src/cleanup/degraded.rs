@@ -27,13 +27,11 @@
 //!   that "the database is deliberately not consulted at all" because the paths
 //!   it reaps never get a row. This is the category that actually reclaims
 //!   bytes in a degraded sweep.
-//! * `crate::engine::temp::cleanup_runtime_tmp` — store-free *in effect*. It
-//!   opens the store in one place, `inspection_owner_protection`, to check
-//!   whether a named run is still `running`, and that check fails **open**
-//!   (`.ok().flatten().is_some_and(...)` — an unopenable store yields `false`,
-//!   so no protection is applied and the entry stays removable). Its real
-//!   liveness signals — the pin file's owner PID and the invocation lease — are
-//!   filesystem-local and unaffected.
+//! * `crate::engine::temp::cleanup_runtime_tmp` — store-free for entries that
+//!   name no run. Their liveness signals, the pin file's owner PID and the
+//!   invocation lease, are filesystem-local. An entry that names a run is
+//!   checked against the store, and is retained with a reason when the store
+//!   cannot open because storage is exhausted.
 //! * [`crate::observation::runs_service::cleanup_runner_downloads`] — store
 //!   *tolerant*, not store-independent. Its liveness veto fails **closed** by
 //!   design: `LivenessVeto::read` returning `running: None` vetoes every
@@ -306,8 +304,8 @@ pub fn degraded_cleanup(
             },
             Err(error) => DegradedCleanupCategory::failed("leaked-test-homes", true, error),
         },
-        // Its store read is an advisory protection that fails open, and its real
-        // liveness signals (owner PID, invocation lease) are filesystem-local.
+        // Reads the store only for entries that name a run, and keeps those when
+        // storage is exhausted; the other liveness signals are filesystem-local.
         match temp::cleanup_runtime_tmp_bounded(RuntimeTempCleanupOptions {
             apply: options.apply,
             older_than_days: options.runtime_tmp_days,
