@@ -556,8 +556,9 @@ mod release_deadline_tests {
 /// is a workload (lint, test, build, bench, fuzz, trace, workload, review in
 /// every shape, Cook). Read-only and controller-owned commands are not
 /// workloads; neither is `agent-task recover`, whose step enforces the policy
-/// where its work executes. No environment marker exempts a process: a denying
-/// host never runs workloads, so a process on it is on the controller.
+/// where its work executes, nor `worktree cleanup` of this host's worktrees. No
+/// environment marker exempts a process: a denying host never runs workloads,
+/// so a process on it is on the controller.
 fn host_placement_denial(
     cli: &Cli,
 ) -> Option<crate::core::placement_policy::EffectivePlacementPolicy> {
@@ -615,7 +616,7 @@ fn generic_route_policy_snapshot(
 ) -> crate::core::parsed_command_preflight::GenericRoutePolicySnapshot {
     // Placement needs policy, not the source or extension requirements of a
     // materialized offload. In particular, don't resolve a Review target here.
-    let command = cli.command.portability_contract().lab_command();
+    let command = resource_policy::lab_contract_for_cli(cli);
     crate::core::parsed_command_preflight::GenericRoutePolicySnapshot {
         command_supports_lab: command.is_some(),
         automatic_authorized: command.as_ref().is_some_and(|command| {
@@ -7037,37 +7038,40 @@ mod tests {
     }
 
     #[test]
-    fn explicit_runner_resolves_worktree_cleanup_placement_for_dry_run_and_apply() {
-        for args in [
-            [
-                "homeboy",
-                "--runner",
-                "homeboy-lab",
-                "worktree",
-                "cleanup",
-                "--dry-run",
-            ]
-            .as_slice(),
-            [
-                "homeboy",
-                "--runner",
-                "homeboy-lab",
-                "worktree",
-                "cleanup",
-                "--apply",
-            ]
-            .as_slice(),
-        ] {
-            let cli = Cli::try_parse_from(args).expect("parse runner-pinned cleanup command");
-            let hot_command = resource_policy::hot_command(&cli.command)
-                .expect("worktree cleanup is resource managed");
+    fn worktree_cleanup_routes_only_to_the_runner_the_operator_targets() {
+        use crate::core::parsed_command_preflight::resolve_generic_route_runner;
 
-            assert!(hot_command.lab_offload_supported);
-            assert_eq!(cli.runner.as_deref(), Some("homeboy-lab"));
-            assert!(
-                required_lab_placement(&cli, hot_command),
-                "resource preflight resolves explicit runner placement before warning"
-            );
+        for mode in ["--dry-run", "--apply"] {
+            for (target, routed) in [
+                (&["--runner", "homeboy-lab"][..], true),
+                (&["--placement", "lab"], true),
+                (&[], false),
+                (&["--placement", "local"], false),
+                (&["--placement", "lab-or-local"], false),
+            ] {
+                let argv = [&["homeboy"], target, &["worktree", "cleanup", mode]]
+                    .concat()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                let cli = Cli::try_parse_from(&argv).expect("parse cleanup command");
+                let hot = resource_policy::hot_command_for_cli(&cli);
+                assert_eq!(
+                    hot.is_some_and(
+                        |hot| hot.lab_offload_supported && required_lab_placement(&cli, hot)
+                    ),
+                    routed,
+                    "{argv:?}"
+                );
+                // A ready default Lab is offered to every invocation.
+                let input = resource_policy::parsed_command_preflight_input(&cli, &argv);
+                let snapshot = generic_route_policy_snapshot(&cli, Some("homeboy-lab".to_string()));
+                assert_eq!(
+                    resolve_generic_route_runner(&input, &snapshot).as_deref(),
+                    routed.then_some("homeboy-lab"),
+                    "{argv:?}"
+                );
+            }
         }
     }
 

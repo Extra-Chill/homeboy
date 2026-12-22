@@ -50,3 +50,7 @@ If the worktree directory still exists, every removal gate above still applies. 
 When a Cook finalizes its destination as succeeded, it removes that worktree right away so the PR branch is free to check out elsewhere. This only happens if the checkout is still the one recorded at finalization, is clean with no matching stash, has no live owner or caller cwd inside it, and every commit on HEAD is reachable from a remote-tracking ref. The local branch is kept. A checkout that fails any of these checks stays on disk for `cleanup`.
 
 Use `homeboy cleanup artifacts` to plan rebuildable artifact cleanup, then pass `--apply` when the plan is acceptable. `worktree cleanup --cleanup-artifacts` includes declared rebuildable artifacts from the Homeboy checkout that built the active binary; it remains plan-only unless `--apply` is also passed.
+
+### Which host cleanup acts on
+
+`worktree cleanup` cleans the worktrees of the host you run it on. It is maintenance rather than a workload, so it runs there for both the plan and `--apply`, even when the machine is warm or hot, a default Lab runner is configured, or the host placement policy denies local workloads. `--placement local` and `--placement lab-or-local` do the same. To target a runner's own worktrees instead, pass `--runner <id>` or `--placement lab`; those forms keep the Lab routing and admission rules.

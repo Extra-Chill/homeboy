@@ -232,7 +232,7 @@ pub(crate) fn route_after_parse_with_provenance(
         }
     }
 
-    let supports_lab = cli.command.portability_contract().lab_command().is_some();
+    let supports_lab = crate::commands::utils::resource_policy::lab_contract_for_cli(cli).is_some();
     let normalized_args = inline_portable_settings_profiles(cli, normalized_args)?;
 
     // Admission owns runner inventory. Routing consumes its immutable result;

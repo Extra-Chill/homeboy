@@ -34,7 +34,8 @@
 //! genuinely per-path. This one is per-invocation. Folding it into the registry
 //! needs the registry to gain an argument-predicate axis first.
 
-use crate::cli_surface::Commands;
+use crate::cli_surface::{Cli, Commands, Placement};
+use crate::command_contract::LabCommandContract;
 use crate::commands::agent_task;
 
 /// Resource behavior is independent from a command's Lab portability contract.
@@ -229,6 +230,26 @@ pub(crate) fn is_step_coordination(command: &Commands) -> bool {
 /// portability diagnostics stay intact.
 pub(super) fn is_local_registry_management(command: &Commands) -> bool {
     matches!(command, Commands::Rig(args) if args.is_runner_source_management_command())
+}
+
+/// `worktree cleanup` acts on the worktrees of the host it runs on. Unless the
+/// operator targets a runner's worktrees (`--runner` or `--placement lab`), it
+/// is maintenance of this host: a Lab runner would clean a different machine,
+/// and refusing it under pressure or host placement policy would block the
+/// command that frees this host's disk (#18416).
+pub(super) fn is_host_worktree_cleanup(cli: &Cli) -> bool {
+    matches!(&cli.command, Commands::Worktree(args) if args.is_cleanup())
+        && cli.runner.is_none()
+        && cli.placement != Placement::Lab
+}
+
+/// The Lab contract this invocation can route through. Maintenance of this
+/// host's worktrees has none, so no runner is probed or selected for it.
+pub(crate) fn lab_contract_for_cli(cli: &Cli) -> Option<LabCommandContract> {
+    if is_host_worktree_cleanup(cli) {
+        return None;
+    }
+    cli.command.portability_contract().lab_command()
 }
 
 #[cfg(test)]
