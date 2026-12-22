@@ -110,8 +110,7 @@ fn ledger_status(job_id: uuid::Uuid) -> JobStatus {
 }
 
 /// #17429: `--attest-absent` names exact jobs. A job with a recorded child
-/// (startup recovery proves its state) or of another daemon scope refuses the
-/// whole set; a valid set is terminalized together, with the attestation
+/// not proven gone or of another daemon scope refuses the whole set; a valid set is terminalized together, with the attestation
 /// persisted on each job.
 #[test]
 fn attest_absent_refuses_any_unprovable_job_and_terminalizes_a_valid_set_atomically() {
@@ -121,7 +120,8 @@ fn attest_absent_refuses_any_unprovable_job_and_terminalizes_a_valid_set_atomica
         let first = running_job(&dead);
         let second = running_job(&dead);
         let with_child = dead.create("runner.exec").id;
-        dead.start_with_child_identity(with_child, 999_999, "2026-01-01T00:00:00Z".into())
+        // This live process, with a start identity nothing can verify.
+        dead.start_with_child_identity(with_child, std::process::id(), String::new())
             .expect("child identity");
         let foreign = running_job(&attest_store(
             "lease-dead",
