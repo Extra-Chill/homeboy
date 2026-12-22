@@ -1412,6 +1412,7 @@ fn cleanup_unlocked(
             )?
             .is_none()
             && terminal_recovery_inputs_established(resource, &path);
+        let mut unrecorded_recovery = None;
         if retry_recovery && options.apply {
             let resource = &mut index.resources[position];
             let evidence = recover_authoritative_workspace(resource, &recovery.artifact_root);
@@ -1422,7 +1423,15 @@ fn cleanup_unlocked(
             // A retry that ends the same way has nothing new to persist.
             if *recorded != evidence {
                 *recorded = evidence;
-                write_index_at_unlocked(index_path, &index)?;
+                match write_index_at_unlocked(index_path, &index) {
+                    Err(error) if error.is_storage_exhausted() => {
+                        unrecorded_recovery = Some(format!(
+                            "workspace recovery could not be recorded before removal: {}",
+                            error.message
+                        ));
+                    }
+                    result => result?,
+                }
             }
         }
         let resource = &index.resources[position];
@@ -1432,7 +1441,9 @@ fn cleanup_unlocked(
                 git::run_git(&workspace, &["ls-files", "--stage"], "git ls-files --stage")
                     .is_ok_and(|staged| !staged.lines().any(|line| line.starts_with("160000 ")))
             });
-        let reason = if recovery_pending {
+        let reason = if unrecorded_recovery.is_some() {
+            unrecorded_recovery
+        } else if recovery_pending {
             None
         } else {
             cleanup_block_reason_with_observation(
@@ -1476,7 +1487,10 @@ fn cleanup_unlocked(
             // until the mutation phase has settled it.
             if resumes_walk && eligible.is_empty() && last_checkpoint.elapsed().as_secs() >= 1 {
                 saved_position = Some(lease.cursor());
-                write_walk_position(index_path, saved_position.as_deref())?;
+                unless_full(
+                    index_path,
+                    write_walk_position(index_path, saved_position.as_deref()),
+                )?;
                 last_checkpoint = Instant::now();
             }
             continue;
@@ -1591,7 +1605,7 @@ fn cleanup_unlocked(
                 Ok(removal) => removal,
                 Err(error) => {
                     if index_changed {
-                        write_index_at_unlocked(index_path, &index)?;
+                        unless_full(index_path, write_index_at_unlocked(index_path, &index))?;
                     }
                     return Err(error);
                 }
@@ -1729,10 +1743,13 @@ fn cleanup_unlocked(
         }
     }
     if index_changed {
-        write_index_at_unlocked(index_path, &index)?;
+        unless_full(index_path, write_index_at_unlocked(index_path, &index))?;
     }
     if resumes_walk && saved_position != next_cursor {
-        write_walk_position(index_path, next_cursor.as_deref())?;
+        unless_full(
+            index_path,
+            write_walk_position(index_path, next_cursor.as_deref()),
+        )?;
     }
     let recovery_candidate_count = recovery_candidates.len();
     let (recovery_candidates, recovery_candidate_detail) = present_detail(
@@ -3299,15 +3316,23 @@ fn with_index_lock<T>(index_path: &Path, operation: impl FnOnce() -> Result<T>) 
             )
         })?;
     }
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|error| {
-            Error::internal_io(error.to_string(), Some(lock_path.display().to_string()))
-        })?;
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    let opened = match options.open(&lock_path) {
+        // A full filesystem cannot create the lock file but can link one, and
+        // the index is the only file sure to exist. The lock's bytes are never
+        // read or written, and index writes replace the index's own name.
+        Err(error) if homeboy_core::error::io_error_is_storage_exhausted(&error) => {
+            match fs::hard_link(index_path, &lock_path) {
+                Err(link) if link.kind() != std::io::ErrorKind::AlreadyExists => Err(error),
+                _ => options.open(&lock_path),
+            }
+        }
+        opened => opened,
+    };
+    let file = opened.map_err(|error| {
+        Error::internal_io(error.to_string(), Some(lock_path.display().to_string()))
+    })?;
     let _guard = ControllerScratchIndexLock::lock(file)?;
     operation()
 }
@@ -3501,6 +3526,25 @@ fn preserve_index_bytes(path: &Path, classification: &str) -> Result<PathBuf> {
     Ok(preserved_path)
 }
 
+/// Accept a failed write of index state that no deletion relies on.
+///
+/// A full filesystem must not end the pass that frees it. What is lost is only
+/// the resume position and the record of removals already made; the next pass
+/// walks again and skips leases whose paths are gone.
+fn unless_full(path: &Path, written: Result<()>) -> Result<()> {
+    match written {
+        Err(error) if error.is_storage_exhausted() => {
+            homeboy_core::log_status!(
+                "cleanup",
+                "controller scratch index not updated, filesystem is full: {}",
+                path.display()
+            );
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 fn write_index_at_unlocked(path: &Path, index: &ControllerScratchIndex) -> Result<()> {
     let raw = serde_json::to_vec_pretty(index)
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
@@ -3513,8 +3557,13 @@ fn write_atomically(path: &Path, raw: &[u8]) -> Result<()> {
             Error::internal_io(error.to_string(), Some(parent.display().to_string()))
         })?;
     }
+    #[cfg(test)]
+    tests::fail_exhausted_index_write()?;
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    fs::write(&temporary, raw).map_err(|error| Error::internal_io(error.to_string(), None))?;
+    fs::write(&temporary, raw).map_err(|error| {
+        let _ = fs::remove_file(&temporary);
+        Error::internal_io(error.to_string(), None)
+    })?;
     fs::rename(&temporary, path).map_err(|error| Error::internal_io(error.to_string(), None))
 }
 fn schema() -> String {
@@ -4368,6 +4417,110 @@ mod tests {
         assert_eq!(
             output.candidates[0].path,
             allocation.path.display().to_string()
+        );
+    }
+
+    thread_local! {
+        static INDEX_WRITES_EXHAUSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Run `operation` as if the filesystem could not hold another index.
+    pub(super) fn with_exhausted_index_writes<T>(operation: impl FnOnce() -> T) -> T {
+        INDEX_WRITES_EXHAUSTED.set(true);
+        let result = operation();
+        INDEX_WRITES_EXHAUSTED.set(false);
+        result
+    }
+
+    pub(super) fn fail_exhausted_index_write() -> std::io::Result<()> {
+        if INDEX_WRITES_EXHAUSTED.get() {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        Ok(())
+    }
+
+    /// #20938: only the recovery record is a precondition for deletion. Every
+    /// other index write may fail on a full filesystem without ending the pass.
+    #[test]
+    fn a_full_filesystem_keeps_only_live_and_unrecorded_scratch() {
+        let data_root = tempfile::tempdir().expect("data root");
+        let (_observation_root, observation) = observation_store();
+        let root = tempfile::tempdir().expect("root");
+        let lease = |name: &str| {
+            let path = root.path().join(name);
+            fs::create_dir(&path).expect("scratch");
+            fs::write(path.join("file"), "bytes").expect("file");
+            let mut resource = resource(&path, root.path());
+            resource.lease_id = name.to_string();
+            resource.lifecycle_state = "released".to_string();
+            resource.ephemeral = true;
+            (path, resource)
+        };
+        let (expired, expired_lease) = lease("expired");
+        let (live, mut live_lease) = lease("live");
+        live_lease.owner_pid = std::process::id();
+        let (unrecorded, mut unrecorded_lease) = lease("unrecorded");
+        unrecorded_lease.ephemeral = false;
+        unrecorded_lease.lifecycle_state = "finalized".to_string();
+        let workspace = unrecorded.join("workspace");
+        fs::create_dir(&workspace).expect("workspace");
+        run_git(&workspace, &["init", "-b", "main"]);
+        fs::write(workspace.join("work.txt"), "unpublished").expect("work");
+        run_git(&workspace, &["add", "."]);
+        run_git(
+            &workspace,
+            &[
+                "-c",
+                "user.name=Homeboy",
+                "-c",
+                "user.email=homeboy@example.test",
+                "commit",
+                "-m",
+                "base",
+            ],
+        );
+        unrecorded_lease.base_sha = Some(homeboy_test_support::git::output(
+            &workspace,
+            &["rev-parse", "HEAD"],
+        ));
+        fs::write(workspace.join("work.txt"), "changed").expect("change");
+        write_index_at(
+            data_root.path(),
+            &ControllerScratchIndex {
+                schema: schema(),
+                resources: vec![expired_lease, live_lease, unrecorded_lease],
+            },
+        );
+
+        INDEX_WRITES_EXHAUSTED.set(true);
+        let output = cleanup_at(
+            data_root.path(),
+            &observation,
+            ControllerScratchCleanupOptions {
+                apply: true,
+                limit: 10,
+                full: true,
+                retention_override_seconds: Some(0),
+            },
+        );
+        INDEX_WRITES_EXHAUSTED.set(false);
+
+        assert!(!expired.exists(), "{output:#?}");
+        assert!(live.exists());
+        assert!(workspace.join("work.txt").exists());
+        let reason = |path: &Path| {
+            output
+                .skipped
+                .iter()
+                .find(|row| row.path == path.display().to_string())
+                .map(|row| row.reason.as_str())
+                .expect("skipped row")
+        };
+        assert_eq!(reason(&live), "owner process is still running");
+        assert!(
+            reason(&unrecorded).starts_with("workspace recovery could not be recorded"),
+            "{}",
+            reason(&unrecorded)
         );
     }
 
