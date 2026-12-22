@@ -2880,9 +2880,8 @@ fn cook_finalization_options_with_receipt(
         title_policy,
     )?;
     // Passing regression gates is not proof that the task was completed. Only
-    // a Cook that proved its task authorizes a new ready PR, from the same
-    // predicate that defaults to `Closes` over `Refs` (#18931). An explicit
-    // closing directive changes the wording, not the draft state.
+    // a Cook that proved its task authorizes a new ready PR (#18931). `Closes`
+    // wording needs only a completed task and does not change the draft state.
     let draft_pr = options.finalization.draft_pr
         || gap.is_some()
         || !crate::agent_task_finalization::cook_proved_task(&review_dossier);

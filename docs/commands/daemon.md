@@ -126,9 +126,20 @@ plan`, `daemon recover`, `daemon jobs`,
 `self`, discovery, and controller completion custody. A second
 `ensure-running` while a live daemon owns the store returns that daemon.
 
-The only continuity mechanism is restart-resume: a replacement daemon in the
-same directory recovers the store's controller jobs at startup and re-adopts
+The main continuity mechanism is restart-resume: a replacement daemon in the
+same directory recovers its scope's controller jobs at startup and re-adopts
 still-running step-job children.
+
+While a service-managed daemon serves the store, Homeboy refuses to spawn
+another daemon on it, so a stopped daemon in a different state directory gets
+no replacement. The managed daemon recovers that scope's active jobs instead,
+at startup and on its periodic maintenance: it moves them into its own scope
+and runs the same [startup recovery](#startup-recovers-its-dead-predecessor).
+It does so only when the other daemon is proven gone: its `owner.lock` file
+exists and is free, no live daemon on the store serves that directory, and no
+service manager owns its restart. A live, starting or unverifiable scope is
+left alone. The live-daemon check reads Linux `/proc`, so other platforms never
+adopt another scope.
 
 ## Controller completion custody
 
@@ -193,7 +204,9 @@ action. `recover` reports that action as `lifecycle_plan`, and `homeboy daemon
 plan` prints it: `converged`, `transition` (the authorized repair),
 `needs_attestation` (the exact dead-generation jobs startup recovery could not
 prove gone before a successor starts), `wait`, or `blocked`. `recover` is the only
-recovery verb.
+recovery verb. When a service-managed daemon on the same store would refuse the
+start, the plan is `blocked` and names that daemon's service and pid instead of
+`ensure-running`.
 
 ### Startup recovers its dead predecessor
 
@@ -211,7 +224,8 @@ whose lease is not its own:
 - jobs the successor cannot continue fail with a durable cause. Failure to
   verify a process does not authorize signaling it.
 
-Jobs of another daemon scope in the shared ledger are never touched. The
+Jobs of another daemon scope in the shared ledger are not touched, except a
+proven-dead scope's jobs by a [service-managed daemon](#one-daemon-store). The
 ledger accepts unrecognized child start discriminator kinds but cannot use
 those records to re-adopt or signal a child. New Linux children use the same
 start-tick format as older daemons. If an already-installed older daemon
@@ -223,10 +237,10 @@ daemon-backed command does it, `homeboy daemon recover --yes` does it at once
 (its plan is `ensure-running`, or a restart of a stale daemon), and on a
 controller `homeboy runner connect <runner>` does it for the remote runner.
 
-### `--attest-absent`: jobs with no child identity
+### `--attest-absent`: jobs with no live process
 
 Before a successor starts, `daemon plan` can identify active jobs of a dead
-generation with no recorded child identity. To terminalize those jobs without
+generation that recovery could not prove gone. To terminalize those jobs without
 starting a successor, inspect the host and attest that the workload is gone:
 
 ```sh
@@ -234,9 +248,10 @@ homeboy daemon recover --attest-absent <job-id> [<job-id>...]
 ```
 
 This terminalizes exactly the named jobs and nothing else. Each must be
-active, in this daemon scope, owned by a dead generation, and carry no recorded
-child identity; if any named job fails a check, the whole set is refused and
-nothing changes. The attestation is written into every affected job's durable
+active, in this daemon scope, owned by a dead generation, and have no recorded
+process that is live or unverifiable; a process proven gone is accepted. If any
+named job fails a check, the whole set is refused and nothing changes. A refusal
+over a process names its pid and state. The attestation is written into every affected job's durable
 event data as `operator_confirmed_workload_processes_absent`, together with any
 linked durable run.
 
@@ -280,7 +295,7 @@ jobs.
 
 A dead lease's jobs are reconciled by the next daemon's startup recovery; see
 [Startup recovers its dead predecessor](#startup-recovers-its-dead-predecessor)
-and [`--attest-absent`](#--attest-absent-jobs-with-no-child-identity).
+and [`--attest-absent`](#--attest-absent-jobs-with-no-live-process).
 
 ## Endpoints
 
