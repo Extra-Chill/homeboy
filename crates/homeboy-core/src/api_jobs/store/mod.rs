@@ -2733,32 +2733,19 @@ impl JobStore {
         jobs
     }
 
-    /// Controller jobs of one type whose request has `field == value`, oldest
-    /// first. Terminal history is filtered in SQL, so a lookup such as a
-    /// workflow's children never parses unrelated history.
-    pub(crate) fn controller_jobs_with_request(
-        &self,
-        job_type: &str,
-        field: &str,
-        value: &str,
-    ) -> Vec<(Job, ControllerJobState)> {
+    /// Workflow jobs admitted by the instance `parent`, oldest first. Terminal
+    /// history is filtered through an index, so unrelated history is not read.
+    pub(crate) fn workflow_children(&self, parent: &str) -> Vec<(Job, ControllerJobState)> {
         let inner = self.inner.lock().expect("job store mutex poisoned");
         let entries = self
-            .jobs_with_history(
-                &inner,
-                sql_store::TerminalJobs::ControllerRequest {
-                    job_type,
-                    field,
-                    value,
-                },
-            )
+            .jobs_with_history(&inner, sql_store::TerminalJobs::WorkflowChildren { parent })
             .unwrap_or_else(|_| inner.jobs.clone());
         let mut jobs = entries
             .values()
             .filter_map(|stored| {
                 let controller = stored.controller_job.as_ref()?;
-                (controller.job_type == job_type
-                    && controller.request.get(field).and_then(Value::as_str) == Some(value))
+                (controller.job_type == crate::daemon::workflow_job::WORKFLOW_JOB_TYPE
+                    && controller.request.get("parent").and_then(Value::as_str) == Some(parent))
                 .then(|| (stored.job.clone(), controller.clone()))
             })
             .collect::<Vec<_>>();

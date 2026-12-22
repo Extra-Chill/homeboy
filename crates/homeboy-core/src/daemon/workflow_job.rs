@@ -1779,7 +1779,7 @@ fn instance_status(job: JobStatus, state: Option<InstanceStatus>) -> &'static st
 /// self-admitting chain.
 fn child_instances(store: &JobStore, instance: &str) -> Vec<String> {
     store
-        .controller_jobs_with_request(WORKFLOW_JOB_TYPE, "parent", instance)
+        .workflow_children(instance)
         .iter()
         .filter_map(|(_, controller)| {
             Some(

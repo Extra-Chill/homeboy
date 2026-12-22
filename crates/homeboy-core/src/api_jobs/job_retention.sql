@@ -9,3 +9,10 @@ CREATE INDEX IF NOT EXISTS daemon_jobs_workflow_expiry ON daemon_jobs (
   AND json_extract(body, '$.controller_job.request.expired_at_ms') IS NULL;
 CREATE INDEX IF NOT EXISTS daemon_jobs_terminal_workspace_owner ON daemon_jobs (active)
 WHERE active = 0 AND json_extract(body, '$.local_runner.workspace_owner_lease') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS daemon_jobs_stale_runner ON daemon_jobs (active)
+WHERE active = 0 AND status = 'failed' AND json_extract(body, '$.job.stale_reason') IS NOT NULL
+  AND json_extract(body, '$.remote_runner') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS daemon_jobs_terminal_workflow_parent ON daemon_jobs (
+    json_extract(body, '$.controller_job.request.parent')
+) WHERE active = 0 AND json_extract(body, '$.controller_job.job_type') = 'workflow'
+  AND json_extract(body, '$.controller_job.request.parent') IS NOT NULL;

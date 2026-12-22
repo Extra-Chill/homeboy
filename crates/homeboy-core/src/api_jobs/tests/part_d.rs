@@ -264,6 +264,10 @@ fn restart_recovery_runs_on_the_sql_store() {
         )
         .expect("output before the crash");
     let queued = store.create("remote.queued");
+    let remote = store
+        .submit_runner_api_fixture(remote_runner_request("homeboy-lab", None))
+        .expect("submit runner job");
+    store.start(remote.id).expect("start runner job");
     drop(store);
 
     assert!(path.exists(), "the jobs live in the observation store");
@@ -297,6 +301,12 @@ fn restart_recovery_runs_on_the_sql_store() {
     // does not append the recovery events again.
     let event_count = events.len();
     let again = JobStore::open(&path).expect("second restart");
+    let stale = again.stale_runner_jobs();
+    assert_eq!(
+        stale.iter().map(|job| &job.job_id).collect::<Vec<_>>(),
+        [&remote.id.to_string()],
+        "only the runner job is a stale runner job"
+    );
     assert_eq!(
         again.events(interrupted.id).expect("events").len(),
         event_count
