@@ -190,37 +190,60 @@ write_phpstan_findings_sidecar() {
     homeboy_sidecar_merge_json_array "$target" "$source"
 }
 
-# Missing toolchains are setup failures, not successful static analysis.
-if [ ! -f "$PHPSTAN_BIN" ]; then
-    echo "Error: PHPStan not found at $PHPSTAN_BIN. Run: homeboy extension setup wordpress" >&2
-    exit 1
-fi
+# The one exit for a run in which PHPStan analysed nothing. Exit 2 is the lint
+# runners' tool-failure code: Homeboy reports it as a broken analyzer, never as
+# findings that a baseline could absorb. The cause is also recorded as this
+# producer's `reason`, so the verdict names it (Extra-Chill/homeboy#20852).
+phpstan_did_not_analyse() {
+    local cause="$1"
+    local output="${2:-}"
+    local component="${COMPONENT_ID:-${HOMEBOY_COMPONENT_ID:-$(basename "$PLUGIN_PATH")}}"
+    local message="PHPStan did not analyse ${component}: ${cause} (config: ${PHPSTAN_COMPONENT_CONFIG:-$PHPSTAN_DEFAULT_CONFIG})"
 
-# Integrity guard (homeboy-extensions#2233): a corrupted/truncated phpstan.phar
-# makes Phar::loadPhar() throw a fatal ("manifest cannot be larger than 100 MB")
-# that kills the whole lint gate with an opaque PHP error instead of a clean
-# skip. Probing with `--version` is the cheapest check that loads the phar
-# manifest, so a failing probe means the binary is unusable. Returns 0 when the
-# binary starts and non-zero otherwise.
-homeboy_phpstan_probe() {
-    "$1" --version >/dev/null 2>&1
+    {
+        echo ""
+        echo "Error: ${message}"
+        if [ -n "$output" ]; then
+            echo "PHPStan output:"
+            printf '%s\n' "$output"
+        fi
+    } >&2
+
+    if [ -n "${HOMEBOY_PHPSTAN_PRODUCER_METADATA_FILE:-}" ]; then
+        php -r '
+            $metadata = json_decode((string) @file_get_contents($argv[1]), true);
+            $metadata = is_array($metadata) ? $metadata : [];
+            $metadata["reason"] = $argv[2];
+            file_put_contents($argv[1], json_encode($metadata, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE) . "\n");
+        ' "$HOMEBOY_PHPSTAN_PRODUCER_METADATA_FILE" "$message" 2>/dev/null || true
+    fi
+    exit 2
 }
 
-if ! homeboy_phpstan_probe "$PHPSTAN_BIN"; then
-    echo "Warning: PHPStan binary at $PHPSTAN_BIN failed to start (likely a corrupted phpstan.phar)."
-    echo "         Skipping PHPStan static analysis. Reinstall the wordpress extension"
-    echo "         (run \`composer install\` in the extension directory) to refresh the phar."
-    echo "         See homeboy-extensions#2233 for background."
-    exit 0
-fi
+# Handle a PHPStan run that ended without a report.
+phpstan_ended_without_report() {
+    local exit_code="$1"
+    local output="$2"
+    local report="$3"
+    local cause
 
-if [ "${HOMEBOY_DEBUG:-}" = "1" ]; then
-    echo "DEBUG: PHPStan probe ok: $("$PHPSTAN_BIN" --version 2>&1 | head -1)"
-fi
+    # The config loaded and its excludePaths cover the whole requested scope:
+    # an empty target set, like a scope with no runtime PHP. A full run that
+    # analyses nothing stays a failure.
+    if [ "$PHPSTAN_SCOPED" -eq 1 ] && printf '%s' "$output" | grep -q 'No files found to analyse'; then
+        echo "PHPStan scoped lint: the PHPStan config excludes every file in the requested scope, skipping static analysis"
+        exit 0
+    fi
 
-if [ ! -f "$PHPSTAN_DEFAULT_CONFIG" ]; then
-    echo "Warning: phpstan.neon.dist not found at $PHPSTAN_DEFAULT_CONFIG, skipping static analysis"
-    exit 0
+    cause=$(printf '%s' "$output" | php "${SCRIPT_DIR}/phpstan-failure-cause.php" 2>/dev/null || true)
+    phpstan_did_not_analyse \
+        "exited ${exit_code} without producing a ${report}${cause:+: ${cause}}" \
+        "${output}$(phpstan_memory_limit_hint "$output")"
+}
+
+# Missing toolchains are setup failures, not successful static analysis.
+if [ ! -f "$PHPSTAN_BIN" ]; then
+    phpstan_did_not_analyse "PHPStan not found at $PHPSTAN_BIN. Run: homeboy extension setup wordpress"
 fi
 
 resolve_component_phpstan_config() {
@@ -636,6 +659,29 @@ if [ "$php_file_count" -eq 0 ]; then
         echo "DEBUG: No PHP files found, skipping PHPStan"
     fi
     exit 0
+fi
+
+# Integrity guard (homeboy-extensions#2233): a corrupted/truncated phpstan.phar
+# makes Phar::loadPhar() throw a fatal ("manifest cannot be larger than 100 MB").
+# Probing with `--version` is the cheapest check that loads the phar manifest, so
+# a failing probe means the binary is unusable. Prints the probe's output and
+# returns non-zero when the binary cannot start.
+homeboy_phpstan_probe() {
+    "$1" --version 2>&1
+}
+
+if ! phpstan_probe_output=$(homeboy_phpstan_probe "$PHPSTAN_BIN"); then
+    phpstan_did_not_analyse \
+        "the binary at $PHPSTAN_BIN failed to start (likely a corrupted phpstan.phar). Reinstall the wordpress extension (run \`composer install\` in the extension directory) to refresh it" \
+        "$phpstan_probe_output"
+fi
+
+if [ "${HOMEBOY_DEBUG:-}" = "1" ]; then
+    echo "DEBUG: PHPStan probe ok: ${phpstan_probe_output%%$'\n'*}"
+fi
+
+if [ ! -f "$PHPSTAN_DEFAULT_CONFIG" ]; then
+    phpstan_did_not_analyse "the extension config $PHPSTAN_DEFAULT_CONFIG is missing. Reinstall the wordpress extension"
 fi
 
 DEPENDENCY_CONFIG=$(generate_dependency_config)
@@ -1120,10 +1166,18 @@ add_phpstan_retry_targets() {
     fi
 }
 
+# The crash is outside worker IPC (e.g. in PHPStan's own bootstrap), so the
+# single-process retry could not analyse either.
+phpstan_worker_failure_persisted() {
+    phpstan_did_not_analyse \
+        "parallel worker failure persisted after a single-process retry (homeboy-extensions#207)" \
+        "${1}$(phpstan_memory_limit_hint "$1")"
+}
+
 # Point at HOMEBOY_PHPSTAN_MEMORY_LIMIT when PHPStan died on its memory limit.
 phpstan_memory_limit_hint() {
     if printf '%s' "$1" | grep -Eqi 'memory limit|Allowed memory size'; then
-        echo "PHPStan ran out of memory at ${PHPSTAN_MEMORY_LIMIT}. Raise it with HOMEBOY_PHPSTAN_MEMORY_LIMIT (for example 4G)."
+        printf '\n%s\n' "PHPStan ran out of memory at ${PHPSTAN_MEMORY_LIMIT}. Raise it with HOMEBOY_PHPSTAN_MEMORY_LIMIT (for example 4G)."
     fi
 }
 
@@ -1134,15 +1188,18 @@ extract_phpstan_json() {
     printf '%s' "$1" | php "${SCRIPT_DIR}/extract-phpstan-json.php" 2>/dev/null || true
 }
 
-# Summary mode: get JSON output and parse it
-if [[ "${HOMEBOY_SUMMARY_MODE:-}" == "1" ]]; then
+# Run PHPStan with the JSON formatter and leave its report in json_output and its
+# exit code in json_exit. Returns only when PHPStan analysed the targets.
+run_phpstan_json() {
+    local stderr_file raw_output stderr_output
+
     set +e
-    # Capture stderr separately to show PHPStan errors if it fails
     stderr_file=$(homeboy_mktemp 'phpstan-stderr.XXXXXX')
-    json_output=$(homeboy_run_phpstan "${phpstan_args[@]}" --error-format=json 2>"$stderr_file")
+    raw_output=$(homeboy_run_phpstan "${phpstan_args[@]}" --error-format=json 2>"$stderr_file")
     json_exit=$?
     stderr_output=$(cat "$stderr_file")
     rm -f "$stderr_file"
+    json_output=$(extract_phpstan_json "$raw_output")
 
     # Retry with forced single-process (--debug) if parallel workers failed.
     # --debug disables PHPStan's worker subprocesses entirely, bypassing the IPC
@@ -1176,27 +1233,22 @@ if [[ "${HOMEBOY_SUMMARY_MODE:-}" == "1" ]]; then
         # process died mid-analysis, e.g. on the memory limit) json_output stays
         # EMPTY: substituting the raw path list made the findings sidecar write
         # `[]` and the summary print a file listing as "errors", silently
-        # dropping every PHPStan finding (homeboy-extensions#2903). The real
-        # error is in stderr_output and is surfaced below.
+        # dropping every PHPStan finding (homeboy-extensions#2903).
         json_output=$(extract_phpstan_json "$raw_output")
-
-        # Graceful degradation: if --debug retry STILL reports a parallel worker
-        # failure (the crash happened outside of worker IPC, e.g. in PHPStan's
-        # own bootstrap), skip PHPStan cleanly rather than block the release.
-        # Runtime fatal detection still runs via the critical-only path elsewhere,
-        # so this is safe: we're only skipping style-level static analysis.
-        if [ "$json_exit" -ne 0 ] && \
-           { is_parallel_worker_failure "$json_output" || is_parallel_worker_failure_text "$stderr_output"; }; then
-            echo ""
-            echo "WARNING: PHPStan parallel worker failure persisted after single-process retry."
-            echo "         Skipping static analysis for this run (homeboy-extensions#207)."
-            echo "         To force analysis: HOMEBOY_PHPSTAN_THREADS=1 homeboy review test <component>"
-            echo "         If the issue reproduces reliably, please report environment details"
-            echo "         (OS, PHP version, PHPStan version, component size) on the tracking issue."
-            exit 0
+        if [ "$json_exit" -ne 0 ] && is_parallel_worker_failure "$json_output"; then
+            phpstan_worker_failure_persisted "${json_output}${stderr_output:+$'\n'${stderr_output}}"
         fi
     fi
     set -e
+
+    if [ -z "$json_output" ]; then
+        phpstan_ended_without_report "$json_exit" "${stderr_output:-$raw_output}" "JSON report"
+    fi
+}
+
+# Summary mode: get JSON output and parse it
+if [[ "${HOMEBOY_SUMMARY_MODE:-}" == "1" ]]; then
+    run_phpstan_json
 
     # Parse JSON and print full summary with error details
     if [ -n "$json_output" ] && command -v php &> /dev/null; then
@@ -1444,17 +1496,6 @@ if [[ "${HOMEBOY_SUMMARY_MODE:-}" == "1" ]]; then
         rm -f "${_PHPSTAN_FINDINGS_OUTPUT_TMPFILE}"
     fi
 
-    # Fallback: show stderr if PHPStan failed without producing JSON
-    if [ "$json_exit" -ne 0 ] && [ -z "$json_output" ]; then
-        echo ""
-        echo "PHPStan exited ${json_exit} without producing a JSON report; no findings were recorded."
-        if [ -n "$stderr_output" ]; then
-            echo "PHPStan error:"
-            echo "$stderr_output"
-        fi
-        phpstan_memory_limit_hint "$stderr_output"
-    fi
-
     # Exit with appropriate code
     if [ "$PHPSTAN_CRITICAL_ONLY" -eq 1 ]; then
         # In critical-only mode, only fail if critical errors were found
@@ -1487,13 +1528,7 @@ fi
 # In normal mode, we show the full PHPStan text report.
 if [ "$PHPSTAN_CRITICAL_ONLY" -eq 1 ]; then
     echo "Running PHPStan critical-only check (style checks skipped)..."
-    set +e
-    stderr_file=$(homeboy_mktemp 'phpstan-stderr.XXXXXX')
-    json_output=$(homeboy_run_phpstan "${phpstan_args[@]}" --error-format=json 2>"$stderr_file")
-    full_exit=$?
-    stderr_output=$(cat "$stderr_file")
-    rm -f "$stderr_file"
-    set -e
+    run_phpstan_json
 
     # Check for critical errors in JSON output
     if [ -n "$json_output" ] && command -v php &> /dev/null; then
@@ -1557,21 +1592,23 @@ fi
 set +e
 # Capture stdout+stderr to files separately so we can inspect both on retry.
 # PHPStan writes the "parallel worker" error box to stdout (not stderr), so
-# inspecting stderr alone misses the failure signature. We print the captured
-# streams below once the exit code is known — this keeps things simple and
-# avoids race conditions with `tee` in process substitution.
+# inspecting stderr alone misses the failure signature. The captured streams are
+# printed once the outcome is known — this keeps things simple and avoids race
+# conditions with `tee` in process substitution. The format is explicit because a
+# component's `errorFormat:` could otherwise select one with no closing banner.
 stdout_file=$(homeboy_mktemp 'phpstan-stdout.XXXXXX')
 stderr_file=$(homeboy_mktemp 'phpstan-stderr.XXXXXX')
-homeboy_run_phpstan "${phpstan_args[@]}" >"$stdout_file" 2>"$stderr_file"
+homeboy_run_phpstan "${phpstan_args[@]}" --error-format=table >"$stdout_file" 2>"$stderr_file"
 full_exit=$?
 stdout_output=$(cat "$stdout_file")
 stderr_output=$(cat "$stderr_file")
 rm -f "$stdout_file" "$stderr_file"
-# Always forward the original stdout/stderr to the operator so progress
-# and formatted error output remain visible.
-[ -n "$stdout_output" ] && printf '%s\n' "$stdout_output"
-[ -n "$stderr_output" ] && printf '%s\n' "$stderr_output" >&2
 set -e
+
+print_phpstan_streams() {
+    [ -z "$stdout_output" ] || printf '%s\n' "$stdout_output"
+    [ -z "$stderr_output" ] || printf '%s\n' "$stderr_output" >&2
+}
 
 # Retry with forced single-process (--debug) if parallel workers failed.
 # --debug disables PHPStan's worker subprocesses entirely, bypassing the IPC
@@ -1580,6 +1617,7 @@ set -e
 # stdout, not stderr, so inspect both.
 if [ "$full_exit" -ne 0 ] && \
    { is_parallel_worker_failure_text "$stderr_output" || is_parallel_worker_failure_text "$stdout_output"; }; then
+    print_phpstan_streams
     echo "Parallel worker failure detected, retrying single-process (--debug)..."
     prepare_phpstan_retry_config > /dev/null
     retry_args=(analyse --configuration="$PHPSTAN_TMPCONFIG" --memory-limit="${PHPSTAN_MEMORY_LIMIT}" --no-progress --debug)
@@ -1595,49 +1633,33 @@ if [ "$full_exit" -ne 0 ] && \
     # PHPStan --debug + --autoload-file + CWD != analysed path causes analysis
     # to stop after the first file. Work around by running from inside
     # $PLUGIN_PATH and passing `.` as the positional path argument.
-    (cd "$PLUGIN_PATH" && "$PHPSTAN_BIN" "${retry_args[@]}") >"$retry_stdout_file" 2>"$retry_stderr_file"
+    (cd "$PLUGIN_PATH" && "$PHPSTAN_BIN" "${retry_args[@]}" --error-format=table) >"$retry_stdout_file" 2>"$retry_stderr_file"
     full_exit=$?
-    retry_stdout_output=$(cat "$retry_stdout_file")
-    retry_stderr_output=$(cat "$retry_stderr_file")
-    rm -f "$retry_stdout_file" "$retry_stderr_file"
     # --debug dumps one line per analysed file to stdout BEFORE PHPStan's
-    # formatted results section. That's noisy — suppress the per-file chatter
-    # and print only the lines that look like the real results (the formatted
-    # error box / summary starts with spaces, dashes, or the "[ERROR]" banner).
-    if [ -n "$retry_stdout_output" ]; then
-        printf '%s\n' "$retry_stdout_output" | awk '
-            # Skip bare file paths (absolute paths starting with /).
-            /^\// { next }
-            { print }
-        '
-    fi
-    [ -n "$retry_stderr_output" ] && printf '%s\n' "$retry_stderr_output" >&2
-    [ "$full_exit" -ne 0 ] && phpstan_memory_limit_hint "$retry_stderr_output"
+    # formatted results section. Drop the bare file paths (absolute paths
+    # starting with /) and keep the results.
+    stdout_output=$(awk '/^\// { next } { print }' "$retry_stdout_file")
+    stderr_output=$(cat "$retry_stderr_file")
+    rm -f "$retry_stdout_file" "$retry_stderr_file"
     set -e
 
-    # Graceful degradation: if --debug retry STILL reports a parallel worker
-    # failure (the crash happened outside of worker IPC, e.g. in PHPStan's
-    # own bootstrap), skip PHPStan cleanly rather than block the release.
-    # Runtime fatal detection still runs via the critical-only path elsewhere,
-    # so this is safe: we're only skipping style-level static analysis.
     if [ "$full_exit" -ne 0 ] && \
-       { is_parallel_worker_failure_text "$retry_stderr_output" || is_parallel_worker_failure_text "$retry_stdout_output"; }; then
-        echo ""
-        echo "WARNING: PHPStan parallel worker failure persisted after single-process retry."
-        echo "         Skipping static analysis for this run (homeboy-extensions#207)."
-        echo "         To force analysis: HOMEBOY_PHPSTAN_THREADS=1 homeboy review test <component>"
-        echo "         If the issue reproduces reliably, please report environment details"
-        echo "         (OS, PHP version, PHPStan version, component size) on the tracking issue."
-        exit 0
+       { is_parallel_worker_failure_text "$stderr_output" || is_parallel_worker_failure_text "$stdout_output"; }; then
+        phpstan_worker_failure_persisted "${stdout_output}${stderr_output:+$'\n'${stderr_output}}"
     fi
 fi
+
+# PHPStan closes every completed table report with an `[OK]` banner or a
+# `Found N errors` / `Found N warnings` count. Without one it analysed nothing.
+if ! printf '%s' "$stdout_output" | grep -Eq '\[OK\]|Found [0-9]+ (error|warning)'; then
+    phpstan_ended_without_report "$full_exit" "${stderr_output}${stdout_output:+$'\n'${stdout_output}}" "report"
+fi
+print_phpstan_streams
 
 if [ "$full_exit" -eq 0 ]; then
     echo "PHPStan analysis passed"
     exit 0
 else
-    # stdout/stderr were already forwarded above (original run) and by the
-    # retry block (retry run). No additional echoing needed here.
     echo "PHPStan analysis failed"
     exit 1
 fi

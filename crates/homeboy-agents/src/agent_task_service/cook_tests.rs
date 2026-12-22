@@ -91,6 +91,7 @@ use super::super::cook_promotion::{
 use super::super::execution_step::execution_step_fixtures::{
     current_intent, kill_test_child_at_marker, step_harness, terminal_delivery, QueuedRunTransport,
 };
+use crate::agent_task::WorkspaceEvidence;
 use homeboy_control_plane_contract::ControlPlaneState;
 use homeboy_core::error::posix_quote_arg;
 use homeboy_lifecycle_contract::RunExecutionState;
@@ -3472,18 +3473,22 @@ fn supersede_previous_candidate_from(stopped: homeboy_lifecycle_contract::RunExe
         supersede_previous_cook_candidate(&store, &options, repo.path()).unwrap();
         assert!(git(&["status", "--porcelain"]).is_empty());
         let new = store.read_record("supersede-new").unwrap();
-        assert_eq!(
-            new.metadata["superseded_candidate"]["superseded_run_id"],
-            "supersede-old"
-        );
-        let oid = new.metadata["superseded_candidate"]["stash_oid"]
-            .as_str()
+        let evidence = new
+            .cook_workspace_binding()
+            .unwrap()
+            .superseded_candidate
+            .as_ref()
             .unwrap();
+        assert_eq!(evidence.superseded_run_id, "supersede-old");
+        let oid = &evidence.stash_oid;
         assert_eq!(git(&["show", &format!("{oid}:source")]).trim(), "candidate");
         assert_eq!(git(&["show", &format!("{oid}:added")]).trim(), "evidence");
         assert_eq!(
-            store.read_record("supersede-old").unwrap().metadata["superseded_by_run_id"],
-            "supersede-new"
+            store
+                .read_record("supersede-old")
+                .unwrap()
+                .superseded_by_run_id(),
+            Some("supersede-new")
         );
         options.identity.initial_run_id = "supersede-old".to_string();
         assert!(tracked_promotion_continuation_in_store(&store, &options)
@@ -3587,7 +3592,11 @@ fn explicit_cwd_behind_origin_pins_its_head_and_passes_destination_validation() 
             Some(head.as_str())
         );
         assert_eq!(
-            options.identity.initial_plan.metadata["cook_workspace_base"]["sha"],
+            options
+                .identity
+                .initial_plan
+                .pinned_workspace_base_sha()
+                .unwrap(),
             head.as_str()
         );
         assert_eq!(
@@ -5016,9 +5025,12 @@ impl CandidateAdoptionFixture {
         if let Ok(caller) = std::env::var("HOMEBOY_CALLER_CONTEXT") {
             options.identity.initial_plan.metadata["client_context"] =
                 serde_json::json!({"caller_context": caller});
-            options.identity.initial_plan.metadata["caller_workspace"] = serde_json::json!({
-                "repository": "homeboy", "working_directory": target,
-            });
+            crate::caller_context::put_caller_workspace(
+                &mut options.identity.initial_plan.metadata,
+                serde_json::json!({
+                    "repository": "homeboy", "working_directory": target,
+                }),
+            );
         }
         super::super::persist_initial_recipe(&options).unwrap();
 
@@ -9883,9 +9895,11 @@ fn first_attempt_initial_baseline_outlives_detached_dispatch() {
                 ..Default::default()
             });
         options.identity.initial_plan.tasks[0].workspace.root = Some(source.display().to_string());
-        options.identity.initial_plan.tasks[0].metadata["cook_workspace_identity"] =
+        WorkspaceEvidence::Identity.set(
+            &mut options.identity.initial_plan.tasks[0].metadata,
             crate::agent_task_workspace_identity::attest_workspace(&source)
-                .expect("attest admitted source workspace");
+                .expect("attest admitted source workspace"),
+        );
 
         let _ = run_cook(CookContext::new(options, Arc::new(UnusedExecutor)));
 
@@ -16072,12 +16086,11 @@ fn operator_verified_incomplete_cook_publishes_complete() {
 }
 
 #[test]
-fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
+fn green_incomplete_cook_publishes_partial_and_keeps_remaining_scope_on_its_issue() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let cook_id = "cook-partial-19171";
         let run_id = "cook-partial-19171-attempt-1";
         let source = "https://github.com/o/tracker/issues/1";
-        let follow_up = "https://github.com/o/tracker/issues/2";
         let target = tempfile::tempdir().unwrap();
         let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
         options.identity.initial_run_id = run_id.into();
@@ -16107,21 +16120,20 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
             synthetic_gate_proof: Some(promotion),
             ..Default::default()
         };
-        let mut invalid_tracker = |args: &[&str]| -> Result<String> {
-            match args[1] {
-                "list" => Ok("[]".into()),
-                "create" => Ok("not a reviewer URL".into()),
-                operation => panic!("unexpected tracker operation {operation}"),
-            }
-        };
         let partial = crate::agent_task_service::CookPublishRequest {
             partial: true,
             ..Default::default()
         };
-        let error =
-            test_publish_recovery(run_id, &partial, false, &mut backend, &mut invalid_tracker)
-                .unwrap_err();
-        assert!(error.attributed_message().contains("evidence"), "{error:?}");
+        // Preflight validates without publishing or touching the tracker.
+        let preflight = test_publish_recovery(
+            run_id,
+            &partial,
+            true,
+            &mut backend,
+            &mut |args: &[&str]| panic!("unexpected tracker call {args:?}"),
+        )
+        .unwrap();
+        assert_eq!(preflight["status"], "validated");
         assert!(!backend.pushed);
         assert!(test_lifecycle_store()
             .read_record(run_id)
@@ -16133,8 +16145,6 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
         let mut tracker = |args: &[&str]| -> Result<String> {
             calls.push(args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
             match args[1] {
-                "list" => Ok("[]".into()),
-                "create" => Ok(follow_up.into()),
                 "view" => Ok(serde_json::json!({"comments": []}).to_string()),
                 "comment" => Ok(String::new()),
                 other => panic!("unexpected tracker operation {other}"),
@@ -16162,22 +16172,15 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
             "{}",
             backend.body
         );
-        assert!(backend.body.contains(follow_up));
-        assert!(calls
-            .iter()
-            .any(|args| args[1] == "create" && args.last().unwrap().contains(source)));
-        assert!(calls.iter().any(|args| args[1] == "comment"
-            && args[2] == source
-            && args.last().unwrap().contains(follow_up)));
-        assert!(calls
-            .iter()
-            .any(|args| args[1] == "comment" && args[2] == follow_up));
-        for args in calls.iter().filter(|args| args[1] == "comment") {
-            let body = args.last().unwrap();
-            assert!(body.contains(result["pr_url"].as_str().unwrap()));
-            assert!(body.contains("Six remaining files need migration."));
-            assert!(body.len() < 2_000);
-        }
+        assert!(backend.body.contains(source), "{}", backend.body);
+        // The remaining scope lands on the source issue; no second issue is filed.
+        let comments: Vec<_> = calls.iter().filter(|args| args[1] == "comment").collect();
+        assert_eq!(comments.len(), 1, "{calls:?}");
+        assert_eq!(comments[0][2], source);
+        let body = comments[0].last().unwrap();
+        assert!(body.contains(result["pr_url"].as_str().unwrap()));
+        assert!(body.contains("Six remaining files need migration."));
+        assert!(body.len() < 2_000);
         let published_comments: Vec<_> = calls
             .iter()
             .filter(|args| args[1] == "comment")
@@ -16214,9 +16217,11 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
             aggregate.outcomes[0].outputs["review_form"]
         );
         assert_eq!(
-            test_lifecycle_store().read_record(run_id).unwrap().metadata["partial_delivery"]
-                ["follow_up_url"],
-            follow_up
+            test_lifecycle_store().read_record(run_id).unwrap().metadata["partial_delivery"],
+            serde_json::json!({
+                "remaining_scope": "Six remaining files need migration.",
+                "source": source,
+            })
         );
     });
 }
@@ -18106,7 +18111,7 @@ fn a_destination_whose_cook_is_still_driving_supersedes_another_cook_before_disp
             record.state()
         );
         assert_eq!(
-            record.metadata["superseded_by_active_cook"]["cook_id"],
+            record.active_cook_workspace_owner().unwrap().cook_id,
             prior_cook
         );
         assert_eq!(std::fs::read(&marker).unwrap(), marker_before);
@@ -18383,7 +18388,7 @@ fn finalization_options_for_task(
 }
 
 #[test]
-fn agent_task_review_dossier_keeps_explicit_closures_without_repro() {
+fn agent_task_review_dossier_keeps_explicit_closures_without_completion() {
     use crate::agent_task_review_dossier::{
         render_review_dossier_for_worktree, AgentTaskReviewRepro,
     };
@@ -18414,6 +18419,8 @@ fn agent_task_review_dossier_keeps_explicit_closures_without_repro() {
             options.review_dossier.repro,
             Some(AgentTaskReviewRepro::None)
         );
+        // Without a completed form, only an explicit directive closes the issue.
+        options.review_dossier.completion = None;
         assert!(crate::agent_task_finalization::settle_task_proof(
             &mut options.review_dossier
         ));
@@ -18473,6 +18480,42 @@ fn agent_task_cook_closes_only_task_and_instructed_issues_not_issue_body_prose()
             (Closes, "#11".to_string()),
             (Closes, "#5".to_string())
         ]
+    );
+}
+
+/// The source issue of a partial delivery holds its remaining scope, so a
+/// closing directive in the task no longer pins `Closes` for that issue.
+#[test]
+fn partial_delivery_unpins_the_closing_directive_of_its_source_issue_only() {
+    let target = tempfile::tempdir().unwrap();
+    homeboy_test_support::git::output(target.path(), &["init", "-q"]);
+    homeboy_test_support::git::output(
+        target.path(),
+        &["remote", "add", "origin", "https://github.com/o/r.git"],
+    );
+    let mut plan = batch_cook_options(
+        "partial-closure",
+        Arc::new(AcceptedDetachedAttemptDispatcher),
+    )
+    .identity
+    .initial_plan;
+    plan.tasks[0].instructions = "Closes #5 and fixes #7.".into();
+    let source = "https://github.com/o/r/issues/5";
+    let pinned = |partial_source| {
+        crate::agent_task_service::cook_promotion::cook_task_issue_relationships(
+            &[source.to_string()],
+            &plan,
+            target.path(),
+            partial_source,
+        )
+        .into_iter()
+        .map(|relationship| (relationship.reference, relationship.explicit_close))
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(pinned(None), [("#5".into(), true), ("#7".into(), true)]);
+    assert_eq!(
+        pinned(Some(source)),
+        [("#5".into(), false), ("#7".into(), true)]
     );
 }
 
@@ -19169,11 +19212,11 @@ fn cook_test_delta_stops_before_dispatch_when_base_is_not_comparable() {
     for (output, reason) in [
         (
             "echo 'error: could not compile fixture' >&2",
-            "no complete parseable test identities",
+            "no complete parseable test identities; gate output: /",
         ),
         (
             "echo 'FAIL fixture.test.ts > only test'; echo 'Tests 1 failed (1)'",
-            "whole test suite is red",
+            "whole test suite is red; failing tests: fixture.test.ts > only test",
         ),
     ] {
         homeboy_core::test_support::with_isolated_home(|_| {
@@ -20553,7 +20596,7 @@ fn cook_base_pin_requires_reachable_origin_even_with_cached_ref() {
             .expect_err("cached tracking refs cannot prove freshness at admission");
         assert_eq!(error.retryable, Some(true));
         assert!(options.workspace.task_base_sha.is_none());
-        assert!(options.identity.initial_plan.metadata["cook_workspace_base"].is_null());
+        assert!(options.identity.initial_plan.cook_workspace_base.is_none());
     });
 }
 
@@ -20581,7 +20624,7 @@ fn cook_base_pin_keeps_checkout_boundary_when_no_origin_is_configured() {
                 options.workspace.task_base_sha.as_deref(),
                 Some(head.as_str())
             );
-            assert!(options.identity.initial_plan.metadata["cook_workspace_base"].is_null());
+            assert!(options.identity.initial_plan.cook_workspace_base.is_none());
         }
     });
 }

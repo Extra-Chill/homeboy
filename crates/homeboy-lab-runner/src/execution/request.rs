@@ -24,6 +24,8 @@ pub struct RunnerExecRequest {
     pub workspace_ref: Option<String>,
     pub hydrate_deps: bool,
     pub workspace_sync_timeout: Duration,
+    /// How often a stalled sync stage reports that it is still active.
+    pub workspace_sync_heartbeat: Duration,
     pub artifact_outputs: Vec<String>,
     pub artifact_dir_outputs: Vec<String>,
     pub summary_outputs: Vec<String>,
@@ -39,6 +41,7 @@ impl RunnerExecRequest {
             workspace_ref: None,
             hydrate_deps: false,
             workspace_sync_timeout: Duration::from_secs(240),
+            workspace_sync_heartbeat: Duration::from_secs(10),
             artifact_outputs: Vec::new(),
             artifact_dir_outputs: Vec::new(),
             summary_outputs: Vec::new(),
@@ -85,7 +88,7 @@ pub fn exec_request(mut request: RunnerExecRequest) -> Result<(RunnerExecOutput,
         control
     };
     let (cwd, source_snapshot, hydration_source) =
-        bounded_workspace_preparation(control, move |control| {
+        bounded_workspace_preparation(control, request.workspace_sync_heartbeat, move |control| {
             workspace_context(
                 &runner_id,
                 cwd,
@@ -181,6 +184,7 @@ pub fn exec_request(mut request: RunnerExecRequest) -> Result<(RunnerExecOutput,
 /// so it cannot advance to a later controlled stage after the caller returns.
 fn bounded_workspace_preparation<T: Send + 'static>(
     control: crate::WorkspaceControl,
+    heartbeat: Duration,
     work: impl FnOnce(&crate::WorkspaceControl) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let Some(deadline) = control.deadline() else {
@@ -206,7 +210,7 @@ fn bounded_workspace_preparation<T: Send + 'static>(
         if remaining.is_zero() {
             return Err(control.timeout_error());
         }
-        match receiver.recv_timeout(remaining.min(Duration::from_secs(10))) {
+        match receiver.recv_timeout(remaining.min(heartbeat)) {
             Ok(result) => {
                 control.checkpoint()?;
                 return result;
@@ -246,7 +250,7 @@ mod deadline_tests {
             let stage_floor_ms = deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis() as u64;
-            let error = bounded_workspace_preparation(control, |_| {
+            let error = bounded_workspace_preparation(control, Duration::from_secs(10), |_| {
                 std::thread::sleep(Duration::from_secs(3));
                 Ok(())
             })

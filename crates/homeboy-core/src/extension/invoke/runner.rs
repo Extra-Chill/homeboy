@@ -896,14 +896,19 @@ fn write_lint_failure_sidecar(
     output: &CommandOutput,
 ) -> Result<()> {
     let path = run_dir_path.join(run_dir::files::LINT_FINDINGS);
+    let producers_path = run_dir_path.join(run_dir::files::LINT_PRODUCERS);
+    let failure = failure_payload("lint", command, output);
+    let declared_error = attach_failure_to_declared_errors(&producers_path, &failure)?;
     if sidecar_has_payload(&path) {
         return Ok(());
     }
 
-    let failure = failure_payload("lint", command, output);
     write_json_sidecar(&path, &json!([]))?;
+    if declared_error {
+        return Ok(());
+    }
     write_json_sidecar(
-        &run_dir_path.join(run_dir::files::LINT_PRODUCERS),
+        &producers_path,
         &json!([{
             "tool": "homeboy-extension-runner",
             "status": "error",
@@ -914,6 +919,33 @@ fn write_lint_failure_sidecar(
             }
         }]),
     )
+}
+
+/// Add the run's output evidence to each producer the runner itself reported as
+/// unable to run. Such a producer knows its own cause, so it is kept instead of
+/// being replaced by a generic runner failure. Returns whether there was one.
+fn attach_failure_to_declared_errors(path: &Path, failure: &serde_json::Value) -> Result<bool> {
+    let Some(mut producers) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|content| serde_json::from_str::<Vec<serde_json::Value>>(&content).ok())
+    else {
+        return Ok(false);
+    };
+    let mut found = false;
+    for producer in producers
+        .iter_mut()
+        .filter(|producer| producer["status"] == "error")
+    {
+        found = true;
+        if !producer["metadata"].is_object() {
+            producer["metadata"] = json!({});
+        }
+        producer["metadata"]["failure"] = failure.clone();
+    }
+    if found {
+        write_json_sidecar(path, &json!(producers))?;
+    }
+    Ok(found)
 }
 
 fn write_test_failure_sidecar(

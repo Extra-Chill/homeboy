@@ -694,11 +694,30 @@ pub fn pid_has_environment_value(pid: u32, key: &str, value: &str) -> Result<boo
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    // macOS withholds the environment of system binaries, which then read as
+    // not carrying the value.
+    #[cfg(target_os = "macos")]
+    {
+        let expected = format!("{key}={value}");
+        let output = Command::new("ps")
+            .args(["-ww", "-E", "-o", "command=", "-p", &pid.to_string()])
+            .output()
+            .map_err(|error| {
+                Error::internal_io(
+                    error.to_string(),
+                    Some(format!("inspect process {pid} environment")),
+                )
+            })?;
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .any(|entry| entry == expected))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         Err(Error::validation_invalid_argument(
             "pid",
-            "exact process environment ownership checks require Linux /proc evidence",
+            "process environment ownership checks are unsupported on this platform",
             Some(pid.to_string()),
             None,
         ))
@@ -895,6 +914,29 @@ fn try_reap_child(pid: u32) -> bool {
     if pid != 0 && pid <= i32::MAX as u32 {
         return unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) }
             == pid as libc::pid_t;
+    }
+    let _ = pid;
+    false
+}
+
+/// Whether `pid` is an exited child of this process that has not been reaped.
+/// Until it is, the kernel cannot reuse its PID or process group ID.
+pub(crate) fn is_unreaped_child(pid: u32) -> bool {
+    #[cfg(unix)]
+    if pid != 0 && pid <= i32::MAX as u32 {
+        // SAFETY: `info` is a valid, zeroed out-parameter. `WNOWAIT` leaves
+        // the child waitable, and `WNOHANG` leaves `si_signo` zero when it has
+        // not exited.
+        return unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            ) == 0
+                && info.si_signo != 0
+        };
     }
     let _ = pid;
     false

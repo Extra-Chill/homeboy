@@ -170,31 +170,38 @@ fn update_existing_pr<B: AgentTaskPrFinalizationBackend + ?Sized>(
     ))
 }
 
-/// Whether a Cook publication proved its task (#18931): either the repro
-/// proved the issue or the operator verified acceptance on the green candidate,
-/// no item remains undelivered, and completion is `complete`. This predicate
-/// decides both the draft state and the default `Closes` versus `Refs`
-/// wording, unless the task explicitly requests closure.
+/// Whether a Cook publication completed its task: the review form says
+/// `complete` with every gate passing, no item remains undelivered, and no
+/// declared repro failed on the candidate. This decides the default `Closes`
+/// versus `Refs` wording. A missing repro does not hold the issue open: Cooks
+/// rarely declare one, so finished issues stayed open after their PRs merged.
+fn cook_completed_task(dossier: &crate::agent_task_review_dossier::AgentTaskReviewDossier) -> bool {
+    use crate::agent_task_review_dossier::{AgentTaskReviewRepro, AiReviewCompletion};
+    dossier.repro != Some(AgentTaskReviewRepro::FailedOnCandidate)
+        && !dossier.has_undelivered_items()
+        && dossier.completion == Some(AiReviewCompletion::Complete)
+}
+
+/// Whether a Cook publication proved its task (#18931): it completed the task,
+/// and either the repro proved the issue or the operator verified acceptance on
+/// the green candidate. An unproven Cook opens as a draft.
 pub fn cook_proved_task(
     dossier: &crate::agent_task_review_dossier::AgentTaskReviewDossier,
 ) -> bool {
+    use crate::agent_task_review_dossier::AgentTaskReviewRepro;
     matches!(
         dossier.repro,
-        Some(
-            crate::agent_task_review_dossier::AgentTaskReviewRepro::Verified
-                | crate::agent_task_review_dossier::AgentTaskReviewRepro::OperatorVerified
-        )
-    ) && !dossier.has_undelivered_items()
-        && dossier.completion
-            == Some(crate::agent_task_review_dossier::AiReviewCompletion::Complete)
+        Some(AgentTaskReviewRepro::Verified | AgentTaskReviewRepro::OperatorVerified)
+    ) && cook_completed_task(dossier)
 }
 
-/// Apply `cook_proved_task` to the dossier's same-repository issue
-/// relationships and return whether the publication must be a draft. A Cook
-/// that proves its task on rework turns an earlier `Refs` into `Closes`.
-/// Explicit closing instructions and `Relates to` relationships are untouched.
-/// Manual finalization records no repro and keeps its operator-chosen
-/// relationships; only partial delivery makes it a draft (#18884).
+/// Settle the dossier's same-repository issue relationships from
+/// `cook_completed_task`, and return whether the publication must be a draft
+/// (from `cook_proved_task`). Rework that completes its task turns an earlier
+/// `Refs` into `Closes`. Explicit closing instructions and `Relates to`
+/// relationships are untouched. Manual finalization records no repro and keeps
+/// its operator-chosen relationships; only partial delivery makes it a draft
+/// (#18884).
 pub(crate) fn settle_task_proof(
     dossier: &mut crate::agent_task_review_dossier::AgentTaskReviewDossier,
 ) -> bool {
@@ -202,13 +209,13 @@ pub(crate) fn settle_task_proof(
     if dossier.repro.is_none() {
         return dossier.has_undelivered_items();
     }
-    let proven = cook_proved_task(dossier);
+    let completed = cook_completed_task(dossier);
     for relationship in &mut dossier.source_relationships {
         if !relationship.explicit_close && relationship.kind != Kind::RelatesTo {
-            relationship.kind = if proven { Kind::Closes } else { Kind::Refs };
+            relationship.kind = if completed { Kind::Closes } else { Kind::Refs };
         }
     }
-    !proven
+    !cook_proved_task(dossier)
 }
 
 /// `gh pr create` refused because an open PR already exists for this head.
@@ -261,8 +268,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         options.draft_pr = true;
     }
     // A candidate the agent reports as partly undelivered settles
-    // `succeeded_partial` (#18884). An unproven Cook opens as a draft that
-    // says `Refs` rather than `Closes` (#18931).
+    // `succeeded_partial` (#18884). An unproven Cook opens as a draft (#18931).
     let partial_delivery = options.review_dossier.has_undelivered_items();
     if settle_task_proof(&mut options.review_dossier) {
         options.draft_pr = true;

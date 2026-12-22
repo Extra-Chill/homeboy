@@ -140,6 +140,7 @@
       "node tests/wp-codebox-browser-coverage-smoke.js",
       "bash tests/phpcs-ignore-fixer-multiline-sql-smoke.sh",
       "bash tests/phpstan-integrity-guard-smoke.sh",
+      "bash tests/phpstan-start-failure-smoke.sh",
       "bash tests/phpstan-relative-include-path-smoke.sh",
       "bash tests/phpstan-relative-dependency-path-smoke.sh",
       "bash tests/phpstan-component-level-keeps-wordpress-smoke.sh",

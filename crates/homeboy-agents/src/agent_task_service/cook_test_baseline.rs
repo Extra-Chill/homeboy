@@ -2,7 +2,7 @@
 
 use crate::agent_task_gate::{
     test_delta::{TestFailures, TestRunner, NO_TESTS_MATCHED},
-    AgentTaskGateRevealPolicy, AgentTaskGateVisibility, VerifyGateOptions,
+    AgentTaskGateReport, AgentTaskGateRevealPolicy, AgentTaskGateVisibility, VerifyGateOptions,
 };
 use homeboy_core::observation::{
     store::coordination::{ExpectedRevision, RecordWrite},
@@ -30,6 +30,44 @@ pub(crate) fn runner(gates: &VerifyGateOptions, command: &str) -> Option<TestRun
         return None;
     }
     TestRunner::for_command(command)
+}
+
+/// What a refused base run leaves to look at: its failing tests when the output
+/// names them and the gate may reveal them, otherwise where the output is stored.
+fn refusal_evidence(runner: TestRunner, report: &AgentTaskGateReport) -> String {
+    const MAX_NAMES: usize = 10;
+    let revealed = report.visibility != AgentTaskGateVisibility::Private
+        || report.reveal_policy == AgentTaskGateRevealPolicy::FullEvidence;
+    let ids = runner.parse(report).ids;
+    if revealed && !ids.is_empty() {
+        let names = ids
+            .iter()
+            .take(MAX_NAMES)
+            .map(|id| homeboy_core::redaction::redact_string(id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = match ids.len().saturating_sub(MAX_NAMES) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        return format!("; failing tests: {names}{more}");
+    }
+    let artifact = report
+        .lab_receipt
+        .as_ref()
+        .and_then(|receipt| receipt["artifact_ref"].as_str());
+    match (artifact, &report.verdict) {
+        (Some(artifact), _) => format!("; gate output: {artifact}"),
+        (None, Some(verdict)) => {
+            let host = report
+                .environment
+                .lab_runner
+                .as_ref()
+                .map_or_else(String::new, |runner| format!(" on {runner}"));
+            format!("; gate output: {}{host}", verdict.original_run)
+        }
+        (None, None) => String::new(),
+    }
 }
 
 pub(crate) fn measure(
@@ -135,16 +173,18 @@ pub(crate) fn measure(
                     None,
                 ));
             }
+            let refuse =
+                |reason: &str| red(&format!("{reason}{}", refusal_evidence(runner, &report)));
             let failures = runner.failures(&report).map_err(|reason| {
                 if reason == NO_TESTS_MATCHED && visibility == AgentTaskGateVisibility::Visible {
                     let command = homeboy_core::redaction::redact_string(command);
                     red(&format!("{reason}: `{command}`"))
                 } else {
-                    red(reason)
+                    refuse(reason)
                 }
             })?;
             if !failures.ids.is_empty() && failures.passed == 0 {
-                return Err(red("whole test suite is red"));
+                return Err(refuse("whole test suite is red"));
             }
             Ok(failures)
         })();

@@ -972,8 +972,8 @@ reconnect, and runner upgrade observe the same session.
 from a dead daemon generation survives. It runs the remote `daemon recover
 --attest-absent <job-id>...` only when reconcile is blocked on jobs startup
 recovery could not prove gone, naming exactly those jobs, and then reconciles
-again. The runner refuses the whole set if any job has a recorded child, belongs
-to the live generation, or is out of scope.
+again. The runner refuses the whole set if any job has a recorded process that
+is live or unverifiable, belongs to the live generation, or is out of scope.
 
 The command succeeds only when its postcondition has converged: the runner's
 current daemon session is accepting jobs. A blocked result exits non-zero and

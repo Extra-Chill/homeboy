@@ -1,6 +1,7 @@
 //! Cook candidate-workspace restoration for retry/continuation. Extracted from
 //! `lifecycle_ops` to keep that module within the god-file threshold (#9927).
 
+use crate::agent_task::WorkspaceEvidence;
 use std::path::Path;
 
 use serde_json::Value;
@@ -167,9 +168,9 @@ pub(super) fn restore_initial_cook_candidate_workspace(plan: &mut AgentTaskPlan)
         {
             continue;
         }
-        let continuation_root = task
-            .metadata
-            .pointer("/cook_continuation_workspace/candidate_source_root")
+        let continuation_root = WorkspaceEvidence::Continuation
+            .get(&task.metadata)
+            .and_then(|evidence| evidence.get("candidate_source_root"))
             .and_then(Value::as_str)
             .filter(|path| !path.trim().is_empty())
             .map(str::to_string)
@@ -180,11 +181,13 @@ pub(super) fn restore_initial_cook_candidate_workspace(plan: &mut AgentTaskPlan)
                 Some(&continuation_root),
             ));
         }
-        if let Some(prior) = task.metadata.get("cook_workspace_identity").cloned() {
-            task.metadata["cook_workspace_identity_predecessor"] = prior;
+        if let Some(prior) = WorkspaceEvidence::Identity.get(&task.metadata).cloned() {
+            WorkspaceEvidence::Predecessor.set(&mut task.metadata, prior);
         }
-        task.metadata["cook_workspace_identity"] =
-            crate::agent_task_workspace_identity::attest_workspace(Path::new(&continuation_root))?;
+        WorkspaceEvidence::Identity.set(
+            &mut task.metadata,
+            crate::agent_task_workspace_identity::attest_workspace(Path::new(&continuation_root))?,
+        );
         task.workspace.root = Some(continuation_root.clone());
         task.executor.remap_workspace_root(&continuation_root);
     }

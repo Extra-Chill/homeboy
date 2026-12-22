@@ -13,6 +13,8 @@ mod matrix;
 mod outcome;
 mod policy;
 mod request;
+mod workspace_evidence;
+pub use workspace_evidence::WorkspaceEvidence;
 mod runtime_tools;
 mod schema;
 mod supervision_policy;

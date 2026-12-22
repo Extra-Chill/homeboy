@@ -2,6 +2,11 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.30.1] - 2026-12-22
+
+### Fixed
+- render PR comments from result JSON instead of rerunning review
+
 ## [2.30.0] - 2026-12-21
 
 ### Added

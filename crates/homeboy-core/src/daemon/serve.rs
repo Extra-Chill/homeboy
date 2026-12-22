@@ -94,7 +94,9 @@ where
         std::thread::spawn(move || runner_consumers::sample_loop(stop))
     });
     helpers.spawn("local-child-reservation-reconciler", |stop| {
-        spawn_local_child_reservation_reconciler(job_store.clone(), stop)
+        // A managed daemon makes every other start on this store refuse, so a
+        // dead scope beside it has no successor of its own.
+        spawn_local_child_reservation_reconciler(job_store.clone(), service_manager.is_some(), stop)
     });
     helpers.spawn("completion-notifier", spawn_completion_notifier);
     helpers.spawn("orchestration-reconciler", |stop| {
