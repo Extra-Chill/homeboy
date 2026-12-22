@@ -257,9 +257,11 @@ A Cook PR closes its task issue (the source ref) and any issue the operator
 prompt or task instructions direct it to close. Cook renders an explicit
 `Closes`, `Fixes`, or `Resolves` directive from the prompt or instructions as
 `Closes #N`. Use `#N` or a GitHub issue URL for the destination repository.
-Without a directive, Cook uses `Refs #N` for a same-repository task issue
-unless it proved the task. A closing directive changes the wording, not the
-PR's draft state.
+Without a directive, Cook also uses `Closes #N` for a same-repository task issue
+when the agent reports the task complete, every gate passed, nothing is listed
+as undelivered, and no declared repro failed. Otherwise it uses `Refs #N`. A
+missing repro does not prevent `Closes`, but the PR still opens as a draft. A
+closing directive changes the wording, not the PR's draft state.
 
 Closing phrases in the task issue's body are not directives: prose such as
 "PR #10 fixes #7" describes the issue's context and closes nothing. An issue
