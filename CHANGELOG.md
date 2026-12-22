@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.2] - 2026-12-22
+
+### Fixed
+- hold Lab Cooks for their --after prerequisites
+- recover the finished candidate of an attempt from a retired layout
+
 ## [0.565.1] - 2026-12-22
 
 ### Fixed
