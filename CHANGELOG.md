@@ -4,6 +4,16 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.562.3] - 2026-12-22
+
+### Fixed
+- read runner job and remote run IDs from their typed run fields
+- drop converged controller-scratch rows from the index
+- report an accepted cancel that is still settling
+- fail when an analyzer cannot start and show why
+- keep a step alive until its process group ends
+- read failing tests past error: lines printed by passing tests
+
 ## [0.562.2] - 2026-12-22
 
 ### Changed
