@@ -2235,7 +2235,8 @@ impl OrchestrationService<LifecycleStoreLookup> {
                         parameters.reason.as_deref(),
                     ) {
                         Ok(cancelled) => {
-                            let (observed, result) = self.converge_cancellation(&cancelled);
+                            let (observed, result) =
+                                self.converge_cancellation(&cancelled, cascade.is_some());
                             let pending = !result.terminal;
                             let outcome = if pending {
                                 ControlPlaneActionOutcome::Failed
@@ -3750,9 +3751,15 @@ impl OrchestrationService<LifecycleStoreLookup> {
     /// Reconcile an accepted cancellation through the canonical lifecycle owner.
     /// Runner probes stay disabled: cancellation convergence is controller-owned
     /// and a remote runner must not consume this bounded acknowledgement window.
+    ///
+    /// Cancelling one run returns at once when a finished provider's result is
+    /// still being imported: the run stays joinable for that import. Cancelling
+    /// a whole Cook must settle every attempt, so `await_import` keeps polling
+    /// until the import lands or the window expires.
     fn converge_cancellation(
         &self,
         accepted: &AgentTaskRunRecord,
+        await_import: bool,
     ) -> (AgentTaskRunRecord, ControlPlaneCancelResult) {
         let started = Instant::now();
         let mut polls = 0;
@@ -3769,10 +3776,11 @@ impl OrchestrationService<LifecycleStoreLookup> {
                 Ok(status) => {
                     observed = status.record;
                     if observed.state().is_terminal()
-                        || observed
-                            .cancellation()
-                            .and_then(|c| c.deferred_for_terminal_provider.as_ref())
-                            .is_some()
+                        || (!await_import
+                            && observed
+                                .cancellation()
+                                .and_then(|c| c.deferred_for_terminal_provider.as_ref())
+                                .is_some())
                     {
                         return (
                             observed.clone(),
@@ -3865,7 +3873,7 @@ impl CancellationAttempt {
                     let result = cancel_result_for_record(&record, Duration::ZERO, 0, None);
                     (record, result)
                 } else {
-                    service.converge_cancellation(&record)
+                    service.converge_cancellation(&record, true)
                 };
                 state = serde_json::to_value(record.state())
                     .ok()
@@ -3878,6 +3886,26 @@ impl CancellationAttempt {
                             .unwrap_or_else(|| "attempt is still active".into()),
                     );
                 }
+                // An attempt that settled only while this cancel waited still
+                // has the worker that settled it; the mission is over, so stop it.
+                let record = if record.state().is_terminal()
+                    && !crate::agent_task_lifecycle::run_owner::surviving_run_processes(&record)
+                        .is_empty()
+                {
+                    if let Err(error) = crate::agent_task_lifecycle::stop_run_processes_in_store(
+                        &service.lookup.store,
+                        &record.run_id,
+                    ) {
+                        pending.push(redacted_bounded(&error.attributed_message(), MESSAGE_BOUND));
+                    }
+                    service
+                        .lookup
+                        .store
+                        .read_record(&record.run_id)
+                        .unwrap_or(record)
+                } else {
+                    record
+                };
                 let mut pids =
                     crate::agent_task_lifecycle::run_owner::surviving_run_processes(&record)
                         .into_iter()
@@ -9781,6 +9809,114 @@ mod tests {
     /// #19810/#19829: cancelling a Cook whose terminal continuation worker
     /// ignores SIGTERM kills that worker (and the execution-step process its
     /// settled attempt still names) instead of leaving them running.
+    /// A Cook cancelled between its provider finishing and the worker importing
+    /// that result waits for the import, then stops the worker. It used to
+    /// report a failed cancellation and leave the worker running.
+    #[cfg(unix)]
+    #[test]
+    fn cook_cancel_waits_for_a_finished_provider_import_and_stops_its_worker() {
+        with_isolated_home(|_| {
+            let mut worker = std::process::Command::new("sleep")
+                .arg("120")
+                .spawn()
+                .expect("spawn Cook worker");
+            let worker_pid = worker.id();
+            let worker_identity =
+                homeboy_core::process::process_start_identity(worker_pid).expect("start identity");
+            let store = AgentTaskLifecycleStore::from_environment().expect("store");
+            let cook_id = "cook-cancel-import-race";
+            let attempt_id = crate::agent_task_lifecycle::cook_attempt_run_id(cook_id, 1);
+            crate::agent_task_lifecycle::submit_plan_in_store(
+                &store,
+                &AgentTaskPlan::new("cancel-import-race", Vec::new()),
+                Some(&attempt_id),
+            )
+            .expect("attempt");
+            store
+                .mutate_record(&attempt_id, |record| {
+                    record.set_state_for_test(RunExecutionState::Running);
+                    record.metadata["cook_id"] = json!(cook_id);
+                    record.metadata["provider_executions"] = json!([{ "state": "succeeded" }]);
+                    record.set_run_owner_for_test(
+                        crate::agent_task_lifecycle::StoredRunOwner::for_test(
+                            crate::agent_task_lifecycle::RunOwnerRole::Runner,
+                            worker_pid,
+                            worker_identity.clone(),
+                        ),
+                    );
+                    true
+                })
+                .expect("provider finished, result not imported");
+            store
+                .record_cook_attempt(cook_id, 1, &attempt_id)
+                .expect("index");
+            let importer = {
+                let (store, attempt_id) = (store.clone(), attempt_id.clone());
+                std::thread::spawn(move || {
+                    // Import only once the cancellation has deferred to it.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while store
+                        .read_record(&attempt_id)
+                        .expect("attempt")
+                        .cancellation()
+                        .and_then(|c| c.deferred_for_terminal_provider.as_ref())
+                        .is_none()
+                    {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "cancellation never deferred"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    store
+                        .mutate_record(&attempt_id, |record| {
+                            record.set_state_for_test(RunExecutionState::CandidateRecoverable);
+                            true
+                        })
+                        .expect("import provider result");
+                })
+            };
+            let request = ControlPlaneActionRequest {
+                schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.to_string(),
+                effect_id: EffectId("test:cancel-import-race".to_string()),
+                action: ControlPlaneAction::Cancel,
+                idempotency_key: "cancel-import-race".to_string(),
+                actor: "test".to_string(),
+                expected_updated_at: None,
+                parameters: ControlPlaneActionPayload {
+                    schema: CONTROL_PLANE_CANCEL_PARAMETERS_SCHEMA.to_string(),
+                    data: json!({ "reason": "operator stop" }),
+                },
+                confirmed: true,
+            };
+
+            let cancelled = OrchestrationService::new(LifecycleStoreLookup::new(store.clone()))
+                .execute_action(&RunId::new(cook_id).expect("cook"), &request);
+            importer.join().expect("importer");
+            let exited = match worker.try_wait() {
+                Ok(status) => status.is_some(),
+                Err(error) => error.raw_os_error() == Some(libc::ECHILD),
+            };
+            let _ = worker.kill();
+            let _ = worker.wait();
+            let cancelled = cancelled.expect("cancel");
+
+            assert_eq!(
+                cancelled.outcome,
+                ControlPlaneActionOutcome::AlreadySatisfied,
+                "{cancelled:?}"
+            );
+            assert_eq!(cancelled.result.data["terminal"], true, "{cancelled:?}");
+            assert!(exited, "Cook worker survived the cancellation");
+            assert_eq!(
+                store.read_record(&attempt_id).expect("attempt").state(),
+                RunExecutionState::CandidateRecoverable,
+                "the finished candidate is preserved"
+            );
+        });
+    }
+
     #[cfg(unix)]
     #[test]
     fn cancel_terminates_a_foreign_continuation_worker_and_execution_step() {

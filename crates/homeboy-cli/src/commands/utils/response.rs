@@ -801,6 +801,9 @@ fn unnamed_failure_diagnostics(
     let reason = if identity.command == "upgrade" {
         // An upgrade that refused before installing says why in `message`.
         data.get("message").and_then(Value::as_str)
+    } else if identity.command == "agent-task" && identity.operation.as_deref() == Some("cancel") {
+        data.pointer("/cancellation/message")
+            .and_then(Value::as_str)
     } else {
         (identity.command == "workflow"
             || (identity.command == "runs"
@@ -3616,6 +3619,21 @@ mod tests {
             "agent-task cook exited 1 without reporting a failure cause"
         );
         assert!(value["diagnostics"].get("failure_digest").is_none());
+    }
+
+    #[test]
+    fn a_failed_cancel_names_its_cancellation_message() {
+        let response = cli_response_for_json_result_for_identity(
+            &Ok(json!({
+                "cancellation": { "message": "cancellation requested for Cook demo" },
+            })),
+            1,
+            &CommandIdentity::with_operation("agent-task", "cancel"),
+            None,
+        );
+        let value = serde_json::to_value(response).expect("serialize response");
+
+        assert_eq!(value["summary"], "cancellation requested for Cook demo");
     }
 
     /// #14715: exit 20 is not "no cause" when the connect report already named

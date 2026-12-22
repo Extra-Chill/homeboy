@@ -682,6 +682,9 @@ durable record to converge and then reports one of:
 `status_command` to check convergence. The bound means `cancel` always returns:
 it never prints a terminal-sounding word and then blocks.
 
+Cancelling a whole Cook also uses that window to let a finished provider's
+result import, then stops the worker that imported it. The candidate is kept.
+
 ### Independent task plans
 
 `agent-task run-plan` executes independent tasks with the plan's concurrency and

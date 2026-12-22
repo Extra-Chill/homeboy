@@ -244,34 +244,41 @@ pub(crate) fn stop_cook_processes_in_store(
     cook_member_ids_in_store(store, cook_id)
         .into_iter()
         .filter_map(|run_id| {
-            let record = store.read_record(&run_id).ok()?;
-            let stopped = (|| {
-                request_cook_continuation_cancel(store, &run_id)?;
-                if !record.state().is_terminal() {
-                    return Ok(());
-                }
-                for (pid, _) in super::run_owner::surviving_run_processes(&record) {
-                    let termination = homeboy_core::process::terminate_process_tree(
-                        pid,
-                        homeboy_core::process::PROCESS_TREE_SIGTERM_GRACE,
-                    )?;
-                    store.advance_when(
-                        &run_id,
-                        AgentTaskAdvance::RequestCancellation,
-                        |stored, write| {
-                            stored.cancellation_mut(write).live =
-                                Some(termination_evidence(&termination));
-                            true
-                        },
-                    )?;
-                }
-                // Replay the terminal projection to release the workspace lease.
-                store.project_terminal_record_after_unlock(&run_id)?;
-                Ok(())
-            })();
+            store.read_record(&run_id).ok()?;
+            let stopped = stop_run_processes_in_store(store, &run_id);
             stopped.err().map(|error| (run_id, error))
         })
         .collect()
+}
+
+/// Stop one Cook attempt's continuation and, once the attempt is terminal, the
+/// processes still recorded as its owners.
+pub(crate) fn stop_run_processes_in_store(
+    store: &AgentTaskLifecycleStore,
+    run_id: &str,
+) -> Result<()> {
+    let record = store.read_record(run_id)?;
+    request_cook_continuation_cancel(store, run_id)?;
+    if !record.state().is_terminal() {
+        return Ok(());
+    }
+    for (pid, _) in super::run_owner::surviving_run_processes(&record) {
+        let termination = homeboy_core::process::terminate_process_tree(
+            pid,
+            homeboy_core::process::PROCESS_TREE_SIGTERM_GRACE,
+        )?;
+        store.advance_when(
+            run_id,
+            AgentTaskAdvance::RequestCancellation,
+            |stored, write| {
+                stored.cancellation_mut(write).live = Some(termination_evidence(&termination));
+                true
+            },
+        )?;
+    }
+    // Replay the terminal projection to release the workspace lease.
+    store.project_terminal_record_after_unlock(run_id)?;
+    Ok(())
 }
 
 fn termination_evidence(termination: &homeboy_core::process::ProcessTreeTermination) -> Value {

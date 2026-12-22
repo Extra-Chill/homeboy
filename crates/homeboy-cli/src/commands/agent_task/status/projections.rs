@@ -31,7 +31,11 @@ pub(crate) fn bounded_cancel_report(value: Value) -> Value {
             "disposition": bounded_value(cancellation.get("disposition").unwrap_or(&Value::Null)),
             "terminal": bounded_value(cancellation.get("terminal").unwrap_or(&Value::Null)),
             "waited_seconds": bounded_value(cancellation.get("waited_seconds").unwrap_or(&Value::Null)),
-            "message": bounded_value(value.get("message").unwrap_or(&Value::Null)),
+            // The message is the only stated cause; shorten it, never drop it.
+            "message": value
+                .get("message")
+                .and_then(Value::as_str)
+                .map_or(Value::Null, bounded_diagnostic_message),
         },
         "next_action": { "command": status_command },
         "output_budget": {
