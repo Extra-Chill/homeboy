@@ -95,8 +95,13 @@ durable apply, request `--full` when submitting, then retrieve the saved rows
 with `cleanup status <job-id> --full`. Replaying an apply observes a new pass,
 not the original results.
 
-The cursor walks leases oldest first and uses stable resource-path identities,
-so deleting earlier candidates does not shift the next page. Cursorless apply
+Each apply first drops index rows nothing needs any more: the lease is finalized
+and past its default retention window, and its directory, Git worktree
+registration, and recovery artifacts are all gone. This covers the whole index
+whatever the cursor or `--limit`, and `--older-than-days` does not affect it.
+
+The cursor walks leases oldest first and names a place in creation order,
+so deleting earlier candidates or index rows does not shift the next page. Cursorless apply
 (including the daemon's maintenance passes and hourly retention workflow) shares a saved cursor; dry runs do not advance it.
 Follow an explicit continuation until it is absent, then begin a fresh sweep to
 reconsider retained resources and newly registered identities. Each apply
