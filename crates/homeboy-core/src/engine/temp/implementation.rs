@@ -2375,6 +2375,51 @@ pub fn runtime_tmp_root() -> Result<PathBuf> {
     runtime_root()
 }
 
+/// Whether `path` is (or lies inside) a workload-scoped Homeboy temp owner.
+///
+/// Workload owners and their exported aliases live strictly below the runtime
+/// temp root or the invocation runtime root, and are reclaimed when their
+/// workload ends. The roots themselves are durable service-wide locations.
+pub fn is_workload_scoped_temp_dir(path: &Path) -> bool {
+    let canonical = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // Compare both spellings: an alias may already be gone, and a root may sit
+    // behind a symlink such as macOS `/tmp` -> `/private/tmp`.
+    let candidates = [path.to_path_buf(), canonical(path)];
+    [
+        runtime_root().ok(),
+        crate::engine::invocation::invocation_runtime_root().ok(),
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|root| [canonical(&root), root])
+    .any(|root| {
+        candidates
+            .iter()
+            .any(|candidate| candidate.starts_with(&root) && *candidate != root)
+    })
+}
+
+/// The process temp directory, verified to exist.
+///
+/// A long-lived process can outlive the directory it inherited as `TMPDIR`.
+/// Report that as a missing inherited temp parent instead of a generic IO
+/// error from whichever allocation happens to hit it first.
+pub fn process_temp_dir() -> Result<PathBuf> {
+    let dir = env::temp_dir();
+    if dir.is_dir() {
+        return Ok(dir);
+    }
+    let mut error = Error::internal_io(
+        format!("inherited temp directory {} does not exist", dir.display()),
+        Some("process temp directory".to_string()),
+    );
+    error.details["classification"] = serde_json::json!("inherited_temp_parent_missing");
+    error.details["temp_dir"] = serde_json::json!(dir.display().to_string());
+    Err(error.with_hint(
+        "This process inherited TMPDIR from a workload whose temp directory was reclaimed. Restart it (for the daemon: `homeboy daemon restart`) so it resolves a live temp directory.",
+    ))
+}
+
 fn ensure_runtime_tmp_dir() -> Result<PathBuf> {
     let runtime_dir = runtime_root()?;
     fs::create_dir_all(&runtime_dir).map_err(|e| {

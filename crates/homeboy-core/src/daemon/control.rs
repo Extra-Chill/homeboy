@@ -693,6 +693,9 @@ fn owner_held_error(status: &super::DaemonStatus) -> Error {
 /// session. Keep only runtime locations and explicit service configuration;
 /// never forward a HOMEBOY_* or CARGO_* wildcard (both can contain caller
 /// context or credentials). Configuration namespaces below are service-wide.
+/// A temp root that points into a workload-scoped Homeboy temp owner is
+/// dropped: the owner is reclaimed when its workload ends, while the daemon
+/// outlives it, so the daemon falls back to the host temp directory instead.
 fn configure_daemon_environment(
     command: &mut Command,
     environment: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
@@ -759,10 +762,13 @@ fn configure_daemon_environment(
         "HOMEBOY_ACTIVE_RUN_ID",
         "HOMEBOY_REQUESTER",
     ];
+    const TEMP_ROOTS: &[&str] = &["TMPDIR", "TMP", "TEMP"];
     command.env_clear();
     for (name, value) in environment {
         if name.to_str().is_some_and(|name| {
             !CALLER_CONTEXT.contains(&name)
+                && !(TEMP_ROOTS.contains(&name)
+                    && crate::engine::temp::is_workload_scoped_temp_dir(Path::new(&value)))
                 && (RUNTIME.contains(&name)
                     || crate::paths::HOMEBOY_ROOT_ENV_VARS.contains(&name)
                     || CONFIG_PREFIXES
@@ -793,6 +799,80 @@ fn daemon_environment_preserves_runtime_storage_overrides_not_caller_context() {
         );
     }
     assert!(!forwarded.contains_key(std::ffi::OsStr::new("HOMEBOY_ACTIVE_RUN_ID")));
+}
+
+/// A daemon started from inside a workload must keep working after that
+/// workload's temp owner is reclaimed (#20968).
+#[cfg(unix)]
+#[test]
+fn daemon_environment_survives_reclaimed_workload_tmpdir() {
+    crate::test_support::with_isolated_home(|home| {
+        let owner = crate::engine::temp::RuntimeTempOwner::allocate("workload", "test")
+            .expect("allocate workload temp owner");
+        let owner_dir = owner.path().to_path_buf();
+        let host_tmp = home.path().join("host-tmp");
+        std::fs::create_dir_all(&host_tmp).unwrap();
+        let temp_roots = ["TMPDIR", "TMP", "TEMP"];
+        let launch_env = |temp: Vec<(String, String)>| {
+            std::env::vars_os()
+                .filter(|(name, _)| !temp_roots.iter().any(|root| name == root))
+                .chain(
+                    temp.into_iter()
+                        .map(|(name, value)| (name.into(), value.into())),
+                )
+                .collect::<Vec<_>>()
+        };
+
+        // An ordinary host temp root remains service-wide configuration.
+        let mut host = Command::new("unused");
+        let host_value = host_tmp.display().to_string();
+        configure_daemon_environment(
+            &mut host,
+            launch_env(
+                temp_roots
+                    .iter()
+                    .map(|name| (name.to_string(), host_value.clone()))
+                    .collect(),
+            ),
+        );
+        let forwarded: std::collections::BTreeMap<_, _> = host.get_envs().collect();
+        for name in temp_roots {
+            assert_eq!(
+                forwarded.get(std::ffi::OsStr::new(name)),
+                Some(&Some(host_tmp.as_os_str()))
+            );
+        }
+
+        // Launch the "daemon" from a process whose TMPDIR is the workload owner.
+        let mut daemon = Command::new("/bin/sh");
+        configure_daemon_environment(&mut daemon, launch_env(owner.child_env_vars()));
+
+        // End the workload and reclaim its temp owner.
+        drop(owner);
+        std::fs::remove_dir_all(&owner_dir).expect("reclaim workload temp owner");
+
+        // A job run afterwards still allocates temp storage, and its TMPDIR exists.
+        let output = daemon
+            .args([
+                "-c",
+                r#"set -eu
+                job=$(mktemp -d)
+                rmdir "$job"
+                dir="${TMPDIR:-/tmp}"
+                test -d "$dir"
+                printf '%s' "$dir""#,
+            ])
+            .output()
+            .expect("run job through daemon environment");
+        assert!(
+            output.status.success(),
+            "job failed after workload temp reclaim: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let job_tmp = PathBuf::from(String::from_utf8_lossy(&output.stdout).to_string());
+        assert!(job_tmp.is_dir(), "job TMPDIR {job_tmp:?} does not exist");
+        assert!(!crate::engine::temp::is_workload_scoped_temp_dir(&job_tmp));
+    });
 }
 
 const STARTUP_LEASE_OBSERVATIONS: usize = 100;
