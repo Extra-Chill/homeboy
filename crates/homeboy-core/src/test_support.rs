@@ -2439,6 +2439,53 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&output.stderr), "");
     }
 
+    /// nextest reads the test list through the runner, so output dropped while
+    /// a slow reader catches up means tests that silently never run (#21063).
+    #[cfg(unix)]
+    #[test]
+    fn hermetic_runner_keeps_output_a_slow_reader_has_not_taken_yet() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let mut child = Command::new("sh")
+            .arg(workspace.join("scripts/nextest-hermetic-test-environment.sh"))
+            .args([
+                "perl",
+                "-e",
+                r#"my $line = "x" x 1023 . "\n"; syswrite STDOUT, $line x 64;
+                   select undef, undef, undef, 0.3; syswrite STDOUT, $line x 4;
+                   select undef, undef, undef, 0.3"#,
+            ])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("run hermetic test runner");
+        // The first write fills this pipe, so the binary exits while the
+        // runner is blocked on the second.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let mut output = String::new();
+        std::io::Read::read_to_string(child.stdout.as_mut().expect("stdout"), &mut output)
+            .expect("read forwarded output");
+        assert!(child.wait().expect("runner exit").success());
+        assert_eq!(output.lines().count(), 68);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hermetic_runner_reports_a_crashed_test_binary_as_a_failure() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let output = Command::new("sh")
+            .arg(workspace.join("scripts/nextest-hermetic-test-environment.sh"))
+            .args(["sh", "-c", "kill -KILL $$"])
+            .output()
+            .expect("run hermetic test runner");
+        assert_eq!(output.status.code(), Some(137));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("killed by signal 9"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn hermetic_runner_does_not_nest_under_an_outer_invocation_tmpdir() {

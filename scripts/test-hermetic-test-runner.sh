@@ -204,6 +204,26 @@ if ! perl -0777 -ne 'exit(/HOMEBOY_TEST_STALL_SECONDS must be a positive integer
     exit 1
 fi
 
+# A binary that exits while its output waits for a slow reader loses none of it
+# (#21063): nextest reads the test list this way, and never runs a missing test.
+# The first write fills the pipe, so the exit signal interrupts the second.
+lines="$(run_bounded perl -e 'my $line = "x" x 1023 . "\n"; syswrite STDOUT, $line x 64; select undef, undef, undef, 0.3; syswrite STDOUT, $line x 4; select undef, undef, undef, 0.3' | (sleep 1; wc -l))"
+[ "$lines" -eq 68 ] || { echo "runner dropped output: $lines of 68 lines" >&2; exit 1; }
+
+# Neither lost output nor a crashed test binary may look like a success.
+set +e
+run_bounded sh -c 'kill -SEGV $$' 2>"$scratch/crash.stderr"
+status=$?
+set -e
+[ "$status" -eq 139 ] || { echo "crashed test binary exited $status" >&2; exit 1; }
+if [ -e /dev/full ]; then
+    set +e
+    run_bounded echo output >/dev/full 2>"$scratch/full.stderr"
+    status=$?
+    set -e
+    [ "$status" -eq 1 ] || { echo "lost output exited $status" >&2; exit 1; }
+fi
+
 # Linux only: the runner is a child subreaper, so orphaned descendants are
 # reparented to it. It must reap them while the test binary is still running;
 # otherwise they accumulate as zombies for the whole suite and a runner
