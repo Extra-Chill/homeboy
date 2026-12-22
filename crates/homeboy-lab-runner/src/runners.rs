@@ -27,14 +27,14 @@ pub use crate::select_environment_runner;
 pub use crate::{
     apply_change_artifact, apply_workspace_patch, broker_auth_store_path,
     broker_submit_token_for_runner, broker_token_from_env, close_transport, connect,
-    connect_converging_binary, connect_with_live_lease_adoption, ensure_runner_extension_parity,
-    ensure_transport, reconcile_terminal_jobs, transport_is_live, BrokerAuthGrant, BrokerAuthStore,
-    BrokerCredential, BrokerScope, MintedCredential, TransportFailure, TransportLifetime,
-    BROKER_TOKEN_ENV, BROKER_TOKEN_HEADER,
+    connect_converging_binary, ensure_runner_extension_parity, ensure_transport,
+    reconcile_terminal_jobs, transport_is_live, BrokerAuthGrant, BrokerAuthStore, BrokerCredential,
+    BrokerScope, MintedCredential, TransportFailure, TransportLifetime, BROKER_TOKEN_ENV,
+    BROKER_TOKEN_HEADER,
 };
 pub use crate::{
     cancel_attached_execs_on_interrupt, classify_workspace, configured_lab_runner_version_skews,
-    diagnostic_status, disconnect, disconnect_local_recovery, download_remote_artifact,
+    diagnostic_status, disconnect, download_remote_artifact,
     evaluate_lab_runner_capabilities_for_runner, exec, exec_request, execute_lab_offload,
     hydrate_prepared_workspace_source_snapshot, is_host_daemon_runner,
     is_remote_runner_artifact_path, is_reportable_artifact_evidence_path,

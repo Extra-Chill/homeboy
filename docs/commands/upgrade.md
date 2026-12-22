@@ -12,7 +12,7 @@ Upgrades Homeboy to the latest version. The command auto-detects the installatio
 
 When a controller upgrade finds multiple distinct executable `homeboy` binaries on `PATH`, it warns on stderr and names the first match and the paths it shadows. The warning does not change which controller is selected for upgrade or the exit status. Use the intended binary's full path or adjust `PATH` order.
 
-By default, `homeboy upgrade` upgrades the controller and converges all configured, connected runners, even if the controller is already current. Repeat `--upgrade-runner <runner-id>` to limit convergence to a subset. Convergence can restart a service-managed runner's shared daemon while its jobs are running.
+By default, `homeboy upgrade` upgrades the controller and converges all configured, connected runners, even if the controller is already current. Repeat `--upgrade-runner <runner-id>` to limit convergence to a subset. Convergence can restart a runner's shared daemon while its jobs are running.
 
 ### GitHub authentication
 

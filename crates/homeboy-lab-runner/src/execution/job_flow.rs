@@ -79,17 +79,9 @@ pub(super) struct SubmittedRunnerJobFlow<'a> {
     clippy::too_many_arguments,
     reason = "Transport hooks keep HTTP and lease semantics outside the shared lifecycle."
 )]
-pub(super) fn complete_submitted_runner_job<
-    Accepted,
-    AfterHandoff,
-    Poll,
-    Events,
-    Mirror,
-    AfterEvents,
->(
+pub(super) fn complete_submitted_runner_job<AfterHandoff, Poll, Events, Mirror, AfterEvents>(
     flow: SubmittedRunnerJobFlow<'_>,
     mut job: Job,
-    mut accepted: Accepted,
     mut after_handoff: AfterHandoff,
     mut poll: Poll,
     mut events: Events,
@@ -97,7 +89,6 @@ pub(super) fn complete_submitted_runner_job<
     mut after_events: AfterEvents,
 ) -> Result<RunnerExecCompletion>
 where
-    Accepted: FnMut(&Job) -> Result<()>,
     AfterHandoff: FnMut(&Job) -> Result<()>,
     // The next job snapshot and the events read since the previous poll.
     Poll: FnMut(&Job) -> Result<(Job, Vec<JobEvent>)>,
@@ -132,7 +123,6 @@ where
             super::accepted_handoff_persistence_error(error, &flow.runner.id, &job.id.to_string())
         })?;
     }
-    accepted(&job)?;
     if flow.run_id_owns_generic_exec {
         homeboy_agents::agent_task_lifecycle::record_runner_exec_execution_record(
             flow.run_id.as_deref().expect("accepted job has a run"),
@@ -217,7 +207,6 @@ where
     let wait_timeout = runner_exec_wait_timeout(&flow.runner.settings, workload_budget_ms);
     let mut deadline = Instant::now() + wait_timeout.timeout;
     let mut last_observed = Instant::now();
-    let mut observed_terminal_daemon_job = job.status.is_terminal();
     let mut reported_progress_sequence = 0;
     while !job.status.is_terminal() {
         let now = Instant::now();
@@ -251,7 +240,6 @@ where
                     // Project terminal work through the normal lifecycle instead
                     // of claiming a cancelled remote command still runs.
                     job = cancelled_job.clone();
-                    observed_terminal_daemon_job = true;
                     continue;
                 }
             }
@@ -294,7 +282,6 @@ where
         // runner keeps the log, so a long wait retains nothing per tick.
         let (polled, new_events) = poll(&job)?;
         job = polled;
-        observed_terminal_daemon_job = job.status.is_terminal();
         note_refresh_subphases(&new_events);
         crate::upgrade_runners::progress::observe_runner_job(
             persisted_run_id.as_deref().or(flow.run_id.as_deref()),
@@ -381,11 +368,6 @@ where
             )?;
         }
     }
-    settle_admitted_job_after_terminal_snapshot(
-        &flow.runner.id,
-        &terminal_snapshot,
-        observed_terminal_daemon_job,
-    )?;
     after_events()?;
     let mirrored = if flow.mirror_evidence {
         mirror(&job, &job_events, &result).map_err(|error| {
@@ -605,20 +587,6 @@ fn exact_attempt_terminal_job_status(
     }
 }
 
-/// Releases the job's admission fence only for a terminal daemon snapshot whose
-/// event read has already completed. Controller-derived terminality is not
-/// authority to settle the daemon job.
-fn settle_admitted_job_after_terminal_snapshot(
-    runner_id: &str,
-    terminal_snapshot: &RunnerJobLogSnapshot,
-    observed_terminal_daemon_job: bool,
-) -> Result<bool> {
-    if !observed_terminal_daemon_job || !terminal_snapshot.job.status.is_terminal() {
-        return Ok(false);
-    }
-    crate::admission_fence::settle_admitted_job(runner_id, &terminal_snapshot.job.id.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,50 +597,6 @@ mod tests {
         assert!(preserve_failed_job_result(JobStatus::Failed, failure()).is_ok());
         assert!(preserve_failed_job_result(JobStatus::Cancelled, failure()).is_ok());
         assert!(preserve_failed_job_result(JobStatus::Succeeded, failure()).is_err());
-    }
-
-    #[test]
-    fn failed_read_only_terminal_snapshot_retains_evidence_and_releases_the_admission_fence() {
-        crate::test_support::with_isolated_home(|_| {
-            let job_id = uuid::Uuid::new_v4();
-            crate::admission_fence::record_admitted_job("runner-a", &job_id.to_string())
-                .expect("record accepted job");
-            let terminal = RunnerJobLogSnapshot {
-                job: Job {
-                    id: job_id,
-                    operation: "runner.exec --read-only-artifact".to_string(),
-                    status: JobStatus::Failed,
-                    created_at_ms: 1,
-                    updated_at_ms: 2,
-                    started_at_ms: Some(1),
-                    finished_at_ms: Some(2),
-                    event_count: 0,
-                    source_snapshot: None,
-                    path_materialization_plan: None,
-                    stale_reason: None,
-                    daemon_lease_id: Some("lease-a".to_string()),
-                    target_runner_id: Some("runner-a".to_string()),
-                    target_project_id: None,
-                    claim_id: None,
-                    claimed_by_runner_id: None,
-                    claimed_at_ms: None,
-                    claim_expires_at_ms: None,
-                    artifacts: Vec::new(),
-                    runner_job_projection: None,
-                },
-                events: Vec::new(),
-            };
-
-            assert!(
-                settle_admitted_job_after_terminal_snapshot("runner-a", &terminal, true)
-                    .expect("settle terminal job-flow snapshot")
-            );
-            crate::admission_fence::with_admission_fence("runner-a", "connect", |fence| {
-                assert!(fence.is_none(), "settled job must not block capacity");
-                Ok(())
-            })
-            .expect("check admission fence");
-        });
     }
 
     #[test]

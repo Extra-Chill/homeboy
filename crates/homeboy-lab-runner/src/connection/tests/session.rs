@@ -7,440 +7,6 @@ use crate::RunnerDaemonVerification;
 
 use super::*;
 
-fn compact_daemon_status(
-    fresh: bool,
-    active_jobs: usize,
-    build_identity: Option<&str>,
-) -> RemoteDaemonStatus {
-    let mut daemon = serde_json::json!({
-        "lease_id": "lease-live",
-        "pid": 4646,
-        "address": "127.0.0.1:49152",
-        "active_version": "0.367.13",
-    });
-    if let Some(build_identity) = build_identity {
-        daemon["active_build"] = serde_json::Value::String(build_identity.to_string());
-    }
-    let status = remote_daemon::remote_daemon_status_from_data(&serde_json::json!({
-        "running": true,
-        "fresh": fresh,
-        "reachable": true,
-        "freshness": {
-            "active_jobs": active_jobs,
-            "stale_reason_code": fresh.then_some(serde_json::Value::Null).unwrap_or(serde_json::json!("lab_contract_version_mismatch")),
-        },
-        "daemon": daemon,
-    }));
-    assert_eq!(
-        status.daemon.as_ref().and_then(|daemon| daemon.pid),
-        Some(4646)
-    );
-    assert_eq!(
-        status
-            .daemon
-            .as_ref()
-            .and_then(|daemon| daemon.lease_id.as_deref()),
-        Some("lease-live")
-    );
-    status
-}
-
-#[test]
-fn compact_live_lease_replaces_an_idle_stale_daemon_instead_of_starting_a_second_one() {
-    let session = direct_ssh_session("lease-recorded");
-    let mut status = compact_daemon_status(false, 0, Some("homeboy 0.367.13+stale"));
-    status.work_evidence = RemoteDaemonWorkEvidence::idle();
-
-    assert_eq!(
-        remote_daemon::remote_daemon_connect_action_for_runner(
-            Some(&session),
-            &status,
-            "homeboy 0.370.1+configured",
-            "runner-a",
-            None,
-        )
-        .expect("idle live lease has a bounded replacement path"),
-        RemoteDaemonConnectAction::ReplaceIdleStale
-    );
-}
-
-#[test]
-fn compact_live_lease_with_active_jobs_refuses_replacement_when_session_is_stale() {
-    let session = direct_ssh_session("lease-recorded");
-    let mut status = compact_daemon_status(false, 1, Some("homeboy 0.367.13+stale"));
-    status.work_evidence = RemoteDaemonWorkEvidence::ActiveOrUnresolved(1);
-
-    let error = remote_daemon::remote_daemon_connect_action_for_runner(
-        Some(&session),
-        &status,
-        "homeboy 0.370.1+configured",
-        "runner-a",
-        None,
-    )
-    .expect_err("active work cannot be replaced through a stale session");
-
-    assert!(error.contains("lease-live"));
-    assert!(error.contains("--adopt-live-lease lease-live --expected-live-pid 4646"));
-}
-
-#[test]
-fn compact_live_lease_without_binary_identity_remains_unadoptable() {
-    let session = direct_ssh_session("lease-recorded");
-    let status = compact_daemon_status(true, 0, None);
-
-    let error = remote_daemon::remote_daemon_connect_action_for_runner(
-        Some(&session),
-        &status,
-        "homeboy 0.370.1+configured",
-        "runner-a",
-        None,
-    )
-    .expect_err("an unknown live binary cannot be adopted from a stale session");
-
-    assert!(error.contains("lease-live"));
-    assert!(error.contains("did not provide a build identity"));
-}
-
-#[test]
-fn active_job_fence_allows_reattach_but_rejects_new_admission() {
-    let fence = crate::admission_fence::AdmissionFence {
-        active_job_count: 2,
-    };
-
-    assert_eq!(
-        remote_daemon::fence_daemon_admission(
-            RemoteDaemonConnectAction::Reattach,
-            Some(&fence),
-            "homeboy-lab",
-        )
-        .expect("live daemon remains reconnectable"),
-        RemoteDaemonConnectAction::Reattach
-    );
-    let error = remote_daemon::fence_daemon_admission(
-        RemoteDaemonConnectAction::Start,
-        Some(&fence),
-        "homeboy-lab",
-    )
-    .expect_err("two active jobs block a new daemon");
-    assert!(error.contains("2 unresolved active job(s)"));
-    assert!(error.contains("homeboy runner reconcile homeboy-lab"));
-}
-
-#[test]
-fn missing_daemon_state_starts_the_daemon_with_or_without_active_jobs() {
-    for (active_jobs, stale_reason_code) in
-        [(0, None), (1, Some(DaemonStaleReasonCode::LeaseMissing))]
-    {
-        let status = RemoteDaemonStatus {
-            runtime_paths: None,
-            daemon: None,
-            stale_reason: None,
-            stale_reason_code,
-            fresh: false,
-            reachable: false,
-            active_jobs,
-            work_evidence: RemoteDaemonWorkEvidence::Unknown,
-            endpoint_probe_error: None,
-            termination_evidence: None,
-        };
-
-        // The successor's owner lock refuses a still-running holder, and its
-        // startup recovery reconciles the dead generation's jobs.
-        assert_eq!(
-            remote_daemon_connect_action(None, &status).unwrap(),
-            RemoteDaemonConnectAction::Start,
-            "active_jobs={active_jobs}"
-        );
-    }
-}
-
-/// Another controller upgraded the shared runner, so the live lease replaced
-/// the one this controller persisted. A fresh, reachable daemon with a verified
-/// endpoint is adopted by a plain connect, busy or idle and whatever its build,
-/// because reattaching changes no remote state (#19458).
-#[test]
-fn healthy_replaced_lease_is_adopted_without_explicit_flags() {
-    let session = direct_ssh_session("lease-recorded");
-    for (active_jobs, configured) in [
-        (0, "homeboy test+live"),
-        (14, "homeboy test+live"),
-        (14, "homeboy test+older-controller"),
-    ] {
-        let mut status = remote_daemon_status_for_test(true, true, active_jobs, "lease-live", 4646);
-        status.daemon.as_mut().expect("daemon").build_identity =
-            Some("homeboy test+live".to_string());
-
-        assert_eq!(
-            remote_daemon_connect_action_for_runner(
-                Some(&session),
-                &status,
-                configured,
-                "<runner-id>",
-                None,
-            )
-            .expect("healthy replaced lease is adopted"),
-            RemoteDaemonConnectAction::AdoptReplacedLease,
-            "active_jobs={active_jobs} configured={configured}"
-        );
-    }
-}
-
-/// Automatic adoption is a reattach: it passes the active-job admission fence
-/// that refuses every create or replace action.
-#[test]
-fn adopted_replaced_lease_passes_the_active_job_fence() {
-    let fence = crate::admission_fence::AdmissionFence {
-        active_job_count: 3,
-    };
-    assert_eq!(
-        remote_daemon::fence_daemon_admission(
-            RemoteDaemonConnectAction::AdoptReplacedLease,
-            Some(&fence),
-            "runner-a",
-        )
-        .expect("adoption replaces nothing"),
-        RemoteDaemonConnectAction::AdoptReplacedLease
-    );
-}
-
-#[test]
-fn adopted_replaced_lease_warning_names_both_leases() {
-    let mut status = remote_daemon_status_for_test(true, true, 0, "lease-live", 4646);
-    let daemon = status.daemon.take().expect("daemon");
-    let warning = adopted_replaced_lease_warning("lease-recorded", &daemon);
-
-    assert!(warning.contains("`lease-live`"));
-    assert!(warning.contains("PID 4646"));
-    assert!(warning.contains("`lease-recorded`"));
-    assert!(warning.contains("not restarted"));
-}
-
-/// Unhealthy endpoints never auto-adopt: a failed identity/jobs probe still
-/// fails closed and points at explicit recovery.
-#[test]
-fn replaced_lease_with_failed_endpoint_probe_is_not_auto_adopted() {
-    let session = direct_ssh_session("lease-recorded");
-    let mut status = remote_daemon_status_for_test(true, true, 2, "lease-live", 4646);
-    status.endpoint_probe_error = Some("remote daemon typed job probe failed (exit 28)".into());
-
-    let error = remote_daemon_connect_action_for_runner(
-        Some(&session),
-        &status,
-        "homeboy test+configured",
-        "<runner-id>",
-        None,
-    )
-    .expect_err("an unverified endpoint is never adopted");
-
-    assert!(error.contains("unhealthy"));
-}
-
-/// Adoption is a compare-and-swap on the exact live lease and PID. It
-/// reattaches a fresh idle daemon or a reachable stale busy one without
-/// replacing it, whatever its build identity.
-#[test]
-fn explicit_live_lease_adoption_requires_the_exact_current_lease_and_pid() {
-    let session = direct_ssh_session("lease-recorded");
-    for (fresh, active_jobs) in [(true, 0), (false, 1)] {
-        let mut status =
-            remote_daemon_status_for_test(fresh, true, active_jobs, "lease-live", 4646);
-        status.daemon.as_mut().expect("daemon").build_identity =
-            Some("homeboy test+live".to_string());
-
-        assert_eq!(
-            remote_daemon::remote_daemon_connect_action_for_runner(
-                Some(&session),
-                &status,
-                "homeboy test+configured",
-                "runner-a",
-                Some(("lease-live", 4646)),
-            )
-            .expect("exact compare-and-swap expectation adopts the live lease"),
-            RemoteDaemonConnectAction::Reattach,
-            "fresh={fresh}"
-        );
-        for expectation in [Some(("lease-other", 4646)), Some(("lease-live", 9999))] {
-            assert!(remote_daemon::remote_daemon_connect_action_for_runner(
-                Some(&session),
-                &status,
-                "homeboy test+configured",
-                "runner-a",
-                expectation,
-            )
-            .expect_err("changed lease or PID must fail closed")
-            .contains("--adopt-live-lease lease-live --expected-live-pid 4646"));
-        }
-    }
-}
-
-#[test]
-fn explicit_live_lease_adoption_precedes_only_stale_ensure_running_replay() {
-    assert!(!should_replay_pending_replacement("ensure-running", true));
-    assert!(should_replay_pending_replacement("ensure-running", false));
-    assert!(should_replay_pending_replacement("state-loss", true));
-}
-
-#[test]
-fn live_lease_adoption_snapshot_accepts_stale_but_exact_daemon() {
-    let status = compact_daemon_status(false, 1, Some(" homeboy test+live "));
-    let connected = status.daemon.as_ref().expect("daemon");
-
-    assert_eq!(
-        live_lease_adoption_mismatch(&status, "lease-live", 4646, connected, "homeboy test+live",),
-        None,
-    );
-}
-
-#[test]
-fn live_lease_adoption_snapshot_rejects_continuity_mismatches() {
-    let baseline = compact_daemon_status(true, 0, Some("homeboy test+live"));
-    for (case, expected_reason) in [
-        ("unreachable", "live daemon is not reachable"),
-        (
-            "endpoint probe error",
-            "live daemon endpoint identity/jobs probe failed: timeout",
-        ),
-        (
-            "lease mismatch",
-            "live lease `lease-other` does not match requested lease `lease-live`",
-        ),
-        ("PID mismatch", "live PID `9999` does not match requested PID `4646`"),
-        (
-            "connected lease mismatch",
-            "live lease `lease-live` does not match connected lease `lease-other`",
-        ),
-        ("connected PID mismatch", "live PID `4646` does not match connected PID `9999`"),
-        (
-            "build mismatch",
-            "live build identity `other build` does not match expected build identity `homeboy test+live`",
-        ),
-        (
-            "missing build",
-            "live build identity `unavailable` does not match expected build identity `homeboy test+live`",
-        ),
-        ("missing daemon", "no live daemon was reported"),
-    ] {
-        let mut status = baseline.clone();
-        let mut connected = baseline.daemon.clone().expect("daemon");
-        match case {
-            "unreachable" => status.reachable = false,
-            "endpoint probe error" => status.endpoint_probe_error = Some("timeout".to_string()),
-            "lease mismatch" => {
-                status.daemon.as_mut().unwrap().lease_id = Some("lease-other".to_string());
-                connected.lease_id = Some("lease-other".to_string());
-            }
-            "PID mismatch" => {
-                status.daemon.as_mut().unwrap().pid = Some(9999);
-                connected.pid = Some(9999);
-            }
-            "connected lease mismatch" => connected.lease_id = Some("lease-other".to_string()),
-            "connected PID mismatch" => connected.pid = Some(9999),
-            "build mismatch" => {
-                status.daemon.as_mut().unwrap().build_identity = Some("other build".to_string());
-            }
-            "missing build" => status.daemon.as_mut().unwrap().build_identity = None,
-            "missing daemon" => status.daemon = None,
-            _ => unreachable!(),
-        }
-
-        let message = live_lease_adoption_mismatch(
-            &status,
-            "lease-live",
-            4646,
-            &connected,
-            "homeboy test+live",
-        )
-        .unwrap_or_else(|| panic!("{case} must reject adoption"));
-        assert_eq!(
-            message,
-            format!("explicit live lease adoption revalidation failed: {expected_reason}; no session state was changed"),
-            "{case}",
-        );
-    }
-}
-
-#[test]
-fn explicit_live_lease_adoption_with_endpoint_timeout_reports_the_probe_blocker() {
-    let session = direct_ssh_session("lease-recorded");
-    let mut status = remote_daemon_status_for_test(true, true, 0, "lease-live", 4646);
-    status.daemon.as_mut().expect("daemon").build_identity =
-        Some("homeboy test+configured".to_string());
-    status.endpoint_probe_error = Some("timed out after 2 seconds".to_string());
-
-    let error = remote_daemon::remote_daemon_connect_action_for_runner(
-        Some(&session),
-        &status,
-        "homeboy test+configured",
-        "runner-a",
-        Some(("lease-live", 4646)),
-    )
-    .expect_err("endpoint timeout must fail closed");
-
-    assert!(error.contains("endpoint identity/jobs probe failed: timed out after 2 seconds"));
-    assert!(error.contains("homeboy runner status runner-a --json"));
-    assert!(!error.contains("--adopt-live-lease lease-live --expected-live-pid 4646"));
-}
-
-#[test]
-fn explicit_live_lease_adoption_with_unavailable_identity_reports_the_identity_blocker() {
-    let session = direct_ssh_session("lease-recorded");
-    let mut status = remote_daemon_status_for_test(true, true, 0, "lease-live", 4646);
-    status.daemon.as_mut().unwrap().build_identity = None;
-
-    let error = remote_daemon::remote_daemon_connect_action_for_runner(
-        Some(&session),
-        &status,
-        "homeboy test+configured",
-        "runner-a",
-        Some(("lease-live", 4646)),
-    )
-    .expect_err("unavailable identity must fail closed");
-
-    assert!(error.contains("reachable endpoint did not provide a build identity"));
-    assert!(error.contains("homeboy runner status runner-a --json"));
-    assert!(!error.contains("--adopt-live-lease lease-live --expected-live-pid 4646"));
-}
-
-#[test]
-fn stale_active_mismatched_daemon_never_reattaches_or_adopts() {
-    let session = direct_ssh_session("lease-recorded");
-    let mut status = remote_daemon_status_for_test(false, true, 1, "lease-live", 4646);
-    status.endpoint_probe_error = Some("identity probe failed".to_string());
-
-    let error = remote_daemon::remote_daemon_connect_action_for_runner(
-        Some(&session),
-        &status,
-        "homeboy test+different",
-        "runner-a",
-        Some(("lease-live", 4646)),
-    )
-    .expect_err("stale active daemon must preserve the persisted session");
-
-    assert!(error.contains("endpoint identity/jobs probe failed: identity probe failed"));
-    assert!(!error.contains("--adopt-live-lease lease-live --expected-live-pid 4646"));
-}
-
-#[test]
-fn stale_persisted_lease_refuses_a_stale_busy_live_daemon_with_recovery_guidance() {
-    let session = direct_ssh_session("lease-recorded");
-    let status = remote_daemon_status_for_test(false, true, 1, "lease-live", 4646);
-
-    let err = remote_daemon_connect_action_for_runner(
-        Some(&session),
-        &status,
-        "homeboy test+configured",
-        "<runner-id>",
-        None,
-    )
-    .expect_err("a stale live daemon is never auto-adopted");
-
-    assert!(err.contains("persisted session lease `lease-recorded`"));
-    assert!(err.contains("live remote daemon lease `lease-live`"));
-    assert!(err.contains("runner ownership is not proven"));
-    assert!(err.contains("homeboy runner status"));
-    assert!(err.contains("--json"));
-}
-
 /// A disconnected session, a describe that lost a healthy tunnel, or a session
 /// removed by a concurrent rotation each reconnect once and re-observe the
 /// same daemon before admission.
@@ -573,29 +139,6 @@ fn admission_status(session: &RunnerSession, connected: bool) -> RunnerStatusRep
 }
 
 #[test]
-fn legacy_session_adopts_consistent_live_daemon_identity() {
-    let mut session = direct_ssh_session("lease-old");
-    session.remote_daemon_lease_id = None;
-    let status = remote_daemon_status_for_test(true, true, 1, "lease-live", 4242);
-
-    assert_eq!(
-        remote_daemon_connect_action(Some(&session), &status).expect("adopt live lease"),
-        RemoteDaemonConnectAction::Reattach
-    );
-}
-
-#[test]
-fn legacy_session_refuses_pid_reuse_with_different_daemon_identity() {
-    let mut session = direct_ssh_session("lease-old");
-    session.remote_daemon_lease_id = None;
-    let status = remote_daemon_status_for_test(true, true, 0, "lease-live", 5555);
-
-    assert!(remote_daemon_connect_action(Some(&session), &status)
-        .expect_err("identity mismatch")
-        .contains("does not match the live daemon PID/address"));
-}
-
-#[test]
 fn parses_daemon_envelope_after_noisy_stdout_preamble() {
     let envelope = parse_envelope(
         "Setting up Swift test infrastructure...\nSwift unavailable; Swift extension installed but not ready...\n{\"success\":true,\"data\":{\"action\":\"start\",\"address\":\"127.0.0.1:49152\",\"pid\":123,\"lease_id\":\"lease-1\"}}\n",
@@ -699,76 +242,6 @@ fn parses_self_identity_json_envelope() {
         identity.build_identity.as_deref(),
         Some("homeboy 0.228.13+19a41cd5102d")
     );
-    // An envelope with no capability field cannot perform typed recovery.
-    assert_eq!(identity.daemon_recovery_capabilities, None);
-}
-
-/// An explicitly empty list is authoritative "this runner advertises no
-/// recovery capability" and stays distinct from an absent field. A malformed
-/// or unexpected field never fails the connect-path identity probe: an older
-/// or divergent runner degrades to the scrape fallback instead.
-#[test]
-fn capability_field_distinguishes_empty_from_absent_and_degrades_malformed() {
-    for (capabilities, expected) in [
-        (r#","daemon_recovery_capabilities":[]"#, Some(Vec::new())),
-        (r#","daemon_recovery_capabilities":null"#, None),
-        (r#","daemon_recovery_capabilities":"leaseless""#, None),
-        (
-            r#","daemon_recovery_capabilities":[{"id":"daemon-ensure-running-operation-id"}]"#,
-            None,
-        ),
-    ] {
-        let body = format!(
-            r#"{{"success":true,"data":{{"version":"0.330.0","display":"homeboy 0.330.0+19a41cd5102d"{capabilities}}}}}"#
-        );
-        let identity = parse_self_identity_output(&body).expect("identity still parses");
-        assert_eq!(identity.version, "0.330.0");
-        assert_eq!(
-            identity.daemon_recovery_capabilities, expected,
-            "{capabilities}"
-        );
-    }
-}
-
-/// Unknown ids and future versions are preserved verbatim rather than filtered.
-/// Matching is by id, so a newer runner advertising capabilities this
-/// controller has never heard of must still negotiate the ones it does know.
-#[test]
-fn unknown_ids_and_future_versions_are_preserved() {
-    let identity = parse_self_identity_output(
-        r#"{"success":true,"data":{"version":"9.9.9","display":"homeboy 9.9.9+19a41cd5102d","daemon_recovery_capabilities":[{"id":"daemon-ensure-running-operation-id","version":7},{"id":"a-capability-from-the-future","version":2}]}}"#,
-    )
-    .expect("identity");
-
-    let advertised = identity
-        .daemon_recovery_capabilities
-        .expect("forward-compatible list parses");
-    assert_eq!(advertised.len(), 2);
-    assert!(homeboy_lab_contract::daemon_recovery_capability_advertised(
-        Some(advertised.as_slice()),
-        homeboy_lab_contract::DAEMON_ENSURE_RUNNING_OPERATION_ID_CAPABILITY,
-    ));
-}
-
-/// The drift this issue is about: the envelope and the parser are written in
-/// different crates. Bind them, so renaming the field on one side fails here
-/// rather than silently disabling remote daemon recovery.
-#[test]
-fn the_advertised_capability_set_round_trips_through_the_parser() {
-    let advertised = homeboy_lab_contract::daemon_recovery_capabilities();
-    let body = serde_json::json!({
-        "success": true,
-        "data": {
-            "version": "0.330.0",
-            "display": "homeboy 0.330.0+19a41cd5102d",
-            "daemon_recovery_capabilities": advertised,
-        }
-    })
-    .to_string();
-
-    let identity = parse_self_identity_output(&body).expect("identity");
-
-    assert_eq!(identity.daemon_recovery_capabilities, Some(advertised));
 }
 
 #[test]
@@ -865,7 +338,6 @@ fn observed_matching_daemon_identity_reconciles_stale_session_metadata() {
         version: "0.298.1".to_string(),
         build_identity: Some("homeboy 0.298.1+7d7b8e656466".to_string()),
         handoff: None,
-        daemon_recovery_capabilities: None,
     };
 
     assert!(reconcile_session_metadata(
@@ -1144,7 +616,7 @@ fn parses_remote_daemon_status_lease_as_single_source_of_truth() {
 }
 
 #[test]
-fn remote_daemon_status_compact_unleased_producer_summary_allows_cold_start() {
+fn remote_daemon_status_compact_unleased_producer_summary_reports_no_daemon() {
     // Actual daemon-status/v1 producer shape retained by full-transport-7.
     // The non-null summary carries desired-build metadata, not a live lease.
     let status = remote_daemon::remote_daemon_status_from_data(&serde_json::json!({
@@ -1155,14 +627,10 @@ fn remote_daemon_status_compact_unleased_producer_summary_allows_cold_start() {
         "recovery":{"restartable":true,"replacement_blocked":false,"stale_reason_code":"lease_missing"}
     }));
     assert!(status.daemon.is_none());
-    assert_eq!(
-        remote_daemon::remote_daemon_connect_action(None, &status).unwrap(),
-        remote_daemon::RemoteDaemonConnectAction::Start
-    );
 }
 
 #[test]
-fn remote_daemon_status_compact_dead_pid_lease_allows_replacement() {
+fn remote_daemon_status_compact_dead_pid_lease_reports_the_dead_holder() {
     // Compact daemon-status/v1 from a runner whose leased daemon was killed
     // (#15768). The code lives under `recovery`, not `freshness`; missing it
     // made connect refuse with "remote daemon is unreachable" forever.
@@ -1181,14 +649,10 @@ fn remote_daemon_status_compact_dead_pid_lease_allows_replacement() {
         status.stale_reason_code,
         Some(DaemonStaleReasonCode::PidDead)
     );
-    assert_eq!(
-        remote_daemon::remote_daemon_connect_action(None, &status).unwrap(),
-        remote_daemon::RemoteDaemonConnectAction::Start
-    );
 }
 
 #[test]
-fn remote_daemon_status_running_or_reachable_ambiguous_summary_retains_owner_and_refuses_start() {
+fn remote_daemon_status_running_or_reachable_ambiguous_summary_retains_owner() {
     for (running, reachable) in [(true, false), (false, true), (true, true)] {
         let status = remote_daemon::remote_daemon_status_from_data(&serde_json::json!({
             "running":running, "reachable":reachable, "fresh":false, "active_jobs":[],
@@ -1198,36 +662,17 @@ fn remote_daemon_status_running_or_reachable_ambiguous_summary_retains_owner_and
             status.daemon.is_some(),
             "ambiguous ownership is not absence"
         );
-        assert!(
-            remote_daemon::remote_daemon_connect_action(None, &status).is_err(),
-            "unproven running/reachable ownership cannot authorize creating another daemon"
-        );
     }
 }
 
 #[test]
-fn remote_daemon_status_unleased_summary_with_active_work_starts_the_recovering_successor() {
+fn remote_daemon_status_unleased_summary_counts_shown_and_omitted_active_work() {
     let status = remote_daemon::remote_daemon_status_from_data(&serde_json::json!({
         "running":false,"reachable":false,"fresh":false,"active_jobs":[{"id":"retained-work"}],
         "truncation":{"active_jobs":{"omitted":2}},
         "daemon":{"address":null,"lease_id":null,"pid":null}
     }));
     assert_eq!(status.active_jobs, 3);
-    assert_eq!(
-        remote_daemon::remote_daemon_connect_action(None, &status).unwrap(),
-        RemoteDaemonConnectAction::Start
-    );
-}
-
-#[test]
-fn routine_disconnect_refuses_an_unbound_session_without_executing_a_configured_binary() {
-    let mut session = direct_ssh_session("lease-live");
-    session.local_url = None;
-
-    let error = stop_transport_recovery::disconnect_remote_daemon(&session, false)
-        .expect_err("routine disconnect must require the live daemon tunnel and exact lease");
-
-    assert!(error.contains("no live daemon tunnel"));
 }
 
 #[test]
@@ -1237,67 +682,6 @@ fn terminal_reconciliation_routes_direct_sessions_to_the_daemon() {
         .expect("direct reconciliation route");
 
     assert!(result.starts_with("direct:http://"));
-}
-
-#[test]
-fn refresh_disconnect_retains_a_rotated_tunnel_without_ssh_authority() {
-    crate::test_support::with_isolated_home(|_| {
-        crate::create(r#"{"id":"homeboy-lab","kind":"local"}"#, false).expect("create runner");
-        let recorded = direct_ssh_session("lease-stable");
-        let mut rotated = recorded.clone();
-        rotated.local_port = Some(49153);
-        rotated.local_url = Some("http://127.0.0.1:49153".to_string());
-        rotated.tunnel_pid = None;
-        rotated.connected_at = "2026-07-15T23:00:00Z".to_string();
-        rotated.homeboy_build_identity = Some("homeboy test+rotated".to_string());
-        write_session(&rotated).expect("record rotated tunnel");
-
-        let report = disconnect_with_session("homeboy-lab", Some(&recorded), false)
-            .expect("missing SSH authority is reported as a partial disconnect");
-        assert!(report.partial);
-        assert!(!report.disconnected);
-        assert!(report
-            .remote_error
-            .as_deref()
-            .is_some_and(|error| error.contains("requires an SSH authority")));
-        assert!(read_session("homeboy-lab").expect("read session").is_some());
-    });
-}
-
-#[test]
-fn refresh_disconnect_refuses_remote_lease_address_or_pid_drift() {
-    crate::test_support::with_isolated_home(|_| {
-        crate::create(r#"{"id":"homeboy-lab","kind":"local"}"#, false).expect("create runner");
-        let recorded = direct_ssh_session("lease-stable");
-
-        for field in ["lease", "address", "pid"] {
-            let mut replacement = recorded.clone();
-            match field {
-                "lease" => {
-                    replacement.remote_daemon_lease_id = Some("lease-replacement".to_string());
-                    replacement.local_url = Some("http://127.0.0.1:9".to_string());
-                }
-                "address" => {
-                    replacement.remote_daemon_address = Some("127.0.0.1:49154".to_string())
-                }
-                "pid" => replacement.remote_daemon_pid = Some(4243),
-                _ => unreachable!(),
-            }
-            write_session(&replacement).expect("record remote drift");
-
-            let error = disconnect_with_session("homeboy-lab", Some(&recorded), false)
-                .expect_err("remote ownership drift is refused");
-            assert!(
-                error.message.contains("remote daemon ownership changed"),
-                "{field}"
-            );
-            assert_eq!(
-                read_session("homeboy-lab").expect("read session"),
-                Some(replacement),
-                "{field}: the drifted session is retained"
-            );
-        }
-    });
 }
 
 #[test]
@@ -1874,45 +1258,4 @@ fn active_runner_job_source_maps_the_direct_daemon_endpoint() {
 
     direct.local_url = None;
     assert_eq!(active_runner_job_source(&direct), None);
-}
-
-/// A missing or corrupt session never authorizes reattaching a healthy
-/// daemon: idle or busy, matching or mismatched build, it requires explicit
-/// lease adoption.
-#[test]
-fn sessionless_live_daemon_requires_explicit_lease_adoption() {
-    for (active_jobs, configured) in [
-        (0, "homeboy 0.284.0+live"),
-        (2, "homeboy 0.284.0+live"),
-        (2, "homeboy 0.284.0+other"),
-    ] {
-        let mut status =
-            remote_daemon_status_for_test(true, true, active_jobs, "lease-live", 1183765);
-        status.daemon.as_mut().expect("daemon").build_identity =
-            Some("homeboy 0.284.0+live".to_string());
-
-        assert!(
-            remote_daemon_connect_action_for_runner(None, &status, configured, "<runner-id>", None)
-                .expect_err("build identity does not establish runner ownership")
-                .contains("--adopt-live-lease lease-live --expected-live-pid 1183765"),
-            "active_jobs={active_jobs} configured={configured}"
-        );
-    }
-}
-
-#[test]
-fn sessionless_active_daemon_fails_closed_when_endpoint_identity_is_ambiguous() {
-    let mut status = remote_daemon_status_for_test(true, true, 2, "lease-live", 1183765);
-    status.daemon.as_mut().unwrap().build_identity = None;
-
-    let error = remote_daemon_connect_action_for_runner(
-        None,
-        &status,
-        "homeboy 0.284.0+live",
-        "<runner-id>",
-        None,
-    )
-    .expect_err("missing endpoint identity must not authorize reattachment");
-
-    assert!(error.contains("did not provide a build identity"));
 }

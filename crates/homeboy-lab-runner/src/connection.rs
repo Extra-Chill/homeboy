@@ -1,7 +1,6 @@
 use homeboy_core::error::posix_quote_arg;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,7 +12,7 @@ use serde_json::Value;
 use homeboy_core::api_jobs::{
     ActiveRunnerJobSummary, JobClaimMetadata, JobStatus, RunnerJobSource,
 };
-use homeboy_core::daemon::{DaemonFreshnessReport, DaemonStaleReasonCode, DaemonStartResult};
+use homeboy_core::daemon::{DaemonFreshnessReport, DaemonStaleReasonCode};
 use homeboy_core::error::{Error, Result};
 use homeboy_core::http_api::RunSummary;
 use homeboy_core::paths;
@@ -30,16 +29,14 @@ use super::{load, remote_runner_homeboy_path, Runner, RunnerKind};
 
 /// The runner host's one daemon state directory, relative to the runner
 /// user's `$HOME` (#18063). Every controller attached to the runner shares it:
-/// direct SSH launches, remote daemon commands, and the service unit all derive
-/// their `HOMEBOY_DAEMON_STATE_DIR` from it, so a restarted daemon always
-/// reopens the job store its predecessor wrote and re-adopts its jobs, whichever
-/// controller restarted it.
+/// remote daemon commands and the service unit both derive their
+/// `HOMEBOY_DAEMON_STATE_DIR` from it, so a restarted daemon always reopens the
+/// job store its predecessor wrote and re-adopts its jobs, whichever controller
+/// restarted it.
 pub(super) fn daemon_state_dir() -> String {
     ".config/homeboy/runner-daemons/host".to_string()
 }
 
-const REMOTE_REPLACEMENT_REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
-const REMOTE_RUNNER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 // A reader may wait for an in-flight reconnect, but never indefinitely behind a
 // controller-local tunnel that disappeared during a link flap.
 const CONTROLLER_PROXY_ENV: &str = "HOMEBOY_CONTROLLER_PROXY";
@@ -54,12 +51,6 @@ use connection_daemon::{
     daemon_runtime_loaded_paths_from_body, daemon_runtime_stale_paths_from_body,
     daemon_version_from_body,
 };
-
-#[path = "connection_stop_transport_recovery.rs"]
-mod stop_transport_recovery;
-#[cfg(test)]
-use stop_transport_recovery::disconnect_with_session;
-pub(crate) use stop_transport_recovery::recorded_session;
 
 #[path = "connection_dead_lease_attestation.rs"]
 mod dead_lease_attestation;
@@ -271,6 +262,11 @@ where
     actual.as_ref() == Some(expected)
 }
 
+/// The runner's recorded daemon session, or a live peer controller's.
+pub(crate) fn recorded_session(runner_id: &str) -> Result<Option<RunnerSession>> {
+    read_session_or_live_peer(runner_id)
+}
+
 /// Reject aliases before starting or adopting any daemon on the remote machine.
 fn ensure_machine_not_registered(runner_id: &str, machine_id: Option<&str>) -> Result<()> {
     let Some(machine_id) = machine_id else {
@@ -293,21 +289,22 @@ fn ensure_machine_not_registered(runner_id: &str, machine_id: Option<&str>) -> R
     Ok(())
 }
 
+/// Attach to the runner host's daemon service. The host owns its daemon, so
+/// attaching replaces no runtime state and takes no promotion lease: waiting on
+/// that lease would block every reconnect behind any running Cook's generation
+/// pin.
 pub fn connect(runner_id: &str) -> Result<(RunnerConnectReport, i32)> {
-    connect_with_live_lease(runner_id, None)
+    service::connect_service_runner(runner_id)
 }
 
 /// `homeboy runner connect`: first bring the runner's configured Homeboy
-/// binary to the controller's release, then attach exactly like [`connect`]
-/// on the direct or service-managed path.
+/// binary to the controller's release, then attach exactly like [`connect`].
 ///
 /// Convergence installs through `refresh-homeboy`'s verified release path,
-/// which takes and releases its own runtime-promotion lease and replaces the
-/// daemon through its existing reconnect mechanism. Only afterwards does the
-/// attach below take connect's lease, so the two never nest. Refresh's own
-/// reconnect attaches through the non-converging entry points, so convergence
-/// never re-enters itself. Convergence never fails connect: its outcome is
-/// reported on [`RunnerConnectReport::binary_convergence`].
+/// which takes and releases its own runtime-promotion lease and restarts the
+/// unit through its existing reconnect mechanism. Refresh's own reconnect
+/// attaches through the non-converging entry points, so convergence never
+/// re-enters itself. Convergence never fails connect: its outcome is reported on [`RunnerConnectReport::binary_convergence`].
 pub fn connect_converging_binary(runner_id: &str) -> Result<(RunnerConnectReport, i32)> {
     let runner = load(runner_id)?;
     let convergence = match runner.kind {
@@ -325,13 +322,11 @@ pub fn connect_converging_binary(runner_id: &str) -> Result<(RunnerConnectReport
 /// Reach a runner for placement or admission. Lives here, beside [`connect`],
 /// because unlike the transport module it may start the runner's daemon.
 ///
-///
 /// A runner with a recorded current session first gets its transport back
 /// through [`ensure_transport`]. Only when the recorded daemon is
 /// [`TransportFailure::Unreachable`] (for example after the runner host
-/// rebooted) does it fall back to the full [`connect`]. `connect` runs the
-/// idempotent `ensure-running` on the one state dir: it adopts a live daemon
-/// and starts a dead one, and it never restarts a live daemon in place. An SSH
+/// rebooted) does it fall back to the full [`connect`]. `connect` starts
+/// the host unit, which changes nothing while its daemon is live. An SSH
 /// failure (liveness unknown) or an identity mismatch (another daemon answered)
 /// is the answer and never reaches `connect`. A runner with no daemon session
 /// at all goes straight to `connect`.
@@ -450,9 +445,7 @@ fn connect_until_connected(runner_id: &str) -> Result<()> {
 /// new tunnel instead of reporting a lost job, a dead lease or a replaced
 /// daemon.
 ///
-/// A service-managed runner repoints its unit at `service_binary` and restarts
-/// the unit; a direct runner stops the exact previous lease and starts its
-/// configured binary with the same `HOMEBOY_DAEMON_STATE_DIR`.
+/// The host unit is repointed at `service_binary` and restarted.
 pub(crate) fn restart_daemon_in_place(
     runner_id: &str,
     previous: &RunnerSession,
@@ -470,18 +463,13 @@ pub(crate) fn restart_daemon_in_place(
                 None,
             )
         })?;
-    let runner = load(runner_id)?;
     // Pollers reattach through the runner's restart recovery lock. Holding it
     // across the restart makes them wait for the restarted session instead of
     // reattaching the stopped lease and reporting the job lost.
     restart_recovery::with_restart(runner_id, &previous_lease, || {
-        let (report, exit_code) = if runner.settings.service_managed {
-            service::repoint_and_restart(runner_id, service_binary)?;
-            terminate_tunnel_if_owned(previous);
-            service::connect_service_runner(runner_id)?
-        } else {
-            restart_direct_daemon_in_place(&runner, previous, &previous_lease)?
-        };
+        service::repoint_and_restart(runner_id, service_binary)?;
+        terminate_tunnel_if_owned(previous);
+        let (report, exit_code) = service::connect_service_runner(runner_id)?;
         if exit_code != 0 {
             return Err(Error::internal_unexpected(format!(
                 "runner restart failed: {}",
@@ -501,877 +489,6 @@ pub(crate) fn restart_daemon_in_place(
         }
         Ok((report, exit_code))
     })
-}
-
-/// Stop the exact previous lease, start the configured binary on the same
-/// state directory, and reattach the controller tunnel to it.
-fn restart_direct_daemon_in_place(
-    runner: &Runner,
-    previous: &RunnerSession,
-    previous_lease: &str,
-) -> Result<(RunnerConnectReport, i32)> {
-    let runner_id = runner.id.as_str();
-    let session_path = session_path(runner_id)?;
-    let homeboy = remote_runner_homeboy_path(runner, "runner daemon restart")?;
-    let Some((server_id, server, client)) = resolve_ssh_runner(runner)? else {
-        return Ok(failed_connect(
-            runner_id,
-            session_path,
-            RunnerFailureKind::SshFailure,
-            "restarting a runner daemon in place requires an SSH runner".to_string(),
-        ));
-    };
-    let identity = match remote_homeboy_identity(&client, homeboy) {
-        Ok(identity) => identity,
-        Err(message) => {
-            return Ok(failed_connect(
-                runner_id,
-                session_path,
-                RunnerFailureKind::MissingRemoteHomeboy,
-                message,
-            ))
-        }
-    };
-    ensure_machine_not_registered(runner_id, identity.machine_id.as_deref())?;
-    let Some(configured_identity) = identity.build_identity.clone() else {
-        return Ok(failed_connect(
-            runner_id,
-            session_path,
-            RunnerFailureKind::MissingRemoteHomeboy,
-            "the runner's homeboy did not report a build identity".to_string(),
-        ));
-    };
-    let daemon = match restart_remote_daemon_in_place(
-        &client,
-        homeboy,
-        runner_id,
-        previous_lease,
-        &configured_identity,
-    ) {
-        Ok(daemon) => daemon,
-        Err(message) => {
-            return Ok(failed_connect(
-                runner_id,
-                session_path,
-                RunnerFailureKind::DaemonStartupFailure,
-                message,
-            ))
-        }
-    };
-    terminate_tunnel_if_owned(previous);
-    let expected_version = daemon.version.clone().unwrap_or(identity.version.clone());
-    let connection_daemon::RemoteDaemonConnection {
-        local_port,
-        tunnel_pid,
-        tunnel_process_start_identity,
-        local_url,
-        daemon,
-        ..
-    } = match connect_remote_daemon(connection_daemon::RemoteDaemonConnectRequest {
-        owner_bound: false,
-        server: &server,
-        homeboy,
-        daemon,
-        expected_version: &expected_version,
-        expected_identity: &configured_identity,
-        runner_id,
-        session_path: &session_path,
-        unresponsive_recovery: None,
-    }) {
-        Ok(connection) => connection,
-        Err(report) => return Ok(*report),
-    };
-    let session = RunnerSession {
-        runner_id: runner_id.to_string(),
-        mode: RunnerTunnelMode::DirectSsh,
-        role: RunnerSessionRole::Controller,
-        server_id: Some(server_id),
-        controller_id: Some(controller_id()),
-        broker_url: None,
-        remote_daemon_address: Some(daemon.address),
-        local_port: Some(local_port),
-        local_url: Some(local_url),
-        tunnel_pid,
-        tunnel_process_start_identity,
-        proxy_forward: None,
-        remote_daemon_pid: daemon.pid,
-        remote_daemon_lease_id: daemon.lease_id,
-        homeboy_version: expected_version,
-        homeboy_build_identity: Some(configured_identity),
-        machine_id: identity.machine_id.clone(),
-        connected_at: Utc::now().to_rfc3339(),
-        worker_identity: None,
-        worker_pid: None,
-        last_seen_at: None,
-    };
-    if let Err(error) = write_session(&session) {
-        terminate_tunnel_if_owned(&session);
-        return Err(error);
-    }
-    super::runner_probe_gate::invalidate_runner_probes(runner_id);
-    Ok((
-        RunnerConnectReport {
-            runner_id: runner_id.to_string(),
-            mode: Some(session.mode.clone()),
-            role: Some(session.role.clone()),
-            connected: true,
-            recorded: None,
-            local_url: session.local_url.clone(),
-            broker_url: None,
-            controller_id: None,
-            remote_daemon_address: session.remote_daemon_address.clone(),
-            tunnel_pid: session.tunnel_pid,
-            remote_daemon_pid: session.remote_daemon_pid,
-            connection_warning: None,
-            homeboy_version: Some(session.homeboy_version.clone()),
-            homeboy_build_identity: session.homeboy_build_identity.clone(),
-            session_path: Some(session_path.display().to_string()),
-            failure_kind: None,
-            failure_message: None,
-            failure_evidence: None,
-            binary_convergence: None,
-        },
-        0,
-    ))
-}
-
-/// Explicitly adopt a currently healthy remote lease. The operator supplies
-/// both coordinates, which are rechecked after the tunnel health probe and
-/// immediately before atomic session persistence.
-pub fn connect_with_live_lease_adoption(
-    runner_id: &str,
-    lease_id: &str,
-    pid: u32,
-) -> Result<(RunnerConnectReport, i32)> {
-    connect_with_live_lease(runner_id, Some((lease_id, pid)))
-}
-
-fn connect_with_live_lease(
-    runner_id: &str,
-    live_lease_expectation: Option<(&str, u32)>,
-) -> Result<(RunnerConnectReport, i32)> {
-    let roots = &homeboy_core::paths::PathRoots::from_environment()?;
-    // A service-managed runner owns its daemon, so attaching replaces no
-    // runtime state and takes no promotion lease. Waiting on that lease would
-    // block every reconnect behind any running Cook's generation pin.
-    if load(runner_id)?.settings.service_managed {
-        return service::connect_service_runner(runner_id);
-    }
-    // Reconnect replaces daemon runtime state. It shares the promotion lease
-    // with binary selection so a second session cannot reconnect against a
-    // different configured executable halfway through the transaction. The
-    // lease lives below the injected data root, like binary selection's, so an
-    // isolated reconnect never waits on the host's live Cook pins (#14362).
-    let promotion_lease = homeboy_core::runtime_promotion::acquire_in_root(
-        &homeboy_core::paths::runtime_promotion_dir_in_root(roots.data()),
-        "runner daemon reconnect",
-        runner_id.to_string(),
-    )?;
-    promotion_lease.assert_generation()?;
-    let runner = load(runner_id)?;
-    let session_path = session_path(runner_id)?;
-    let homeboy = remote_runner_homeboy_path(&runner, "runner connect")?;
-
-    let Some((server_id, server, client)) = resolve_ssh_runner(&runner)? else {
-        return Ok(failed_connect(
-            runner_id,
-            session_path,
-            RunnerFailureKind::SshFailure,
-            "only SSH runners are supported by direct runner connect in this wave".to_string(),
-        ));
-    };
-
-    let ssh_probe = client.execute_with_timeout("true", REMOTE_RUNNER_CONNECT_TIMEOUT);
-    if !ssh_probe.success {
-        let fallback = bounded_remote_failure_message("SSH connectivity check", &ssh_probe);
-        let detail = if ssh_probe.stderr.trim().is_empty() {
-            fallback.clone()
-        } else {
-            ssh_probe.stderr.clone()
-        };
-        return Ok(remote_connect_failure(
-            runner_id,
-            session_path,
-            &server_id,
-            &server.host,
-            ssh_probe.exit_code,
-            &detail,
-            RunnerFailureKind::SshFailure,
-            fallback,
-        ));
-    }
-
-    let identity = remote_homeboy_identity(&client, homeboy);
-    let Ok(identity) = identity else {
-        let message = identity.err().unwrap();
-        let detail = message.clone();
-        return Ok(remote_connect_failure(
-            runner_id,
-            session_path,
-            &server_id,
-            &server.host,
-            -1,
-            &detail,
-            RunnerFailureKind::MissingRemoteHomeboy,
-            message,
-        ));
-    };
-    ensure_machine_not_registered(runner_id, identity.machine_id.as_deref())?;
-    let version = identity.version.clone();
-    let daemon_recovery_capabilities = identity.daemon_recovery_capabilities.as_deref();
-    let Some(configured_build_identity) = identity.build_identity.clone() else {
-        return Ok(failed_connect(
-            runner_id,
-            session_path,
-            RunnerFailureKind::MissingRemoteHomeboy,
-            unverifiable_configured_identity_message(homeboy),
-        ));
-    };
-    // A malformed local record is not ownership evidence. It remains fail
-    // closed unless an operator supplies an exact live-lease expectation.
-    // The runner's one current session is the reconnect target.
-    let mut previous_session = match read_session_or_live_peer(runner_id) {
-        Ok(session) => session,
-        Err(error) if error.code == homeboy_core::error::ErrorCode::ConfigInvalidJson => None,
-        Err(error) => return Err(error),
-    };
-    let mut pending_replacement = replacement_journal::pending_replacement(runner_id)?;
-    let mut replacement_operation_id = None;
-    if let Some(pending) = pending_replacement.as_ref() {
-        if let Ok(mut observed) = remote_daemon_status(&client, homeboy, runner_id) {
-            probe_remote_daemon_endpoint(&client, &mut observed, Some(runner_id));
-            let exact = observed.daemon.as_ref().is_some_and(|daemon| {
-                daemon.lease_id == pending.remote_daemon_lease_id
-                    && daemon.pid == pending.remote_daemon_pid
-                    && pending.remote_daemon_address.as_deref() == Some(daemon.address.as_str())
-            });
-            let exact_dead =
-                exact && observed.stale_reason_code == Some(DaemonStaleReasonCode::PidDead);
-            let authoritatively_superseded = !exact
-                && observed.fresh
-                && observed.endpoint_probe_error.is_none()
-                && observed.daemon.as_ref().is_some_and(|daemon| {
-                    daemon
-                        .lease_id
-                        .as_deref()
-                        .is_some_and(|lease| !lease.is_empty())
-                        && daemon.pid.is_some()
-                        && parse_loopback_daemon_addr(&daemon.address).is_ok()
-                });
-            let exact_unhealthy_idle =
-                exact && observed.endpoint_probe_error.is_some() && observed.active_jobs == 0;
-            if exact_dead || authoritatively_superseded || exact_unhealthy_idle {
-                if exact_unhealthy_idle {
-                    previous_session = Some(pending.clone());
-                }
-                replacement_operation_id =
-                    Some(replacement_journal::retire_pending_replacement(runner_id)?);
-                pending_replacement = None;
-            }
-        }
-    }
-    // This write precedes every remote mutation. A retry reuses the same key
-    // even when the SSH command completed but its response was lost.
-    let replacement_operation_id = match replacement_operation_id {
-        Some(operation_id) => operation_id,
-        None => replacement_journal::replacement_operation(runner_id)?,
-    };
-
-    // Recovery creates a new immutable daemon. Its endpoint, not the
-    // previous session, is the only safe reconnect target for this attempt.
-    let mut recovery_daemon = pending_replacement
-        .as_ref()
-        .map(remote_daemon_from_session)
-        .transpose()?;
-    // A journaled command means the controller crossed the remote mutation
-    // boundary but did not durably receive B's coordinates. Replay it before
-    // inspecting A or selecting any ordinary replacement path.
-    if recovery_daemon.is_none() {
-        let replay = replacement_journal::replacement_operation_replay(runner_id)?;
-        // An explicit recovery intent is authoritative over the stale automatic
-        // ensure-running replay it is meant to resolve. Its exact validation
-        // still runs below before the replay is terminalized.
-        let replay = replay.filter(|(kind, _)| {
-            should_replay_pending_replacement(kind, live_lease_expectation.is_some())
-        });
-        if let Some((kind, command)) = replay {
-            let command = if kind == "ensure-running" {
-                if let Err(error) = negotiate_ensure_running_operation_id(
-                    Some(&replacement_operation_id),
-                    daemon_recovery_capabilities,
-                ) {
-                    return Ok(failed_connect(
-                        runner_id,
-                        session_path,
-                        RunnerFailureKind::DaemonStartupFailure,
-                        error,
-                    ));
-                }
-                let command =
-                    remote_daemon_ensure_running_command(homeboy, Some(&replacement_operation_id));
-                // Rebind the durable command to the verified selected binary
-                // before crossing the replay mutation boundary.
-                replacement_journal::record_replacement_operation_replay(
-                    runner_id,
-                    "ensure-running",
-                    &command,
-                )?;
-                command
-            } else {
-                command
-            };
-            let output = fenced_remote_mutation(
-                runner_id,
-                "replay_replacement_operation",
-                &client,
-                &command,
-                REMOTE_REPLACEMENT_REPLAY_TIMEOUT,
-            );
-            if !output.success {
-                return Ok(failed_connect(
-                    runner_id,
-                    session_path,
-                    RunnerFailureKind::DaemonStartupFailure,
-                    format!(
-                        "replay pending replacement operation `{kind}`: {}",
-                        command_failure_message("remote operation failed", &output)
-                    ),
-                ));
-            }
-            let envelope = parse_envelope(&output.stdout).map_err(|error| {
-                Error::internal_json(
-                    error.to_string(),
-                    Some("parse pending replacement replay".to_string()),
-                )
-            })?;
-            if !envelope.success {
-                return Ok(failed_connect(
-                    runner_id,
-                    session_path,
-                    RunnerFailureKind::DaemonStartupFailure,
-                    format!("pending replacement operation `{kind}` returned an error envelope"),
-                ));
-            }
-            match kind.as_str() {
-                "ensure-running" => {
-                    let receipt: DaemonStartResult =
-                        serde_json::from_value(envelope.data.ok_or_else(|| {
-                            Error::internal_unexpected(
-                                "remote ensure-running replay returned no receipt",
-                            )
-                        })?)
-                        .map_err(|error| {
-                            Error::internal_json(
-                                error.to_string(),
-                                Some("parse pending ensure-running replay".to_string()),
-                            )
-                        })?;
-                    recovery_daemon = Some(remote_daemon_from_recovery(
-                        &receipt,
-                        &configured_build_identity,
-                    ));
-                }
-                _ => {
-                    return Ok(failed_connect(
-                        runner_id,
-                        session_path,
-                        RunnerFailureKind::DaemonStartupFailure,
-                        "pending replacement operation has an unsupported replay kind".to_string(),
-                    ))
-                }
-            }
-        }
-    }
-    // The remote recovery response is the first point at which B's immutable
-    // coordinates exist. Journal them before opening a tunnel so interruption
-    // retries can authenticate B rather than touching the prior daemon.
-    if pending_replacement.is_none() {
-        if let Some(daemon) = recovery_daemon.as_ref() {
-            replacement_journal::record_pending_replacement(
-                runner_id,
-                &pending_replacement_session(
-                    runner_id,
-                    &server_id,
-                    daemon,
-                    &version,
-                    &configured_build_identity,
-                    identity.machine_id.as_deref(),
-                )?,
-            )?;
-        }
-    }
-    let daemon = match recovery_daemon {
-        Some(daemon) => Ok(daemon),
-        // Normal reconnects must inspect the live daemon first: a reachable,
-        // compatible daemon reattaches, while an idle stale daemon
-        // follows ReplaceIdleStale instead of bypassing its fenced lifecycle.
-        None => crate::admission_fence::with_admission_fence(
-            runner_id,
-            "ensure_remote_daemon",
-            |admission_fence| {
-                ensure_remote_daemon(remote_daemon::RemoteDaemonEnsureRequest {
-                    client: &client,
-                    homeboy,
-                    runner_id,
-                    previous_session: previous_session.as_ref(),
-                    configured_identity: &configured_build_identity,
-                    live_lease_expectation,
-                    replacement_operation_id: Some(&replacement_operation_id),
-                    admission_fence,
-                    registry_lock_held: false,
-                    daemon_recovery_capabilities,
-                })
-            },
-        ),
-    };
-    let Ok(daemon) = daemon else {
-        let error = daemon.expect_err("failed daemon connection has an error");
-        let failure_evidence_ref = error
-            .details
-            .get("failure_evidence_ref")
-            .cloned()
-            .and_then(|value| serde_json::from_value(value).ok());
-        let (mut report, exit_code) = failed_connect(
-            runner_id,
-            session_path,
-            RunnerFailureKind::DaemonStartupFailure,
-            error.message,
-        );
-        if let Some(evidence) = report.failure_evidence.as_mut() {
-            evidence.failure_evidence_ref = failure_evidence_ref;
-            evidence.classification = error
-                .details
-                .get("classification")
-                .and_then(Value::as_str)
-                .unwrap_or("daemon_bootstrap_failure")
-                .to_string();
-            evidence.remote_start_command =
-                Some(remote_daemon::remote_daemon_ensure_running_command(
-                    homeboy,
-                    Some(&replacement_operation_id),
-                ));
-            evidence.tunnel_state = Some("not_established".to_string());
-            if let Some(action) = error
-                .details
-                .get("safe_next_action")
-                .and_then(Value::as_str)
-                .filter(|action| action.starts_with("homeboy "))
-            {
-                evidence.recovery_command = action.to_string();
-            }
-        }
-        return Ok((report, exit_code));
-    };
-
-    // Ordinary ensure-running and exact-owner replacement also cross the
-    // mutation boundary. Persist the returned immutable coordinates before
-    // opening a tunnel so health or endpoint-identity failure can never strand
-    // an unpublished daemon.
-    if pending_replacement.is_none()
-        && replacement_journal::replacement_operation_replay(runner_id)?.is_some()
-    {
-        replacement_journal::record_pending_replacement(
-            runner_id,
-            &pending_replacement_session(
-                runner_id,
-                &server_id,
-                &daemon,
-                &version,
-                &configured_build_identity,
-                identity.machine_id.as_deref(),
-            )?,
-        )?;
-    }
-
-    let expected_version = daemon.version.clone().unwrap_or(version.clone());
-    let expected_identity = daemon
-        .build_identity
-        .clone()
-        .unwrap_or(configured_build_identity.clone());
-    // An automatic adoption carries the same compare-and-swap coordinates an
-    // operator would have passed to `--adopt-live-lease` (#19458).
-    let adopted_replaced_lease = daemon.adopted_replaced_lease.clone();
-    let adopted_lease_id = daemon.lease_id.clone();
-    let adopted_coordinates = adopted_replaced_lease
-        .as_ref()
-        .and(adopted_lease_id.as_deref().zip(daemon.pid));
-    let live_lease_expectation = live_lease_expectation.or(adopted_coordinates);
-    let connection = connect_remote_daemon(connection_daemon::RemoteDaemonConnectRequest {
-        owner_bound: false,
-        server: &server,
-        homeboy,
-        daemon,
-        expected_version: &expected_version,
-        expected_identity: &expected_identity,
-        runner_id,
-        session_path: &session_path,
-        // A live-lease adoption, explicit or automatic, names the exact daemon
-        // to attach, so it never replaces it.
-        unresponsive_recovery: live_lease_expectation.is_none().then_some(
-            connection_daemon::UnresponsiveDaemonRecovery {
-                client: &client,
-                server_id: &server_id,
-                replacement_operation_id: &replacement_operation_id,
-                daemon_recovery_capabilities,
-            },
-        ),
-    });
-    let connection_daemon::RemoteDaemonConnection {
-        local_port,
-        tunnel_pid,
-        tunnel_process_start_identity,
-        local_url,
-        daemon,
-        replaced_unresponsive,
-    } = match connection {
-        Ok(connection) => connection,
-        Err(report) => return Ok(*report),
-    };
-    // Proxy exposure belongs to explicitly requesting jobs. Connecting a runner
-    // must not capture an ambient controller endpoint or create an idle tunnel.
-    let proxy_forward = None;
-
-    let remote_daemon_lease_id = daemon.lease_id.clone();
-    if let Err(error) = verify_live_lease_adoption(
-        &client,
-        homeboy,
-        runner_id,
-        live_lease_expectation,
-        &daemon,
-        &expected_identity,
-    ) {
-        return Ok(session_write_failure_report(
-            runner_id,
-            session_path,
-            error,
-            tunnel_pid,
-            tunnel_process_start_identity.as_ref(),
-        ));
-    }
-    if live_lease_expectation.is_some() {
-        replacement_journal::terminalize_ensure_running_replay_for_live_lease_adoption(runner_id)?;
-    }
-    let connection_warning = match (replaced_unresponsive, adopted_replaced_lease.as_deref()) {
-        (Some(replaced), _) => Some(replaced.report_warning(&daemon)),
-        (None, Some(previous_lease)) => {
-            Some(adopted_replaced_lease_warning(previous_lease, &daemon))
-        }
-        (None, None) => daemon
-            .inspected_freshness
-            .as_ref()
-            .and_then(|report| stale_reattach_warning_for_report(&runner.id, report)),
-    };
-    let session = RunnerSession {
-        runner_id: runner.id.clone(),
-        mode: RunnerTunnelMode::DirectSsh,
-        role: RunnerSessionRole::Controller,
-        server_id: Some(server_id),
-        controller_id: Some(controller_id()),
-        broker_url: None,
-        remote_daemon_address: Some(daemon.address),
-        local_port: Some(local_port),
-        local_url: Some(local_url),
-        tunnel_pid,
-        tunnel_process_start_identity,
-        proxy_forward,
-        remote_daemon_pid: daemon.pid,
-        remote_daemon_lease_id,
-        homeboy_version: expected_version,
-        homeboy_build_identity: Some(expected_identity),
-        machine_id: identity.machine_id.clone(),
-        connected_at: Utc::now().to_rfc3339(),
-        worker_identity: None,
-        worker_pid: None,
-        last_seen_at: None,
-    };
-    // The tunnel health check above re-proved the exact remote lease and PID.
-    // Settle the replacement journal, then publish the authenticated daemon as
-    // the runner's one current session.
-    if let Err(error) = promotion_lease
-        .assert_generation()
-        .and_then(|_| replacement_journal::promote_pending_replacement(runner_id, &session))
-        .and_then(|_| write_session(&session))
-    {
-        if let Some(proxy_forward) = &session.proxy_forward {
-            terminate_tunnel_with_identity(
-                proxy_forward.tunnel_pid,
-                proxy_forward.tunnel_process_start_identity.as_ref(),
-                homeboy_core::process::process_start_identity,
-                terminate_pid,
-            );
-        }
-        return Ok(session_write_failure_report(
-            runner_id,
-            session_path,
-            error,
-            session.tunnel_pid,
-            session.tunnel_process_start_identity.as_ref(),
-        ));
-    }
-
-    // A newly authenticated admission owner may unblock durable Cooks. The
-    // registered orchestration driver belongs to the controller process; builds
-    // without agent-task support resolve this as an inert no-op.
-    drop(promotion_lease);
-    super::runner_probe_gate::invalidate_runner_probes(runner_id);
-    Ok((
-        RunnerConnectReport {
-            runner_id: runner.id,
-            mode: Some(session.mode.clone()),
-            role: Some(session.role.clone()),
-            connected: true,
-            recorded: None,
-            local_url: session.local_url.clone(),
-            broker_url: None,
-            controller_id: None,
-            remote_daemon_address: session.remote_daemon_address.clone(),
-            tunnel_pid: session.tunnel_pid,
-            remote_daemon_pid: session.remote_daemon_pid,
-            connection_warning,
-            homeboy_version: Some(session.homeboy_version.clone()),
-            homeboy_build_identity: session.homeboy_build_identity.clone(),
-            session_path: Some(session_path.display().to_string()),
-            failure_kind: None,
-            failure_message: None,
-            failure_evidence: None,
-            binary_convergence: None,
-        },
-        0,
-    ))
-}
-
-fn remote_daemon_from_recovery(
-    replacement: &DaemonStartResult,
-    configured_build_identity: &str,
-) -> RemoteDaemon {
-    RemoteDaemon {
-        address: replacement.address.clone(),
-        pid: Some(replacement.pid),
-        lease_id: Some(replacement.lease_id.clone()),
-        version: None,
-        build_identity: Some(configured_build_identity.to_string()),
-        inspected_freshness: None,
-        adopted_replaced_lease: None,
-    }
-}
-
-fn remote_daemon_from_session(session: &RunnerSession) -> Result<RemoteDaemon> {
-    let address = session.remote_daemon_address.clone().ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "pending_replacement",
-            "pending replacement has no address",
-            None,
-            None,
-        )
-    })?;
-    let lease_id = session.remote_daemon_lease_id.clone().ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "pending_replacement",
-            "pending replacement has no lease",
-            None,
-            None,
-        )
-    })?;
-    let pid = session.remote_daemon_pid.ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "pending_replacement",
-            "pending replacement has no PID",
-            None,
-            None,
-        )
-    })?;
-    Ok(RemoteDaemon {
-        address,
-        pid: Some(pid),
-        lease_id: Some(lease_id),
-        version: None,
-        build_identity: session.homeboy_build_identity.clone(),
-        inspected_freshness: None,
-        adopted_replaced_lease: None,
-    })
-}
-
-fn pending_replacement_session(
-    runner_id: &str,
-    server_id: &str,
-    daemon: &RemoteDaemon,
-    version: &str,
-    identity: &str,
-    machine_id: Option<&str>,
-) -> Result<RunnerSession> {
-    Ok(RunnerSession {
-        runner_id: runner_id.to_string(),
-        mode: RunnerTunnelMode::DirectSsh,
-        role: RunnerSessionRole::Controller,
-        server_id: Some(server_id.to_string()),
-        controller_id: None,
-        broker_url: None,
-        remote_daemon_address: Some(daemon.address.clone()),
-        local_port: None,
-        local_url: None,
-        tunnel_pid: None,
-        tunnel_process_start_identity: None,
-        proxy_forward: None,
-        remote_daemon_pid: daemon.pid,
-        remote_daemon_lease_id: daemon.lease_id.clone(),
-        homeboy_version: version.to_string(),
-        homeboy_build_identity: Some(identity.to_string()),
-        machine_id: machine_id.map(str::to_string),
-        connected_at: Utc::now().to_rfc3339(),
-        worker_identity: None,
-        worker_pid: None,
-        last_seen_at: None,
-    })
-}
-
-fn verify_live_lease_adoption(
-    client: &SshClient,
-    homeboy: &str,
-    runner_id: &str,
-    expectation: Option<(&str, u32)>,
-    connected_daemon: &RemoteDaemon,
-    expected_identity: &str,
-) -> std::result::Result<(), Error> {
-    let Some((expected_lease, expected_pid)) = expectation else {
-        return Ok(());
-    };
-    let mut status =
-        remote_daemon_status(client, homeboy, runner_id).map_err(Error::internal_unexpected)?;
-    probe_remote_daemon_endpoint(client, &mut status, None);
-    if let Some(message) = live_lease_adoption_mismatch(
-        &status,
-        expected_lease,
-        expected_pid,
-        connected_daemon,
-        expected_identity,
-    ) {
-        return Err(Error::validation_invalid_argument(
-            "adopt_live_lease",
-            message,
-            None,
-            None,
-        ));
-    }
-    Ok(())
-}
-
-fn live_lease_adoption_mismatch(
-    status: &RemoteDaemonStatus,
-    expected_lease: &str,
-    expected_pid: u32,
-    connected_daemon: &RemoteDaemon,
-    expected_identity: &str,
-) -> Option<String> {
-    // Explicit adoption proves continuity by identity, not freshness.
-    let reason = if !status.reachable {
-        "live daemon is not reachable".to_string()
-    } else if let Some(error) = status.endpoint_probe_error.as_deref() {
-        format!("live daemon endpoint identity/jobs probe failed: {error}")
-    } else if let Some(daemon) = status.daemon.as_ref() {
-        let live_lease = daemon.lease_id.as_deref().unwrap_or("unavailable");
-        let display_pid =
-            |pid: Option<u32>| pid.map_or_else(|| "unavailable".to_string(), |pid| pid.to_string());
-        if daemon.lease_id.as_deref() != Some(expected_lease) {
-            format!("live lease `{live_lease}` does not match requested lease `{expected_lease}`")
-        } else if daemon.pid != Some(expected_pid) {
-            let live_pid = display_pid(daemon.pid);
-            format!("live PID `{live_pid}` does not match requested PID `{expected_pid}`")
-        } else if daemon.lease_id != connected_daemon.lease_id {
-            let connected_lease = connected_daemon
-                .lease_id
-                .as_deref()
-                .unwrap_or("unavailable");
-            format!("live lease `{live_lease}` does not match connected lease `{connected_lease}`")
-        } else if daemon.pid != connected_daemon.pid {
-            let live_pid = display_pid(daemon.pid);
-            let connected_pid = display_pid(connected_daemon.pid);
-            format!("live PID `{live_pid}` does not match connected PID `{connected_pid}`")
-        } else if daemon.build_identity.as_deref().map(str::trim) != Some(expected_identity.trim())
-        {
-            let live_identity = daemon.build_identity.as_deref().unwrap_or("unavailable");
-            format!("live build identity `{live_identity}` does not match expected build identity `{expected_identity}`")
-        } else {
-            return None;
-        }
-    } else {
-        "no live daemon was reported".to_string()
-    };
-    Some(format!(
-        "explicit live lease adoption revalidation failed: {reason}; no session state was changed"
-    ))
-}
-
-fn should_replay_pending_replacement(kind: &str, adopt_live_lease: bool) -> bool {
-    kind != "ensure-running" || !adopt_live_lease
-}
-
-fn session_write_failure_report(
-    runner_id: &str,
-    session_path: PathBuf,
-    error: Error,
-    tunnel_pid: Option<u32>,
-    tunnel_process_start_identity: Option<&RunnerTunnelProcessStartIdentity>,
-) -> (RunnerConnectReport, i32) {
-    if let Some(pid) = tunnel_pid {
-        terminate_tunnel_if_owned_parts(pid, tunnel_process_start_identity);
-    }
-    failed_connect(
-        runner_id,
-        session_path,
-        RunnerFailureKind::DaemonStartupFailure,
-        format!(
-            "persist runner session after daemon recovery: {}",
-            error.message
-        ),
-    )
-}
-
-fn bounded_remote_failure_message(
-    operation: &str,
-    output: &homeboy_core::server::CommandOutput,
-) -> String {
-    if output.timed_out {
-        format!(
-            "{operation} timed out after {}s; retry the exact runner connect command",
-            REMOTE_RUNNER_CONNECT_TIMEOUT.as_secs()
-        )
-    } else {
-        command_failure_message(&format!("{operation} failed"), output)
-    }
-}
-
-fn fenced_remote_mutation(
-    runner_id: &str,
-    operation_name: &str,
-    client: &SshClient,
-    command: &str,
-    timeout: Duration,
-) -> homeboy_core::server::CommandOutput {
-    match crate::admission_fence::with_admission_fence(runner_id, operation_name, |fence| {
-        if let Some(fence) = fence {
-            return Err(Error::validation_invalid_argument(
-                    "reconnect",
-                    format!(
-                        "runner `{runner_id}` has {} unresolved active job(s); refusing daemon recovery before terminal job evidence is available",
-                        fence.active_job_count,
-                    ),
-                    Some(runner_id.to_string()),
-                    None,
-                ));
-        }
-        Ok(client.execute_with_timeout(command, timeout))
-    }) {
-        Ok(output) => output,
-        Err(error) => homeboy_core::server::CommandOutput {
-            success: false,
-            stdout: String::new(),
-            stderr: error.message,
-            exit_code: 1,
-            timed_out: false,
-            observation: Default::default(),
-            child_resource: None,
-        },
-    }
 }
 
 pub fn status(runner_id: &str) -> Result<RunnerStatusReport> {
@@ -1573,22 +690,7 @@ pub fn reconcile_status(runner_id: &str) -> Result<RunnerStatusReport> {
     }
     reconcile_session_metadata_with_observed_daemon(&runner, &mut report.session, true)?;
     reconcile_terminal_jobs(runner_id)?;
-    // Jobs admitted before this observation started are terminal once the
-    // session's daemon reports zero active jobs.
-    let observed_since_ms = Utc::now().timestamp_millis();
-    let postcondition = status(runner_id)?;
-    if postcondition.connected
-        && postcondition.active_job_state == RunnerActiveJobState::Available
-        && postcondition.active_job_count == 0
-    {
-        crate::runner_state_lock::with_runner_registry_lock(runner_id, || {
-            crate::admission_fence::release_admitted_jobs_observed_idle_locked(
-                runner_id,
-                observed_since_ms,
-            )
-        })?;
-    }
-    Ok(postcondition)
+    status(runner_id)
 }
 
 /// The result of a reconcile that was allowed to apply the operator's
@@ -2786,35 +1888,6 @@ fn daemon_runtime_is_current(
     stale_runtime_paths.is_empty() && changed_runtime_paths.is_empty()
 }
 
-fn unverifiable_configured_identity_message(homeboy: &str) -> String {
-    format!(
-        "configured runner executable `{homeboy}` did not report an immutable build identity; run `{} self identity` on the runner and ensure it reports `git_commit` or an exact `display`, then retry. If the binary is stale, run `homeboy runner refresh-homeboy <runner-id>`",
-        posix_quote_arg(homeboy),
-    )
-}
-
-fn adopted_replaced_lease_warning(previous_lease: &str, daemon: &RemoteDaemon) -> String {
-    format!(
-        "Adopted live remote daemon lease `{}` (PID {}, build `{}`), which replaced persisted session lease `{previous_lease}`; the daemon was reattached, not restarted, and its jobs were preserved.",
-        daemon.lease_id.as_deref().unwrap_or("unavailable"),
-        daemon
-            .pid
-            .map_or_else(|| "unavailable".to_string(), |pid| pid.to_string()),
-        daemon.build_identity.as_deref().unwrap_or("unavailable"),
-    )
-}
-
-fn stale_reattach_warning_for_report(
-    runner_id: &str,
-    report: &DaemonFreshnessReport,
-) -> Option<String> {
-    (!report.fresh).then(|| format!(
-        "Reattached the live remote daemon lease after drift ({:?}; {}); active jobs were preserved. Continue with `homeboy runner refresh-homeboy {runner_id}` when its work is complete.",
-        report.stale_reason_code,
-        report.ownership_evidence.as_deref().unwrap_or("remote status freshness drift")
-    ))
-}
-
 fn changed_runtime_paths(
     runner_env: &std::collections::HashMap<String, String>,
     loaded_paths: &BTreeMap<String, String>,
@@ -2924,11 +1997,12 @@ pub fn statuses_indexed() -> Result<Vec<RunnerActiveJobsSnapshot>> {
     Ok(snapshots)
 }
 
+/// Close this controller's tunnel and session. The runner host keeps its daemon
+/// and its jobs running.
 pub fn disconnect(runner_id: &str) -> Result<RunnerDisconnectReport> {
-    stop_transport_recovery::disconnect_with_force(runner_id, false)
+    service::detach_service_runner(runner_id)
 }
 pub(crate) use connection_daemon::daemon_http_lab_handoff_capabilities;
-pub use stop_transport_recovery::disconnect_local_recovery;
 
 #[cfg(test)]
 mod status_read_purity_tests {
@@ -2990,7 +2064,6 @@ mod status_read_purity_tests {
 
 pub(crate) mod binary_convergence;
 pub(crate) mod remote_daemon;
-mod replacement_journal;
 mod restart_recovery;
 
 /// Wait out an in-flight in-place daemon restart, the same barrier transport

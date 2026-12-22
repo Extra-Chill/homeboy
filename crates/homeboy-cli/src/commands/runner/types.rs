@@ -510,9 +510,7 @@ pub enum RunnerConnectionOutput {
 #[serde(rename_all = "snake_case")]
 pub enum RunnerDisconnectStatus {
     Disconnected,
-    LocalRecovery,
     AlreadyDisconnected,
-    PartialFailure,
 }
 
 pub type RunnerOutput = EntityCrudOutput<Runner, RunnerExtra>;

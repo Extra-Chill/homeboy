@@ -3,7 +3,9 @@
 //! The runner daemon runs as a systemd user unit on the runner host. The
 //! controller installs the unit once. After that it only attaches: it waits
 //! for the service's lease, opens a tunnel, and writes a session. It never
-//! starts, replaces, rotates, or retires the daemon process.
+//! replaces or rotates the daemon process. The one daemon it stops is an idle
+//! one that an older controller started outside the unit, because that daemon
+//! holds the state directory the unit needs.
 //!
 //! An upgrade repoints the unit's binary link and restarts the unit once no
 //! job is active. The daemon's own startup recovers anything a previous owner
@@ -221,13 +223,24 @@ esac"#,
     )
 }
 
+/// Refuse a host without a systemd user manager before any other step touches
+/// it. The runner daemon has no other way to run there.
+fn require_systemd_script() -> &'static str {
+    r#"if ! systemctl --user show-environment >/dev/null 2>&1; then
+  echo "the runner host has no systemd user services, which every SSH runner needs to run its daemon; use a host with systemd, and enable user services for the runner account with: loginctl enable-linger" >&2
+  exit 1
+fi"#
+}
+
 fn install_script(binary: &str, startup_token: &str, daemon_env: &[(String, String)]) -> String {
     format!(
         r#"set -eu
+{require_systemd}
 {point}
 {write_unit}
 systemctl --user enable --now {unit}"#,
         unit = service_unit_name(),
+        require_systemd = require_systemd_script(),
         point = point_binary_script(binary),
         write_unit = write_unit_script(startup_token, daemon_env),
     )
@@ -235,10 +248,11 @@ systemctl --user enable --now {unit}"#,
 
 fn repoint_script(binary: &str, startup_token: &str, daemon_env: &[(String, String)]) -> String {
     format!(
-        "set -eu\n{point}\n{write_unit}\nsystemctl --user enable {unit}\nsystemctl --user stop {unit}\n{adopt}\nsystemctl --user start {unit}",
+        "set -eu\n{require_systemd}\n{point}\n{write_unit}\nsystemctl --user enable {unit}\nsystemctl --user stop {unit}\n{adopt}\nsystemctl --user start {unit}",
         point = point_binary_script(binary),
         write_unit = write_unit_script(startup_token, daemon_env),
         unit = service_unit_name(),
+        require_systemd = require_systemd_script(),
         adopt = adopt_in_unit_jobs_script(),
     )
 }
@@ -292,11 +306,13 @@ fn ensure_host_unit_script(
 ) -> String {
     format!(
         r#"set -eu
+{require_systemd}
 if [ ! -f "$HOME/.config/systemd/user/{unit}" ]; then
 {install}
 fi
 systemctl --user start {unit}"#,
         unit = service_unit_name(),
+        require_systemd = require_systemd_script(),
         install = install_script(binary, startup_token, daemon_env),
     )
 }
@@ -337,15 +353,65 @@ fn service_target(runner_id: &str) -> Result<ServiceTarget> {
     })
 }
 
+/// A live daemon that a controller started directly, outside the host unit. It
+/// holds the state directory, so the unit cannot start until it has stopped.
+fn is_direct_daemon(status: &RemoteDaemonStatus) -> bool {
+    status.stale_reason_code != Some(DaemonStaleReasonCode::PidDead)
+        && status
+            .daemon
+            .as_ref()
+            .is_some_and(|daemon| !daemon.service_managed && daemon.pid.is_some())
+}
+
+/// Stop the host's daemon so the unit can take its state directory. A busy
+/// daemon is refused with its job count, and a host that cannot run the unit
+/// keeps the daemon it has.
+fn stop_idle_daemon(
+    client: &SshClient,
+    homeboy: &str,
+    runner_id: &str,
+    status: &RemoteDaemonStatus,
+) -> Result<()> {
+    if status.active_jobs > 0 {
+        return Err(Error::validation_invalid_argument(
+            "runner",
+            format!(
+                "runner `{runner_id}` has {} active job(s); the runner service takes over its daemon once it is idle",
+                status.active_jobs
+            ),
+            Some(runner_id.to_string()),
+            None,
+        ));
+    }
+    let Some(lease_id) = status
+        .daemon
+        .as_ref()
+        .and_then(|daemon| daemon.lease_id.as_deref())
+    else {
+        return Ok(());
+    };
+    run_remote(
+        client,
+        require_systemd_script(),
+        "starting the runner service",
+    )?;
+    remote_daemon_force_stop(client, homeboy, lease_id).map_err(Error::internal_unexpected)
+}
+
 /// Start the host unit (installing it from `homeboy` if the host has none),
 /// then poll read-only daemon status until it holds a fresh, reachable,
-/// loopback lease. Starting an active unit changes nothing.
+/// loopback lease. Starting an active unit changes nothing. An idle daemon that
+/// runs outside the unit is stopped first.
 fn wait_for_service_daemon(
     target: &ServiceTarget,
     homeboy: &str,
     runner_id: &str,
 ) -> std::result::Result<RemoteDaemon, String> {
     let client = &target.client;
+    let status = remote_daemon_status(client, homeboy, runner_id)?;
+    if is_direct_daemon(&status) {
+        stop_idle_daemon(client, homeboy, runner_id, &status).map_err(|error| error.message)?;
+    }
     run_remote(
         client,
         &ensure_host_unit_script(
@@ -416,8 +482,8 @@ fn report_for(runner_id: &str, binary: &str, daemon: Option<&RemoteDaemon>) -> R
 }
 
 /// Install the runner daemon as a systemd user unit and hand the daemon over
-/// to it. Requires an idle runner: the controller-started daemon is stopped
-/// before the unit takes over its state directory.
+/// to it. Requires an idle runner: the running daemon is stopped before the unit
+/// takes over its state directory.
 pub fn install(runner_id: &str) -> Result<RunnerServiceReport> {
     let target = service_target(runner_id)?;
     let homeboy = remote_runner_homeboy_path(&target.runner, "runner service install")?;
@@ -426,27 +492,7 @@ pub fn install(runner_id: &str) -> Result<RunnerServiceReport> {
     let status = remote_daemon_status(client, homeboy, runner_id).map_err(|error| {
         Error::internal_unexpected(format!("read runner daemon status: {error}"))
     })?;
-    if status.active_jobs > 0 {
-        return Err(Error::validation_invalid_argument(
-            "runner",
-            format!(
-                "runner `{runner_id}` has {} active job(s); install the service once it is idle",
-                status.active_jobs
-            ),
-            Some(runner_id.to_string()),
-            None,
-        ));
-    }
-
-    if let Some(lease_id) = status
-        .daemon
-        .as_ref()
-        .and_then(|daemon| daemon.lease_id.as_deref())
-    {
-        // The controller-started daemon still owns the state directory. It is
-        // idle, so stop it and let the unit take the owner lock.
-        remote_daemon_force_stop(client, homeboy, lease_id).map_err(Error::internal_unexpected)?;
-    }
+    stop_idle_daemon(client, homeboy, runner_id, &status)?;
     run_remote(
         client,
         &install_script(
@@ -458,17 +504,17 @@ pub fn install(runner_id: &str) -> Result<RunnerServiceReport> {
     )?;
     let daemon =
         wait_for_service_daemon(&target, homeboy, runner_id).map_err(Error::internal_unexpected)?;
-
-    super::super::merge(Some(runner_id), r#"{"service_managed":true}"#, &[])?;
     Ok(report_for(runner_id, homeboy, Some(&daemon)))
 }
 
 /// Active jobs held by the runner host's service daemon, read from that
-/// daemon's own status over SSH. A unit with no running daemon holds none.
-pub(crate) fn service_daemon_active_jobs(runner_id: &str) -> std::result::Result<usize, String> {
+/// daemon's own status over SSH, asked through the runner-side `homeboy`. A unit
+/// with no running daemon holds none.
+pub(crate) fn service_daemon_active_jobs(
+    runner_id: &str,
+    homeboy: &str,
+) -> std::result::Result<usize, String> {
     let target = service_target(runner_id).map_err(|error| error.message)?;
-    let homeboy = remote_runner_homeboy_path(&target.runner, "runner service status")
-        .map_err(|error| error.message)?;
     let status = remote_daemon_status(&target.client, homeboy, runner_id)?;
     Ok(if status.daemon.is_some() {
         status.active_jobs
@@ -499,6 +545,12 @@ pub fn service_status(runner_id: &str) -> Result<RunnerServiceReport> {
 /// behind (#15087).
 pub(crate) fn repoint_and_restart(runner_id: &str, binary: &str) -> Result<()> {
     let target = service_target(runner_id)?;
+    let status = remote_daemon_status(&target.client, binary, runner_id).map_err(|error| {
+        Error::internal_unexpected(format!("read runner daemon status: {error}"))
+    })?;
+    if is_direct_daemon(&status) {
+        stop_idle_daemon(&target.client, binary, runner_id, &status)?;
+    }
     let startup_token = uuid::Uuid::new_v4().to_string();
     let initiator = ReplacementInitiator::current(binary);
     run_remote(
@@ -760,9 +812,18 @@ pub(crate) fn probe_runner_binary_version(
 }
 
 /// Attach to the runner's service daemon: wait for its lease, open the tunnel,
-/// and write the session. Start this controller's unit if it retired idle.
+/// and write the session. Installs the unit when the host has none, and starts
+/// it if it retired idle.
 pub(crate) fn connect_service_runner(runner_id: &str) -> Result<(RunnerConnectReport, i32)> {
     let session_path = session_path(runner_id)?;
+    if load(runner_id)?.kind != RunnerKind::Ssh {
+        return Ok(failed_connect(
+            runner_id,
+            session_path,
+            RunnerFailureKind::SshFailure,
+            "only SSH runners have a daemon to connect to".to_string(),
+        ));
+    }
     let target = service_target(runner_id)?;
     let homeboy = remote_runner_homeboy_path(&target.runner, "runner connect")?;
     let client = &target.client;
@@ -821,13 +882,11 @@ pub(crate) fn connect_service_runner(runner_id: &str) -> Result<(RunnerConnectRe
         match connect_remote_daemon(connection_daemon::RemoteDaemonConnectRequest {
             owner_bound: false,
             server: &target.server,
-            homeboy,
             daemon,
             expected_version: &expected_version,
             expected_identity: &expected_identity,
             runner_id,
             session_path: &session_path,
-            unresponsive_recovery: None,
         }) {
             Ok(connection) => break (connection, expected_identity, expected_version),
             Err(_)
@@ -847,7 +906,6 @@ pub(crate) fn connect_service_runner(runner_id: &str) -> Result<(RunnerConnectRe
         tunnel_process_start_identity,
         local_url,
         daemon,
-        ..
     } = connection;
 
     if let Some(previous) = read_session(runner_id)? {
@@ -878,9 +936,7 @@ pub(crate) fn connect_service_runner(runner_id: &str) -> Result<(RunnerConnectRe
         worker_pid: None,
         last_seen_at: None,
     };
-    if let Err(error) = super::replacement_journal::promote_pending_replacement(runner_id, &session)
-        .and_then(|_| write_session(&session))
-    {
+    if let Err(error) = write_session(&session) {
         terminate_tunnel_if_owned(&session);
         return Err(error);
     }
@@ -929,14 +985,12 @@ fn host_daemon_was_replaced(
 /// Detach from a service runner: close the tunnel and remove the session. The
 /// daemon and its jobs keep running under the service.
 pub(crate) fn detach_service_runner(runner_id: &str) -> Result<RunnerDisconnectReport> {
+    load(runner_id)?;
     let session_path = session_path(runner_id)?.display().to_string();
     let Some(session) = read_session(runner_id)? else {
         return Ok(RunnerDisconnectReport {
             runner_id: runner_id.to_string(),
-            disconnected: true,
-            partial: false,
-            remote_error: None,
-            local_recovery_command: None,
+            disconnected: false,
             session: None,
             session_path,
         });
@@ -949,13 +1003,13 @@ pub(crate) fn detach_service_runner(runner_id: &str) -> Result<RunnerDisconnectR
     Ok(RunnerDisconnectReport {
         runner_id: runner_id.to_string(),
         disconnected: removed,
-        partial: false,
-        remote_error: None,
-        local_recovery_command: None,
         session: (!removed).then_some(session),
         session_path,
     })
 }
+
+#[cfg(all(test, unix))]
+mod connect_tests;
 
 #[cfg(test)]
 mod tests {

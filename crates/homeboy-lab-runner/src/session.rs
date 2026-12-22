@@ -438,21 +438,10 @@ pub enum RunnerFailureKind {
     TunnelFailure,
 }
 
-/// Bounded evidence retained when a direct runner connect cannot complete.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunnerConnectFailureEvidenceRef {
-    pub schema_version: u8,
-    pub run_id: String,
-    pub artifact_id: String,
-    pub uri: String,
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct RunnerConnectFailureEvidence {
     pub recovery_command: String,
     pub classification: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remote_start_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub known_remote_pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -471,9 +460,6 @@ pub struct RunnerConnectFailureEvidence {
     /// successful health observations are intentionally omitted.
     pub health_attempt_count: usize,
     pub health_attempts: Vec<String>,
-    /// Typed reference to complete redacted remote failure evidence.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub failure_evidence_ref: Option<RunnerConnectFailureEvidenceRef>,
 }
 
 /// How runner-binary convergence reconciled the runner's configured Homeboy
@@ -2349,13 +2335,6 @@ fn rendered_commands(actions: &[ExecutableAction]) -> Vec<String> {
 pub struct RunnerDisconnectReport {
     pub runner_id: String,
     pub disconnected: bool,
-    /// The remote daemon could not be authoritatively stopped. Its jobs and
-    /// lifecycle remain ambiguous, while the controller session is retained.
-    pub partial: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remote_error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub local_recovery_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<RunnerSession>,
     pub session_path: String,
