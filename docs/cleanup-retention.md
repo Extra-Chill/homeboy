@@ -39,6 +39,35 @@ controller job retains the full category evidence; normal submission and status
 responses deliberately report only totals and retrieval commands. The
 `runner-downloads` category remains explicit opt-in in durable applies.
 
+## Cleanup without free inodes
+
+`runtime-tmp` and `controller-scratch` cleanup delete eligible entries on a
+filesystem that cannot create a file, from both `homeboy cleanup --apply` and
+the daemon maintenance pass.
+
+- **Submission.** When a durable job cannot be submitted because storage is
+  exhausted, the requested categories run synchronously in the calling process.
+  The output's `execution.durable` is `false`. If the observation store cannot
+  open either, only the store-free categories run.
+- **Runtime temp lock.** The lock is the directory `.cleanup.lock`. When it
+  cannot be created, the first entry due for deletion is renamed onto that path,
+  which takes the lock before anything is removed and never replaces a held one.
+  Older builds see the same directory and wait. The owner record is written once
+  a removal frees an inode. A lock left without one by a crash is reclaimed after
+  the 300-second lease; a recorded owner that has exited is reclaimed at once.
+  This needs a no-replace rename, available on Linux and macOS.
+- **Controller-scratch index.** A missing lock file is hard-linked from the
+  index. Index updates that no deletion relies on are skipped with a log line,
+  so the next pass repeats part of the walk.
+- **Guards.** A deletion whose safety depends on a write or a store read keeps
+  the entry and reports why: scratch whose workspace recovery could not be
+  recorded, and runtime temp that names a run the store cannot confirm has ended.
+
+The observation store keeps its `-wal` and `-shm` files after the last
+connection closes, because reopening it would otherwise need two free inodes. A
+store last closed by an older build has neither file; until an inode is free it
+cannot open, and `controller-scratch` cleanup cannot run.
+
 ## Terminal-run pages and recovery
 
 Each page selects at most 1,000 terminal runs and fetches their dependent

@@ -1058,3 +1058,131 @@ fn bounded_pass_reaches_old_eligible_runs_behind_fresh_retained_page() {
         assert!(fresh.iter().all(|path| path.exists()));
     });
 }
+
+/// An expired run entry holding `files` files.
+fn eligible_entry(prefix: &str, files: usize) -> PathBuf {
+    let (path, pin) = managed_run_temp_dir(prefix).expect("managed");
+    for index in 0..files {
+        fs::write(path.join(format!("file-{index}")), b"payload").expect("payload");
+    }
+    let mut owner = read_run_owner(&path).expect("owner");
+    owner.state = "succeeded".to_string();
+    owner.owner_pid = u32::MAX;
+    owner.completed_at = Some("2000-01-01T00:00:00Z".to_string());
+    write_run_owner(&path, &owner).expect("write completed owner");
+    drop(pin);
+    path
+}
+
+/// #20938: the lock itself needs an inode, so cleanup could not start on the
+/// filesystem that most needed it. `usize::MAX` never frees one; the smaller
+/// count frees one part way through the first entry.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn cleanup_reclaims_expired_entries_and_keeps_live_ones_without_a_free_inode() {
+    use super::super::inode_free_lock::test_seam::exhaust_inodes;
+
+    for failures in [usize::MAX, 3] {
+        with_isolated_home(|_| {
+            let root = owned_runtime_tmp_root();
+            env::set_var(runtime_tmpdir_env(), root.path());
+            let expired = [
+                eligible_entry("homeboy-expired-a", 4),
+                eligible_entry("homeboy-expired-b", 4),
+            ];
+            let (live, _pin) = managed_run_temp_dir("homeboy-live").expect("live entry");
+
+            let exhausted = exhaust_inodes(failures);
+            let output = cleanup_runtime_tmp_bounded(bounded_options(true, Some("homeboy-")))
+                .expect("cleanup starts without a free inode");
+            drop(exhausted);
+
+            assert_eq!(output.removed_count, 2, "{:?}", output.rows);
+            assert!(expired.iter().all(|path| !path.exists()));
+            assert!(live.join(RUNTIME_TEMP_PIN_FILE).exists());
+            assert!(!root.path().join(CLEANUP_LOCK_DIR).exists());
+        });
+    }
+}
+
+/// Both layouts are the same directory, so they exclude each other whichever
+/// side took the lock first.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_cleaner_without_a_free_inode_and_an_ordinary_one_exclude_each_other() {
+    use super::super::cleanup_support::{
+        acquire_cleanup_lock_with_policy, remove_runtime_tmp_entry,
+    };
+    use super::super::inode_free_lock::test_seam::exhaust_inodes;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let acquire = |operation| {
+        acquire_cleanup_lock_with_policy(root.path(), operation, 1, CLEANUP_LOCK_STALE_AFTER)
+    };
+    let entry = root.path().join("entry");
+    fs::create_dir(&entry).expect("entry");
+    fs::write(entry.join("a"), b"a").expect("file");
+    fs::write(entry.join("b"), b"b").expect("file");
+    let metadata = fs::symlink_metadata(&entry).expect("metadata");
+
+    let exhausted = exhaust_inodes(usize::MAX);
+    let starved = acquire("test.starved").expect("nothing holds the lock");
+    drop(exhausted);
+
+    // An ordinary cleaner got there first: the starved one deletes nothing.
+    let ordinary = acquire("test.ordinary").expect("ordinary lock");
+    let refused = starved
+        .remove_entry(&entry, &metadata, remove_runtime_tmp_entry)
+        .expect_err("the lock is held");
+    assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(entry.join("a").exists() && entry.join("b").exists());
+    assert_eq!(
+        fs::symlink_metadata(&entry).expect("entry").modified().ok(),
+        metadata.modified().ok(),
+        "a refused entry keeps its age"
+    );
+    let exhausted = exhaust_inodes(usize::MAX);
+    acquire("test.starved-late").expect_err("a held lock blocks a starved cleaner too");
+    drop(exhausted);
+    drop(ordinary);
+
+    // The starved cleaner takes it with its first removal and then holds it.
+    let exhausted = exhaust_inodes(1);
+    starved
+        .remove_entry(&entry, &metadata, remove_runtime_tmp_entry)
+        .expect("remove as lock");
+    drop(exhausted);
+    assert!(!entry.exists());
+    let blocked = acquire("test.ordinary").expect_err("the starved cleaner holds the lock");
+    assert!(blocked.message.contains("test.starved"));
+    drop(starved);
+    acquire("test.ordinary").expect("released");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_dead_owner_is_recovered_without_a_free_inode() {
+    use super::super::cleanup_support as support;
+    use super::super::inode_free_lock::test_seam::exhaust_inodes;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let first = support::acquire_cleanup_lock(root.path(), "test.dead").expect("first lock");
+    let owner_path = first.path.join(CLEANUP_LOCK_OWNER_FILE);
+    let mut owner: RuntimeTempCleanupLockOwner =
+        serde_json::from_slice(&fs::read(&owner_path).expect("owner")).expect("owner json");
+    owner.pid = exited_pid();
+    owner.linux_starttime_ticks = None;
+    owner.process_start_identity = None;
+    support::write_cleanup_lock_owner(&owner_path, &owner).expect("dead owner");
+    std::mem::forget(first);
+
+    let _exhausted = exhaust_inodes(usize::MAX);
+    support::acquire_cleanup_lock_with_policy(
+        root.path(),
+        "test.starved",
+        2,
+        CLEANUP_LOCK_STALE_AFTER,
+    )
+    .expect("dead owner recovered");
+    assert_eq!(fs::read_dir(root.path()).expect("root").count(), 0);
+}

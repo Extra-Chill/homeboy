@@ -21760,6 +21760,28 @@ fn gated_candidate_feedback_recovery_reserves_a_revision_or_names_the_handoff() 
                     .legal_actions
                     .iter()
                     .any(|action| action.command == command));
+
+                // The operator vouches that the green candidate already
+                // covers the finding: it publishes instead of being recooked.
+                let candidate = super::super::cook_feedback::delivery_candidate(
+                    &store.read_record(run_id).unwrap(),
+                )
+                .expect("retained candidate");
+                let resolve = |candidate: &str| {
+                    super::super::resolve_cook_feedback(cook_id, "late", candidate, "operator")
+                };
+                assert!(resolve("0000000").is_err(), "another commit is refused");
+                assert_eq!(
+                    feedback.list(cook_id).unwrap()[1].state,
+                    FeedbackState::Pending
+                );
+                let receipt = resolve(&candidate).unwrap();
+                assert_eq!(receipt["state"], "superseded", "{receipt}");
+                assert_eq!(resolve(&candidate).unwrap(), receipt);
+                assert_eq!(
+                    super::super::plan_cook_recovery(cook_id).unwrap().step,
+                    CookRecoveryStep::Publish
+                );
                 return;
             }
 

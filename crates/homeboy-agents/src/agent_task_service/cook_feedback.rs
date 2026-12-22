@@ -88,6 +88,53 @@ pub fn submit_cook_gate_feedback(
     }))
 }
 
+/// Retire a pending finding the Cook's latest candidate already satisfies, so
+/// that candidate can publish without another provider attempt (#19739). The
+/// caller names the candidate, so a vouch never applies to a commit the
+/// operator did not review.
+pub fn resolve_cook_feedback(
+    cook_id: &str,
+    feedback_id: &str,
+    candidate: &str,
+    author: &str,
+) -> Result<Value> {
+    let recipes = super::CookRecipeStore::from_current_data_root()?;
+    let recipe = feedback_recipe(&recipes, cook_id)?;
+    let lifecycle = recipes.lifecycle_store();
+    let cook_id = &recipe.cook_id;
+    let index = lifecycle.read_cook_index(cook_id)?;
+    if index.cancellation_fence.is_some() {
+        return Err(refusal(cook_id, "the Cook mission was cancelled"));
+    }
+    let record = lifecycle.read_record(&index.latest_run_id)?;
+    if !record.state().is_terminal() {
+        return Err(refusal(
+            cook_id,
+            "its latest attempt is still running and may consume the finding",
+        ));
+    }
+    let latest = delivery_candidate(&record)
+        .ok_or_else(|| refusal(cook_id, "its latest attempt has no candidate"))?;
+    if latest != candidate && (candidate.len() < 7 || !latest.starts_with(candidate)) {
+        return Err(refusal(
+            cook_id,
+            &format!("`{candidate}` is not its latest candidate `{latest}`"),
+        ));
+    }
+    let feedback = CookFeedbackStore::new(lifecycle.data_root()).resolve(
+        cook_id,
+        feedback_id,
+        &latest,
+        author,
+    )?;
+    let mut result = receipt(&feedback, false);
+    result["next_action"] = json!(format!(
+        "homeboy agent-task recover {}",
+        homeboy_core::error::posix_quote_arg(cook_id)
+    ));
+    Ok(result)
+}
+
 fn feedback_recipe(
     recipes: &super::CookRecipeStore,
     id: &str,

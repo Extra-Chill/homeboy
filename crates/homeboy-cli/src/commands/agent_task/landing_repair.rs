@@ -154,6 +154,7 @@ pub(super) fn queue_feedback(request: &FeedbackRequest<'_>) -> Result<()> {
         source: "ship".into(),
         idempotency_key: Some(request.idempotency_key.into()),
         status: false,
+        resolve: None,
     })
     .map(|_| ())
 }
