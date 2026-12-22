@@ -14,7 +14,7 @@ assert() {
 }
 
 # The guard must exist in the runner: probe function, --version probe, and an
-# actionable skip message referencing the tracking issue.
+# actionable failure message referencing the tracking issue.
 grep -q "homeboy_phpstan_probe" "$PHPSTAN_RUNNER"
 grep -q -- '--version' "$PHPSTAN_RUNNER"
 grep -q '#2233' "$PHPSTAN_RUNNER"
@@ -47,9 +47,11 @@ echo "PharException: manifest cannot be larger than 100 MB in phar" >&2
 exit 255
 SH
 chmod +x "$broken_bin"
-if homeboy_phpstan_probe "$broken_bin"; then
+if probe_output=$(homeboy_phpstan_probe "$broken_bin"); then
     echo "FAIL: probe should fail for a corrupted phpstan binary" >&2
     exit 1
 fi
+# The probe hands back the fatal, so the runner can show why it failed.
+assert "[[ \"\$probe_output\" == *PharException* ]]" "probe should return the binary's own error"
 
 echo "phpstan integrity guard smoke passed"

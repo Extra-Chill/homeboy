@@ -88,10 +88,12 @@ merge_findings_into_sidecar() {
     homeboy_lint_findings_merge_file "$extra_file"
 }
 
+# ESLint and PHPStan are passed as runner exit codes: 0 passed, 1 findings,
+# 2 or more the tool never analysed the component.
 write_lint_producers_sidecar() {
     local phpcs_passed="$1"
-    local eslint_passed="$2"
-    local phpstan_passed="$3"
+    local eslint_exit="$2"
+    local phpstan_exit="$3"
     local python_bin=""
 
     [ -z "${HOMEBOY_LINT_PRODUCERS_FILE:-}" ] && return 0
@@ -105,13 +107,13 @@ write_lint_producers_sidecar() {
         return 1
     fi
 
-    "$python_bin" - "$HOMEBOY_LINT_PRODUCERS_FILE" "${HOMEBOY_LINT_FINDINGS_FILE:-}" "$phpcs_passed" "$eslint_passed" "$phpstan_passed" "${HOMEBOY_PHPSTAN_PRODUCER_METADATA_FILE:-}" <<'PYEOF'
+    "$python_bin" - "$HOMEBOY_LINT_PRODUCERS_FILE" "${HOMEBOY_LINT_FINDINGS_FILE:-}" "$phpcs_passed" "$eslint_exit" "$phpstan_exit" "${HOMEBOY_PHPSTAN_PRODUCER_METADATA_FILE:-}" <<'PYEOF'
 import json
 import os
 import sys
 import tempfile
 
-target, findings_path, phpcs_passed, eslint_passed, phpstan_passed, phpstan_metadata_path = sys.argv[1:7]
+target, findings_path, phpcs_passed, eslint_exit, phpstan_exit, phpstan_metadata_path = sys.argv[1:7]
 counts = {"phpcs": 0, "eslint": 0, "phpstan": 0}
 if findings_path and os.path.exists(findings_path) and os.path.getsize(findings_path) > 0:
     with open(findings_path, "r", encoding="utf-8") as handle:
@@ -121,10 +123,16 @@ if findings_path and os.path.exists(findings_path) and os.path.getsize(findings_
         if tool in counts:
             counts[tool] += 1
 
+def runner_status(tool, exit_code):
+    if exit_code == 0:
+        return "passed"
+    # Findings from a run that also failed operationally are still findings.
+    return "error" if exit_code >= 2 and counts[tool] == 0 else "failed"
+
 statuses = {
     "phpcs": "passed" if phpcs_passed == "1" else "failed",
-    "eslint": "passed" if eslint_passed == "1" else "failed",
-    "phpstan": "passed" if phpstan_passed == "1" else "failed",
+    "eslint": runner_status("eslint", int(eslint_exit)),
+    "phpstan": runner_status("phpstan", int(phpstan_exit)),
 }
 phpstan_metadata = {"source_sidecar": "lint-producers"}
 if phpstan_metadata_path and os.path.exists(phpstan_metadata_path) and os.path.getsize(phpstan_metadata_path) > 0:
@@ -1037,10 +1045,6 @@ if [[ "${HOMEBOY_SUMMARY_MODE:-}" == "1" ]]; then
     # Run PHPStan in summary mode
     run_phpstan_summary() {
         local phpstan_runner="${EXTENSION_PATH}/scripts/lint/phpstan-runner.sh"
-        if [ ! -f "$phpstan_runner" ]; then
-            return 0
-        fi
-
         if ! should_run_step "phpstan"; then
             echo ""
             echo "Skipping PHPStan (step filter)"
@@ -1052,6 +1056,11 @@ if [[ "${HOMEBOY_SUMMARY_MODE:-}" == "1" ]]; then
             return 0
         fi
 
+        if [ ! -f "$phpstan_runner" ]; then
+            echo "bootstrap failure: PHPStan runner not found at $phpstan_runner" >&2
+            return 2
+        fi
+
         echo ""
         set +e
         _HOMEBOY_PHPSTAN_FINDINGS_FILE="${_PHPSTAN_FINDINGS_TMPFILE:-}" \
@@ -1060,16 +1069,13 @@ if [[ "${HOMEBOY_SUMMARY_MODE:-}" == "1" ]]; then
         local phpstan_exit=$?
         set -e
 
-        if [ "$phpstan_exit" -ne 0 ]; then
-            return 1
-        fi
-        return 0
+        return "$phpstan_exit"
     }
 
     # Run PHPStan after PHPCS/ESLint so the caller gets the full lint signal
     # before the aggregate exit code is computed.
-    PHPSTAN_PASSED=1
-    run_phpstan_summary || PHPSTAN_PASSED=0
+    PHPSTAN_EXIT=0
+    run_phpstan_summary || PHPSTAN_EXIT=$?
 
     # Merge ESLint + PHPStan findings into the final baseline sidecar. PHPCS was
     # already merged after its JSON report was parsed.
@@ -1081,10 +1087,10 @@ if [[ "${HOMEBOY_SUMMARY_MODE:-}" == "1" ]]; then
         merge_findings_into_sidecar "$_PHPSTAN_FINDINGS_TMPFILE"
         rm -f "$_PHPSTAN_FINDINGS_TMPFILE"
     fi
-    write_lint_producers_sidecar "$PHPCS_PASSED" "$ESLINT_PASSED" "$PHPSTAN_PASSED"
+    write_lint_producers_sidecar "$PHPCS_PASSED" "$ESLINT_EXIT" "$PHPSTAN_EXIT"
     [ -n "${HOMEBOY_PHPSTAN_PRODUCER_METADATA_FILE:-}" ] && rm -f "$HOMEBOY_PHPSTAN_PRODUCER_METADATA_FILE"
 
-    if [ "$PHPCS_PASSED" -eq 1 ] && [ "$ESLINT_PASSED" -eq 1 ] && [ "$PHPSTAN_PASSED" -eq 1 ]; then
+    if [ "$PHPCS_PASSED" -eq 1 ] && [ "$ESLINT_PASSED" -eq 1 ] && [ "$PHPSTAN_EXIT" -eq 0 ]; then
         echo "Linting passed"
         exit 0
     else
@@ -1092,7 +1098,9 @@ if [[ "${HOMEBOY_SUMMARY_MODE:-}" == "1" ]]; then
         if [ "${fixable_count:-0}" -gt 0 ] 2>/dev/null; then
             echo "Auto-fixable findings remain; run the lint fix command above before pushing."
         fi
-        [ "$ESLINT_EXIT" -ge 2 ] && exit 2
+        if [ "$ESLINT_EXIT" -ge 2 ] || [ "$PHPSTAN_EXIT" -ge 2 ]; then
+            exit 2
+        fi
         exit 1
     fi
 fi
@@ -1137,10 +1145,6 @@ fi
 # Run PHPStan and propagate failures into the aggregate lint result.
 run_phpstan() {
     local phpstan_runner="${EXTENSION_PATH}/scripts/lint/phpstan-runner.sh"
-    if [ ! -f "$phpstan_runner" ]; then
-        return 0
-    fi
-
     if ! should_run_step "phpstan"; then
         echo ""
         echo "Skipping PHPStan (step filter)"
@@ -1152,6 +1156,11 @@ run_phpstan() {
         return 0
     fi
 
+    if [ ! -f "$phpstan_runner" ]; then
+        echo "bootstrap failure: PHPStan runner not found at $phpstan_runner" >&2
+        return 2
+    fi
+
     echo ""
     set +e
     _HOMEBOY_PHPSTAN_FINDINGS_FILE="${_PHPSTAN_FINDINGS_TMPFILE:-}" \
@@ -1160,17 +1169,13 @@ run_phpstan() {
     local phpstan_exit=$?
     set -e
 
-    if [ "$phpstan_exit" -ne 0 ]; then
-        # Return 1 to indicate issues found, but caller handles exit code
-        return 1
-    fi
-    return 0
+    return "$phpstan_exit"
 }
 
 # Run PHPStan after PHPCS/ESLint so the caller gets the full lint signal
 # before the aggregate exit code is computed.
-PHPSTAN_PASSED=1
-run_phpstan || PHPSTAN_PASSED=0
+PHPSTAN_EXIT=0
+run_phpstan || PHPSTAN_EXIT=$?
 
 # Merge ESLint + PHPStan findings into the final baseline sidecar. PHPCS was
 # already merged after its JSON report was parsed.
@@ -1182,10 +1187,10 @@ if [ -n "${HOMEBOY_LINT_FINDINGS_FILE:-}" ] && [ -n "$_PHPSTAN_FINDINGS_TMPFILE"
     merge_findings_into_sidecar "$_PHPSTAN_FINDINGS_TMPFILE"
     rm -f "$_PHPSTAN_FINDINGS_TMPFILE"
 fi
-write_lint_producers_sidecar "$PHPCS_PASSED" "$ESLINT_PASSED" "$PHPSTAN_PASSED"
+write_lint_producers_sidecar "$PHPCS_PASSED" "$ESLINT_EXIT" "$PHPSTAN_EXIT"
 [ -n "${HOMEBOY_PHPSTAN_PRODUCER_METADATA_FILE:-}" ] && rm -f "$HOMEBOY_PHPSTAN_PRODUCER_METADATA_FILE"
 
-if [ "$PHPCS_PASSED" -eq 1 ] && [ "$ESLINT_PASSED" -eq 1 ] && [ "$PHPSTAN_PASSED" -eq 1 ]; then
+if [ "$PHPCS_PASSED" -eq 1 ] && [ "$ESLINT_PASSED" -eq 1 ] && [ "$PHPSTAN_EXIT" -eq 0 ]; then
     echo ""
     echo "Linting passed"
     exit 0
@@ -1195,6 +1200,8 @@ else
     if [ "${fixable_count:-0}" -gt 0 ] 2>/dev/null; then
         echo "Auto-fixable findings remain; run the lint fix command above before pushing."
     fi
-    [ "$ESLINT_EXIT" -ge 2 ] && exit 2
+    if [ "$ESLINT_EXIT" -ge 2 ] || [ "$PHPSTAN_EXIT" -ge 2 ]; then
+        exit 2
+    fi
     exit 1
 fi
