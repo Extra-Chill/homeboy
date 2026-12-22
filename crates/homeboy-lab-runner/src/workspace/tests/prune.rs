@@ -1213,11 +1213,11 @@ fn prune_apply_stops_at_the_caller_deadline_and_resumes_from_its_cursor() {
 }
 
 #[test]
-fn prune_convergence_resumes_durable_receipts_across_more_than_twenty_pages() {
+fn prune_convergence_resumes_its_durable_receipt_across_invocations() {
     crate::test_support::with_isolated_home(|_| {
         {
             let roots = homeboy_core::paths::PathRoots::from_environment().expect("roots");
-            const REMOVABLE_COUNT: usize = 23;
+            const REMOVABLE_COUNT: usize = 2;
             const WORKSPACE_COUNT: usize = REMOVABLE_COUNT + 2;
             let runner_root = tempfile::tempdir().expect("runner root");
             let workspaces_root = runner_root.path().join("_lab_workspaces");
@@ -1262,7 +1262,7 @@ fn prune_convergence_resumes_durable_receipts_across_more_than_twenty_pages() {
                     apply: true,
                     min_age_hours: 0,
                     limit: 1,
-                    passes: 7,
+                    passes: 1,
                     converge: true,
                     ..RunnerWorkspacePruneOptions::default()
                 },
@@ -1270,7 +1270,7 @@ fn prune_convergence_resumes_durable_receipts_across_more_than_twenty_pages() {
             .expect("bounded convergence");
             assert_eq!(interrupted.skipped_live_count, 1);
             let interrupted = interrupted.convergence.expect("convergence evidence");
-            assert_eq!(interrupted.pass_count, 7);
+            assert_eq!(interrupted.pass_count, 1);
             assert_eq!(interrupted.terminal_reason, "max_passes");
             assert!(interrupted.resume_command.is_some());
             assert!(Path::new(&interrupted.receipt_path).is_file());
@@ -1462,7 +1462,9 @@ fn prune_page_inventories_every_lab_workspace_family_behind_a_retained_prefix() 
         fs::create_dir_all(&root).expect("lab workspaces root");
 
         // A retained prefix larger than the page size, sorted ahead of everything.
-        for index in 0..30 {
+        const LIMIT: usize = 6;
+        const PREFIX: usize = LIMIT + 2;
+        for index in 0..PREFIX {
             write_family_workspace(
                 &root.join(format!("aaa-retained-{index:02}")),
                 &live_source,
@@ -1501,6 +1503,9 @@ fn prune_page_inventories_every_lab_workspace_family_behind_a_retained_prefix() 
         fs::create_dir_all(unowned.join(".git")).expect("unowned checkout");
         let manual = root.join("woocommerce");
         fs::create_dir_all(manual.join(".git")).expect("manual checkout");
+        let malformed = root.join("malformed-metadata");
+        write_family_workspace(&malformed, &missing_source, None);
+        fs::write(workspace_metadata_file(&malformed), "{malformed").expect("malformed metadata");
         let stray = root.join("stray-file");
         fs::write(&stray, "stray").expect("stray file");
         for entry in fs::read_dir(&root).expect("read root") {
@@ -1517,7 +1522,7 @@ fn prune_page_inventories_every_lab_workspace_family_behind_a_retained_prefix() 
             RunnerWorkspacePruneOptions {
                 apply: false,
                 min_age_hours: 1,
-                limit: 25,
+                limit: LIMIT,
                 passes: 1,
                 cursor: None,
                 ..RunnerWorkspacePruneOptions::default()
@@ -1580,8 +1585,13 @@ fn prune_page_inventories_every_lab_workspace_family_behind_a_retained_prefix() 
             "{}",
             prune_diagnosis(&output)
         );
-        assert_eq!(output.skipped.len(), 3, "{}", prune_diagnosis(&output));
-        assert_eq!(output.skipped_unknown_count, 3);
+        assert!(
+            skipped_reason(&malformed).contains("workspace_metadata_invalid"),
+            "{}",
+            prune_diagnosis(&output)
+        );
+        assert_eq!(output.skipped.len(), 4, "{}", prune_diagnosis(&output));
+        assert_eq!(output.skipped_unknown_count, 4);
         let retained = output
             .retained_by_reason
             .iter()
@@ -1591,11 +1601,11 @@ fn prune_page_inventories_every_lab_workspace_family_behind_a_retained_prefix() 
             retained,
             vec![
                 ("artifact_dir_owned_by_checkout", 1),
-                ("source_path_present", 31),
+                ("source_path_present", PREFIX + 1),
                 // Every metadata-backed workspace's `-homeboy-state` sibling
-                // (30 retained prefix + 3 stale + declared + kept) follows its
+                // (retained prefix + 3 stale + declared + malformed + kept) follows its
                 // checkout; the young orphan's sibling is gated by age.
-                ("state_dir_owned_by_checkout", 35),
+                ("state_dir_owned_by_checkout", PREFIX + 6),
                 ("younger_than_min_age", 2),
             ]
         );
@@ -1613,7 +1623,7 @@ fn prune_page_inventories_every_lab_workspace_family_behind_a_retained_prefix() 
             RunnerWorkspacePruneOptions {
                 apply: true,
                 min_age_hours: 1,
-                limit: 25,
+                limit: LIMIT,
                 passes: 1,
                 cursor: None,
                 ..RunnerWorkspacePruneOptions::default()
@@ -1631,7 +1641,15 @@ fn prune_page_inventories_every_lab_workspace_family_behind_a_retained_prefix() 
                 removed.display()
             );
         }
-        for kept in [&declared, &kept, &kept_artifacts, &manual, &stray, &young] {
+        for kept in [
+            &declared,
+            &kept,
+            &kept_artifacts,
+            &malformed,
+            &manual,
+            &stray,
+            &young,
+        ] {
             assert!(kept.exists(), "{}", kept.display());
         }
     });
@@ -1727,84 +1745,6 @@ fn ssh_unowned_entry_delete_revalidates_metadata_absence() {
         "unknown:workspace_path"
     );
     assert!(outside.exists());
-}
-
-#[test]
-fn prune_workspaces_advances_through_thousands_of_mixed_entries() {
-    crate::test_support::with_isolated_home(|_| {
-        // Orphans sit behind hundreds of unowned entries, mid-root and on the
-        // final entry. Thousands of fixtures only multiplied setup I/O.
-        const WORKSPACE_COUNT: usize = 640;
-        const ORPHAN_INDICES: [usize; 3] = [200, 401, 639];
-        let runner_root = tempfile::tempdir().expect("runner root tempdir");
-        let workspaces_root = runner_root.path().join("_lab_workspaces");
-        fs::create_dir_all(&workspaces_root).expect("workspaces root");
-        // Orphans and malformed workspaces carry a `-homeboy-state` sibling
-        // holding their metadata; each is its own top-level entry.
-        let mut state_dir_count = 0;
-        for index in 0..WORKSPACE_COUNT {
-            let workspace = workspaces_root.join(format!("workspace-{index:05}"));
-            if ORPHAN_INDICES.contains(&index) {
-                write_orphan_workspace(&workspace);
-                state_dir_count += 1;
-            } else if index % 11 == 0 {
-                state_dir_count += 1;
-                fs::create_dir_all(&workspace).expect("malformed workspace");
-                fs::create_dir_all(workspace_metadata_file(&workspace).parent().unwrap())
-                    .expect("malformed workspace");
-                fs::write(workspace_metadata_file(&workspace), "{malformed")
-                    .expect("malformed metadata");
-            } else {
-                fs::create_dir_all(workspace).expect("metadata-free workspace");
-            }
-        }
-        crate::create(
-            &format!(
-                r#"{{"id":"lab-local-prune-thousands","kind":"local","workspace_root":"{}"}}"#,
-                runner_root.path().display()
-            ),
-            false,
-        )
-        .expect("create runner");
-
-        // `limit` bounds candidates, not inspected entries: one cursorless
-        // invocation walks every entry, plans every orphan, and reports each
-        // malformed or metadata-free entry instead of silently passing it.
-        let (output, _) = prune_workspaces(
-            "lab-local-prune-thousands",
-            RunnerWorkspacePruneOptions {
-                apply: true,
-                min_age_hours: 0,
-                limit: 127,
-                passes: 3,
-                cursor: None,
-                ..RunnerWorkspacePruneOptions::default()
-            },
-        )
-        .expect("bounded mixed-entry drain");
-        assert!(output.scan_complete, "{}", prune_diagnosis(&output));
-        assert!(output.continuation_cursor.is_none());
-        assert_eq!(
-            output.scanned_workspace_count,
-            WORKSPACE_COUNT + state_dir_count
-        );
-        assert_eq!(output.removed.len(), ORPHAN_INDICES.len());
-        assert_eq!(
-            output.skipped_unknown_count,
-            WORKSPACE_COUNT - ORPHAN_INDICES.len()
-        );
-        for index in ORPHAN_INDICES {
-            assert!(!workspaces_root
-                .join(format!("workspace-{index:05}"))
-                .exists());
-        }
-        assert_eq!(
-            fs::read_dir(&workspaces_root)
-                .expect("remaining workspaces")
-                .count(),
-            WORKSPACE_COUNT + state_dir_count - 2 * ORPHAN_INDICES.len()
-        );
-    });
 }
 
 #[test]

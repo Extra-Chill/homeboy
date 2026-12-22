@@ -386,4 +386,32 @@ mod tests {
             .expect("outer lock operation succeeds");
         });
     }
+
+    /// A daemon restart may hold the lock past the generic timeout.
+    #[test]
+    fn a_waiting_lifecycle_operation_outlasts_the_lock_timeout() {
+        const LOCK_TIMEOUT: Duration = Duration::from_millis(50);
+        let directory = tempfile::tempdir().expect("lock directory");
+        let lock_path = directory.path().join("restart-recovery.lock");
+        let held = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                with_lock(lock_path.clone(), "runner-a", "restart", || {
+                    held.wait();
+                    std::thread::sleep(LOCK_TIMEOUT * 6);
+                    Ok(())
+                })
+            });
+            held.wait();
+            with_observed_lock(
+                lock_path.clone(),
+                "runner-a",
+                "restart_recovery",
+                LOCK_TIMEOUT,
+                || Ok(true),
+                || Ok(()),
+            )
+            .expect("the operation's own budget governs the wait");
+        });
+    }
 }
