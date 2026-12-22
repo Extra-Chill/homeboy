@@ -228,14 +228,10 @@ pub(super) fn cook_provider_readiness_projection(
         })
     });
     let skipped = task
-        .and_then(|task| {
-            task.metadata
-                .pointer("/provider_readiness_routing/skipped")
-                .and_then(Value::as_array)
-                .cloned()
-        })
+        .map(|task| task.readiness_skipped_routes())
         .unwrap_or_default()
-        .into_iter()
+        .iter()
+        .map(|route| serde_json::json!(route))
         .map(|entry| match &entry {
             Value::Object(object) => {
                 let mut pruned = serde_json::Map::new();
@@ -296,13 +292,7 @@ pub(super) fn cook_provider_readiness_disclosure(
     let skipped = plan
         .tasks
         .first()
-        .map(|task| {
-            task.metadata
-                .pointer("/provider_readiness_routing/skipped")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-        })
+        .map(|task| task.readiness_skipped_routes())
         .unwrap_or_default();
     if binding_runner_owned {
         let runner = preview_lab_runner_id();
@@ -319,21 +309,11 @@ pub(super) fn cook_provider_readiness_disclosure(
     let skipped_summary = skipped
         .iter()
         .map(|entry| {
-            let route = entry
-                .get("model")
-                .and_then(Value::as_str)
-                .or(entry.get("backend").and_then(Value::as_str))
-                .unwrap_or("configured provider");
             format!(
-                "{route} ({}: {})",
-                entry
-                    .get("classification")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown"),
-                entry
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("no reason reported"),
+                "{} ({}: {})",
+                entry.model.as_deref().unwrap_or(&entry.backend),
+                entry.classification.as_deref().unwrap_or("unknown"),
+                entry.reason,
             )
         })
         .collect::<Vec<_>>()

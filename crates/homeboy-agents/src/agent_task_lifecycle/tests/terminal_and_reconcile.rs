@@ -847,7 +847,6 @@ fn failed_lab_handoff_retry_recovers_the_materialized_user_plan() {
         Some("failed-lab-cook-retry"),
         false,
         false,
-        None,
         |_| Ok(json!({})),
     )
     .expect("retry record");
@@ -2747,7 +2746,6 @@ fn finished_lab_cook_attempt_fits_metadata_budget() {
             Some("cook-ssi-510-after-9849-v5-attempt-3-4f0b66a4"),
             false,
             false,
-            None,
             |_| Ok(json!({})),
         )
         .expect("retry record");
@@ -3703,16 +3701,11 @@ fn rejection_allows_one_repair_and_restart_revalidates_before_finalization() {
         1
     );
 
-    let repair = retry_with_runtime_admission_in_store(
-        &lifecycle_store,
-        run_id,
-        None,
-        false,
-        false,
-        None,
-        |_| Ok(json!({})),
-    )
-    .expect("one rejection repair is available");
+    let repair =
+        retry_with_runtime_admission_in_store(&lifecycle_store, run_id, None, false, false, |_| {
+            Ok(json!({}))
+        })
+        .expect("one rejection repair is available");
     assert_eq!(repair.metadata["acceptance_repair_lineage"]["count"], 1);
     let persisted_repair_plan =
         load_plan_in_store(&lifecycle_store, &repair.run_id).expect("restart loads repair plan");
@@ -3733,7 +3726,6 @@ fn rejection_allows_one_repair_and_restart_revalidates_before_finalization() {
         None,
         false,
         false,
-        None,
         |_| Ok(json!({})),
     )
     .expect_err("repair is bounded to one attempt");

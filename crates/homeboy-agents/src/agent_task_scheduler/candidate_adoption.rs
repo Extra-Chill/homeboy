@@ -95,5 +95,7 @@ fn candidate_adoption_failure(message: String) -> AgentTaskOutcome {
         follow_up: None,
         metadata: serde_json::Value::Null,
         candidate: None,
+        provider_readiness_routing: None,
+        provider_readiness_exhaustion: None,
     }
 }

@@ -113,8 +113,8 @@ pub enum AgentTaskAdvance {
     ExpireLabHandoff,
     /// Change the Cook continuation without changing run state.
     CookContinuation,
-    /// Adopt a placement decision or record its Lab preacceptance receipt
-    /// without changing run state.
+    /// Adopt a placement decision, or record its outcome, admission wait or Lab
+    /// preacceptance receipt, without changing run state.
     ExecutionPlacement,
     /// Hand promotion custody to this process with its progress.
     PromotionProgress,
@@ -211,6 +211,31 @@ impl AgentTaskAdvance {
             && self != Self::AdmissionWaitTakeover
         {
             return Some("this transition cannot change the admission-wait takeover");
+        }
+        if (
+            prepared.execution_placement_decision(),
+            prepared.execution_placement_outcome(),
+            prepared.execution_placement_transition(),
+        ) != (
+            stored.execution_placement_decision(),
+            stored.execution_placement_outcome(),
+            stored.execution_placement_transition(),
+        ) && !matches!(self, Self::Submit | Self::ExecutionPlacement)
+        {
+            return Some("this transition cannot change the execution placement");
+        }
+        if prepared.execution_placement_invalidation() != stored.execution_placement_invalidation()
+            && self != Self::Submit
+        {
+            return Some("the placement invalidation is fixed at submission");
+        }
+        if prepared.admission_wait() != stored.admission_wait()
+            && !matches!(
+                self,
+                Self::Submit | Self::ExecutionPlacement | Self::AdmissionWaitTakeover
+            )
+        {
+            return Some("this transition cannot change the admission wait");
         }
         if prepared.gate_replacement() != stored.gate_replacement() && self != Self::GateReplacement
         {

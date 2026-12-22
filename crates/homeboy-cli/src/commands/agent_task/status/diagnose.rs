@@ -503,7 +503,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         "causal_phase": causal_phase,
         "runner_diagnostic_probe": runner_diagnostic_probe,
         "probe_timed_out": (replay_probe_timed_out.then_some("replay_workspace_admission").into_iter().collect::<Vec<_>>()),
-        "continuation_admission": record.metadata.get("cook_continuation_admission"),
+        "continuation_admission": Value::Null,
         "retry_replay": retry.projection(),
         "recovery_placement": {
             "original_decision": decision,

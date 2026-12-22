@@ -1170,6 +1170,7 @@ fn detached_lab_plan(run_id: &str, input: &DetachedLabRunRecord<'_>) -> AgentTas
             "runner_id": input.runner_id,
             "runner_job_id": input.runner_job_id,
         }),
+        provider_readiness_routing: None,
     };
     let mut plan = AgentTaskPlan::new(format!("{run_id}-lab-offload"), vec![task]);
     plan.group_key = Some("lab-offload".to_string());

@@ -6,6 +6,7 @@ use super::{
     runtime_readiness::provider_requires_live_auth_validation, AgentTaskProviderCapacityReadiness,
     AgentTaskProviderCatalog, ProviderResolution, ProviderRuntimeReadinessCache,
 };
+use crate::agent_task::AgentTaskProviderReadinessRouting;
 use crate::agent_task_scheduler::{
     AgentTaskPlan, AgentTaskScheduleSupport, ProviderRouteDiagnosticData, ProviderRouteEvidence,
 };
@@ -949,19 +950,7 @@ pub fn admit_plan_provider_dispatchability(
             (Some(task), Some(plan)) => Some(task.min(plan)),
             (task, plan) => task.or(plan),
         };
-        let mut skipped = task
-            .metadata
-            .pointer("/provider_readiness_routing/skipped")
-            .and_then(Value::as_array)
-            .and_then(|values| {
-                values
-                    .iter()
-                    .cloned()
-                    .map(serde_json::from_value)
-                    .collect::<std::result::Result<Vec<ProviderRouteEvidence>, _>>()
-                    .ok()
-            })
-            .unwrap_or_default();
+        let mut skipped = task.readiness_skipped_routes().to_vec();
         let mut current_skipped = Vec::new();
         let candidates =
             AgentTaskScheduleSupport::provider_route_candidates(task, plan_rotation.as_ref());
@@ -1021,17 +1010,18 @@ pub fn admit_plan_provider_dispatchability(
         skipped.extend(current_skipped.iter().cloned());
         if let Some((mut selected, next_rotation_index)) = selected {
             if !skipped.is_empty() {
-                if !selected.metadata.is_object() {
-                    selected.metadata = serde_json::json!({});
-                }
-                selected.metadata["provider_readiness_routing"] = serde_json::json!({
-                    "skipped": skipped,
-                    "provider_rotations_used": 0,
-                    "next_rotation_index": next_rotation_index,
+                selected.provider_readiness_routing = Some(AgentTaskProviderReadinessRouting {
+                    skipped,
+                    provider_rotations_used: Some(0),
+                    next_rotation_index: Some(next_rotation_index),
                 });
                 // The bound fallback is the model this task runs; keep the
                 // recorded selection in agreement with the executor.
-                if selected.metadata["model_selection"].is_object() {
+                if selected
+                    .metadata
+                    .get("model_selection")
+                    .is_some_and(Value::is_object)
+                {
                     selected.metadata["model_selection"]["selected"] =
                         serde_json::json!(selected.executor.model());
                 }
@@ -1220,6 +1210,7 @@ mod tests {
             output_declarations: Vec::new(),
             runtime_tools: Vec::new(),
             metadata: Value::Null,
+            provider_readiness_routing: None,
         }
     }
 
@@ -1732,8 +1723,8 @@ mod tests {
             "test/fallback"
         );
         assert_eq!(
-            task.metadata["provider_readiness_routing"]["skipped"][0]["model"],
-            "test/primary"
+            task.readiness_skipped_routes()[0].model.as_deref(),
+            Some("test/primary")
         );
     }
 
@@ -1818,8 +1809,8 @@ mod tests {
 
         assert_eq!(readmitted.tasks[0].executor.model(), Some("test/fallback"));
         assert_eq!(
-            readmitted.tasks[0].metadata["provider_readiness_routing"],
-            admitted.tasks[0].metadata["provider_readiness_routing"]
+            readmitted.tasks[0].provider_readiness_routing,
+            admitted.tasks[0].provider_readiness_routing
         );
     }
 
@@ -1853,10 +1844,7 @@ mod tests {
         .expect("transient primary recovers");
         assert_eq!(admitted.tasks[0].executor.model(), Some("test/primary"));
         assert_eq!(std::fs::read_to_string(count).expect("probe count"), "2");
-        assert!(admitted.tasks[0]
-            .metadata
-            .get("provider_readiness_routing")
-            .is_none());
+        assert!(admitted.tasks[0].provider_readiness_routing.is_none());
     }
 
     /// Pi publishes no capacity evidence: report Unknown without blocking an

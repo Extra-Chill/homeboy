@@ -995,6 +995,7 @@ mod tests {
                     output_declarations: Vec::new(),
                     runtime_tools: Vec::new(),
                     metadata: Value::Null,
+                    provider_readiness_routing: None,
                 }],
             );
             fs::write(

@@ -398,13 +398,15 @@ fn recover_takes_over_a_live_owner_that_only_waits_for_admission() {
     );
     let waiting_for = |minutes: i64| {
         let started = (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
-        let mut wait = pending_admission_wait(
-            &started,
-            "runner homeboy-lab cannot accept jobs (capacity_reached)",
-        );
-        // The waiting Cook driver, not this test process.
-        wait["owner"] = json!({"pid": owner, "start_identity": identity});
-        wait
+        Some(AdmissionWait {
+            started_at: started,
+            blocker: Some("runner homeboy-lab cannot accept jobs (capacity_reached)".to_string()),
+            // The waiting Cook driver, not this test process.
+            owner: Some(
+                serde_json::from_value(json!({"pid": owner, "start_identity": identity}))
+                    .expect("owner"),
+            ),
+        })
     };
     let recover = |record: &AgentTaskRunRecord| {
         lifecycle_action_eligibility(record, None)
@@ -415,12 +417,12 @@ fn recover_takes_over_a_live_owner_that_only_waits_for_admission() {
     };
 
     // A fresh wait still owns its run: admission holds every transition.
-    record.metadata["lab_admission_wait"] = waiting_for(1);
+    record.set_admission_wait_for_test(waiting_for(1));
     assert!(admission_waiting_owner(&record).is_none());
     assert!(!CookRunState::of(&record).allows(ControlPlaneAction::Recover));
 
     // Past the threshold the waiting owner no longer blocks recovery.
-    record.metadata["lab_admission_wait"] = waiting_for(75);
+    record.set_admission_wait_for_test(waiting_for(75));
     let entry = recover(&record);
     assert_eq!(
         entry.availability,
@@ -451,7 +453,7 @@ fn recover_takes_over_a_live_owner_that_only_waits_for_admission() {
         homeboy_core::process::ProcessIdentityState::Live,
         "the waiting owner is gone"
     );
-    assert!(record.metadata.get("lab_admission_wait").is_none());
+    assert!(record.admission_wait().is_none());
     assert_eq!(
         record
             .admission_wait_takeover()

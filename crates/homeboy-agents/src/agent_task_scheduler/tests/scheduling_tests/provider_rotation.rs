@@ -1155,14 +1155,16 @@ mod provider_rotation_tests {
         let observed = observed.lock().expect("observed requests");
         assert_eq!(observed.len(), 1, "only a dispatchable route executes");
         assert_eq!(observed[0].executor.model(), Some("openai/gpt-5.6-terra"));
-        let skipped = aggregate.outcomes[0].metadata["provider_readiness_routing"]["skipped"]
-            .as_array()
-            .expect("ordered readiness skips");
+        let skipped = &aggregate.outcomes[0]
+            .provider_readiness_routing
+            .as_ref()
+            .expect("ordered readiness skips")
+            .skipped;
         assert_eq!(skipped.len(), 3);
-        assert_eq!(skipped[0]["model"], "xai/grok-4.6");
-        assert_eq!(skipped[0]["state"], "provider_account_blocked");
-        assert_eq!(skipped[1]["model"], "zai-coding-plan/glm-5.3");
-        assert_eq!(skipped[2]["model"], "pi-go/kimi-k3");
+        assert_eq!(skipped[0].model.as_deref(), Some("xai/grok-4.6"));
+        assert_eq!(skipped[0].state, "provider_account_blocked");
+        assert_eq!(skipped[1].model.as_deref(), Some("zai-coding-plan/glm-5.3"));
+        assert_eq!(skipped[2].model.as_deref(), Some("pi-go/kimi-k3"));
         assert_eq!(
             aggregate.outcomes[0].metadata["execution_budget"]["executions_used"],
             1
@@ -1227,13 +1229,15 @@ mod provider_rotation_tests {
             0
         );
         assert!(outcome.metadata["execution_budget"]["exhausted"].is_null());
-        let skipped = outcome.metadata["provider_readiness_routing"]["skipped"]
-            .as_array()
-            .expect("readiness evidence");
+        let skipped = &outcome
+            .provider_readiness_routing
+            .as_ref()
+            .expect("readiness evidence")
+            .skipped;
         assert_eq!(skipped.len(), 3);
-        assert_eq!(skipped[0]["classification"], "account");
-        assert_eq!(skipped[0]["remediation"], "switch account");
-        assert_eq!(skipped[0]["cache_identity"], "account-a");
+        assert_eq!(skipped[0].classification.as_deref(), Some("account"));
+        assert_eq!(skipped[0].remediation.as_deref(), Some("switch account"));
+        assert_eq!(skipped[0].cache_identity.as_deref(), Some("account-a"));
         // #20281: the summary names each skipped route and its evidence rather
         // than blaming unspecified "cached readiness evidence".
         let summary = outcome.summary.as_deref().expect("summary");
@@ -1257,10 +1261,10 @@ mod provider_rotation_tests {
             outcome.failure_classification,
             Some(AgentTaskFailureClassification::RateLimited)
         );
-        assert_eq!(
-            outcome.metadata["provider_readiness_exhaustion"]["retryable"],
-            true
-        );
+        assert!(outcome
+            .provider_readiness_exhaustion
+            .as_ref()
+            .is_some_and(|exhaustion| exhaustion.retryable));
     }
 
     #[test]
@@ -1308,11 +1312,20 @@ mod provider_rotation_tests {
             Some(AgentTaskFailureClassification::ProviderCredentialsExhausted)
         );
         assert_eq!(
-            outcome.metadata["provider_readiness_exhaustion"]["classifications"],
-            json!(["auth_failure"])
+            outcome
+                .provider_readiness_exhaustion
+                .as_ref()
+                .expect("readiness exhaustion")
+                .classifications,
+            ["auth_failure"]
         );
         assert_eq!(
-            outcome.metadata["provider_readiness_routing"]["skipped"][0]["state"],
+            outcome
+                .provider_readiness_routing
+                .as_ref()
+                .expect("readiness routing")
+                .skipped[0]
+                .state,
             "credentials_unusable"
         );
     }
@@ -1579,14 +1592,14 @@ mod provider_rotation_tests {
         .expect("fallback admission");
         assert_eq!(admitted.tasks[0].executor.model(), Some("test/fallback"));
         assert_eq!(
-            admitted.tasks[0].metadata["provider_readiness_routing"]["next_rotation_index"],
-            2
+            admitted.tasks[0]
+                .provider_readiness_routing
+                .as_ref()
+                .and_then(|routing| routing.next_rotation_index),
+            Some(2)
         );
 
-        let route_evidence: Vec<ProviderRouteEvidence> = serde_json::from_value(
-            admitted.tasks[0].metadata["provider_readiness_routing"]["skipped"].clone(),
-        )
-        .expect("typed route evidence");
+        let route_evidence = admitted.tasks[0].readiness_skipped_routes().to_vec();
         let encoded = serde_json::to_string(&route_evidence).expect("route evidence serialization");
         let roundtrip: Vec<ProviderRouteEvidence> =
             serde_json::from_str(&encoded).expect("route evidence roundtrip");

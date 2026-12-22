@@ -8,6 +8,7 @@ use super::{
     AgentTaskEvidenceRef, AgentTaskExecutor, AgentTaskLimits, AgentTaskOutcome, AgentTaskPolicy,
     AgentTaskRuntimeTool, AgentTaskSourceRef, AgentTaskWorkspace,
 };
+use crate::agent_task_scheduler::ProviderRouteEvidence;
 
 /// Provider capability payload used by extension discovery and durable run metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -154,6 +155,31 @@ pub struct AgentTaskRequest {
     pub runtime_tools: Vec<AgentTaskRuntimeTool>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub metadata: Value,
+    /// The route provider readiness bound for this task, absent when the
+    /// configured primary was dispatchable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_readiness_routing: Option<AgentTaskProviderReadinessRouting>,
+}
+
+/// Which provider routes readiness skipped, and where rotation continues.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentTaskProviderReadinessRouting {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<ProviderRouteEvidence>,
+    /// Rotation state bound at admission. Outcomes report only skipped routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_rotation_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_rotations_used: Option<usize>,
+}
+
+/// Why no configured provider route was ready to dispatch.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentTaskProviderReadinessExhaustion {
+    #[serde(default)]
+    pub classifications: Vec<String>,
+    #[serde(default)]
+    pub retryable: bool,
 }
 
 /// Provider-facing request materialized on the host that executes the task.
@@ -212,6 +238,13 @@ impl std::ops::Deref for AgentTaskExecutorRequest {
 }
 
 impl AgentTaskRequest {
+    /// Provider routes readiness skipped before binding this task.
+    pub fn readiness_skipped_routes(&self) -> &[ProviderRouteEvidence] {
+        self.provider_readiness_routing
+            .as_ref()
+            .map_or(&[], |routing| routing.skipped.as_slice())
+    }
+
     /// Declare that a controller, rather than the provider attempt, owns remote
     /// publication. This is a deliberate request contract, not an inference
     /// from the attempt workspace's blocked push remote.

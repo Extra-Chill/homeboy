@@ -27,8 +27,6 @@ use super::cook_promotion::{CookReportInput, CookStores};
 use super::cook_recipe::CookRecipeStore;
 use super::AgentTaskRunResult;
 
-type AdmissionStatus<'a> = Option<&'a dyn Fn(&str) -> Option<Value>>;
-
 /// Durable preparation boundary for one Cook execution attempt.
 ///
 /// Recipe and lifecycle authority travel together so callers cannot
@@ -63,7 +61,6 @@ impl<'a> CookExecutionPreparation<'a> {
             run_id,
             plan,
             None,
-            None,
             admit_runtime,
             reconcile_reserved_cancellation,
         )
@@ -74,7 +71,6 @@ impl<'a> CookExecutionPreparation<'a> {
         cook_id: &str,
         run_id: &str,
         plan: &AgentTaskPlan,
-        admission_status: AdmissionStatus<'_>,
         execution_runner_id: Option<String>,
         admit_runtime: impl FnOnce(&str) -> Result<Value>,
         reconcile_reserved_cancellation: impl FnOnce(&str) -> Result<()>,
@@ -85,7 +81,6 @@ impl<'a> CookExecutionPreparation<'a> {
             cook_id,
             run_id,
             plan,
-            admission_status,
             execution_runner_id,
             admit_runtime,
             reconcile_reserved_cancellation,
@@ -119,7 +114,6 @@ impl<'a> CookExecutionPreparation<'a> {
         self.recover_with_runtime(
             cook_or_attempt_id,
             None,
-            None,
             admit_runtime,
             reconcile_reserved_cancellation,
         )
@@ -129,7 +123,6 @@ impl<'a> CookExecutionPreparation<'a> {
         &self,
         cook_id: &str,
         run_id: &str,
-        admission_status: AdmissionStatus<'_>,
         execution_runner_id: Option<String>,
         admit_runtime: impl FnOnce(&str) -> Result<Value>,
         reconcile_reserved_cancellation: impl FnOnce(&str) -> Result<()>,
@@ -138,7 +131,6 @@ impl<'a> CookExecutionPreparation<'a> {
         self.recover_attempt_with_runtime(
             recipe,
             run_id.to_string(),
-            admission_status,
             execution_runner_id,
             admit_runtime,
             reconcile_reserved_cancellation,
@@ -157,7 +149,6 @@ impl<'a> CookExecutionPreparation<'a> {
     fn recover_with_runtime(
         &self,
         cook_or_attempt_id: &str,
-        admission_status: AdmissionStatus<'_>,
         execution_runner_id: Option<String>,
         admit_runtime: impl FnOnce(&str) -> Result<Value>,
         reconcile_reserved_cancellation: impl FnOnce(&str) -> Result<()>,
@@ -185,7 +176,6 @@ impl<'a> CookExecutionPreparation<'a> {
         self.recover_attempt_with_runtime(
             recipe,
             run_id,
-            admission_status,
             execution_runner_id,
             admit_runtime,
             reconcile_reserved_cancellation,
@@ -196,7 +186,6 @@ impl<'a> CookExecutionPreparation<'a> {
         &self,
         recipe: super::AgentTaskCookRecipe,
         run_id: String,
-        admission_status: AdmissionStatus<'_>,
         execution_runner_id: Option<String>,
         admit_runtime: impl FnOnce(&str) -> Result<Value>,
         reconcile_reserved_cancellation: impl FnOnce(&str) -> Result<()>,
@@ -218,7 +207,6 @@ impl<'a> CookExecutionPreparation<'a> {
             &recipe.cook_id,
             &attempt.run_id,
             &attempt.plan,
-            admission_status,
             execution_runner_id,
             admit_runtime,
             reconcile_reserved_cancellation,
@@ -286,7 +274,6 @@ fn materialize_initial_cook_attempt_with_store_and_lifecycle(
         &options.identity.cook_id,
         &options.identity.initial_run_id,
         &options.identity.initial_plan,
-        None,
         agent_task_lifecycle::execution_runner_id(),
         |_| Ok(homeboy_core::controller_runtime::current()),
         |cook_id| reconcile_reserved_cancellation_in_store(lifecycle_store, cook_id),
@@ -310,7 +297,6 @@ pub(crate) fn materialize_cook_attempt_with_stores(
         cook_id,
         run_id,
         plan,
-        None,
         agent_task_lifecycle::execution_runner_id(),
         |_| Ok(homeboy_core::controller_runtime::current()),
         |cook_id| reconcile_reserved_cancellation_in_store(lifecycle_store, cook_id),
@@ -323,7 +309,6 @@ fn materialize_cook_attempt_with_stores_and_runtime(
     cook_id: &str,
     run_id: &str,
     plan: &AgentTaskPlan,
-    admission_status: AdmissionStatus<'_>,
     execution_runner_id: Option<String>,
     admit_runtime: impl FnOnce(&str) -> Result<Value>,
     reconcile_reserved_cancellation: impl FnOnce(&str) -> Result<()>,
@@ -365,7 +350,6 @@ fn materialize_cook_attempt_with_stores_and_runtime(
                     execution_runner_id,
                     submission_metadata,
                     mission_placement.as_ref(),
-                    admission_status,
                     admit_runtime,
                 )
             });
@@ -533,7 +517,6 @@ pub(crate) fn recover_recipe_attempt_with_stores(
 ) -> Result<Option<agent_task_lifecycle::AgentTaskRunRecord>> {
     CookExecutionPreparation::new(recipe_store, lifecycle_store).recover_with_runtime(
         cook_or_attempt_id,
-        None,
         agent_task_lifecycle::execution_runner_id(),
         |_| Ok(homeboy_core::controller_runtime::current()),
         |cook_id| reconcile_reserved_cancellation_in_store(lifecycle_store, cook_id),
@@ -1429,6 +1412,7 @@ mod tests {
                 output_declarations: Vec::new(),
                 runtime_tools: Vec::new(),
                 metadata: Value::Null,
+                provider_readiness_routing: None,
             }],
         )
     }
@@ -1865,7 +1849,6 @@ mod tests {
                     .recover_for_adoption_with_runtime(
                         cook_id,
                         run_id,
-                        Some(&|_| None),
                         Some("left-runner".to_string()),
                         |_| {
                             left_barrier.wait();
@@ -1883,7 +1866,6 @@ mod tests {
                     .recover_for_adoption_with_runtime(
                         cook_id,
                         run_id,
-                        Some(&|_| None),
                         Some("right-runner".to_string()),
                         |_| {
                             right_barrier.wait();
@@ -2123,7 +2105,6 @@ mod tests {
             cook_id,
             run_id,
             &plan,
-            None,
             None,
             |run_id| {
                 seen(run_id);

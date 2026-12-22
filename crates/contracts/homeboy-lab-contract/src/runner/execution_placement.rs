@@ -91,6 +91,31 @@ pub struct ExecutionPlacementOutcome {
     pub runner_id: Option<String>,
 }
 
+/// Why a routed decision was replaced before staging, carried by the plan of
+/// the replacement attempt and recorded on its run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionPlacementInvalidation {
+    pub lifecycle_transition: String,
+    pub prior_decision_id: String,
+    pub replacement_decision_id: String,
+    pub reasons: Vec<String>,
+    pub evidence: ExecutionPlacementInvalidationEvidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionPlacementInvalidationEvidence {
+    pub prior_identity: ExecutionPlacementIdentity,
+    pub replacement_identity: ExecutionPlacementIdentity,
+    pub prior_policy: ExecutionPlacementPolicyRef,
+    pub replacement_policy: ExecutionPlacementPolicyRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionPlacementPolicyRef {
+    pub id: String,
+    pub revision: String,
+}
+
 /// Policy id of the decision a submission authors for itself when no router
 /// supplied one.
 ///
@@ -251,6 +276,28 @@ impl ExecutionPlacementDecision {
             decision_id: self.decision_id.clone(),
             effective,
             runner_id,
+        })
+    }
+
+    /// The evidence that `replacement` invalidates this decision, or `None`
+    /// while the decision still holds.
+    pub fn invalidated_by(&self, replacement: &Self) -> Option<ExecutionPlacementInvalidation> {
+        let reasons = self.stale_reasons(replacement);
+        let policy = |decision: &Self| ExecutionPlacementPolicyRef {
+            id: decision.policy_id.clone(),
+            revision: decision.policy_revision.clone(),
+        };
+        (!reasons.is_empty()).then(|| ExecutionPlacementInvalidation {
+            lifecycle_transition: "pre_staging_replacement".to_string(),
+            prior_decision_id: self.decision_id.clone(),
+            replacement_decision_id: replacement.decision_id.clone(),
+            reasons: reasons.into_iter().map(str::to_string).collect(),
+            evidence: ExecutionPlacementInvalidationEvidence {
+                prior_identity: self.identity.clone(),
+                replacement_identity: replacement.identity.clone(),
+                prior_policy: policy(self),
+                replacement_policy: policy(replacement),
+            },
         })
     }
 

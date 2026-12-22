@@ -155,7 +155,7 @@ pub(crate) fn project_terminal_runner_record(
         crate::agent_task_service::CookOutcome::retire_pre_execution_failure(&mut record.metadata);
     }
     let aggregate = projected_runner_aggregate(record, &aggregate);
-    record_verified_lab_placement_outcome(record)?;
+    record.verify_lab_placement_outcome()?;
     record.ensure_metadata_object().insert(
         "terminal_transport_recovery".to_string(),
         json!({"source": "durable_runner_run_record", "run_id": source.id, "runner_job_id": job_id, "state": remote.state(),
@@ -901,7 +901,7 @@ fn project_terminal_runner_lifecycle_event_in_store(
     validate_terminal_child_identity(record, snapshot, event)?;
     let aggregate = projected_runner_aggregate(record, &event.aggregate);
     let projection_plan = aggregate_projection_plan_from_outcomes(&aggregate);
-    record_verified_lab_placement_outcome(record)?;
+    record.verify_lab_placement_outcome()?;
     if disconnected_runner_recovery_available(record) {
         let metadata = record.ensure_metadata_object();
         if let Some(failure) = metadata.remove("pre_execution_failure") {
@@ -970,7 +970,7 @@ pub(crate) fn project_persisted_terminal_runner_events_in_store(
             return Ok(false);
         }
         let projection_plan = aggregate_projection_plan_from_outcomes(&aggregate);
-        record_verified_lab_placement_outcome(record)?;
+        record.verify_lab_placement_outcome()?;
         record.compact_runner_job_result();
         record.ensure_metadata_object().insert(
             "terminal_transport_recovery".to_string(),
@@ -1162,54 +1162,6 @@ fn annotate_runner_pre_provider_failure(
             "reason": RUNNER_PRE_PROVIDER_FAILURE_PHASE,
         }),
     );
-}
-
-/// A detached runner reports its terminal result through reconciliation rather
-/// than the synchronous offload return path. Preserve the same canonical
-/// placement outcome before writing the controller record.
-fn record_verified_lab_placement_outcome(record: &mut AgentTaskRunRecord) -> Result<()> {
-    let Some(decision) = record.execution_placement_decision().cloned() else {
-        return Ok(());
-    };
-    // A submission stamp is a placeholder authored in the absence of routing.
-    // Reconciliation holds no routing decision of its own, so it has nothing to
-    // supersede the stamp with — and verifying a Lab result against a
-    // placeholder that says "local" would manufacture a contradiction out of
-    // missing evidence. Skip exactly as this did before the stamp existed.
-    if decision.is_submission_stamp() {
-        return Ok(());
-    }
-    let runner_id = record.runner_id().map(str::to_string).ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "execution_placement_outcome",
-            "terminal Lab runner result has no runner identity",
-            Some(record.run_id.clone()),
-            None,
-        )
-    })?;
-    let outcome = decision
-        .outcome(
-            homeboy_lab_contract::EffectiveExecutionPlacement::Lab,
-            Some(runner_id),
-        )
-        .ok_or_else(|| {
-            Error::validation_invalid_argument(
-                "execution_placement_outcome",
-                "terminal Lab runner result contradicts the canonical placement decision",
-                Some(record.run_id.clone()),
-                None,
-            )
-        })?;
-    record.ensure_metadata_object().insert(
-        "execution_placement_outcome".to_string(),
-        serde_json::to_value(outcome).map_err(|error| {
-            Error::internal_json(
-                error.to_string(),
-                Some("serialize execution placement outcome".to_string()),
-            )
-        })?,
-    );
-    Ok(())
 }
 
 /// Compare the transport snapshots and stored references by content identity,
@@ -1423,6 +1375,7 @@ fn aggregate_projection_plan_from_outcomes(aggregate: &AgentTaskAggregate) -> Ag
             output_declarations: Vec::new(),
             runtime_tools: Vec::new(),
             metadata: outcome.metadata.clone(),
+            provider_readiness_routing: None,
         })
         .collect();
     AgentTaskPlan::new(&aggregate.plan_id, tasks)
