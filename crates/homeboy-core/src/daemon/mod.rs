@@ -72,6 +72,7 @@ mod service_manager;
 mod shutdown_deadline;
 pub mod stale_capability;
 pub mod step_job;
+mod step_processes;
 mod stop;
 pub mod storage_maintenance;
 pub mod store_peers;
