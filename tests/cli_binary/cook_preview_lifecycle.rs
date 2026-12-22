@@ -1330,7 +1330,7 @@ esac
             if ship["state"] == "waiting_on_ci"
                 && previous.is_none_or(|previous| previous != &ship["intent_id"])
             {
-                assert_eq!(ship["reason"], "checks pending", "{status}");
+                assert_eq!(ship["reason"], "checks pending: ci", "{status}");
                 assert_eq!(
                     ship["pr"], "https://github.com/example/ship-fixture/pull/1",
                     "{status}"
