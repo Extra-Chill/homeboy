@@ -416,7 +416,10 @@ fn serialized_record_readers_use_live_metadata_keys() {
     let mut problems = Vec::new();
     for path in paths {
         let source = fs::read_to_string(&path).unwrap();
-        if !source.contains("agent_task_run") {
+        // The observation schema is frozen; it keeps indexes on retired keys.
+        if !source.contains("agent_task_run")
+            || path.ends_with("homeboy-core/src/observation/store/schema.rs")
+        {
             continue;
         }
         for key in serialized_metadata_reads(&source) {
