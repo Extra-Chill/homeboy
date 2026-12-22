@@ -686,25 +686,31 @@ fn execution_step_recovery_backoff_budget_exhaustion_and_stale_delivery() {
     });
 }
 
+/// Install a notification transport and return a route that uses it.
+fn admission_test_route() -> homeboy_core::notification_route::NotificationRoute {
+    let route = homeboy_core::notification_route::NotificationRoute::new(
+        "admission-test",
+        "request-thread",
+    )
+    .unwrap();
+    let mut manifest: homeboy_extension_contract::ExtensionManifest = serde_json::from_value(
+        serde_json::json!({
+            "name": "Test transport", "version": "1.0.0",
+            "notification_transports": [{
+                "schema": homeboy_extension_contract::notification_transport_config::NOTIFICATION_TRANSPORT_SCHEMA,
+                "id": "admission-test", "command": ["false"]
+            }]
+        }),
+    ).unwrap();
+    manifest.id = "admission-test".into();
+    homeboy_core::config::save(&manifest).unwrap();
+    route
+}
+
 #[test]
 fn execution_step_admission_failure_notifies_the_durable_route_once() {
     with_isolated_home(|_| {
-        let route = homeboy_core::notification_route::NotificationRoute::new(
-            "admission-test",
-            "request-thread",
-        )
-        .unwrap();
-        let mut manifest: homeboy_extension_contract::ExtensionManifest = serde_json::from_value(
-            serde_json::json!({
-                "name": "Test transport", "version": "1.0.0",
-                "notification_transports": [{
-                    "schema": homeboy_extension_contract::notification_transport_config::NOTIFICATION_TRANSPORT_SCHEMA,
-                    "id": "admission-test", "command": ["false"]
-                }]
-            }),
-        ).unwrap();
-        manifest.id = "admission-test".into();
-        homeboy_core::config::save(&manifest).unwrap();
+        let route = admission_test_route();
         let store = test_lifecycle_store();
         let id = "admission-terminal-route";
         homeboy_core::notification_route::with_current(Some(route), || prepare_empty_admission(id));
@@ -732,6 +738,81 @@ fn execution_step_admission_failure_notifies_the_durable_route_once() {
             payload.actions[0].command,
             format!("homeboy agent-task diagnose {id}")
         );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn candidate_fingerprint_refusal_names_the_untracked_entry_to_the_operator() {
+    use homeboy_test_support::git::run;
+    with_isolated_home(|_| {
+        let route = admission_test_route();
+        let store = test_lifecycle_store();
+        for (kind, path) in [
+            ("symlink", "link"),
+            ("nested worktree", "_wt/other-task/"),
+            ("nested repository", "vendored/"),
+        ] {
+            let repo = tempfile::tempdir().unwrap();
+            run(repo.path(), &["init", "-q"]);
+            run(repo.path(), &["config", "user.name", "Fixture"]);
+            run(
+                repo.path(),
+                &["config", "user.email", "fixture@example.invalid"],
+            );
+            run(
+                repo.path(),
+                &["commit", "-q", "--allow-empty", "-m", "base"],
+            );
+            match kind {
+                "symlink" => std::os::unix::fs::symlink("missing", repo.path().join(path)).unwrap(),
+                "nested worktree" => {
+                    run(repo.path(), &["worktree", "add", "-q", "-b", "other", path]);
+                }
+                _ => {
+                    run(repo.path(), &["init", "-q", path]);
+                }
+            }
+            let error =
+                crate::agent_task_promotion::candidate_fingerprint(repo.path().to_str().unwrap())
+                    .expect_err(kind);
+            let named = format!("untracked {kind} `{path}`");
+
+            let id = format!("refused-{}", kind.replace(' ', "-"));
+            homeboy_core::notification_route::with_current(Some(route.clone()), || {
+                prepare_empty_admission(&id)
+            });
+            let mut delivery = terminal_delivery(&current_intent(&store, &id));
+            delivery.outcome = homeboy_core::daemon::step_job::StepTerminalOutcome::Failed;
+            delivery.error = Some(serde_json::json!({
+                "code": error.code.as_str(),
+                "message": error.message,
+                "details": error.details,
+                "retryable": false,
+            }));
+            consume_execution_terminal_in_store(&store, &delivery).unwrap();
+
+            // `diagnose` prints the recorded message; `status` its projection.
+            let record = store.read_record(&id).unwrap();
+            let recorded = record.execution_step_failure().unwrap()["message"].clone();
+            assert!(recorded.as_str().unwrap().contains(&named), "{recorded}");
+            let status = crate::orchestration::project_record(&record, None, None).unwrap();
+            let status = status.blocker.unwrap().reason.unwrap();
+            assert!(status.contains(&named), "{status}");
+            let facts: Vec<_> = homeboy_core::notify_outbox::pending_entries()
+                .into_iter()
+                .filter_map(|entry| entry.event.payload)
+                .filter(|payload| {
+                    payload
+                        .actions
+                        .iter()
+                        .any(|action| action.command.ends_with(&id))
+                })
+                .flat_map(|payload| payload.facts)
+                .map(|fact| fact.value)
+                .collect();
+            assert!(facts.iter().any(|fact| fact.contains(&named)), "{facts:?}");
+        }
     });
 }
 
