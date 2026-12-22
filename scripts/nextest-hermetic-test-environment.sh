@@ -166,7 +166,7 @@ unset hermetic_git_system_config
 # (default 900). HOMEBOY_TEST_TIMEOUT_SECONDS (default 3600) is the generous
 # absolute backstop. HOMEBOY_TEST_ALLOW_UNBOUNDED=1 with
 # HOMEBOY_TEST_TIMEOUT_SECONDS=unbounded disables both.
-exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -MIO::Handle -e '
+exec perl -MPOSIX=setsid,WNOHANG,EINTR,EAGAIN -MTime::HiRes=time -MIO::Handle -e '
     my $timeout_value = $ENV{HOMEBOY_TEST_TIMEOUT_SECONDS};
     my $unbounded = defined($timeout_value) && $timeout_value eq "unbounded"
         && ($ENV{HOMEBOY_TEST_ALLOW_UNBOUNDED} // "") eq "1";
@@ -196,12 +196,42 @@ exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -MIO::Handle -e '
     }
     close $output_writer;
     $output->blocking(0);
+    my $remove_tree = sub {
+        my ($tree) = @_;
+        system("sh", "-c", "rm -rf -- \"\$1\" 2>/dev/null", "sh", $tree);
+        return unless -e $tree;
+        # Fixtures seal some directories read-only, and rm cannot empty those.
+        system("find", $tree, "-type", "d", "!", "-perm", "-u+rwx", "-exec", "chmod", "u+rwx", "{}", ";");
+        system("rm", "-rf", "--", $tree);
+    };
     my $discard_tmpdir = sub {
         return if $ENV{HOMEBOY_TEST_KEEP_TMPDIR};
         my $tmpdir = $ENV{TMPDIR};
         # Only ever remove the directory this script created.
         return unless defined $tmpdir && $tmpdir =~ m{/\.homeboy-test-tmp/run\.[^/]+$};
-        system("rm", "-rf", "--", $tmpdir);
+        $remove_tree->($tmpdir);
+    };
+    # A SIGKILLed run never discards its directory, so later runs remove what it
+    # left. Two days is far past the default one-hour deadline. The marker keeps
+    # this to one scan an hour, since nextest starts a process per test.
+    my $sweep_stale_runs = sub {
+        return if $ENV{HOMEBOY_TEST_KEEP_TMPDIR};
+        return unless ($ENV{TMPDIR} // "") =~ m{^(.*/\.homeboy-test-tmp)/run\.[^/]+$};
+        my $parent = $1;
+        my $marker = "$parent/.last-sweep";
+        my $swept = (stat $marker)[9];
+        return if defined $swept && time - $swept < 3600;
+        open(my $touch, ">", $marker) or return;
+        close $touch;
+        utime undef, undef, $marker;
+        opendir(my $entries, $parent) or return;
+        for my $entry (grep { /^run\.[^\/]+$/ } readdir $entries) {
+            my $path = "$parent/$entry";
+            my ($owner, $modified) = (lstat $path)[4, 9];
+            next unless defined $modified && -d _ && $owner == $>;
+            $remove_tree->($path) if time - $modified > 2 * 86400;
+        }
+        closedir $entries;
     };
     my $process_snapshot = sub {
         open my $ps, "-|", "/bin/ps", "-axo", "pid=,ppid=,lstart=" or return {};
@@ -297,6 +327,8 @@ exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -MIO::Handle -e '
     pipe(my $wake, my $waker) or die "pipe: $!\n";
     $_->blocking(0) for $wake, $waker;
     $SIG{CHLD} = sub { syswrite $waker, "x" };
+    # A reader that goes away is a failed write below, which cleans up first.
+    $SIG{PIPE} = "IGNORE";
     # A test completed when libtest reports a result: a pretty `... ok`
     # line, a JSON test event, or under `-q` a `.`, `F` or `i` mark that
     # extends a line made only of marks (with its ` N/M` count). The current
@@ -307,12 +339,24 @@ exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -MIO::Handle -e '
     # Forward available output: 1 when some was forwarded, 0 at end of
     # output, undef when none is available yet.
     my $forward = sub {
-        my $read = sysread($output, my $chunk, 65536);
+        my ($read, $chunk);
+        do { $read = sysread($output, $chunk, 65536) } until defined $read || $! != EINTR;
         return $read unless $read;
         for (my $offset = 0; $offset < $read;) {
             my $written = syswrite(STDOUT, $chunk, $read - $offset, $offset);
-            last unless defined $written;
-            $offset += $written;
+            if (defined $written) { $offset += $written; next; }
+            # SIGCHLD interrupts a write that is waiting for a slow reader.
+            next if $! == EINTR;
+            if ($! == EAGAIN) {
+                vec(my $writable = "", fileno(STDOUT), 1) = 1;
+                select undef, $writable, undef, 1;
+                next;
+            }
+            # Lost output can hide tests from nextest, so it is never a success.
+            print STDERR "hermetic test environment: cannot forward output of test binary $binary: $!\n";
+            $cleanup->();
+            $discard_tmpdir->();
+            exit 1;
         }
         my @parts = split /\n/, $chunk, -1;
         for my $index (0 .. $#parts) {
@@ -360,5 +404,11 @@ exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -MIO::Handle -e '
     1 while $output_open && $forward->();
     $cleanup->();
     $discard_tmpdir->();
+    $sweep_stale_runs->();
+    # A crash leaves the exit code bits at zero; report it as a shell would.
+    if (my $signal = $exit & 127) {
+        print STDERR "hermetic test environment: test binary $binary was killed by signal $signal\n";
+        exit(128 + $signal);
+    }
     exit($exit >> 8);
 ' -- "$@"
