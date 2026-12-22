@@ -2837,10 +2837,20 @@ fn cook_finalization_options_with_receipt(
         receipt,
     )?;
     review_dossier.overrides = overrides;
+    let record = lifecycle_store.read_record(successful_run_id).ok();
+    let partial_source = RecoveryPublicationReceipt::get(
+        receipt,
+        record
+            .as_ref()
+            .map_or(&Value::Null, |record| &record.metadata),
+        "partial_delivery",
+    )
+    .and_then(|partial| partial["source"].as_str());
     review_dossier.source_relationships = cook_task_issue_relationships(
         &options.workspace.source_refs,
         &options.identity.initial_plan,
         Path::new(&path),
+        partial_source,
     );
     let targeted_checks_run = review_dossier
         .verified_commands
@@ -2994,10 +3004,11 @@ fn cook_published_head(
 /// in the requester's instructions. A task issue body closes only what it
 /// lists on an explicit `Cook-Closes:` marker line; closing phrases in its
 /// prose describe context, not this publication (#20433).
-fn cook_task_issue_relationships(
+pub(super) fn cook_task_issue_relationships(
     source_refs: &[String],
     plan: &crate::agent_task_schedule::AgentTaskPlan,
     worktree: &Path,
+    partial_source: Option<&str>,
 ) -> Vec<crate::agent_task_review_dossier::AgentTaskReviewIssueRelationship> {
     use crate::agent_task_review_dossier::{
         explicit_task_closures, marked_task_closures, task_issue_relationship,
@@ -3036,6 +3047,17 @@ fn cook_task_issue_relationships(
             .any(|existing| existing.reference == relationship.reference)
         {
             relationships.push(relationship);
+        }
+    }
+    // A partial delivery leaves its remaining scope on the source issue, so a
+    // closing directive in the task must not close that issue when it merges.
+    if let Some(source) =
+        partial_source.and_then(|source| task_issue_relationship(source, destination))
+    {
+        for relationship in &mut relationships {
+            if relationship.reference == source.reference {
+                relationship.explicit_close = false;
+            }
         }
     }
     relationships
@@ -4127,7 +4149,7 @@ fn cook_review_dossier_with_stores_and_review_form(
                 "Partial delivery. Remaining scope: {}",
                 terminal_form.incomplete_reason
             ),
-            url: partial["follow_up_url"].as_str().map(str::to_string),
+            url: partial["source"].as_str().map(str::to_string),
         });
     }
     // Form-only continuations may substitute the implementation promotion for

@@ -16066,12 +16066,11 @@ fn operator_verified_incomplete_cook_publishes_complete() {
 }
 
 #[test]
-fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
+fn green_incomplete_cook_publishes_partial_and_keeps_remaining_scope_on_its_issue() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let cook_id = "cook-partial-19171";
         let run_id = "cook-partial-19171-attempt-1";
         let source = "https://github.com/o/tracker/issues/1";
-        let follow_up = "https://github.com/o/tracker/issues/2";
         let target = tempfile::tempdir().unwrap();
         let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
         options.identity.initial_run_id = run_id.into();
@@ -16101,21 +16100,20 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
             synthetic_gate_proof: Some(promotion),
             ..Default::default()
         };
-        let mut invalid_tracker = |args: &[&str]| -> Result<String> {
-            match args[1] {
-                "list" => Ok("[]".into()),
-                "create" => Ok("not a reviewer URL".into()),
-                operation => panic!("unexpected tracker operation {operation}"),
-            }
-        };
         let partial = crate::agent_task_service::CookPublishRequest {
             partial: true,
             ..Default::default()
         };
-        let error =
-            test_publish_recovery(run_id, &partial, false, &mut backend, &mut invalid_tracker)
-                .unwrap_err();
-        assert!(error.attributed_message().contains("evidence"), "{error:?}");
+        // Preflight validates without publishing or touching the tracker.
+        let preflight = test_publish_recovery(
+            run_id,
+            &partial,
+            true,
+            &mut backend,
+            &mut |args: &[&str]| panic!("unexpected tracker call {args:?}"),
+        )
+        .unwrap();
+        assert_eq!(preflight["status"], "validated");
         assert!(!backend.pushed);
         assert!(test_lifecycle_store()
             .read_record(run_id)
@@ -16127,8 +16125,6 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
         let mut tracker = |args: &[&str]| -> Result<String> {
             calls.push(args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
             match args[1] {
-                "list" => Ok("[]".into()),
-                "create" => Ok(follow_up.into()),
                 "view" => Ok(serde_json::json!({"comments": []}).to_string()),
                 "comment" => Ok(String::new()),
                 other => panic!("unexpected tracker operation {other}"),
@@ -16156,22 +16152,15 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
             "{}",
             backend.body
         );
-        assert!(backend.body.contains(follow_up));
-        assert!(calls
-            .iter()
-            .any(|args| args[1] == "create" && args.last().unwrap().contains(source)));
-        assert!(calls.iter().any(|args| args[1] == "comment"
-            && args[2] == source
-            && args.last().unwrap().contains(follow_up)));
-        assert!(calls
-            .iter()
-            .any(|args| args[1] == "comment" && args[2] == follow_up));
-        for args in calls.iter().filter(|args| args[1] == "comment") {
-            let body = args.last().unwrap();
-            assert!(body.contains(result["pr_url"].as_str().unwrap()));
-            assert!(body.contains("Six remaining files need migration."));
-            assert!(body.len() < 2_000);
-        }
+        assert!(backend.body.contains(source), "{}", backend.body);
+        // The remaining scope lands on the source issue; no second issue is filed.
+        let comments: Vec<_> = calls.iter().filter(|args| args[1] == "comment").collect();
+        assert_eq!(comments.len(), 1, "{calls:?}");
+        assert_eq!(comments[0][2], source);
+        let body = comments[0].last().unwrap();
+        assert!(body.contains(result["pr_url"].as_str().unwrap()));
+        assert!(body.contains("Six remaining files need migration."));
+        assert!(body.len() < 2_000);
         let published_comments: Vec<_> = calls
             .iter()
             .filter(|args| args[1] == "comment")
@@ -16208,9 +16197,11 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
             aggregate.outcomes[0].outputs["review_form"]
         );
         assert_eq!(
-            test_lifecycle_store().read_record(run_id).unwrap().metadata["partial_delivery"]
-                ["follow_up_url"],
-            follow_up
+            test_lifecycle_store().read_record(run_id).unwrap().metadata["partial_delivery"],
+            serde_json::json!({
+                "remaining_scope": "Six remaining files need migration.",
+                "source": source,
+            })
         );
     });
 }
@@ -18467,6 +18458,42 @@ fn agent_task_cook_closes_only_task_and_instructed_issues_not_issue_body_prose()
             (Closes, "#11".to_string()),
             (Closes, "#5".to_string())
         ]
+    );
+}
+
+/// The source issue of a partial delivery holds its remaining scope, so a
+/// closing directive in the task no longer pins `Closes` for that issue.
+#[test]
+fn partial_delivery_unpins_the_closing_directive_of_its_source_issue_only() {
+    let target = tempfile::tempdir().unwrap();
+    homeboy_test_support::git::output(target.path(), &["init", "-q"]);
+    homeboy_test_support::git::output(
+        target.path(),
+        &["remote", "add", "origin", "https://github.com/o/r.git"],
+    );
+    let mut plan = batch_cook_options(
+        "partial-closure",
+        Arc::new(AcceptedDetachedAttemptDispatcher),
+    )
+    .identity
+    .initial_plan;
+    plan.tasks[0].instructions = "Closes #5 and fixes #7.".into();
+    let source = "https://github.com/o/r/issues/5";
+    let pinned = |partial_source| {
+        crate::agent_task_service::cook_promotion::cook_task_issue_relationships(
+            &[source.to_string()],
+            &plan,
+            target.path(),
+            partial_source,
+        )
+        .into_iter()
+        .map(|relationship| (relationship.reference, relationship.explicit_close))
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(pinned(None), [("#5".into(), true), ("#7".into(), true)]);
+    assert_eq!(
+        pinned(Some(source)),
+        [("#5".into(), false), ("#7".into(), true)]
     );
 }
 
