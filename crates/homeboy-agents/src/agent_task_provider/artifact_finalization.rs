@@ -1,3 +1,4 @@
+use crate::agent_task::WorkspaceEvidence;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -217,10 +218,7 @@ pub(crate) fn retain_declared_workspace_artifacts(
     let Some(workspace) = request.request.workspace.root.as_deref() else {
         return Ok(());
     };
-    let attestation = request
-        .request
-        .metadata
-        .get("cook_attempt_workspace_identity");
+    let attestation = WorkspaceEvidence::AttemptIdentity.get(&request.request.metadata);
 
     let workspace = Path::new(workspace);
     if attestation.is_some_and(|attestation| {
