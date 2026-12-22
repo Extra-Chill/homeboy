@@ -352,13 +352,6 @@ pub(crate) fn run_with_cook_progress_and_provenance(
             if cook_args.preview {
                 return run::preview_cook(*cook_args, provenance);
             }
-            // `--after` prerequisites hold the admitted Cook here, before it
-            // validates its source, resolves its base, or asks for capacity,
-            // so it starts on the base tip that carries them (#20593).
-            prerequisites::await_cook_prerequisites(&cook_args)?;
-            // Reject unsupported Cook source shapes before discovering a provider
-            // or preparing the local/Lab execution route.
-            run::validate_cook_admission(&mut cook_args.as_ref().clone(), provenance)?;
             run::run_cook(
                 *cook_args,
                 run::CookEntryContext {

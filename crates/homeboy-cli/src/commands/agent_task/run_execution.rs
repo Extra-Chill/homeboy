@@ -381,6 +381,10 @@ pub(crate) fn run_cook(
         progress,
         provenance,
     } = context;
+    // `--after` prerequisites hold every executing Cook here, local or Lab,
+    // before it validates its source, resolves its base, or asks for capacity,
+    // so it starts on the base tip that carries them (#20593, #20963).
+    super::prerequisites::await_cook_prerequisites(&args)?;
     let retained_gate_contract = args.gates.has_retained_contract();
     snapshot_cook_prompt(&mut args)?;
     let repository = prepare_cook_request(&mut args, provenance)?;
