@@ -178,6 +178,8 @@ mod tests {
                     run_id: None,
                     failure_fingerprint: None,
                     usage: None,
+                    started_at_ms: None,
+                    finished_at_ms: None,
                 }),
                 1,
             );
@@ -243,6 +245,8 @@ mod tests {
                         run_id,
                         failure_fingerprint: None,
                         usage: None,
+                        started_at_ms: None,
+                        finished_at_ms: None,
                     }),
                     at,
                 )
