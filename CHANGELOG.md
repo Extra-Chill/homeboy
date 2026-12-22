@@ -4,6 +4,16 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.0] - 2026-12-22
+
+### Added
+- make one release commit for a components: all run
+
+### Fixed
+- stop the dependency cache evicting itself on every monorepo run
+- reclaim runtime-tmp and controller-scratch with zero free inodes
+- let an operator retire feedback a green candidate already satisfies
+
 ## [0.564.0] - 2026-12-22
 
 ### Added
