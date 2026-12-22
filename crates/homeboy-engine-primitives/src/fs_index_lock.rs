@@ -84,20 +84,10 @@ impl FsIndexLock {
                 match fs::create_dir(&path) {
                     Ok(()) => Ok(Some(Self { path })),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
-                    Err(e) => Err(Error::internal_unexpected(format!(
-                        "Failed to acquire {} lock {}: {}",
-                        config.subject,
-                        path.display(),
-                        e
-                    ))),
+                    Err(e) => Err(acquire_error(&path, config, &e)),
                 }
             }
-            Err(e) => Err(Error::internal_unexpected(format!(
-                "Failed to acquire {} lock {}: {}",
-                config.subject,
-                path.display(),
-                e
-            ))),
+            Err(e) => Err(acquire_error(&path, config, &e)),
         }
     }
 
@@ -118,14 +108,7 @@ impl FsIndexLock {
                     remove_if_stale(&path, config)?;
                     thread::sleep(config.sleep);
                 }
-                Err(e) => {
-                    return Err(Error::internal_unexpected(format!(
-                        "Failed to acquire {} lock {}: {}",
-                        config.subject,
-                        path.display(),
-                        e
-                    )))
-                }
+                Err(e) => return Err(acquire_error(&path, config, &e)),
             }
         }
         Err(Error::internal_unexpected(format!(
@@ -145,6 +128,20 @@ impl Drop for FsIndexLock {
     fn drop(&mut self) {
         let _ = fs::remove_dir(&self.path);
     }
+}
+
+/// A full filesystem stays distinguishable so a cleanup that has to run there
+/// can take another path.
+fn acquire_error(path: &Path, config: FsIndexLockConfig, error: &std::io::Error) -> Error {
+    let message = format!(
+        "Failed to acquire {} lock {}: {error}",
+        config.subject,
+        path.display()
+    );
+    if homeboy_error::io_error_is_storage_exhausted(error) {
+        return Error::storage_exhausted(message, None);
+    }
+    Error::internal_unexpected(message)
 }
 
 /// Remove a lock directory whose mtime is older than `config.stale_after`.

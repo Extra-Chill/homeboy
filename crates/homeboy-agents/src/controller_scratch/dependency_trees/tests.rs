@@ -170,6 +170,23 @@ fn a_finished_dirty_workspace_loses_only_its_dependency_trees() {
     assert!(workspace.join("deps/index.js").exists());
 }
 
+/// #20938: recording progress needs an inode, freeing one must not.
+#[test]
+fn a_full_filesystem_does_not_stop_dependency_tree_reclamation() {
+    let fixture = fixture();
+    let first = fixture.finished_attempt("first");
+    let second = fixture.finished_attempt("second");
+
+    let output =
+        crate::controller_scratch::tests::with_exhausted_index_writes(|| run_cleanup(true));
+
+    assert_eq!(output.dependency_trees.removed_count, 4);
+    for workspace in [&first, &second] {
+        assert!(!workspace.join("deps").exists());
+        assert_work_is_kept(workspace);
+    }
+}
+
 #[test]
 fn a_workspace_that_can_still_be_used_is_untouched() {
     let fixture = fixture();
