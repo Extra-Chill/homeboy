@@ -21,8 +21,7 @@ use crate::agent_task_lifecycle::cook_run_state::classify_liveness;
 use crate::agent_task_lifecycle::run_owner::SupervisorJobs;
 
 use super::discovery::{
-    discover_runs, discover_runs_in_store, liveness_stale_reason, run_source,
-    AgentTaskDiscoveryFilter, AgentTaskLiveness,
+    discover_runs, liveness_stale_reason, run_source, AgentTaskDiscoveryFilter, AgentTaskLiveness,
 };
 
 /// Report returned by [`reconcile_stale_active_runs`]. Records stale-run
@@ -192,21 +191,17 @@ fn converge(
         }));
         true
     })?;
-    let mut record = agent_task_lifecycle::exact_record_in_store(store, run_id)?;
-    agent_task_lifecycle::reconcile_runner_job_state_in_store(store, &mut record, false)?;
     converge_local()
 }
 
 /// What scoped reconciliation does with one converged record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReconcileVerdict {
-    /// Terminal, or an owner is still live: nothing to do.
+    /// Terminal, still owned, or queued daemon work: nothing to do.
     Live,
     /// The runner settles this run. Carries the runner job evidence reason
     /// when that evidence, rather than an accepted handoff, retained it.
     RunnerOwned { reason: Option<&'static str> },
-    /// Return an orphaned unmaterialized Cook admission to the daemon queue.
-    Requeue,
     /// Terminalize an expired detached Cook admission.
     ExpireAdmission,
     /// Cancel the run through the lifecycle cancel path.
@@ -343,7 +338,6 @@ fn pre_spawn_driver_liveness(
 pub(crate) fn reconcile_verdict(
     record: &AgentTaskRunRecord,
     evidence: &ReconcileEvidence,
-    _now: chrono::DateTime<chrono::Utc>,
 ) -> ReconcileVerdict {
     if record.state().is_terminal() || !evidence.liveness.is_reconcilable() {
         return ReconcileVerdict::Live;
@@ -380,12 +374,11 @@ pub(crate) fn reconcile_verdict(
             ),
         };
     }
-    // A queued Cook admission is durable daemon work. If the exact step that
-    // claimed it exited before materializing anything, return it to the
-    // daemon's admission queue rather than failing it as an ownerless handoff
-    // (#18377).
+    // A queued Cook admission is durable daemon work, never an ownerless
+    // handoff to fail (#18377). Status convergence requeues it; one still
+    // orphaned here has its subject lock held, so it is owned.
     if evidence.orphaned_admission {
-        return ReconcileVerdict::Requeue;
+        return ReconcileVerdict::Live;
     }
     if evidence.expired_admission {
         return ReconcileVerdict::ExpireAdmission;
@@ -402,22 +395,14 @@ pub(crate) fn reconcile_verdict(
     }
 }
 
-/// Read back the durable record and its active discovery projection after an
-/// apply. A successful reconcile must mean the selected record is no longer a
-/// blocking projection, not merely that its cancellation write returned.
+/// Read back the durable record and its runner projection after an apply. A
+/// successful reconcile must mean the selected record is no longer a blocking
+/// projection, not merely that its cancellation write returned.
 fn verified_reconciled_status(
     lifecycle_store: &LifecycleStore,
     run_id: &str,
 ) -> Result<AgentTaskRunRecord> {
     let record = rooted_status(lifecycle_store, run_id, true)?;
-    let remains_active = discover_runs_in_store(
-        lifecycle_store,
-        AgentTaskDiscoveryFilter::Active,
-        Default::default(),
-    )?
-    .runs
-    .into_iter()
-    .any(|run| run.run_id == run_id);
     // Only an accepted runner job leaves a projection behind. A submission that
     // never obtained a job identity has nothing for the runner to resolve, so
     // requiring an Idle report would make it permanently unreconcilable.
@@ -428,16 +413,15 @@ fn verified_reconciled_status(
                 || agent_task_lifecycle::runner_live_job_authority(runner_id)
                     == agent_task_lifecycle::RunnerLiveJobAuthority::Idle
         });
-    verify_reconciled_postcondition(&record, remains_active, runner_projection_resolved)?;
+    verify_reconciled_postcondition(&record, runner_projection_resolved)?;
     Ok(record)
 }
 
 pub(super) fn verify_reconciled_postcondition(
     record: &AgentTaskRunRecord,
-    remains_active: bool,
     runner_projection_resolved: bool,
 ) -> Result<()> {
-    if record.state().is_terminal() && !remains_active && runner_projection_resolved {
+    if record.state().is_terminal() && runner_projection_resolved {
         return Ok(());
     }
 
@@ -445,9 +429,7 @@ pub(super) fn verify_reconciled_postcondition(
         "agent-task reconciliation did not satisfy its postcondition for `{}`: durable state is {}, unresolved projection remains {}",
         record.run_id,
         run_state_label(record.state()),
-        if remains_active {
-            "in active discovery"
-        } else if !runner_projection_resolved {
+        if !runner_projection_resolved {
             "on the runner"
         } else {
             "non-terminal"
@@ -843,7 +825,7 @@ pub(crate) fn reconcile_run_in_store(
         authorization: if dry_run { "preview" } else { "explicit-apply" },
         dry_run,
         considered: runs.len() - count(&["no-op"]),
-        reconciled: count(&["reconciled", "requeued"]),
+        reconciled: count(&["reconciled"]),
         failed: count(&["failed"]),
         runs,
     })
@@ -888,9 +870,8 @@ fn reconcile_exact_run(
         }
         return Ok(run);
     }
-    let now = chrono::Utc::now();
-    let evidence = ReconcileEvidence::gather(store, &record, &live_supervisors, now);
-    let verdict = reconcile_verdict(&record, &evidence, now);
+    let evidence = ReconcileEvidence::gather(store, &record, &live_supervisors, chrono::Utc::now());
+    let verdict = reconcile_verdict(&record, &evidence);
     (run.action, run.authoritative_state, run.error) =
         apply_verdict(store, run_id, &record, &verdict, &evidence, dry_run)?;
     run.liveness = evidence.liveness;
@@ -925,15 +906,6 @@ fn apply_verdict(
         ReconcileVerdict::Live | ReconcileVerdict::RunnerOwned { .. } => ("no-op", state, None),
         _ if dry_run => ("would-reconcile", state, None),
         ReconcileVerdict::Refuse { reason } => ("failed", state, Some(reason.clone())),
-        ReconcileVerdict::Requeue => {
-            match agent_task_lifecycle::requeue_orphaned_unmaterialized_cook_admission_in_store(
-                store, run_id,
-            ) {
-                Ok(true) => ("requeued", current()?, None),
-                Ok(false) => ("no-op", current()?, None),
-                Err(error) => failed(error),
-            }
-        }
         ReconcileVerdict::ExpireAdmission => {
             match agent_task_lifecycle::expire_detached_cook_admission_in_store(store, run_id) {
                 Ok(true) => verified(state),
@@ -1026,6 +998,7 @@ mod tests {
         crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
             .expect("lifecycle store")
     }
+    use super::super::discovery::discover_runs_in_store;
     use super::*;
     use crate::agent_task_scheduler::AgentTaskPlan;
     use homeboy_core::test_support::with_isolated_home;
@@ -1044,14 +1017,13 @@ mod tests {
 
     /// The scoped verdict for a record re-read after a stale discovery snapshot.
     fn fenced_verdict(record: &agent_task_lifecycle::AgentTaskRunRecord) -> ReconcileVerdict {
-        let now = chrono::Utc::now();
         let evidence = ReconcileEvidence::gather(
             &test_lifecycle_store(),
             record,
             &SupervisorJobs::read(),
-            now,
+            chrono::Utc::now(),
         );
-        reconcile_verdict(record, &evidence, now)
+        reconcile_verdict(record, &evidence)
     }
 
     /// Evidence with the given liveness and no runner probe results.
@@ -1098,7 +1070,6 @@ mod tests {
     #[test]
     fn verdict_follows_liveness_for_unbound_records() {
         with_isolated_home(|_| {
-            let now = chrono::Utc::now();
             let record = verdict_record("verdict-liveness", |_| {});
             let mut suspect = verdict_evidence(AgentTaskLiveness::Suspect);
             suspect.stale_reason = None;
@@ -1120,7 +1091,7 @@ mod tests {
                     },
                 ),
             ] {
-                assert_eq!(reconcile_verdict(&record, &evidence, now), expected);
+                assert_eq!(reconcile_verdict(&record, &evidence), expected);
             }
 
             // A terminal record is never reconciled again, whatever its evidence.
@@ -1132,7 +1103,7 @@ mod tests {
             )
             .expect("cancelled");
             assert_eq!(
-                reconcile_verdict(&cancelled, &verdict_evidence(AgentTaskLiveness::Stale), now),
+                reconcile_verdict(&cancelled, &verdict_evidence(AgentTaskLiveness::Stale)),
                 ReconcileVerdict::Live
             );
         });
@@ -1149,14 +1120,14 @@ mod tests {
                 agent_task_lifecycle::RunnerJobObservation::Terminal,
             ));
             evidence.runner_released = false;
-            let verdict = reconcile_verdict(&record, &evidence, chrono::Utc::now());
+            let verdict = reconcile_verdict(&record, &evidence);
             assert!(
                 matches!(&verdict, ReconcileVerdict::Refuse { reason } if reason.contains("runner `lab`")),
                 "{verdict:?}"
             );
             evidence.runner_released = true;
             assert_eq!(
-                reconcile_verdict(&record, &evidence, chrono::Utc::now()),
+                reconcile_verdict(&record, &evidence),
                 ReconcileVerdict::Cancel {
                     reason: "runner_job_terminal".to_string()
                 }
@@ -1165,7 +1136,7 @@ mod tests {
     }
 
     #[test]
-    fn verdict_requeues_an_orphaned_unmaterialized_admission() {
+    fn verdict_keeps_an_orphaned_unmaterialized_admission_live() {
         with_isolated_home(|_| {
             let run_id = "verdict-requeue";
             let plan = AgentTaskPlan::new("reconcile-verdict-plan", Vec::new());
@@ -1192,11 +1163,14 @@ mod tests {
                     &ReconcileEvidence {
                         orphaned_admission: true,
                         ..verdict_evidence(AgentTaskLiveness::Stale)
-                    },
-                    chrono::Utc::now()
+                    }
                 ),
-                ReconcileVerdict::Requeue
+                ReconcileVerdict::Live
             );
+            // Apply requeues it during convergence, so a preview has no
+            // separate reconcile action to announce.
+            let preview = reconcile_run(run_id, true).expect("preview");
+            assert_eq!(preview.runs[0].action, "no-op", "{preview:?}");
         });
     }
 
