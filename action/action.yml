@@ -53,7 +53,7 @@ inputs:
 
   # ── Commands ──
   commands:
-    description: 'Override commands to run. If empty, inferred from event context: PR/push/manual → review lint,review test; cron → release.'
+    description: 'Override commands to run. If empty, inferred from event context: PR/push/manual → review lint,review test; cron → release. `none` provisions Homeboy, extensions and runtimes without running a command.'
     required: false
     default: ''
   component:

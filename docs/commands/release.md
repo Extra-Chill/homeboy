@@ -121,6 +121,7 @@ Use independent releases for CI-owned, protected-branch, or staged releases.
 - `--package-only`: Regenerate release assets for an existing tag at the checked-out commit; use with `--head --tag <TAG> --apply`
 - `--tag <TAG>`: Existing release tag to use with `--package-only`
 - `--head`: Finish a release at its tagged commit or tag and finish a verified protected-branch release PR merge
+- `--single-push`: Release several components of one repository with one release commit and one push; see [Release several components with one push](#release-several-components-with-one-push)
 - `--from-artifacts <DIR>`: With `--head`, attach/publish existing artifacts from a source-authority manifest in this directory instead of running `release.package`
 - `--skip-checks`: Skip pre-release lint/test checks
 - `--bump <BUMP>`: Force `major`, `minor`, `patch`, or an explicit version like `2.0.0`
@@ -295,6 +296,31 @@ homeboy release <component_id> --head --package-only --tag v1.2.3 --apply
 # GitHub Release and run publish hooks without re-tagging.
 homeboy release <component_id> --head --from-artifacts ./artifacts --skip-checks --apply
 ```
+
+### Release several components with one push
+
+```bash
+homeboy release plugins/a plugins/b plugins/c --single-push --apply
+```
+
+Creates one release commit with every component's version bump and changelog
+entries, points each component's tag at it, then pushes the default branch and
+all tags in one atomic push. Targets are component IDs or
+directories of the same repository. The checkout must be clean, on the default
+branch, and without unpushed commits; Homeboy moves it to the remote tip first.
+
+- The subject names the releases, such as
+  `release: events v0.191.0, users v0.97.0`, and ends in `and N more` when it
+  would get long. The body lists every component, version and tag.
+- When only one component releases, the commit keeps the single-component format.
+- A component that fails preparation leaves no change or tag. The others ship.
+- If the branch moved before the push, the commit and tags are recreated on the
+  new tip and pushed again, up to 5 attempts. Any other rejection is not retried.
+  A push that never lands leaves no local or remote tags.
+- Pushed components report `status: "pushed"` and count under `pushed` in the
+  batch summary. Nothing is packaged or published yet: check out each tag and run
+  `homeboy release <component> --head --apply`. Declared release gates still run
+  against a packaged artifact before the tag.
 
 ### Recover an unpushed sibling tag
 

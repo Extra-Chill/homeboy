@@ -4,14 +4,257 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).with_name('run-monorepo-releases.py').resolve()
 spec = importlib.util.spec_from_file_location('monorepo', SCRIPT)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+
+
+def component_steps(steps):
+    """The steps that release a component, without the provisioning-only ones."""
+    return [s for s in steps if 'uses' in s and s['with']['commands'] == 'release']
+
+
+# Stands in for the Homeboy CLI: --single-push releases every directory in one
+# commit and one atomic push, a plain release commits and pushes one component,
+# --head only finishes a tag.
+FAKE_HOMEBOY = r"""#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+git = lambda *a: subprocess.run(['git', *a], check=True, capture_output=True, text=True).stdout.strip()
+args = sys.argv[1:]
+if '--help' in args:
+    print('--head' if os.environ.get('OLD_HOMEBOY') else '--head --single-push')
+    sys.exit()
+output, args = args[1], args[3:]
+def bump(path):
+    name = pathlib.Path(path).name
+    if name in os.environ.get('BROKEN', '').split():
+        return {'component_id': name, 'status': 'failed', 'error': 'no version', 'result': None}
+    tag = f'{name}-v1.1.0'
+    pathlib.Path(path, 'VERSION').write_text('1.1.0')
+    git('add', path)
+    return {'component_id': name, 'status': 'pushed', 'error': None, 'result': {
+        'new_version': '1.1.0', 'tag': tag, 'bump_type': 'minor'}}
+if '--single-push' in args:
+    if os.environ.get('REFUSE'):
+        result = {'success': False, 'error': {'message': 'refused'}}
+    else:
+        items = [bump(path) for path in args[:args.index('--single-push')]]
+        tags = [i['result']['tag'] for i in items if i['result']]
+        names = [i['component_id'] for i in items if i['result']]
+        git('commit', '-qm', 'release: ' + ', '.join(f'{name} v1.1.0' for name in names))
+        for tag in tags:
+            git('tag', tag)
+        git('push', '--atomic', 'origin', 'HEAD:main', *tags)
+        result = {'success': True, 'data': {'result': {'results': items}}}
+elif '--head' in args:
+    tag = f'{args[0]}-v1.1.0'
+    assert tag in git('tag', '--points-at', 'HEAD').split()
+    result = {'success': True, 'data': {'result': {
+        'new_version': '1.1.0', 'tag': tag, 'bump_type': 'head'}}}
+else:
+    item = bump(args[args.index('--path') + 1])
+    git('commit', '-qm', f"release({item['component_id']}): v1.1.0")
+    git('tag', item['result']['tag'])
+    git('push', '--atomic', 'origin', 'HEAD:main', item['result']['tag'])
+    result = {'success': True, 'data': {'result': item['result']}}
+pathlib.Path(output).write_text(json.dumps(result))
+sys.exit(0 if result['success'] else 1)
+"""
+
+
+class Runner:
+    """Executes a generated composite the way Actions does, on a real checkout."""
+
+    def __init__(self, root, broken_publish=(), **env):
+        self.root, self.broken_publish = Path(root), broken_publish
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        (bin_dir / 'homeboy').write_text(FAKE_HOMEBOY)
+        (bin_dir / 'homeboy').chmod(0o755)
+        self.repo, self.remote = self.root / 'repo', self.root / 'remote.git'
+        self.git = lambda *a, cwd=self.repo: subprocess.run(
+            ['git', *a], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+        self.git('init', '-q', '--bare', '-b', 'main', str(self.remote), cwd=self.root)
+        hook = self.remote / 'hooks' / 'post-receive'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text('#!/bin/sh\ngrep refs/heads/main >> main-updates; true\n')
+        hook.chmod(0o755)
+        self.git('init', '-q', '-b', 'main', str(self.repo), cwd=self.root)
+        self.git('config', 'user.email', 't@example.test')
+        self.git('config', 'user.name', 'T')
+        for name in 'abc':
+            (self.repo / name).mkdir()
+            (self.repo / name / 'homeboy.json').write_text(json.dumps({'id': name}))
+        (self.repo / '.git/info/exclude').write_text('.homeboy-monorepo*/\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'feat: init')
+        self.git('remote', 'add', 'origin', str(self.remote))
+        self.git('push', '-q', '-u', 'origin', 'main')
+        (self.remote / 'main-updates').unlink()
+        self.env = dict(os.environ, RELEASE_INPUTS=json.dumps({'components': 'all'}),
+                        GITHUB_OUTPUT=str(self.root / 'output'), RUNNER_TEMP=str(self.root),
+                        GITHUB_WORKSPACE=str(self.repo),
+                        PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", **env)
+        for name in ('GITHUB_REPOSITORY', 'GITHUB_STEP_SUMMARY', 'GH_TOKEN'):
+            self.env.pop(name, None)
+
+    def script(self, command):
+        return subprocess.run(['python3', str(SCRIPT), command], cwd=self.repo, env=self.env,
+                              capture_output=True, text=True)
+
+    def evaluate(self, expression, steps):
+        def value(match):
+            state = steps.get(match[1], {})
+            return repr(state.get('outcome', '') if match[2] == 'outcome'
+                        else state.get('outputs', {}).get(match[3], ''))
+        code = re.sub(r'steps\.(\w+)\.(outcome|outputs\.([\w-]+))', value, expression)
+        code = code.replace('!cancelled()', 'True').replace('always()', 'True')
+        return eval(code.replace('&&', ' and ').replace('||', ' or '))
+
+    def expand(self, text, steps):
+        def value(match):
+            if match[1].startswith('env.'):
+                return ''
+            found = self.evaluate(match[1], steps)
+            return str(found).lower() if isinstance(found, bool) else found
+        return re.sub(r'\$\{\{ (.*?) \}\}', value, text)
+
+    def step(self, step, steps):
+        """(succeeded, outputs) of one step."""
+        output = self.root / 'step-output'
+        output.write_text('')
+        env = dict(self.env, GITHUB_OUTPUT=str(output))
+        if 'uses' in step:
+            given = {key: self.expand(value, steps) for key, value in step['with'].items()}
+            if given['commands'] == 'none':
+                return True, {}
+            if given['release-head'] == 'true' and given['component'] in self.broken_publish:
+                return False, {}
+            command = ['bash', str(SCRIPT.with_name('run-release.sh'))]
+            env.update(COMPONENT_DIR=given['component'], COMPONENT_NAME=given['component'],
+                       RELEASE_HEAD=given['release-head'], RELEASE_SKIP_GITHUB_RELEASE='true')
+        else:
+            command = ['bash', '-c', step['run'].replace(module.SCRIPT, f'python3 {SCRIPT}')]
+            env.update({key: self.expand(value, steps)
+                        for key, value in step.get('env', {}).items()})
+        done = subprocess.run(command, cwd=self.repo, env=env, capture_output=True, text=True)
+        self.log += done.stdout + done.stderr
+        return done.returncode == 0, dict(
+            line.split('=', 1) for line in output.read_text().splitlines() if '=' in line)
+
+    def release(self):
+        """Run the whole monorepo job; returns (exit code, rows by component)."""
+        self.log = ''
+        generated = self.script('generate')
+        assert generated.returncode == 0, generated.stderr
+        action = json.loads((self.repo / '.homeboy-monorepo/action.yml').read_text())
+        steps = {}
+        for step in action['runs']['steps']:
+            condition = step.get('if', '${{ True }}')[4:-3]
+            if not self.evaluate(condition, steps):
+                outcome, outputs = 'skipped', {}
+            else:
+                succeeded, outputs = self.step(step, steps)
+                outcome = 'success' if succeeded else 'failure'
+                assert succeeded or step.get('continue-on-error'), (step, self.log)
+            if 'id' in step:
+                steps[step['id']] = {'outcome': outcome, 'outputs': outputs}
+        finished = self.script('finish')
+        rows = json.loads((self.root / 'homeboy-monorepo-releases.json').read_text())
+        return finished.returncode, {row['component']: row for row in rows}
+
+    def main_updates(self):
+        log = self.remote / 'main-updates'
+        return len(log.read_text().splitlines()) if log.exists() else 0
+
+    def remote_tags(self):
+        return self.git('tag', '--merged', 'main', cwd=self.remote).split()
+
+
+class SharedPushTests(unittest.TestCase):
+    """homeboy#20998: one run moves the release branch once."""
+
+    def runner(self, **options):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        return Runner(directory.name, **options)
+
+    def test_components_release_with_one_update_of_main(self):
+        run = self.runner()
+        code, rows = run.release()
+        self.assertEqual(code, 0, run.log)
+        self.assertEqual(run.main_updates(), 1)
+        self.assertEqual(run.remote_tags(), ['a-v1.1.0', 'b-v1.1.0', 'c-v1.1.0'])
+        for name in 'abc':
+            self.assertEqual(rows[name], {'component': name, 'released': True,
+                                          'version': '1.1.0', 'tag': f'{name}-v1.1.0',
+                                          'bump': 'minor', 'skipped_reason': ''})
+        self.assertEqual(run.git('rev-parse', '--abbrev-ref', 'HEAD'), 'main')
+        # One commit carries every tag.
+        released = run.git('rev-parse', 'main', cwd=run.remote)
+        self.assertEqual(run.git('log', '--format=%s', 'main', cwd=run.remote).splitlines(),
+                         ['release: a v1.1.0, b v1.1.0, c v1.1.0', 'feat: init'])
+        self.assertEqual(run.git('tag', '--points-at', released, cwd=run.remote).split(),
+                         ['a-v1.1.0', 'b-v1.1.0', 'c-v1.1.0'])
+        # That commit is no unreleased work, neither for catch-up nor the next run.
+        self.assertEqual(run.script('catch-up').returncode, 0)
+        catch_up = json.loads((run.repo / '.homeboy-monorepo-catch-up/action.yml').read_text())
+        self.assertEqual(component_steps(catch_up['runs']['steps']), [])
+        shutil.rmtree(run.repo / '.homeboy-monorepo')
+        code, rows = run.release()
+        self.assertEqual(code, 0, run.log)
+        self.assertEqual({row['skipped_reason'] for row in rows.values()},
+                         {'no-releasable-commits'})
+        self.assertEqual(run.main_updates(), 1)
+        self.assertEqual(run.git('rev-parse', 'main', cwd=run.remote), released)
+
+    def test_failed_preparation_does_not_stop_the_others(self):
+        run = self.runner(BROKEN='b')
+        code, rows = run.release()
+        self.assertEqual(code, 1)
+        self.assertEqual(run.main_updates(), 1)
+        self.assertEqual(run.remote_tags(), ['a-v1.1.0', 'c-v1.1.0'])
+        self.assertEqual([rows[name]['released'] for name in 'abc'], [True, False, True])
+        self.assertEqual(rows['b']['skipped_reason'], 'release-failed')
+
+    def test_failure_after_the_push_is_reported_with_its_tag(self):
+        run = self.runner(broken_publish=('b',))
+        code, rows = run.release()
+        self.assertEqual(code, 1)
+        self.assertEqual([rows[name]['released'] for name in 'abc'], [True, False, True])
+        self.assertEqual(rows['b']['skipped_reason'], 'release-failed')
+        self.assertEqual(rows['b']['tag'], 'b-v1.1.0')
+
+    def test_older_homeboy_releases_one_component_per_push(self):
+        run = self.runner(OLD_HOMEBOY='1')
+        code, rows = run.release()
+        self.assertEqual(code, 0, run.log)
+        self.assertEqual(run.main_updates(), 3)
+        self.assertEqual(run.remote_tags(), ['a-v1.1.0', 'b-v1.1.0', 'c-v1.1.0'])
+        self.assertTrue(all(row['released'] for row in rows.values()))
+
+    def test_refused_shared_push_falls_back_to_one_component_per_push(self):
+        run = self.runner(REFUSE='1')
+        code, rows = run.release()
+        self.assertEqual(code, 0, run.log)
+        self.assertEqual(run.main_updates(), 3)
+
+    def test_dry_run_never_plans_a_push(self):
+        run = self.runner()
+        run.env['RELEASE_INPUTS'] = json.dumps({'components': 'all', 'dry-run': True})
+        self.assertEqual(run.script('generate').returncode, 0)
+        action = json.loads((run.repo / '.homeboy-monorepo/action.yml').read_text())
+        self.assertNotIn('prepare', [s.get('id') for s in action['runs']['steps']])
+        self.assertEqual({s['with']['release-dry-run']
+                          for s in component_steps(action['runs']['steps'])}, {'true'})
 
 
 class MonorepoTests(unittest.TestCase):
@@ -31,7 +274,7 @@ class MonorepoTests(unittest.TestCase):
                            GITHUB_OUTPUT=str(Path(tmp, 'output')), RUNNER_TEMP=tmp)
                 subprocess.run(['python3', str(SCRIPT), 'generate'], env=env, check=True)
                 action = json.loads(Path('.homeboy-monorepo/action.yml').read_text())
-                release_steps = [s for s in action['runs']['steps'] if 'uses' in s]
+                release_steps = component_steps(action['runs']['steps'])
                 self.assertEqual([s['with']['component'] for s in release_steps],
                                  ['a-skip', 'b-fail', 'c-later'])
                 for step in release_steps:
@@ -112,7 +355,7 @@ class MonorepoTests(unittest.TestCase):
                 env.pop('GITHUB_REPOSITORY', None)  # no release API lookups
                 subprocess.run(['python3', str(SCRIPT), 'generate'], env=env, check=True)
                 action = json.loads(Path('.homeboy-monorepo/action.yml').read_text())
-                release_steps = [s for s in action['runs']['steps'] if 'uses' in s]
+                release_steps = component_steps(action['runs']['steps'])
                 self.assertEqual([s['with']['component'] for s in release_steps],
                                  ['changed', 'untagged'])
                 for index, component in ((0, 'changed'), (2, 'untagged')):
@@ -193,6 +436,29 @@ class MonorepoTests(unittest.TestCase):
                     self.assertEqual(rows[name]['skipped_reason'], 'no-releasable-commits')
             finally:
                 os.chdir(old)
+
+    def test_pushed_release_without_a_github_release_is_finished_on_a_later_run(self):
+        missing = module.MISSING
+        cases = [
+            # (counts for newest, previous; only tag is a release commit) -> repaired
+            ((missing, 1), None, True),
+            ((missing, 0), None, True),
+            ((missing, missing), None, False),  # never creates GitHub Releases
+            ((None, 1), None, False),
+            ((missing,), 'release(x): v1.0.0', True),
+            ((missing,), 'release: w v2.0.0, x v1.0.0', True),
+            ((missing,), 'chore: tag by hand', False),
+        ]
+        for counts, subject, repaired in cases:
+            with self.subTest(counts=counts, subject=subject):
+                tags = ['x-v1.0.1', 'x-v1.0.0'][:len(counts)]
+                with mock.patch.object(module, 'release_tags', return_value=tags), \
+                     mock.patch.object(module, 'release_asset_count',
+                                       side_effect=dict(zip(tags, counts)).get), \
+                     mock.patch.object(module.subprocess, 'run',
+                                       return_value=mock.Mock(stdout=subject)):
+                    self.assertEqual(module.incomplete_release('x'),
+                                     tags[0] if repaired else None)
 
     def test_commit_landing_mid_run_never_ends_success_half_released(self):
         """homeboy#20795: users was planned, events was not; a commit touching

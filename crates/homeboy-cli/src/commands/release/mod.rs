@@ -228,6 +228,15 @@ pub struct ReleaseExecuteArgs {
     #[arg(long)]
     head: bool,
 
+    /// Update the default branch once for every listed component of one
+    /// repository: create one release commit that carries every component's
+    /// version bump and tag, then push it with the tags in one atomic push.
+    /// Stops there; finish each pushed release at its tag with --head. Accepts
+    /// component directories as well as IDs, and moves the checkout to the
+    /// remote tip of the default branch.
+    #[arg(long, conflicts_with_all = ["path", "recover", "retag", "head", "protected_branch", "from_artifacts", "package_only", "deploy", "cascade", "owner_run_ref", "preflight_runner"])]
+    single_push: bool,
+
     /// Prepare a release pull request instead of directly updating the default branch.
     /// After the PR merges, check out its merge or squash commit and run --head --apply.
     #[arg(long)]
@@ -482,6 +491,7 @@ impl ReleaseExecuteArgs {
             from_artifacts: self.from_artifacts.clone(),
             protected_branch: self.protected_branch,
             protected_branch_resume: false,
+            prepare_only: false,
         }
     }
 
@@ -1256,7 +1266,7 @@ fn run_execute(args: ReleaseExecuteArgs) -> CmdResult<ReleaseCommandOutput> {
     if args.package_only {
         validate_package_only_intent(&args, &component_ids)?;
     }
-    if component_ids.len() > 1
+    if (component_ids.len() > 1 || args.single_push)
         && (args.preflight_runner.is_some()
             || matches!(args.preflight_placement, ReleasePreflightPlacementArg::Lab))
     {
@@ -1270,7 +1280,7 @@ fn run_execute(args: ReleaseExecuteArgs) -> CmdResult<ReleaseCommandOutput> {
     // A component whose CI owns its releases (`release.owner: ci`) is reported
     // before portable preflight dispatches any gate (#15896). The release
     // crate repeats this check, so batch and library callers defer as well.
-    if component_ids.len() == 1 && !args.recover && !args.package_only {
+    if component_ids.len() == 1 && !args.recover && !args.package_only && !args.single_push {
         let probe = ReleaseCommandInput {
             component_id: component_ids[0].clone(),
             path_override: args.path.clone(),
@@ -1290,7 +1300,7 @@ fn run_execute(args: ReleaseExecuteArgs) -> CmdResult<ReleaseCommandOutput> {
             ));
         }
     }
-    let readiness = if component_ids.len() == 1 {
+    let readiness = if component_ids.len() == 1 && !args.single_push {
         run_portable_preflight(&args, &component_ids[0], skip_checks, &skip_checks_granular)?
     } else {
         None
@@ -1328,7 +1338,7 @@ fn run_execute(args: ReleaseExecuteArgs) -> CmdResult<ReleaseCommandOutput> {
     }
 
     // Single component: use the original single-release flow
-    if component_ids.len() == 1 {
+    if component_ids.len() == 1 && !args.single_push {
         let component_id = &component_ids[0];
         let input = ReleaseCommandInput {
             component_id: component_id.clone(),
@@ -1429,6 +1439,7 @@ fn run_execute(args: ReleaseExecuteArgs) -> CmdResult<ReleaseCommandOutput> {
             from_artifacts: None,
             protected_branch: false,
             protected_branch_resume: false,
+            prepare_only: false,
         },
         skip_github_release: args.no_github_release,
         git_identity: args.git_identity.clone(),
@@ -1436,14 +1447,20 @@ fn run_execute(args: ReleaseExecuteArgs) -> CmdResult<ReleaseCommandOutput> {
         readiness: None,
     };
 
-    let batch_result = release::run_batch(&component_ids, &input_template);
+    let batch_result = if args.single_push {
+        release::run_single_push(&component_ids, &input_template)?
+    } else {
+        release::run_batch(&component_ids, &input_template)
+    };
     // A batch that produced zero releases (all components skipped, none failed)
     // exits with the dedicated skip code so the envelope reports success:false —
     // matching single-release behavior (issue #4316). A batch with at least one
     // real release exits 0; any failure exits 1.
     let exit_code = if batch_result.summary.failed > 0 {
         1
-    } else if batch_result.summary.released == 0 && batch_result.summary.skipped > 0 {
+    } else if batch_result.summary.released + batch_result.summary.pushed == 0
+        && batch_result.summary.skipped > 0
+    {
         release::SKIPPED_RELEASE_EXIT_CODE
     } else {
         0
@@ -1974,7 +1991,9 @@ fn validate_positional_component_ids(
     args: &ReleaseExecuteArgs,
     component_ids: &[String],
 ) -> homeboy::core::Result<()> {
-    if args.project.is_some() || args.components.len() < 2 {
+    // `--single-push` also takes directories and reports each target that does
+    // not resolve as its own failure.
+    if args.project.is_some() || args.components.len() < 2 || args.single_push {
         return Ok(());
     }
 
@@ -2024,6 +2043,7 @@ mod tests {
             owner_run_ref: None,
             retag: false,
             head: false,
+            single_push: false,
             protected_branch: false,
             from_artifacts: None,
             package_only: false,
