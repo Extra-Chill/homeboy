@@ -4,6 +4,15 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.563.2] - 2026-12-22
+
+### Changed
+- prepared base and gate baselines as typed fields
+
+### Fixed
+- let recover reach its step on hosts that deny local placement
+- send failing tests to the next attempt despite an earlier setup error
+
 ## [0.563.1] - 2026-12-22
 
 ### Fixed
