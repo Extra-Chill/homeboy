@@ -5104,9 +5104,7 @@ fn discovery_runner_backed_run_emits_runner_scoped_commands() {
         agent_task_lifecycle::rewrite_record_for_test("run-runner-commands", |record| {
             agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
             record.tasks[0].set_state_for_test(ControlPlaneState::Running);
-            record.metadata = serde_json::json!({
-                "runner_id": "homeboy-lab",
-            });
+            record.set_runner_binding_for_test(Some("homeboy-lab"), None);
         })
         .expect("runner-backed record stored");
 
