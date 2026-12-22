@@ -4,6 +4,17 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.562.1] - 2026-12-22
+
+### Changed
+- drop runner-binding metadata copies in favour of lab_handoff, runner_job_terminal and run_owners
+- execution scheduling and step failure state as typed fields
+- release recorded Cook reservations without loading payloads
+
+### Fixed
+- accept a v-prefixed --version
+- adopt a candidate from its clean base and name paths blocking adoption
+
 ## [0.562.0] - 2026-12-22
 
 ### Added
