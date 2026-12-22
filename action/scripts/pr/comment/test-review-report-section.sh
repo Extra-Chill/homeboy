@@ -36,20 +36,14 @@ trap 'rm -rf "${fake_bin}"' EXIT
 cat > "${fake_bin}/homeboy" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${HOMEBOY_REVIEW_CALL_LOG}"
-if [ "${HOMEBOY_REVIEW_OUTPUT_MODE:-}" = "custom" ]; then
-  printf 'Custom core-rendered markdown without action-side shape coupling\n'
-  exit 0
-fi
-printf ':zap: Scope: **changed files only** (since `origin/main`)\n\n'
-printf '> :warning: **binary-source:** fallback release binary (source build failed)\n\n'
-printf '**2** finding(s) across 2 stage(s)\n\n'
-printf ':x: **lint** — failed (2 finding(s))\n'
-exit 1
 SH
 chmod +x "${fake_bin}/homeboy"
 
 export PATH="${fake_bin}:${PATH}"
 export HOMEBOY_REVIEW_CALL_LOG="${fake_bin}/review.log"
+: > "${HOMEBOY_REVIEW_CALL_LOG}"
+export OUTPUT_DIR="${fake_bin}/results"
+mkdir -p "${OUTPUT_DIR}"
 export GITHUB_ACTION_PATH="${ROOT}"
 export COMMANDS="review lint,review test"
 export RESULTS='{"review lint":"fail","review test":"pass"}'
@@ -72,39 +66,57 @@ export DIGEST_FILE=""
 source "${ROOT}/scripts/core/lib.sh"
 source "${ROOT}/scripts/pr/comment/sections.sh"
 
-build_section_body
+# Result files use the shape `homeboy --output` writes for `review lint` and
+# `review test`.
+cat > "${OUTPUT_DIR}/review-lint.json" <<'JSON'
+{"schema":"homeboy/command-result/v3","command":"review","success":true,"status":"succeeded","exit_code":0,"data":{"passed":true,"findings":[]}}
+JSON
+cat > "${OUTPUT_DIR}/review-test.json" <<'JSON'
+{"schema":"homeboy/command-result/v3","command":"review","success":true,"status":"succeeded","exit_code":0,"data":{"passed":true,"test_counts":{"total":42,"passed":41,"failed":0,"skipped":1}}}
+JSON
+RESULTS='{"review lint":"pass","review test":"pass"}' BINARY_SOURCE=source build_section_body
+assert_contains "${SECTION_BODY}" ":white_check_mark: **review lint** — passed" "green lint status rendered from result JSON"
+assert_contains "${SECTION_BODY}" ":white_check_mark: **review test** — passed" "green test status rendered from result JSON"
+assert_contains "${SECTION_BODY}" "- 41 passed" "green test counts rendered from result JSON"
+assert_not_contains "${SECTION_BODY}" "binary-source" "source binary renders no fallback warning"
+
+cat > "${OUTPUT_DIR}/review-lint.json" <<'JSON'
+{"schema":"homeboy/command-result/v3","command":"review","success":false,"status":"failed","exit_code":1,"data":{"passed":false,"formatting_findings":{"files":["src/lib.rs"]},"findings":[{"tool":"phpcs","category":"security","file":"a.php","line":3,"message":"Escape output"},{"tool":"clippy","message":"needless clone"}]}}
+JSON
+cat > "${OUTPUT_DIR}/review-test.json" <<'JSON'
+{"schema":"homeboy/command-result/v3","command":"review","success":false,"status":"failed","exit_code":1,"data":{"passed":false,"test_counts":{"total":42,"passed":41,"failed":1,"skipped":0},"findings":[{"tool":"test","file":"tests/cart.php","line":12,"message":"expected 2 @team","metadata":{"test_name":"Cart::test_total"}}]}}
+JSON
+RESULTS='{"review lint":"fail","review test":"fail"}' build_section_body
 
 assert_contains "${SECTION_BODY}" "### Lint" "section title preserved"
-assert_contains "${SECTION_BODY}" "**2** finding(s) across 2 stage(s)" "review markdown appended"
-assert_contains "${SECTION_BODY}" ":x: **lint** — failed" "review stage markdown appended"
+assert_contains "${SECTION_BODY}" ":x: **review lint** — failed" "failed lint status rendered from result JSON"
+assert_contains "${SECTION_BODY}" '`src/lib.rs` needs formatting' "formatting failure names the file"
+assert_contains "${SECTION_BODY}" '`security` — 1 finding(s)' "lint findings bucket by category"
+assert_contains "${SECTION_BODY}" '`clippy` — 1 finding(s)' "uncategorized lint findings bucket by tool"
+assert_contains "${SECTION_BODY}" "_Total: 2 finding(s)_" "lint total rendered"
+assert_contains "${SECTION_BODY}" ":x: **review test** — failed" "failed test status rendered from result JSON"
+assert_contains "${SECTION_BODY}" "**1 failed** out of 42 total" "failed test counts rendered"
+assert_contains "${SECTION_BODY}" '`Cart::test_total` — `expected 2 @'$'\xe2\x80\x8b''team` (`tests/cart.php:12`)' "failed test named with a mention-safe message and location"
+assert_contains "${SECTION_BODY}" "> :warning: **binary-source:** fallback release binary (source build failed)" "fallback binary warning stays visible"
 assert_contains "${SECTION_BODY}" "CI results artifact: \`homeboy-ci-results-data-machine-lint\`" "comment distinguishes CI result artifact"
 assert_contains "${SECTION_BODY}" "Observation artifact: \`homeboy-observations-data-machine-lint\`" "comment links observation artifact guidance"
 assert_contains "${SECTION_BODY}" "homeboy runs import <dir>" "comment includes observation import command"
 assert_contains "${SECTION_BODY}" "homeboy runs findings <run-id>" "comment includes findings drill-down command"
 assert_contains "${SECTION_BODY}" "https://github.com/Extra-Chill/homeboy-action/actions/runs/123" "comment links workflow run artifacts"
 assert_not_contains "${SECTION_BODY}" ":x: **lint** _(changed files only)_" "legacy per-command lint block skipped"
-assert_contains "$(cat "${HOMEBOY_REVIEW_CALL_LOG}")" "--banner binary-source=fallback release binary (source build failed)" "binary-source banner passed to core"
-assert_contains "$(cat "${HOMEBOY_REVIEW_CALL_LOG}")" "--placement local review data-machine" "review report opts into local placement in GitHub Actions"
 
 cat > "${fake_bin}/setup.json" <<'JSON'
 {"schema":"homeboy/action-setup-result/v1","phase":"dependency_build_setup","status":"failed","owner":"Homeboy extension setup","step":"install Homeboy extension","exit_code":1,"replay_command":"bash install-extension.sh","diagnostic":"source SHA mismatch"}
 JSON
 export HOMEBOY_SETUP_RESULT_FILE="${fake_bin}/setup.json"
 export RESULTS='{"setup":"fail","review lint":"not_run","review test":"not_run"}'
-: > "${HOMEBOY_REVIEW_CALL_LOG}"
 build_section_body
 assert_contains "${SECTION_BODY}" "Setup failed - Homeboy extension setup" "setup-owned failure is prominent in PR summary"
 assert_contains "${SECTION_BODY}" "Diagnostic: source SHA mismatch" "PR summary preserves setup cause"
 assert_contains "${SECTION_BODY}" 'Replay: `bash install-extension.sh`' "PR summary includes setup replay command"
 assert_contains "${SECTION_BODY}" ":fast_forward: **review lint** — not run (setup failed)" "PR summary marks quality commands not run"
-assert_not_contains "$(cat "${HOMEBOY_REVIEW_CALL_LOG}")" "review --report=pr-comment" "setup failure does not invoke a command-result renderer"
 unset HOMEBOY_SETUP_RESULT_FILE
 export RESULTS='{"review lint":"fail","review test":"pass"}'
-
-export HOMEBOY_REVIEW_OUTPUT_MODE="custom"
-build_section_body
-assert_contains "${SECTION_BODY}" "Custom core-rendered markdown without action-side shape coupling" "custom core markdown is appended without report-shape checks"
-unset HOMEBOY_REVIEW_OUTPUT_MODE
 
 export EXTRA_ARGS="--format json"
 build_section_body
@@ -231,5 +243,7 @@ read -r -a import_args <<< "${import_command}"
 [ "${#import_args[@]}" -eq 12 ] || { printf 'FAIL: timeout import command did not parse into required arguments\n'; exit 1; }
 [ "${import_args[3]}" = '--from-gh-actions' ] && [ "${import_args[4]}" = '--component' ] && [ "${import_args[6]}" = '--repo' ] && [ "${import_args[8]}" = '--artifact-glob' ] && [ "${import_args[10]}" = '--run-id' ] || { printf 'FAIL: timeout import command is missing required CLI flags\n'; exit 1; }
 printf 'PASS: timeout import command is shell-parseable with all required CLI flags\n'
+
+assert_not_contains "$(cat "${HOMEBOY_REVIEW_CALL_LOG}")" "review" "rendering never runs homeboy review"
 
 printf 'All review report section checks passed.\n'

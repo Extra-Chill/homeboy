@@ -476,7 +476,7 @@ homeboy_command_placement_flags() {
   homeboy_placement_mode
   if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "${HOMEBOY_ACTION_PLACEMENT_MODE}" = "scoped" ]; then
     case "${command}" in
-      review\ lint|review\ test|review\ build|review)
+      review\ lint|review\ test|review\ build)
         read -ra command_parts <<< "${command}"
         if homeboy_help_supports_placement "${command_parts[@]}"; then
           printf '%s' '--placement local '
@@ -532,23 +532,6 @@ build_run_command() {
     fi
     full_cmd="${full_cmd}$(settings_json_flags)"
   fi
-
-  printf '%s\n' "${full_cmd}"
-}
-
-build_review_report_command() {
-  local component_id="$1"
-  local workspace="$2"
-  local full_cmd
-  local global_flags
-
-  global_flags="$(homeboy_global_flags)"
-
-  full_cmd="homeboy ${global_flags}review $(homeboy_command_placement_flags review)${component_id} --path ${workspace} --report=pr-comment"
-
-  local scope
-  scope="$(scope_flags_for "review")"
-  [ -n "${scope}" ] && full_cmd="${full_cmd} ${scope}"
 
   printf '%s\n' "${full_cmd}"
 }
