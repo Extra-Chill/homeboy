@@ -1569,7 +1569,7 @@ pub(super) fn run_detail(
     });
     let promotion = run
         .metadata_json
-        .pointer("/agent_task_run/metadata/cook_delivery/artifacts/promotion");
+        .pointer("/agent_task_run/cook_delivery/artifacts/promotion");
     Ok(RunDetail {
         candidate_ref: promotion
             .and_then(|p| p.get("candidate_ref"))

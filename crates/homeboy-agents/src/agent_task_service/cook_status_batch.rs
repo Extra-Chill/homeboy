@@ -160,7 +160,7 @@ fn updated_since(record: &AgentTaskRunRecord, cutoff: chrono::DateTime<chrono::U
 impl CookStatusRow {
     pub fn from_record(store: &AgentTaskLifecycleStore, record: &AgentTaskRunRecord) -> Self {
         let state = CookRunState::of(record);
-        let delivery = CookDelivery::from_run_metadata(&record.metadata);
+        let delivery = record.cook_delivery().delivery();
         let pr_url = delivery
             .as_ref()
             .and_then(CookDelivery::pr_url)

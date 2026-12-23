@@ -18,29 +18,17 @@ use homeboy_core::observation::store::metadata_payloads;
 use homeboy_core::{Error, Result};
 use serde_json::Value;
 
-use super::cook_delivery::{COOK_DELIVERY_KEY, COOK_DELIVERY_SCHEMA};
+use super::CookDeliveryRecord;
 use crate::agent_task_promotion::AgentTaskPromotionReport;
-
-/// The artifact at `pointer` inside the run's `cook_delivery` record.
-fn recorded_artifact<'a>(metadata: &'a Value, pointer: &str) -> Option<&'a Value> {
-    metadata
-        .get(COOK_DELIVERY_KEY)
-        .filter(|record| {
-            record.get("schema").and_then(Value::as_str) == Some(COOK_DELIVERY_SCHEMA)
-        })?
-        .get("artifacts")?
-        .pointer(pointer)
-        .filter(|artifact| !artifact.is_null())
-}
 
 /// The most recent promotion report, with any externalized payload resolved
 /// from the ambient artifact root.
 ///
-/// Run metadata stores a large report as a content-addressed
+/// The run record stores a large report as a content-addressed
 /// `metadata_payload` reference (#16627), so the raw value is not a report.
 /// Every reader goes through here so none of them parses the reference.
-pub fn recorded_promotion_report(metadata: &Value) -> Result<Option<Value>> {
-    recorded_artifact(metadata, "/promotion")
+pub fn recorded_promotion_report(record: &CookDeliveryRecord) -> Result<Option<Value>> {
+    recorded(&record.artifacts().promotion)
         .map(|report| resolve_recorded(report, None, "promotion"))
         .transpose()
 }
@@ -48,8 +36,8 @@ pub fn recorded_promotion_report(metadata: &Value) -> Result<Option<Value>> {
 /// The recorded promotion ran under a gate contract that declared no gate
 /// (#20062): the executing side received an empty gate set. `false` when no
 /// promotion, or no contract, was recorded.
-pub(crate) fn recorded_gate_contract_is_empty(metadata: &Value) -> bool {
-    recorded_promotion_report(metadata)
+pub(crate) fn recorded_gate_contract_is_empty(record: &CookDeliveryRecord) -> bool {
+    recorded_promotion_report(record)
         .ok()
         .flatten()
         .and_then(|report| report.pointer("/provenance/resume_contract/gates").cloned())
@@ -59,9 +47,9 @@ pub(crate) fn recorded_gate_contract_is_empty(metadata: &Value) -> bool {
 /// [`recorded_promotion_report`] parsed as the exact report a replay
 /// executes. `None` when absent; an error names why it cannot be read.
 pub fn recorded_promotion_report_typed(
-    metadata: &Value,
+    record: &CookDeliveryRecord,
 ) -> Result<Option<AgentTaskPromotionReport>> {
-    recorded_promotion_report(metadata)?
+    recorded_promotion_report(record)?
         .map(parse_promotion_report)
         .transpose()
 }
@@ -79,10 +67,11 @@ pub fn parse_promotion_report(value: Value) -> Result<AgentTaskPromotionReport> 
 }
 
 /// The append-only history of promotion reports, each resolved.
-pub fn recorded_promotion_history(metadata: &Value) -> Result<Option<Vec<Value>>> {
-    let Some(history) = recorded_artifact(metadata, "/promotions").and_then(Value::as_array) else {
+pub fn recorded_promotion_history(record: &CookDeliveryRecord) -> Result<Option<Vec<Value>>> {
+    let history = &record.artifacts().promotions;
+    if history.is_empty() {
         return Ok(None);
-    };
+    }
     history
         .iter()
         .map(|report| resolve_recorded(report, None, "promotions"))
@@ -126,6 +115,10 @@ fn holds_payload_reference(value: &Value) -> bool {
 }
 
 /// The stored publication receipt, before command-output expansion.
-pub fn recorded_finalization_receipt(metadata: &Value) -> Option<&Value> {
-    recorded_artifact(metadata, "/finalization")
+pub fn recorded_finalization_receipt(record: &CookDeliveryRecord) -> Option<&Value> {
+    recorded(&record.artifacts().finalization)
+}
+
+fn recorded(artifact: &Option<Value>) -> Option<&Value> {
+    artifact.as_ref().filter(|artifact| !artifact.is_null())
 }

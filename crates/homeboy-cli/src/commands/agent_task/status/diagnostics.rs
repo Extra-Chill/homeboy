@@ -805,7 +805,7 @@ pub(super) fn diagnostic_pre_execution_details(details: &Value) -> Value {
 pub(super) fn current_lifecycle_diagnostic(
     record: &AgentTaskRunRecord,
 ) -> Option<CollectedDiagnostic> {
-    let delivery = CookDelivery::from_run_metadata(&record.metadata)?;
+    let delivery = record.cook_delivery().delivery()?;
     let blocker = delivery.blocker?;
     let (task_id, class) = match blocker.code {
         CookDeliveryBlockerCode::Gate(GateVerdict::GateFailed) => {
@@ -825,8 +825,7 @@ pub(super) fn current_lifecycle_diagnostic(
         class,
         message: blocker.message,
         source: "current_lifecycle".to_string(),
-        data: record
-            .metadata
+        data: json!({ "cook_delivery": record.cook_delivery() })
             .pointer(&blocker.evidence)
             .cloned()
             .unwrap_or(Value::Null),
@@ -836,7 +835,7 @@ pub(super) fn current_lifecycle_diagnostic(
 /// The Cook failure status the recovery handoff admits for the current
 /// delivery blocker, if any.
 pub(super) fn current_lifecycle_status(record: &AgentTaskRunRecord) -> Option<CookStatus> {
-    let delivery = CookDelivery::from_run_metadata(&record.metadata)?;
+    let delivery = record.cook_delivery().delivery()?;
     delivery.blocker.as_ref()?;
     delivery.lifecycle().cook_status
 }

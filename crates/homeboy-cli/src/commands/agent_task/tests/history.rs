@@ -5,7 +5,6 @@ use super::support::*;
 use crate::cli_surface::{Cli, Commands};
 use clap::Parser;
 use homeboy::agents::agent_task::AgentTaskCandidate;
-use homeboy::agents::agent_task_service::COOK_DELIVERY_SCHEMA;
 
 const ISSUE_URL: &str = "https://github.com/Extra-Chill/blocks-engine/issues/6000";
 const PR_URL: &str = "https://github.com/Extra-Chill/blocks-engine/pull/6023";
@@ -33,6 +32,8 @@ fn persist_cook_run(
         for (key, value) in facts.as_object().into_iter().flatten() {
             if key == "pre_execution_failure" {
                 record.runner_phase_for_test().pre_execution_failure = Some(value.clone());
+            } else if key == "cook_delivery" {
+                record.set_cook_delivery_for_test(value.clone());
             } else {
                 record.metadata[key] = value.clone();
             }
@@ -319,7 +320,7 @@ fn history_returns_issue_cook_and_pr_task_rework_newest_first_with_outcomes() {
             ISSUE_URL,
             "2026-11-18T00:00:00Z",
             RunExecutionState::Succeeded,
-            json!({"cook_delivery": {"schema": COOK_DELIVERY_SCHEMA, "delivery": {
+            json!({"cook_delivery": {"delivery": {
                 "state": "published",
                 "publication": {"status": "review_ready", "published": true, "draft": false, "pr_url": PR_URL},
             }}}),
@@ -332,7 +333,7 @@ fn history_returns_issue_cook_and_pr_task_rework_newest_first_with_outcomes() {
             PR_URL,
             "2026-11-18T02:00:00Z",
             RunExecutionState::Failed,
-            json!({"cook_delivery": {"schema": COOK_DELIVERY_SCHEMA, "delivery": {
+            json!({"cook_delivery": {"delivery": {
                 "state": "blocked",
                 "gates": [{"id": "gate-1", "state": "failed"}],
                 "blocker": {"code": "gate_failed", "message": "cargo test failed", "evidence": "/cook_delivery/blocker"},

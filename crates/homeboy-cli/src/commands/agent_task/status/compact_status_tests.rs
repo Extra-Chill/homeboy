@@ -78,12 +78,11 @@ fn cleanup_warning_survives_status_and_diagnose_projection() {
             "failed_step": "process_tree_drain_and_reap"
         });
         rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_delivery"] = json!({
-                "schema": "homeboy/cook-delivery/v2",
+            record.set_cook_delivery_for_test(json!({
                 "artifacts": {"promotion": {"deterministic_gates": [{
                     "id": "gate-1", "status": "succeeded", "cleanup_warning": warning
                 }]}}
-            });
+            }));
         })
         .unwrap();
         let record = super::bounded_exact_record(run_id).unwrap();
@@ -111,8 +110,7 @@ fn terminal_cook_status_exposes_record_outcome_by_cook_and_run_id() {
         seed_status_purity_fixtures_for_test().unwrap();
         let run_id = "purity-cook-recoverable-attempt";
         rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_delivery"] = json!({
-                "schema": "homeboy/cook-delivery/v2",
+            record.set_cook_delivery_for_test(json!({
                 "delivery": {
                     "state": "published",
                     "publication": {
@@ -121,7 +119,7 @@ fn terminal_cook_status_exposes_record_outcome_by_cook_and_run_id() {
                     }
                 },
                 "artifacts": {}
-            });
+            }));
         })
         .unwrap();
         for id in ["purity-cook-recoverable", run_id] {

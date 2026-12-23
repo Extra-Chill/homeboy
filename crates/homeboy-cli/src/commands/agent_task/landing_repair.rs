@@ -416,10 +416,10 @@ esac
             let url = "https://github.com/o/r/pull/1";
             lifecycle::rewrite_record_for_test("run-1", |record| {
                 let mut delivery = gated_cook(json!({"publication_sha": "pub"}));
-                delivery["cook_delivery"]["delivery"]["publication"] = json!({
+                delivery["delivery"]["publication"] = json!({
                     "status": "published", "published": true, "draft": false, "pr_url": url,
                 });
-                record.metadata["cook_delivery"] = delivery["cook_delivery"].take();
+                record.set_cook_delivery_for_test(delivery);
                 record.set_cook_id_for_test("cook");
             })
             .unwrap();
@@ -558,8 +558,7 @@ esac
             attempt(&store, 1, "run-1");
             published_candidate(&store, "run-1");
             lifecycle::rewrite_record_for_test("run-1", |record| {
-                record.metadata["cook_delivery"] =
-                    gated_cook(json!({"publication_sha": "pub"}))["cook_delivery"].take();
+                record.set_cook_delivery_for_test(gated_cook(json!({"publication_sha": "pub"})));
             })
             .unwrap();
             let mut child = Child {
@@ -602,10 +601,10 @@ esac
 
             lifecycle::rewrite_record_for_test("run-2", |record| {
                 let mut delivery = gated_cook(json!({"publication_sha": "repaired"}));
-                delivery["cook_delivery"]["delivery"]["publication"] = json!({
+                delivery["delivery"]["publication"] = json!({
                     "status": "published", "published": true, "draft": false, "pr_url": url,
                 });
-                record.metadata["cook_delivery"] = delivery["cook_delivery"].take();
+                record.set_cook_delivery_for_test(delivery);
             })
             .unwrap();
             // GitHub can still show the old SHA while the Cook is in flight.
@@ -635,8 +634,7 @@ esac
             let store = lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
             attempt(&store, 1, "run-1");
             lifecycle::rewrite_record_for_test("run-1", |record| {
-                record.metadata["cook_delivery"] =
-                    gated_cook(json!({"publication_sha": "pub"}))["cook_delivery"].clone();
+                record.set_cook_delivery_for_test(gated_cook(json!({"publication_sha": "pub"})));
             })
             .unwrap();
             published_candidate(&store, "run-1");

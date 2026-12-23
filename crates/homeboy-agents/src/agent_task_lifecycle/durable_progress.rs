@@ -753,11 +753,11 @@ fn gate_lifecycle_requests(
     record: &AgentTaskRunRecord,
 ) -> Result<Vec<ControlPlaneEventAppendRequest>> {
     let promotions: Vec<Value> =
-        match crate::agent_task_service::recorded_promotion_history(&record.metadata)?
+        match crate::agent_task_service::recorded_promotion_history(record.cook_delivery())?
             .filter(|promotions| !promotions.is_empty())
         {
             Some(promotions) => promotions,
-            None => crate::agent_task_service::recorded_promotion_report(&record.metadata)?
+            None => crate::agent_task_service::recorded_promotion_report(record.cook_delivery())?
                 .into_iter()
                 .collect(),
         };

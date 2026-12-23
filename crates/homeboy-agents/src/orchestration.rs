@@ -1438,8 +1438,7 @@ fn review_promotion_candidates(
                 // A promotion that cannot be read is no continuation; the
                 // promote command reports why.
                 let continuation = crate::agent_task_service::recorded_promotion_report(
-                    &record.metadata,
-                )
+                    record.cook_delivery())
                 .ok()
                 .flatten()
                 .filter(|promotion| {
@@ -1563,17 +1562,10 @@ impl OrchestrationService<LifecycleStoreLookup> {
             .open_observation_initialized()
             .and_then(|store| store.artifact_root())
             .map_err(map_lifecycle_error)?;
-        if let Some(promotion) = durable_read
+        durable_read
             .record
-            .metadata
-            .pointer_mut("/cook_delivery/artifacts/promotion")
-        {
-            *promotion =
-                homeboy_core::observation::store::metadata_payloads::resolve_metadata_payload(
-                    promotion, &root,
-                )
-                .map_err(map_lifecycle_error)?;
-        }
+            .resolve_promotion_payload(&root)
+            .map_err(map_lifecycle_error)?;
         let snapshot = self
             .lookup
             .snapshot_from_pair(durable_read.record.clone(), durable_read.aggregate.clone())?;
@@ -1611,11 +1603,12 @@ impl OrchestrationService<LifecycleStoreLookup> {
             .as_ref()
             .map(review_failure_reasons)
             .filter(|reasons| !reasons.is_empty());
-        let delivery = CookDelivery::from_run_metadata(&record.metadata);
+        let delivery = record.cook_delivery().delivery();
         let canonical_candidate =
             review_canonical_candidate(delivery.as_ref(), aggregate_review.as_ref(), &resource);
-        let promotion = crate::agent_task_service::recorded_promotion_report(&record.metadata)
-            .map_err(map_lifecycle_error)?;
+        let promotion =
+            crate::agent_task_service::recorded_promotion_report(record.cook_delivery())
+                .map_err(map_lifecycle_error)?;
         let recipe_source = recipe
             .as_ref()
             .and_then(|recipe| recipe.finalization["source_worktree_path"].as_str());
@@ -1666,7 +1659,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
                 evidence["contributing_attempt"] = serde_json::json!({
                     "run_id": latest.record.run_id,
                     "review_form": review_form,
-                    "verification": crate::agent_task_service::recorded_promotion_report(&latest.record.metadata)
+                    "verification": crate::agent_task_service::recorded_promotion_report(latest.record.cook_delivery())
                         .map_err(map_lifecycle_error)?,
                 });
             }
@@ -3643,7 +3636,7 @@ fn review_next_actions(
 
 fn review_record_projection(record: &AgentTaskRunRecord) -> (Value, Vec<Value>) {
     let mut value = serde_json::to_value(record).unwrap_or(Value::Null);
-    if let Some(receipt) = value.pointer_mut("/metadata/cook_delivery/artifacts/finalization") {
+    if let Some(receipt) = value.pointer_mut("/cook_delivery/artifacts/finalization") {
         crate::agent_task_finalization::render_finalization_report(receipt);
     }
     let Some(metadata) = value.get_mut("metadata").and_then(Value::as_object_mut) else {
@@ -4237,7 +4230,7 @@ pub fn canonical_candidate_from_durable_record(
     };
     let resource = project_snapshot(&snapshot, false)
         .map_err(|error| homeboy_core::Error::internal_unexpected(error.message))?;
-    let delivery = CookDelivery::from_run_metadata(&record.metadata);
+    let delivery = record.cook_delivery().delivery();
     let review = aggregate.map(|aggregate| {
         crate::agent_task_aggregate::AgentTaskAggregateReport::from(aggregate.outcomes.clone())
     });
@@ -4613,7 +4606,7 @@ fn project_summary_fields(
     if let Some(mission) = fanout_mission(record) {
         resource.mission = Some(mission);
     }
-    let delivery = CookDelivery::from_run_metadata(&record.metadata);
+    let delivery = record.cook_delivery().delivery();
     resource.state = run_state(record);
     resource.location = location(record);
     resource.placement = placement(record);
@@ -4653,7 +4646,7 @@ fn project_summary_fields(
     resource.publication = delivery.as_ref().and_then(publication);
     if resource.state != ControlPlaneState::Succeeded {
         if let Some(failure) =
-            crate::agent_task_service::recorded_promotion_report(&record.metadata)
+            crate::agent_task_service::recorded_promotion_report(record.cook_delivery())
                 .ok()
                 .flatten()
                 .and_then(|report| {
@@ -4798,7 +4791,9 @@ fn project_live_gate_owner(
 
 fn awaits_gate_verification(record: &AgentTaskRunRecord) -> bool {
     record.state() == RunExecutionState::CandidateRecoverable
-        && CookDelivery::from_run_metadata(&record.metadata)
+        && record
+            .cook_delivery()
+            .delivery()
             .is_some_and(|delivery| !delivery.published() && delivery.awaits_verification())
 }
 
@@ -5649,7 +5644,7 @@ fn superseded_blocker(successor: &str) -> ControlPlaneBlocker {
 }
 
 fn cook_outcome_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {
-    let outcome = crate::agent_task_service::CookOutcome::from_run_metadata(&record.metadata)?;
+    let outcome = record.cook_delivery().outcome().cloned()?;
     let status = outcome.status.filter(|status| !status.is_in_flight())?;
     // The candidate projection already gives this outcome a more useful
     // explanation and points to the agent's review summary.
@@ -7475,17 +7470,20 @@ mod tests {
             }
         }))
         .expect("record");
-        crate::agent_task_service::edit_cook_delivery_for_test(&mut record.metadata, |artifacts| {
-            artifacts.promotion = Some(json!({
-                "status": "applied",
-                "task_id": "review",
-                "deterministic_gates": [{ "id": "test", "status": "passed" }]
-            }));
-            artifacts.finalization = Some(json!({
-                "status": "published",
-                "pr_url": "https://example.invalid/pr/1"
-            }));
-        });
+        crate::agent_task_service::edit_cook_delivery_for_test(
+            record.cook_delivery_for_test(),
+            |artifacts| {
+                artifacts.promotion = Some(json!({
+                    "status": "applied",
+                    "task_id": "review",
+                    "deterministic_gates": [{ "id": "test", "status": "passed" }]
+                }));
+                artifacts.finalization = Some(json!({
+                    "status": "published",
+                    "pr_url": "https://example.invalid/pr/1"
+                }));
+            },
+        );
         record.plan_path = "/secret/workspace".to_string();
         record.set_runner_binding_for_test(Some("homeboy-lab"), Some("job-1"));
         record.set_remote_run_id("remote-1");
@@ -7496,7 +7494,7 @@ mod tests {
         let mut record = record(AGENT_TASK_RUN);
         record.set_state_for_test(RunExecutionState::CandidateRecoverable);
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/promotion/status",
             json!("verification_pending"),
         );
@@ -8146,7 +8144,7 @@ mod tests {
         let mut snapshot = snapshot(run_id, None);
         let metadata = snapshot.record.metadata.as_object_mut().expect("metadata");
         metadata.remove("cook_controller_failure");
-        metadata.retain(|key, _| !key.starts_with("cook_delivery"));
+        *snapshot.record.cook_delivery_for_test() = Default::default();
         snapshot.record.set_state_for_test(state);
         snapshot
     }
@@ -8997,14 +8995,14 @@ mod tests {
                 let run_id = format!("receipt-{index}");
                 let mut persisted = record(&run_id);
                 crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                    &mut persisted.metadata,
+                    persisted.cook_delivery_for_test(),
                     "/finalization",
                     receipt.clone(),
                 );
                 // The publication receipt is the completion authority even
                 // when a promotion snapshot still says verification_pending.
                 crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                    &mut persisted.metadata,
+                    persisted.cook_delivery_for_test(),
                     "/promotion/status",
                     json!("verification_pending"),
                 );
@@ -9098,19 +9096,19 @@ mod tests {
             candidate.set_state_for_test(RunExecutionState::CandidateRecoverable);
             candidate.set_cook_id_for_test(cook_id);
             crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut candidate.metadata,
+                candidate.cook_delivery_for_test(),
                 "/promotion",
                 json!({ "status": "gate_failed" }),
             );
             let mut latest = record(latest_id);
             latest.set_cook_membership_for_test(cook_id, 2);
             crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut latest.metadata,
+                latest.cook_delivery_for_test(),
                 "/promotion",
                 Value::Null,
             );
             crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut latest.metadata,
+                latest.cook_delivery_for_test(),
                 "/finalization",
                 Value::Null,
             );
@@ -9124,7 +9122,7 @@ mod tests {
             let ambient = AgentTaskLifecycleStore::from_environment().expect("ambient");
             let mut foreign = record(candidate_id);
             crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut foreign.metadata,
+                foreign.cook_delivery_for_test(),
                 "/finalization",
                 json!({ "status": "review_ready", "pr_number": 999 }),
             );
@@ -9674,7 +9672,7 @@ mod tests {
                         }
                         if verifying {
                             crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                                &mut record.metadata,
+                                record.cook_delivery_for_test(),
                                 "/promotion/status",
                                 json!("verification_pending"),
                             );
@@ -10881,19 +10879,19 @@ mod tests {
         record.lifecycle.execution.state =
             homeboy_core::run_lifecycle_record::RunExecutionState::CandidateRecoverable;
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/promotion/status",
             json!("gate_failed"),
         );
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/promotion/deterministic_gates",
             json!([
                 { "id": "test", "status": "failed" }
             ]),
         );
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/finalization",
             serde_json::Value::Null,
         );
@@ -10920,12 +10918,12 @@ mod tests {
         let mut record = record(AGENT_TASK_RUN);
         record.set_state_for_test(RunExecutionState::CandidateRecoverable);
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/promotion/status",
             json!("gate_environment_unavailable"),
         );
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/promotion/deterministic_gates",
             json!([{
                 "id": "test", "status": "unavailable", "command": ["true"], "exit_code": 0,
@@ -10955,12 +10953,12 @@ mod tests {
         record.lifecycle.execution.state =
             homeboy_core::run_lifecycle_record::RunExecutionState::CandidateRecoverable;
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/promotion/status",
             json!("gate_failed"),
         );
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/promotion/deterministic_gates",
             json!([{
                 "id": "test",
@@ -10972,7 +10970,7 @@ mod tests {
             }]),
         );
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/finalization",
             serde_json::Value::Null,
         );
@@ -10996,12 +10994,12 @@ mod tests {
             homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
         );
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/finalization",
             serde_json::Value::Null,
         );
         crate::agent_task_service::record_cook_delivery_blocker_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             crate::agent_task_service::CookDeliveryBlockerCode::BaseConflict,
             "origin/main moved and src/lib.rs no longer applies cleanly",
             Some("homeboy agent-task recover cook-1"),
@@ -11297,13 +11295,13 @@ mod tests {
             .expect("metadata")
             .remove("cook_controller_failure");
         crate::agent_task_service::record_cook_delivery_blocker_for_test(
-            &mut published.metadata,
+            published.cook_delivery_for_test(),
             crate::agent_task_service::CookDeliveryBlockerCode::BaseConflict,
             "HEAD is behind or diverged from resolved base `main`",
             Some(&format!("homeboy agent-task recover {AGENT_TASK_RUN}")),
         );
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut published.metadata,
+            published.cook_delivery_for_test(),
             "/finalization",
             json!({
                 "status": "review_ready",

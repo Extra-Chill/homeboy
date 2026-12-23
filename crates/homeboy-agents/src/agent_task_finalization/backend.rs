@@ -182,11 +182,7 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
             .pointer("/client_context/requester")
             .and_then(|value| value.as_str())
             .map(str::to_owned);
-        lifecycle_store.record_metadata_value(
-            run_id,
-            "publication_identity",
-            serde_json::json!(identity),
-        )?;
+        lifecycle_store.record_publication_identity(run_id, &identity)?;
         Ok((identity, requester))
     }
 
@@ -1135,15 +1131,6 @@ fn push_recovery_hint(
         GitPushTransportClass::Other => unreachable!("caller filters the Other class"),
     }
 }
-
-/// Returns `true` when `remote_head` is contained in the finalization candidate
-/// (`local_head`), i.e. the candidate is a fast-forward over the live remote and
-/// Homeboy's push would not clobber any remote-only commits.
-///
-/// The remote commit may be absent from the local object database (an executor
-/// pushed it directly), so fetch it best-effort first. If it still cannot be
-/// resolved, the divergence cannot be proven safe — treat it as non-ancestor so
-/// finalization fails closed with the out-of-contract diagnostic.
 
 /// Run git and return trimmed stdout. Thin delegation to the canonical
 /// `homeboy_core::git::run_git` so the command spelling and failure handling

@@ -50,7 +50,22 @@ pub(crate) fn reject_retired_run_workspace_evidence(
     .into_iter()
     .filter_map(|(key, bound)| (!bound).then_some(key))
     .collect::<Vec<_>>();
-    reject_retired_workspace_evidence(&record.metadata, run_id, &unread)
+    reject_retired_workspace_evidence(&record.metadata, run_id, &unread)?;
+    // Delivery converts as a whole, so a run without the typed field still
+    // holding one of these has a value the store could not read.
+    if record.has_cook_delivery() {
+        return Ok(());
+    }
+    reject_retired_workspace_evidence(
+        &record.metadata,
+        run_id,
+        &[
+            "cook_delivery",
+            "partial_delivery",
+            "publication_identity",
+            "recovery_review_form",
+        ],
+    )
 }
 
 pub(crate) fn reject_retired_plan_workspace_evidence(

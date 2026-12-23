@@ -49,13 +49,13 @@ fn reconcile_releases_recorded_cook_reservations_without_reading_payloads() {
         for i in 0..COOKS {
             let cook = format!("recorded-cook-{i}");
             let mut row = observations.get_run(&cook).unwrap().unwrap().metadata_json;
-            row["agent_task_run"]["metadata"]["cook_delivery"]["artifacts"]["promotion"]
+            row["agent_task_run"]["cook_delivery"]["artifacts"]["promotion"]
                 ["gate_feedback_baseline"]["current_diff"] =
                 json!(format!("{cook}: {}", "x".repeat(64 * 1024)));
             let stored = observations.update_run_metadata(&cook, row).unwrap();
             assert!(
-                stored.metadata_json["agent_task_run"]["metadata"]["cook_delivery"]["artifacts"]
-                    ["promotion"]["metadata_payload"]
+                stored.metadata_json["agent_task_run"]["cook_delivery"]["artifacts"]["promotion"]
+                    ["metadata_payload"]
                     .is_object()
             );
         }
@@ -88,8 +88,12 @@ fn reconcile_releases_recorded_cook_reservations_without_reading_payloads() {
 
         // Positive control: a payload consumer still reads and hydrates it.
         let record = store.read_record_bounded("recorded-cook-0").unwrap();
-        assert!(record.metadata["cook_delivery"]["artifacts"]["promotion"]
-            ["gate_feedback_baseline"]["current_diff"]
+        assert!(record
+            .cook_delivery()
+            .artifacts()
+            .promotion
+            .as_ref()
+            .unwrap()["gate_feedback_baseline"]["current_diff"]
             .is_string());
         assert!(payload_file_reads_for_test() > before);
     });
@@ -2644,7 +2648,7 @@ fn finished_lab_cook_attempt_fits_metadata_budget() {
             crate::orchestration::review_from_current_environment(run_id, &Default::default())
                 .expect("review imported runner evidence");
         let rendered_finalization =
-            &review.evidence["record"]["metadata"]["cook_delivery"]["artifacts"]["finalization"];
+            &review.evidence["record"]["cook_delivery"]["artifacts"]["finalization"];
         assert_eq!(
             rendered_finalization["normalized_gate_results"],
             expected_gates
@@ -3399,7 +3403,7 @@ fn timed_out_gate_retains_start_of_log() {
             let run = lifecycle
                 .record_promotion(run_id, json!({"deterministic_gates": [report]}))
                 .expect("promotion recorded");
-            let log_ref = run.metadata["cook_delivery"]["artifacts"]["promotion"]
+            let log_ref = run.cook_delivery().artifacts().promotion.as_ref().unwrap()
                 ["deterministic_gates"][0]["log_artifact_ref"]
                 .as_str()
                 .expect("retained log reference");
@@ -3458,7 +3462,7 @@ fn gate_log_survives_reclaimed_inherited_temp_root() {
                 }]}),
             )
             .expect("gate log recorded without the inherited temp root");
-        let log_ref = run.metadata["cook_delivery"]["artifacts"]["promotion"]
+        let log_ref = run.cook_delivery().artifacts().promotion.as_ref().unwrap()
             ["deterministic_gates"][0]["log_artifact_ref"]
             .as_str()
             .expect("retained log reference");
@@ -3517,20 +3521,19 @@ fn record_promotion_persists_latest_event_on_run_metadata() {
     .record;
 
     assert_eq!(
-        updated.metadata["cook_delivery"]["artifacts"]["promotion"],
-        promotion
+        updated.cook_delivery().artifacts().promotion,
+        Some(promotion)
     );
     assert_eq!(
-        loaded.metadata["cook_delivery"]["artifacts"]["promotion"]["candidate_sha"],
+        loaded
+            .cook_delivery()
+            .artifacts()
+            .promotion
+            .as_ref()
+            .unwrap()["candidate_sha"],
         "candidate"
     );
-    assert_eq!(
-        loaded.metadata["cook_delivery"]["artifacts"]["promotions"]
-            .as_array()
-            .expect("events")
-            .len(),
-        1
-    );
+    assert_eq!(loaded.cook_delivery().artifacts().promotions.len(), 1);
 }
 
 #[test]

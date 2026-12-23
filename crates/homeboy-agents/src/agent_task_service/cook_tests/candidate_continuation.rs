@@ -533,10 +533,7 @@ fn live_continuation_is_visible_and_recovery_leaves_its_claim_untouched() {
         );
         let after = store.read_record(run).unwrap();
         assert_eq!(before.cook_continuation(), after.cook_continuation());
-        assert_eq!(
-            before.metadata["cook_delivery"],
-            after.metadata["cook_delivery"]
-        );
+        assert_eq!(before.cook_delivery(), after.cook_delivery());
         assert!(!performer.0.lock().unwrap().created);
     });
 }
@@ -732,7 +729,12 @@ fn terminal_continuation_reverifies_same_tree_without_regating() {
         let (cook, run) = (&options.identity.cook_id, &options.identity.initial_run_id);
         let store = test_lifecycle_store();
         let history = || {
-            store.read_record(run).unwrap().metadata["cook_delivery"]["artifacts"]["promotions"]
+            store
+                .read_record(run)
+                .unwrap()
+                .cook_delivery()
+                .artifacts()
+                .promotions
                 .clone()
         };
         let before = history();
@@ -809,7 +811,12 @@ fn refused_publication_ends_the_terminal_continuation_without_regating() {
         })
         .unwrap();
         let promotions = || {
-            store.read_record(run_id).unwrap().metadata["cook_delivery"]["artifacts"]["promotions"]
+            store
+                .read_record(run_id)
+                .unwrap()
+                .cook_delivery()
+                .artifacts()
+                .promotions
                 .clone()
         };
         let before = promotions();
@@ -851,7 +858,9 @@ fn refused_publication_ends_the_terminal_continuation_without_regating() {
                 && diagnostic.contains("publication refused:"),
             "{diagnostic}"
         );
-        let blocker = crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
+        let blocker = record
+            .cook_delivery()
+            .delivery()
             .and_then(|delivery| delivery.blocker)
             .unwrap();
         assert_eq!(
@@ -952,7 +961,7 @@ fn wedge(case: WedgedCook, options: &CookRequest) {
             wedge(WedgedCook::DeferredGateBeforePublish, options);
             agent_task_lifecycle::rewrite_record_for_test(run, |record| {
                 crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                    &mut record.metadata,
+                    record.cook_delivery_for_test(),
                     "/finalization",
                     serde_json::json!({
                         "status": "review_ready",
@@ -977,12 +986,12 @@ fn wedge(case: WedgedCook, options: &CookRequest) {
         WedgedCook::ContinuationNotScheduled => {
             agent_task_lifecycle::rewrite_record_for_test(run, |record| {
                 crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                    &mut record.metadata,
+                    record.cook_delivery_for_test(),
                     "/promotion",
                     Value::Null,
                 );
                 crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                    &mut record.metadata,
+                    record.cook_delivery_for_test(),
                     "/promotions",
                     serde_json::json!([]),
                 );

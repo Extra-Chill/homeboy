@@ -1640,7 +1640,8 @@ fn finalization_stores_one_proof_and_renders_reverified_gates() {
 
         let record = store.read_record(run_id).unwrap();
         let stored =
-            crate::agent_task_service::recorded_finalization_receipt(&record.metadata).unwrap();
+            crate::agent_task_service::recorded_finalization_receipt(record.cook_delivery())
+                .unwrap();
         let json = stored.to_string();
         assert_eq!(json.matches(&proof_id).count(), 1);
         // Each gate's evidence, including its output, is stored once: the

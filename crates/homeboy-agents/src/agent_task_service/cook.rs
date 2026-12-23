@@ -1370,9 +1370,10 @@ pub fn preflight_cook_continuation_admission_for_observation(
     }
     let mut options = options.clone();
     canonicalize_native_cook_workspace(&mut options)?;
-    let verification_pending_continuation =
-        super::CookDelivery::from_run_metadata(&record.metadata)
-            .is_some_and(|delivery| delivery.awaits_verification());
+    let verification_pending_continuation = record
+        .cook_delivery()
+        .delivery()
+        .is_some_and(|delivery| delivery.awaits_verification());
     // Attempts that can bypass provider execution need durable model evidence
     // before they can reach promotion or finalization. A retryable
     // pre-execution failure has no executed model yet by definition.
@@ -1605,9 +1606,6 @@ pub(super) fn record_cook_disk_pressure_advisory(
     });
     lifecycle_store.record_metadata_value(run_id, "cook_workspace_disk_pressure_advisory", advisory)
 }
-
-/// Typed execution intent. Continuation authorization is no longer encoded by
-/// selecting a different public runner.
 
 /// Reviewers re-run a Cook's visible gates, so at least one `--verify` gate
 /// must yield a reviewer-safe command. The rule is static on the gate text:
@@ -1982,7 +1980,7 @@ mod cook_deadline_tests {
             }))
             .expect("record");
         super::super::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/promotion",
             serde_json::json!({ "status": "verification_pending" }),
         );

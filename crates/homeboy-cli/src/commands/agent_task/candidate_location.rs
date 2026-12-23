@@ -34,9 +34,7 @@ fn candidate_sha(record: &AgentTaskRunRecord) -> Option<String> {
 }
 
 fn promotion(record: &AgentTaskRunRecord) -> Option<&Value> {
-    record
-        .metadata
-        .pointer("/cook_delivery/artifacts/promotion")
+    record.cook_delivery().artifacts().promotion.as_ref()
 }
 
 /// Ordered by authority: where the ref was pinned, the destination worktree,
@@ -224,14 +222,11 @@ pub(crate) fn attach_candidate_branch_status(
         value["candidate"]["state"] = json!("placement_unverified");
     }
     let Some(record) = record else { return };
-    if let Some(receipt) = record
-        .metadata
-        .pointer("/cook_delivery/artifacts/local_delivery")
-    {
+    if let Some(receipt) = &record.cook_delivery().artifacts().local_delivery {
         value["local_delivery"] = receipt.clone();
     }
     let Ok(Some(report)) =
-        homeboy::agents::agent_task_service::recorded_promotion_report(&record.metadata)
+        homeboy::agents::agent_task_service::recorded_promotion_report(record.cook_delivery())
     else {
         return;
     };
@@ -347,12 +342,16 @@ mod tests {
 
     /// A real durable lifecycle record, so the projection reads exactly what
     /// status reads.
-    fn record_with(metadata: Value) -> AgentTaskRunRecord {
+    fn record_with(mut metadata: Value) -> AgentTaskRunRecord {
+        let delivery = metadata["cook_delivery"].take();
         let run_id = "cook-attempt-1-a";
         let plan = crate::commands::agent_task::tests::support::test_plan();
         homeboy::agents::agent_task_lifecycle::submit_plan(&plan, Some(run_id)).unwrap();
         homeboy::agents::agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.metadata = metadata.clone();
+            if !delivery.is_null() {
+                record.set_cook_delivery_for_test(delivery.clone());
+            }
             record.set_cook_id_for_test("cook");
         })
         .unwrap()

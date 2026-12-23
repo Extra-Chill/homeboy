@@ -235,10 +235,7 @@ fn metadata_access(tokens: &[TokenTree]) -> Option<(&Group, usize, bool)> {
         group(tokens.get(1), Delimiter::Parenthesis)?;
         return method(2);
     }
-    if ["record_metadata_value", "compare_and_set_metadata_value"]
-        .iter()
-        .any(|name| ident(tokens.first(), name))
-    {
+    if ident(tokens.first(), "record_metadata_value") {
         return Some((group(tokens.get(1), Delimiter::Parenthesis)?, 1, false));
     }
     None
@@ -300,9 +297,10 @@ fn metadata_keys_only_shrink() {
     // A slash after a receiver may start a comment before the dot or bracket.
     let candidate = regex::Regex::new(concat!(
         r"\bmetadata(?:_json)?\s*(?:[/\[]|\.\s*(?:/|get|insert|remove|pointer|entry|contains_key))",
-        r"|\b(?:ensure_metadata_object|record_metadata_value|compare_and_set_metadata_value)\s*[(/]",
+        r"|\b(?:ensure_metadata_object|record_metadata_value)\s*[(/]",
         r"|\bconst\s*(?:/|\w+\s*(?:/|:\s*(?:/|&\s*(?:/|str\b))))",
-    )).unwrap();
+    ))
+    .unwrap();
     let mut found = scan_metadata(
         paths
             .iter()

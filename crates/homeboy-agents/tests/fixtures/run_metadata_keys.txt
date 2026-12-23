@@ -112,7 +112,6 @@ decisional candidate_adoption_cancel_requested_at
 decisional candidate_adoption_replacements
 decisional candidate_preserved
 decisional control_plane
-decisional cook_delivery
 decisional cook_dispatch_acceptance_receipts
 decisional cook_operation_claims
 decisional cook_progress
@@ -133,15 +132,12 @@ decisional materialization_execution_ids
 decisional materialization_owner
 decisional materialization_resume
 decisional operator_acceptance
-decisional partial_delivery
 decisional pre_execution_recovery
 decisional provider_rotation
 decisional provider_run_ids
 decisional provider_state
-decisional publication_identity
 decisional reclaimed_stale_running
 decisional recovered_controller_disconnect
-decisional recovery_review_form
 decisional remote_plan_path
 decisional runner_availability
 decisional runner_execution_context

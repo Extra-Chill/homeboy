@@ -148,7 +148,9 @@ pub(crate) fn live_gate_owner_at(
     if !progress.active || progress.phase != "gate" {
         return None;
     }
-    if !crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
+    if !record
+        .cook_delivery()
+        .delivery()
         .is_some_and(|delivery| !delivery.published() && delivery.awaits_verification())
     {
         return None;
@@ -654,7 +656,7 @@ fn candidate_gates_passed(delivery: Option<&crate::agent_task_service::CookDeliv
 /// with no candidate, and a Cook whose declaration is unreadable all keep
 /// their execution verdict.
 fn unsettled_success(record: &AgentTaskRunRecord) -> Option<UnsettledSuccess> {
-    let delivery = crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata);
+    let delivery = record.cook_delivery().delivery();
     if delivery
         .as_ref()
         .is_some_and(|delivery| delivery.published() || delivery.is_no_change())
@@ -671,7 +673,10 @@ fn unsettled_success(record: &AgentTaskRunRecord) -> Option<UnsettledSuccess> {
     }
     // A writer that settled the Cook's outcome already decided its
     // publication; a settled no-change outcome has nothing to gate either.
-    let outcome = crate::agent_task_service::CookOutcome::from_run_metadata(&record.metadata)
+    let outcome = record
+        .cook_delivery()
+        .outcome()
+        .cloned()
         .and_then(|outcome| outcome.status)
         .filter(|status| !status.is_in_flight());
     if matches!(
@@ -687,7 +692,7 @@ fn unsettled_success(record: &AgentTaskRunRecord) -> Option<UnsettledSuccess> {
     }
     let declaration = record.cook_declaration()?;
     if declaration.gates > 0 && !candidate_gates_passed(delivery.as_ref()) {
-        if crate::agent_task_service::recorded_gate_contract_is_empty(&record.metadata) {
+        if crate::agent_task_service::recorded_gate_contract_is_empty(record.cook_delivery()) {
             return Some(UnsettledSuccess::GateDeclarationLost {
                 declared: declaration.gates,
             });
@@ -751,14 +756,16 @@ impl LivePublication {
         if !declaration.publication_requested {
             return None;
         }
-        let delivery =
-            crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata)?;
+        let delivery = record.cook_delivery().delivery()?;
         if delivery.promotion()
             != Some(crate::agent_task_promotion::AgentTaskPromotionStatus::Applied)
             || delivery.blocker.is_some()
             || delivery.has_publication_receipt()
             || (declaration.gates > 0 && !candidate_gates_passed(Some(&delivery)))
-            || crate::agent_task_service::CookOutcome::from_run_metadata(&record.metadata)
+            || record
+                .cook_delivery()
+                .outcome()
+                .cloned()
                 .and_then(|outcome| outcome.status)
                 .is_some_and(|status| !status.is_in_flight())
         {
@@ -1097,7 +1104,9 @@ impl CookRunState {
 
 /// The record's durable delivery published its candidate as a pull request.
 pub(crate) fn delivery_published(record: &AgentTaskRunRecord) -> bool {
-    crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
+    record
+        .cook_delivery()
+        .delivery()
         .is_some_and(|delivery| delivery.published())
 }
 
@@ -1115,7 +1124,7 @@ pub enum CookRunTransitionError {
     VerificationPending,
 }
 
-/// Why delivery refuses moving `stored` to `next` (carrying `metadata`), or
+/// Why delivery refuses moving `stored` to `next` (carrying `delivery`), or
 /// `None` when the move is allowed. Publication writes `Succeeded` once and no
 /// later writer lowers it (#19665); an unpublished candidate awaiting its gates
 /// is not committed as `Succeeded` (#14828). The commit boundary holds every
@@ -1123,7 +1132,7 @@ pub enum CookRunTransitionError {
 fn delivery_state_refusal(
     stored: &AgentTaskRunRecord,
     next: RunExecutionState,
-    metadata: &Value,
+    delivery: &crate::agent_task_service::CookDeliveryRecord,
 ) -> Option<CookRunTransitionError> {
     if stored.state() == next {
         return None;
@@ -1134,7 +1143,8 @@ fn delivery_state_refusal(
         });
     }
     (next == RunExecutionState::Succeeded
-        && crate::agent_task_service::CookDelivery::from_run_metadata(metadata)
+        && delivery
+            .delivery()
             .is_some_and(|delivery| !delivery.published() && delivery.awaits_verification()))
     .then_some(CookRunTransitionError::VerificationPending)
 }
@@ -1147,7 +1157,7 @@ pub(crate) fn admitted_state(
     record: &AgentTaskRunRecord,
     next: RunExecutionState,
 ) -> RunExecutionState {
-    match delivery_state_refusal(record, next, &record.metadata) {
+    match delivery_state_refusal(record, next, record.cook_delivery()) {
         Some(_) => record.state(),
         None => next,
     }
@@ -1168,16 +1178,15 @@ pub(crate) fn transition_record(
             None,
         )
     };
-    if let Some(error) =
-        stored.and_then(|stored| delivery_state_refusal(stored, record.state(), &record.metadata))
+    if let Some(error) = stored
+        .and_then(|stored| delivery_state_refusal(stored, record.state(), record.cook_delivery()))
     {
         return Err(refuse(error));
     }
     let phase = CookRunPhase::of_execution(record.state());
     let source = stored.map_or(phase, |stored| CookRunPhase::of_execution(stored.state()));
-    let delivery_changed = stored.is_some_and(|stored| {
-        stored.metadata.get("cook_delivery") != record.metadata.get("cook_delivery")
-    });
+    let delivery_changed =
+        stored.is_some_and(|stored| !stored.cook_delivery().same_delivery(record.cook_delivery()));
     let event = if let Some(event) = super::lab_offload::handoff_event(record, stored) {
         event
     } else if delivery_changed {
@@ -1204,7 +1213,10 @@ pub(crate) fn transition_record(
 /// [`crate::agent_task_service::CookOutcome`]), else its phase. A label that
 /// reads as in flight is stale on a terminal record and ignored.
 fn settled_status(record: &AgentTaskRunRecord, phase: CookRunPhase) -> CookRunStatus {
-    let outcome = crate::agent_task_service::CookOutcome::from_run_metadata(&record.metadata)
+    let outcome = record
+        .cook_delivery()
+        .outcome()
+        .cloned()
         .and_then(|outcome| outcome.status)
         .filter(|status| !status.is_in_flight());
     match (outcome, phase) {
@@ -1865,13 +1877,15 @@ mod tests {
         use crate::agent_task_service::set_cook_delivery_artifact_for_test;
         let now = chrono::Utc::now();
         let gating_with = |promotion: &str, phase: &str, pid: u64, heartbeat_age: i64| {
-            let mut metadata = serde_json::json!({});
+            let mut record = record(
+                RunExecutionState::CandidateRecoverable,
+                serde_json::json!({}),
+            );
             set_cook_delivery_artifact_for_test(
-                &mut metadata,
+                record.cook_delivery_for_test(),
                 "/promotion",
                 serde_json::json!({ "status": promotion }),
             );
-            let mut record = record(RunExecutionState::CandidateRecoverable, metadata);
             record.set_cook_id_for_test("cook");
             record.set_promotion_progress_for_test(Some(
                 serde_json::from_value(serde_json::json!({

@@ -1616,16 +1616,15 @@ fn published_cook_announces_completed_with_the_publication_revision() {
             let plan = crate::agent_task_scheduler::AgentTaskPlan::new("notify-plan", Vec::new());
             crate::agent_task_lifecycle::submit_plan(&plan, Some(&run_id)).expect("run");
             test_lifecycle_store()
-                .mutate_record(&run_id, |record| {
+                .rewrite_record_for_test(&run_id, |record| {
                     record.set_state_for_test(
                         homeboy_lifecycle_contract::RunExecutionState::Succeeded,
                     );
                     crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                        &mut record.metadata,
+                        record.cook_delivery_for_test(),
                         "/finalization",
                         finalization.clone(),
                     );
-                    true
                 })
                 .expect("seed published attempt");
 

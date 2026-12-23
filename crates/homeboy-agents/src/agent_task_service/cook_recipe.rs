@@ -1501,10 +1501,13 @@ fn reached_freeze_boundary_in_store(
         }
         // A payload that cannot be resolved must not make a promoted recipe
         // look unfrozen, so that error propagates.
-        let promotion = super::recorded_promotion_report(&record.metadata)?.and_then(|value| {
-            serde_json::from_value::<crate::agent_task_promotion::AgentTaskPromotionReport>(value)
+        let promotion =
+            super::recorded_promotion_report(record.cook_delivery())?.and_then(|value| {
+                serde_json::from_value::<crate::agent_task_promotion::AgentTaskPromotionReport>(
+                    value,
+                )
                 .ok()
-        });
+            });
         if promotion
             .as_ref()
             .is_some_and(|promotion| promotion.status.patch_promoted())
@@ -1515,7 +1518,9 @@ fn reached_freeze_boundary_in_store(
             }) {
                 reached = Some(RecipeFreezeBoundary::Gate);
             }
-            if super::CookDelivery::from_run_metadata(&record.metadata)
+            if record
+                .cook_delivery()
+                .delivery()
                 .is_some_and(|delivery| delivery.has_publication_receipt())
             {
                 reached = Some(RecipeFreezeBoundary::Finalization);
@@ -2210,7 +2215,9 @@ fn reconcile_recipe_attempt_for_continuation_in_stores(
     if lifecycle_store.record_exists(run_id)? {
         let existing = lifecycle_store.read_record_bounded(run_id)?;
         validate_recipe_attempt_record_in_store(lifecycle_store, recipe, run_id, &existing)?;
-        if super::CookDelivery::from_run_metadata(&existing.metadata)
+        if existing
+            .cook_delivery()
+            .delivery()
             .is_some_and(|delivery| delivery.has_publication_receipt())
         {
             return Ok(existing);
@@ -2294,7 +2301,9 @@ pub fn preflight_recipe_attempt_for_continuation_in_store(
 )> {
     let record = lifecycle_store.read_record_bounded(run_id)?;
     validate_recipe_attempt_record_in_store(lifecycle_store, recipe, run_id, &record)?;
-    if super::CookDelivery::from_run_metadata(&record.metadata)
+    if record
+        .cook_delivery()
+        .delivery()
         .is_some_and(|delivery| delivery.has_publication_receipt())
     {
         return Ok((record, None));
@@ -3613,10 +3622,7 @@ fn continuation_decision(
             Err(error) if error.retryable == Some(true) => ContinuationDecision::Retry,
             Err(error) => ContinuationDecision::Fail(error.message.clone()),
             Ok((0, disposition)) => {
-                if record
-                    .metadata
-                    .pointer("/cook_delivery/artifacts/promotion")
-                    .is_none()
+                if record.cook_delivery().artifacts().promotion.is_none()
                     && record
                         .metadata
                         .pointer("/cook_controller_failure/details/promotion_pre_apply_refusal")
@@ -3629,7 +3635,9 @@ fn continuation_decision(
                             .to_owned(),
                     )
                 } else if disposition.is_terminal()
-                    || super::CookDelivery::from_run_metadata(&record.metadata)
+                    || record
+                        .cook_delivery()
+                        .delivery()
                         .is_some_and(|delivery| delivery.blocker.is_some())
                 {
                     ContinuationDecision::Complete
@@ -3644,12 +3652,13 @@ fn continuation_decision(
                             .as_str()
                             .unwrap_or("Cook controller failure")
                             .to_owned()
-                    } else if let Some(blocker) =
-                        super::CookDelivery::from_run_metadata(&record.metadata)
-                            .and_then(|delivery| delivery.blocker)
-                            .filter(|blocker| {
-                                blocker.code == super::CookDeliveryBlockerCode::PublishRefused
-                            })
+                    } else if let Some(blocker) = record
+                        .cook_delivery()
+                        .delivery()
+                        .and_then(|delivery| delivery.blocker)
+                        .filter(|blocker| {
+                            blocker.code == super::CookDeliveryBlockerCode::PublishRefused
+                        })
                     {
                         format!("{}: {}", blocker.code.as_str(), blocker.message)
                     } else {
@@ -3787,13 +3796,19 @@ fn consume_claimed_with_dispatcher_policy(
             return Err(error);
         }
     }
-    lifecycle_store.mutate_record(&run_id, |record| {
-        let progress = record
-            .ensure_metadata_object()
-            .remove("cook_progress")
-            .is_some();
-        super::CookOutcome::write(&mut record.metadata, None) || progress
-    })?;
+    lifecycle_store.advance_when(
+        &run_id,
+        agent_task_lifecycle::AgentTaskAdvance::CookDelivery,
+        |record, write| {
+            let progress = record
+                .ensure_metadata_object()
+                .remove("cook_progress")
+                .is_some();
+            let settled = record.cook_delivery().outcome().is_some()
+                && record.cook_delivery_mut(write).write_outcome(None);
+            settled || progress
+        },
+    )?;
     // The pass lends its claim to the driver it runs, which may hand it over.
     let lent = LentContinuation::lend(claim);
     let execution = execute(&cook_id, &run_id);
@@ -5055,21 +5070,16 @@ mod tests {
             let (store, lifecycle_store) = rooted_stores(&context);
             let (_, plan) = persist_recipe_run(&store, &lifecycle_store);
             lifecycle_store
-                .mutate_record("run", |record| {
+                .rewrite_record_for_test("run", |record| {
                     record.set_state_for_test(
                         homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
                     );
-                    record.ensure_metadata_object().insert(
-                        "cook_delivery".into(),
-                        serde_json::json!({
-                            "schema": super::super::cook_delivery::COOK_DELIVERY_SCHEMA,
-                            "delivery": {
-                                "state": "verified",
-                                "candidate": { "promotion": "applied", "target_applied": true }
-                            }
-                        }),
-                    );
-                    true
+                    record.set_cook_delivery_for_test(serde_json::json!({
+                        "delivery": {
+                            "state": "verified",
+                            "candidate": { "promotion": "applied", "target_applied": true }
+                        }
+                    }));
                 })
                 .unwrap();
             store
@@ -6521,11 +6531,9 @@ mod tests {
             ..Default::default()
         };
         let delivery = super::super::CookDelivery::project(&artifacts, None);
-        super::super::CookDelivery::store(
-            &mut record.metadata,
-            delivery.as_ref(),
-            &Default::default(),
-        );
+        record
+            .cook_delivery_for_test()
+            .store(delivery.as_ref(), &Default::default());
     }
 
     #[test]
@@ -6534,11 +6542,10 @@ mod tests {
         let (store, lifecycle_store) = rooted_stores(&context);
         persist_recipe_run(&store, &lifecycle_store);
         lifecycle_store
-            .mutate_record("run", |record| {
+            .rewrite_record_for_test("run", |record| {
                 record_feedback_candidate(record);
                 record.metadata["provider_executions"] =
                     serde_json::json!([{ "state": "succeeded" }]);
-                true
             })
             .unwrap();
         store.enqueue_terminal_continuation("cook", "run").unwrap();
@@ -6845,12 +6852,12 @@ mod tests {
             .unwrap();
         record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Succeeded);
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/promotion",
             serde_json::json!({ "status": "applied" }),
         );
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/finalization",
             serde_json::json!({ "status": "review_ready" }),
         );
@@ -6864,14 +6871,24 @@ mod tests {
         )
         .expect("execution reconciliation honors finalization receipt");
         assert_eq!(
-            reconciled.metadata["cook_delivery"]["artifacts"]["finalization"]["status"],
+            reconciled
+                .cook_delivery()
+                .artifacts()
+                .finalization
+                .as_ref()
+                .unwrap()["status"],
             "review_ready"
         );
         let (preflight, aggregate) =
             preflight_recipe_attempt_for_continuation_in_store(&lifecycle_store, &recipe, "run")
                 .expect("read-only reconciliation honors finalization receipt");
         assert_eq!(
-            preflight.metadata["cook_delivery"]["artifacts"]["finalization"]["status"],
+            preflight
+                .cook_delivery()
+                .artifacts()
+                .finalization
+                .as_ref()
+                .unwrap()["status"],
             "review_ready"
         );
         assert!(aggregate.is_none());
@@ -7450,7 +7467,7 @@ mod tests {
 
             crate::agent_task_lifecycle::rewrite_record_for_test("run-2", |record| {
                 crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                    &mut record.metadata,
+                    record.cook_delivery_for_test(),
                     "/promotion",
                     promotion_value("applied", serde_json::json!([])),
                 );
@@ -7470,7 +7487,7 @@ mod tests {
 
             crate::agent_task_lifecycle::rewrite_record_for_test("run-2", |record| {
                 crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                    &mut record.metadata,
+                    record.cook_delivery_for_test(),
                     "/promotion/gate_results",
                     serde_json::json!([]),
                 );
@@ -7487,7 +7504,7 @@ mod tests {
             .expect("empty gate arrays do not freeze gate policy");
             crate::agent_task_lifecycle::rewrite_record_for_test("run-2", |record| {
                 crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                    &mut record.metadata,
+                    record.cook_delivery_for_test(),
                     "/promotion/deterministic_gates",
                     serde_json::json!([
                         { "id": "gate", "status": "succeeded", "command": [], "exit_code": 0 }
@@ -7507,7 +7524,7 @@ mod tests {
 
             crate::agent_task_lifecycle::rewrite_record_for_test("run-2", |record| {
                 crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                    &mut record.metadata,
+                    record.cook_delivery_for_test(),
                     "/finalization",
                     serde_json::json!({ "status": "review_ready" }),
                 );
@@ -7665,7 +7682,7 @@ mod tests {
                 );
                 crate::agent_task_lifecycle::rewrite_record_for_test("run", |record| {
                     crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                        &mut record.metadata,
+                        record.cook_delivery_for_test(),
                         "/promotion",
                         promotion_value(status, serde_json::json!([])),
                     );

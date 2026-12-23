@@ -1853,12 +1853,11 @@ fn seed_moving_base_attempt_with(
 }
 
 fn delivery_of(run_id: &str) -> crate::agent_task_service::CookDelivery {
-    crate::agent_task_service::CookDelivery::from_run_metadata(
-        &agent_task_lifecycle::reconcile_status(run_id)
-            .unwrap()
-            .metadata,
-    )
-    .expect("cook delivery record")
+    agent_task_lifecycle::reconcile_status(run_id)
+        .unwrap()
+        .cook_delivery()
+        .delivery()
+        .expect("cook delivery record")
 }
 
 /// The root waits for terminal disposition; the attempt reports its own state.
@@ -1888,7 +1887,7 @@ fn cook_root_waits_for_terminal_disposition_without_masking_attempt_state() {
                     );
                     assert_eq!(store.read_aggregate(id).unwrap().totals.succeeded, 1);
                     assert_eq!(
-                        super::super::recorded_promotion_report(&record.metadata)
+                        super::super::recorded_promotion_report(record.cook_delivery())
                             .unwrap()
                             .unwrap()["status"],
                         "verification_pending"
@@ -1981,7 +1980,9 @@ fn red_gates_end_the_cook_gate_failed_without_finalizing_or_staying_active() {
         let lifecycle_store = test_lifecycle_store();
         let attempt = lifecycle_store.read_record(run_id).unwrap();
         // The refusal keeps the red gate's output for review (#20461).
-        let blocker = crate::agent_task_service::CookDelivery::from_run_metadata(&attempt.metadata)
+        let blocker = attempt
+            .cook_delivery()
+            .delivery()
             .and_then(|delivery| delivery.blocker)
             .expect("gate_failed blocker");
         assert!(
@@ -10745,7 +10746,7 @@ fn cook_report_emits_selected_candidate_provenance_without_redefining_latest_run
         );
         agent_task_lifecycle::rewrite_record_for_test(selected_run_id, |record| {
             crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut record.metadata,
+                record.cook_delivery_for_test(),
                 "/promotion",
                 serde_json::json!({
                     "candidate": { "base_sha": "base", "candidate_sha": "candidate", "tree_sha": "candidate-sha" },
@@ -11720,7 +11721,7 @@ fn cook_observation_agrees_across_real_stores_without_mutation() {
                         RunExecutionState::CandidateRecoverable
                     });
                     crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                        &mut record.metadata,
+                        record.cook_delivery_for_test(),
                         "/promotion",
                         proof.clone(),
                     );
@@ -11740,7 +11741,7 @@ fn cook_observation_agrees_across_real_stores_without_mutation() {
                     }
                     if receipt {
                         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                            &mut record.metadata,
+                            record.cook_delivery_for_test(),
                             "/finalization",
                             serde_json::json!({
                                 "status": "review_ready", "pr_url": "https://example.test/pull/42",
@@ -12817,13 +12818,7 @@ fn stranded_candidate_after_gate_transport_failure_selects_regate() {
             .clone();
         agent_task_lifecycle::rewrite_record_for_test(run, |record| {
             record.candidate = Some(serde_json::from_value(candidate.clone()).unwrap());
-            if let Some(artifacts) = record
-                .metadata
-                .pointer_mut("/cook_delivery/artifacts")
-                .and_then(Value::as_object_mut)
-            {
-                artifacts.remove("promotion");
-            }
+            record.cook_delivery_for_test().artifacts_mut().promotion = None;
             record.metadata["cook_controller_failure"] = serde_json::json!({
                 "status": "failed",
                 "code": "ValidationInvalidArgument",
@@ -13342,11 +13337,7 @@ fn operator_attempt_cancel_preserves_earlier_candidate_for_recovery() {
         let index = store.record_cook_attempt(cook, 2, &later.run_id).unwrap();
         // The later cancelled record has no candidate of its own.
         agent_task_lifecycle::rewrite_record_for_test(&index.latest_run_id, |record| {
-            record
-                .metadata
-                .as_object_mut()
-                .unwrap()
-                .remove("cook_delivery");
+            *record.cook_delivery_for_test() = Default::default();
         })
         .unwrap();
         use homeboy_control_plane_contract::{
@@ -13616,7 +13607,7 @@ fn failing_regate_is_the_latest_gate_run_not_the_stale_receipt() {
         );
         assert!(latest.provenance.get("replacement_gate_proof").is_none());
         let record = test_lifecycle_store().read_record(run_id).unwrap();
-        let history = crate::agent_task_service::recorded_promotion_history(&record.metadata)
+        let history = crate::agent_task_service::recorded_promotion_history(record.cook_delivery())
             .unwrap()
             .unwrap();
         assert!(history
@@ -15487,11 +15478,13 @@ fn finalization_dossier_and_backend_hydration_use_explicit_lifecycle_store() {
 
         assert_eq!(finalization["status"], "draft_published");
         assert!(backend.created);
-        assert!(
-            lifecycle_store.read_record(run_id).unwrap().metadata["cook_delivery"]["artifacts"]
-                ["finalization"]
-                .is_object()
-        );
+        assert!(lifecycle_store
+            .read_record(run_id)
+            .unwrap()
+            .cook_delivery()
+            .artifacts()
+            .finalization
+            .is_some());
     }
 }
 
@@ -16252,7 +16245,7 @@ fn operator_verified_incomplete_cook_publishes_complete() {
             record.state(),
             homeboy_lifecycle_contract::RunExecutionState::Succeeded
         );
-        assert!(record.metadata.get("partial_delivery").is_none());
+        assert!(record.cook_delivery().partial_delivery.is_none());
         assert_eq!(
             test_lifecycle_store()
                 .read_aggregate(run_id)
@@ -16319,8 +16312,8 @@ fn green_incomplete_cook_publishes_partial_and_keeps_remaining_scope_on_its_issu
         assert!(test_lifecycle_store()
             .read_record(run_id)
             .unwrap()
-            .metadata
-            .get("partial_delivery")
+            .cook_delivery()
+            .partial_delivery
             .is_none());
         let mut calls = Vec::new();
         let mut tracker = |args: &[&str]| -> Result<String> {
@@ -16398,7 +16391,13 @@ fn green_incomplete_cook_publishes_partial_and_keeps_remaining_scope_on_its_issu
             aggregate.outcomes[0].outputs["review_form"]
         );
         assert_eq!(
-            test_lifecycle_store().read_record(run_id).unwrap().metadata["partial_delivery"],
+            serde_json::json!(
+                test_lifecycle_store()
+                    .read_record(run_id)
+                    .unwrap()
+                    .cook_delivery()
+                    .partial_delivery
+            ),
             serde_json::json!({
                 "remaining_scope": "Six remaining files need migration.",
                 "source": source,
@@ -21471,14 +21470,13 @@ fn gated_policy_failure_candidate_publishes_instead_of_retrying() {
         agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(&applied).unwrap())
             .expect("record verified promotion");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            crate::agent_task_service::CookOutcome::write(
-                &mut record.metadata,
-                Some(crate::agent_task_service::CookOutcome {
+            record.cook_delivery_for_test().write_outcome(Some(
+                crate::agent_task_service::CookOutcome {
                     status: Some(CookStatus::PolicyFailure),
                     exit_code: Some(1),
                     stop_reason: None,
-                }),
-            );
+                },
+            ));
             record.metadata["cook_controller_failure"] = serde_json::json!({
                 "code": "internal.unexpected",
                 "message": "terminal Cook continuation exited with status 1: Cook policy_failure: candidaterecoverable",
@@ -21560,21 +21558,15 @@ fn status_and_recovery_repairs_moved_target_and_publishes_partial() {
 }
 
 #[test]
-fn cook_recovery_repairs_a_legacy_target_move_conflict_on_the_live_tip() {
-    recover_recorded_target_move_conflict(TargetMoveFixture::LegacyLive);
-}
-
-#[test]
-fn cook_recovery_repairs_a_legacy_target_move_conflict_on_the_recorded_tip_if_offline() {
-    recover_recorded_target_move_conflict(TargetMoveFixture::LegacyOffline);
+fn cook_recovery_refuses_a_target_move_without_a_recorded_tip() {
+    recover_recorded_target_move_conflict(TargetMoveFixture::TipNotRecorded);
 }
 
 #[derive(Clone, Copy)]
 enum TargetMoveFixture {
     DestinationAdvanced,
     Retained,
-    LegacyLive,
-    LegacyOffline,
+    TipNotRecorded,
 }
 
 #[test]
@@ -21660,7 +21652,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
         persist_initial_recipe(&options).unwrap();
         super::super::materialize_initial_cook_attempt(&options).unwrap();
         let store = test_lifecycle_store();
-        let legacy = !matches!(fixture, TargetMoveFixture::Retained);
+        let retained = matches!(fixture, TargetMoveFixture::Retained);
         let partial = || super::super::CookRecoveryRequest {
             publish: super::super::CookPublishRequest {
                 partial: true,
@@ -21684,7 +21676,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
         });
         let mut aggregate = review_form_aggregate(&options.identity.initial_plan);
         aggregate.outcomes[0].candidate = promotion.candidate.clone();
-        if !legacy {
+        if retained {
             aggregate.outcomes[0].outputs["review_form"]["completion"] = Value::from("incomplete");
             aggregate.outcomes[0].outputs["review_form"]["incomplete_reason"] =
                 Value::from(REMAINING);
@@ -21694,7 +21686,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
             .unwrap();
         agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(&promotion).unwrap())
             .unwrap();
-        if !legacy {
+        if retained {
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 record.set_state_for_test(RunExecutionState::CandidateRecoverable);
             })
@@ -21759,20 +21751,6 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
             blocker.target_move = None;
             store.record_cook_delivery_blocker(run_id, blocker).unwrap();
         }
-        let tip = match fixture {
-            TargetMoveFixture::LegacyLive => {
-                run_git(&["commit", "--allow-empty", "-m", "move target again"]);
-                let live = run_git(&["rev-parse", "HEAD"]);
-                run_git(&["branch", "-f", "main", &live]);
-                assert_ne!(tip, live);
-                live
-            }
-            TargetMoveFixture::LegacyOffline => {
-                run_git(&["remote", "set-url", "origin", "./unreachable-origin"]);
-                tip
-            }
-            TargetMoveFixture::Retained | TargetMoveFixture::DestinationAdvanced => tip,
-        };
         let (report, code) = super::super::recover_cook(
             run_id,
             Default::default(),
@@ -21780,10 +21758,23 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
         )
         .unwrap();
         assert_eq!(report.step, CookRecoveryStep::RepairTarget);
-        assert_eq!(code, 0, "{:?}", report.failure);
         let findings = CookFeedbackStore::new(store.data_root())
             .list(cook_id)
             .unwrap();
+        if matches!(fixture, TargetMoveFixture::TipNotRecorded) {
+            let failure = report.failure.unwrap().to_string();
+            assert_eq!(code, 1, "{failure}");
+            assert!(failure.contains("records no target tip"), "{failure}");
+            assert!(
+                failure.contains(&format!("agent-task recover {cook_id} --replace")),
+                "{failure}"
+            );
+            assert!(findings.is_empty());
+            let recipe = super::super::load_recipe(cook_id).unwrap();
+            assert_eq!(recipe.attempts.len(), 1);
+            return;
+        }
+        assert_eq!(code, 0, "{:?}", report.failure);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].candidate_sha, candidate);
         assert!(
@@ -21820,11 +21811,6 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
             }
         );
         assert_eq!(successor.plan.delivery_repair_base.as_ref(), Some(pin));
-        if matches!(fixture, TargetMoveFixture::LegacyOffline) {
-            // The successor pin has already been reserved; bring origin back
-            // online for the fixture's ordinary delivery steps.
-            run_git(&["remote", "set-url", "origin", "."]);
-        }
         assert!(store
             .read_record(run_id)
             .unwrap()
@@ -21841,7 +21827,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
         );
         assert_eq!(
             exit,
-            i32::from(!legacy),
+            i32::from(retained),
             "{}",
             store.read_record(&successor.run_id).unwrap().metadata["cook_controller_failure"]
         );
@@ -21868,7 +21854,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
         assert!(repaired.applied_with_passing_verdict());
         let candidate = repaired.candidate.as_ref().unwrap();
         assert_eq!(candidate.base_sha, tip);
-        if legacy {
+        if !retained {
             // --no-finalize delivers the complete repair to the local branch.
             for reference in ["HEAD", "refs/heads/cook"] {
                 assert_eq!(
@@ -21888,7 +21874,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
         .unwrap();
         let mut performer = CapturePublishRecoveryPerformer::new(repaired);
         performer.live_base = Some(tip);
-        let request = if legacy {
+        let request = if !retained {
             super::super::CookRecoveryRequest {
                 publish: super::super::CookPublishRequest {
                     publish: true,
@@ -21903,7 +21889,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
         assert_eq!(report.run_id, successor.run_id);
         assert_eq!(exit, 0, "{:?}", report.failure);
         assert!(performer.created.get());
-        if !legacy {
+        if retained {
             assert_eq!(report.result.unwrap()["status"], "succeeded_partial");
             assert!(performer.body.borrow().contains(REMAINING));
         }

@@ -76,7 +76,7 @@ homeboy runs evidence "$attempt_id" --dossier --format json
   baseline failures, not passing tests. A deferred gate isn't a pass. The run
   dossier's `payload.failure` and `payload.artifacts` point to retained evidence.
 - **PR review dossier:** after publication, read
-  `payload.run.metadata.agent_task_run.metadata.cook_delivery.artifacts.finalization.review_dossier`
+  `payload.run.metadata.agent_task_run.cook_delivery.artifacts.finalization.review_dossier`
   in the recorded attempt from `runs show`. This is the structured reviewer
   record used for the PR body, not the inspection report from `runs evidence
   --dossier`. Compare `summary` and `what_changed` with `verified_commands`

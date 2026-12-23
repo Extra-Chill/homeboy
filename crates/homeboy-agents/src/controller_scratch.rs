@@ -2554,7 +2554,7 @@ fn promoted_attempt_workspace_matches(
     };
     // An unreadable promotion authenticates nothing: keep the workspace.
     let Ok(Some(promotion)) =
-        crate::agent_task_service::recorded_promotion_report_typed(&record.metadata)
+        crate::agent_task_service::recorded_promotion_report_typed(record.cook_delivery())
     else {
         return false;
     };

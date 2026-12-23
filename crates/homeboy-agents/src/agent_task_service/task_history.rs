@@ -10,7 +10,7 @@ use super::{
 use crate::agent_task_lifecycle::{
     AgentTaskLifecycleStore, AgentTaskRunRecord, CookTerminalOutcome, TaskCookSlice,
 };
-use crate::agent_task_service::{CookDelivery, CookRecipeStore};
+use crate::agent_task_service::CookRecipeStore;
 use homeboy_core::observation::RunCursor;
 use homeboy_core::{Error, Result};
 use serde_json::Value;
@@ -706,7 +706,9 @@ fn history_task_url(record: &AgentTaskRunRecord, recipes: &CookRecipeStore) -> O
 pub(in crate::agent_task_service) fn published_pr_url(
     record: &AgentTaskRunRecord,
 ) -> Option<String> {
-    CookDelivery::from_run_metadata(&record.metadata)
+    record
+        .cook_delivery()
+        .delivery()
         .and_then(|delivery| delivery.publication)
         .filter(|publication| publication.published)
         .and_then(|publication| publication.pr_url)
@@ -742,7 +744,7 @@ fn history_entry(record: AgentTaskRunRecord, task_url: Option<String>) -> AgentT
         Some(CookTerminalOutcome::AgentDeclined) => Some("agent_declined".to_string()),
         _ => None,
     };
-    let delivery = CookDelivery::from_run_metadata(&record.metadata);
+    let delivery = record.cook_delivery().delivery();
     let failure_message = delivery
         .as_ref()
         .and_then(|delivery| Some(delivery.blocker.as_ref()?.message.clone()))

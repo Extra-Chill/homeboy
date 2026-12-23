@@ -236,15 +236,15 @@ fn derive_candidate_proof(
     {
         return Err(no_candidate());
     }
-    let metadata = store.read_record(run_id)?.metadata;
-    let scope = if let Some(acceptance) = metadata.get("operator_acceptance") {
+    let record = store.read_record(run_id)?;
+    let scope = if let Some(acceptance) = record.metadata.get("operator_acceptance") {
         CandidateScope::OperatorAccepted {
             evidence: acceptance["evidence"]
                 .as_str()
                 .unwrap_or_default()
                 .to_string(),
         }
-    } else if metadata.get("partial_delivery").is_some() {
+    } else if record.cook_delivery().partial_delivery.is_some() {
         CandidateScope::Partial
     } else {
         store

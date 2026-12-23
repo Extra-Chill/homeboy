@@ -200,13 +200,14 @@ fn replacement_gate_retry_with_changed_results_gets_distinct_events() {
         .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
         .unwrap();
     for command in ["false", "true"] {
-        store.mutate_record(run_id, |record| {
-            record.metadata["cook_delivery"] = json!({"schema": "homeboy/cook-delivery/v2", "artifacts": {"promotions": [{
-                "status": "gate_failed",
-                "deterministic_gates": [{"command": [command], "status": "failed"}]
-            }]}});
-            true
-        }).expect("changed replacement gate evidence must append");
+        store
+            .rewrite_record_for_test(run_id, |record| {
+                record.set_cook_delivery_for_test(json!({"artifacts": {"promotions": [{
+                    "status": "gate_failed",
+                    "deterministic_gates": [{"command": [command], "status": "failed"}]
+                }]}}));
+            })
+            .expect("changed replacement gate evidence must append");
     }
     let events = durable_events(&store, run_id);
     assert_eq!(
@@ -1425,7 +1426,7 @@ fn run_state_reads_without_resolving_externalized_payloads() {
         .expect("observation db");
     db.execute(
         "UPDATE runs SET metadata_json = json_set(metadata_json, \
-         '$.agent_task_run.metadata.cook_delivery', json(?2)) WHERE id = ?1",
+         '$.agent_task_run.cook_delivery', json(?2)) WHERE id = ?1",
         rusqlite::params![
             run_id,
             json!({"artifacts": {"promotion": reference}}).to_string()

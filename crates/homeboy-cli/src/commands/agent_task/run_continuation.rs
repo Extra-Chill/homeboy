@@ -364,7 +364,7 @@ pub(crate) fn preflight_continue_cook(args: CookContinueArgs) -> CmdResult<Value
             Ok(observation) => {
                 let record = &observation.0;
                 candidate_fingerprint =
-                    agent_task_service::recorded_promotion_report(&record.metadata)
+                    agent_task_service::recorded_promotion_report(record.cook_delivery())
                         .ok()
                         .flatten()
                         .and_then(|mut promotion| {
@@ -407,15 +407,16 @@ pub(crate) fn preflight_continue_cook(args: CookContinueArgs) -> CmdResult<Value
         report["failure_context"]["next_action"]["command"] = Value::Null;
         return Ok((report, 1));
     }
-    if let Some(finalization) = agent_task_service::recorded_finalization_receipt(&record.metadata)
-        .filter(|finalization| !finalization.is_null())
-        .filter(|_| {
-            matches!(
-                record.state(),
-                homeboy_lifecycle_contract::RunExecutionState::Succeeded
-                    | homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable
-            )
-        })
+    if let Some(finalization) =
+        agent_task_service::recorded_finalization_receipt(record.cook_delivery())
+            .filter(|finalization| !finalization.is_null())
+            .filter(|_| {
+                matches!(
+                    record.state(),
+                    homeboy_lifecycle_contract::RunExecutionState::Succeeded
+                        | homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable
+                )
+            })
     {
         phases.push(serde_json::json!({
             "phase": "finalization_receipt",
@@ -628,8 +629,9 @@ pub(crate) fn preflight_continue_cook(args: CookContinueArgs) -> CmdResult<Value
             ))
         }
     };
-    if let Some(finalization) = agent_task_service::recorded_finalization_receipt(&record.metadata)
-        .filter(|finalization| !finalization.is_null())
+    if let Some(finalization) =
+        agent_task_service::recorded_finalization_receipt(record.cook_delivery())
+            .filter(|finalization| !finalization.is_null())
     {
         phases.push(serde_json::json!({
             "phase": "finalization_receipt",

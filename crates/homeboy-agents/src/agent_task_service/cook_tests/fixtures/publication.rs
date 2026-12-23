@@ -696,13 +696,12 @@ pub(super) fn resume_cook_behind_foreign_promotion_claim(
         &temp.path().join("candidate-repo"),
     );
     lifecycle_store
-        .mutate_record(&run_id, |record| {
+        .rewrite_record_for_test(&run_id, |record| {
             crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut record.metadata,
+                record.cook_delivery_for_test(),
                 "/promotion",
                 serde_json::json!({ "status": "verification_pending" }),
             );
-            true
         })
         .expect("seed verification-pending continuation");
 

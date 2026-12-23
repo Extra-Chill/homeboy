@@ -3166,7 +3166,9 @@ mod committed_harvest_tests {
         );
 
         let record = store.read_record(&run_id).unwrap();
-        let blocker = crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
+        let blocker = record
+            .cook_delivery()
+            .delivery()
             .and_then(|delivery| delivery.blocker)
             .expect("the conflict is a recorded delivery blocker");
         assert_eq!(

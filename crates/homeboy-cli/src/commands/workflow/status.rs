@@ -306,7 +306,7 @@ mod tests {
             for (index, run) in [recorded, unreadable].into_iter().enumerate() {
                 homeboy::agents::agent_task_lifecycle::rewrite_record_for_test(&run, |record| {
                     homeboy_agents::agent_task_service::set_cook_delivery_artifact_for_test(
-                        &mut record.metadata,
+                        record.cook_delivery_for_test(),
                         "/finalization",
                         json!({"status": "draft_published", "pr_url": format!("https://github.com/o/r/pull/{}", index + 1)}),
                     );

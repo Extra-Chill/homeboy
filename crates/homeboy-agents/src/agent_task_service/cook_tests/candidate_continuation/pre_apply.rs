@@ -177,12 +177,8 @@ fn recover_rearms_gate_feedback_promotion_refused_before_apply() {
             .record_run_aggregate(&run, &options.identity.initial_plan, &aggregate)
             .unwrap();
         store
-            .mutate_record(&run, |record| {
-                record.metadata["cook_delivery"]["artifacts"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("promotion");
-                true
+            .rewrite_record_for_test(&run, |record| {
+                record.cook_delivery_for_test().artifacts_mut().promotion = None;
             })
             .unwrap();
         std::fs::write(target.join("tracked.txt"), "operator residue\n").unwrap();

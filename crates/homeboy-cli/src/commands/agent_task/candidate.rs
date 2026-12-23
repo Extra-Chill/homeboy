@@ -43,7 +43,12 @@ pub(super) fn run(command: CandidateCommand) -> crate::commands::CmdResult<Value
         homeboy::agents::agent_task_service::load_recipe_for_attempt(&target.run_id, None)?;
     let title =
         homeboy::agents::agent_task_service::candidate_publication_title(&store, &target.run_id)?;
-    let promotion = &record.metadata["cook_delivery"]["artifacts"]["promotion"];
+    let promotion = record
+        .cook_delivery()
+        .artifacts()
+        .promotion
+        .as_ref()
+        .unwrap_or(&Value::Null);
     let branch = recipe
         .as_ref()
         .and_then(|r| r.finalization["head"].as_str())
@@ -199,8 +204,11 @@ fn resolve_source_checkout(
     };
     for source in [
         record
-            .metadata
-            .pointer("/cook_delivery/artifacts/promotion/target/path")
+            .cook_delivery()
+            .artifacts()
+            .promotion
+            .as_ref()
+            .and_then(|promotion| promotion.pointer("/target/path"))
             .and_then(Value::as_str),
         recipe_source,
     ]
@@ -689,10 +697,12 @@ mod tests {
             homeboy::agents::agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Succeeded);
                 record.set_cook_id_for_test("checkout-cook");
-                record.metadata = json!({"cook_delivery": {"artifacts": {"promotion": {
+                record.metadata = Value::Null;
+                record.set_cook_delivery_for_test(json!({"artifacts": {"promotion": {
                     "target": {"path": source, "branch": "cook/head"}
-                }, "candidate": {"candidate_sha": sha, "tree_sha": homeboy_test_support::git::output(&source, &["rev-parse", "HEAD^{tree}"])}}}});
-            }).unwrap();
+                }}}));
+            })
+            .unwrap();
             homeboy::agents::agent_task_lifecycle::record_cook_attempt_in_store(
                 &lifecycle,
                 "checkout-cook",
@@ -761,13 +771,11 @@ mod tests {
                         record.set_state_for_test(
                             homeboy_lifecycle_contract::RunExecutionState::Failed,
                         );
-                        record.metadata["cook_delivery"]["artifacts"]
-                            .as_object_mut()
-                            .unwrap()
-                            .remove("promotion");
+                        record.set_cook_delivery_for_test(json!({}));
                     } else {
-                        record.metadata["cook_delivery"]["artifacts"]["promotion"]["target"]
-                            ["path"] = json!(removed);
+                        record.set_cook_delivery_for_test(json!({"artifacts": {"promotion": {
+                            "target": {"path": removed, "branch": "cook/head"}
+                        }}}));
                     }
                 })
                 .unwrap();
