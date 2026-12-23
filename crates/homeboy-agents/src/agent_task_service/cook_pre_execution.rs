@@ -764,6 +764,21 @@ pub(crate) fn pre_execution_failure_report(
     error: Error,
     invocation_latest_run_id: Option<&str>,
 ) -> AgentTaskRunResult<AgentTaskCookReport> {
+    // The task's pull request merged or closed: nothing failed (#20363).
+    if let (Some(resolution), Some(run_id)) = (
+        super::cook_external_resolution::ExternalResolution::from_refusal(&error),
+        invocation_latest_run_id,
+    ) {
+        if let Ok(report) = super::cook_external_resolution::supersede(
+            stores,
+            cook_id.clone(),
+            run_id,
+            attempts.clone(),
+            &resolution,
+        ) {
+            return report;
+        }
+    }
     let post_provider = invocation_latest_run_id
         .is_some_and(|run_id| cook_attempt_reached_agent(stores.lifecycle, run_id));
     // A dispatch-boundary error (e.g. a Lab transport reporting only "exit
@@ -771,15 +786,9 @@ pub(crate) fn pre_execution_failure_report(
     // already carry the specific cause — the git command, its exit status,
     // and its stderr, for a `committed_harvest_*` reason code — report that
     // instead of the wrapper alone.
-    let task_pr_terminal = matches!(
-        error.code,
-        homeboy_core::ErrorCode::PrAlreadyMerged | homeboy_core::ErrorCode::PrClosed
-    );
     let admission_exhausted = error.code == homeboy_core::ErrorCode::CookAdmissionExhausted
         || super::cook_admission::lab_admission_wait_exhausted(&error.details);
-    let stop_reason = if task_pr_terminal {
-        error.message.clone()
-    } else {
+    let stop_reason = {
         let cause = if admission_exhausted {
             // The exhausted budget is the stop; the attempt still owns the
             // underlying refusal and its structured evidence.
@@ -834,7 +843,7 @@ pub(crate) fn pre_execution_failure_report(
     };
     report.value.terminal_failure_classification = if repair.is_some() {
         Some("environment".to_string())
-    } else if task_pr_terminal || admission_exhausted {
+    } else if admission_exhausted {
         Some(error.code.as_str().to_string())
     } else if post_provider {
         Some("controller_failure".to_string())

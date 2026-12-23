@@ -30,6 +30,7 @@ use homeboy_core::notify_outbox::{
 };
 use serde_json::{json, Map, Value};
 
+use crate::agent_task_service::cook_external_resolution::{record_resolution, ExternalResolution};
 use crate::agent_task_service::AgentTaskCookReport;
 
 /// Generic subject class for every cook lifecycle notification.
@@ -827,8 +828,27 @@ fn cook_terminal_in_store_with(
             let parent = lifecycle_store.read_record(&report.cook_id).ok()?;
             NotificationRoute::from_metadata(&parent.metadata)
         });
-    let payload = terminal_payload(report, component, exit_code);
-    // The workflow groups member outcomes by blocker when its pass closes.
+    let mut payload = terminal_payload(report, component, exit_code);
+    // A Cook whose task or pull request is already resolved is superseded,
+    // not in need of attention (#15984, #20363).
+    let resolved = (payload.kind == NotifyEventKind::NeedsAttention)
+        .then(|| resolved_tracker(&report.cook_id))
+        .flatten();
+    let superseded = resolved.as_ref().map(|url| {
+        let resolution = ExternalResolution::TrackerResolved { url: url.clone() };
+        let mut superseded = report.clone();
+        superseded.status = homeboy_core::cook_status::CookStatus::Superseded;
+        superseded.stop_reason = Some(resolution.reason());
+        if lifecycle_store.record_exists(record_id).unwrap_or(false) {
+            let _ = record_resolution(lifecycle_store, record_id, &resolution);
+        }
+        superseded
+    });
+    if let Some(superseded) = &superseded {
+        payload = terminal_payload(superseded, component, 0);
+    }
+    let report = superseded.as_ref().unwrap_or(report);
+    // The workflow lists its member outcomes in one alert when its pass closes.
     if homeboy_core::daemon::workflow_job::announced_by_live_instance(&report.cook_id) {
         suppress_terminal(
             lifecycle_store,
@@ -837,22 +857,20 @@ fn cook_terminal_in_store_with(
         );
         return;
     }
-    // Suppress ambient alerts for resolved work (#15984), but honor an
-    // explicit subscription to this Cook's outcome regardless of its tracker.
-    if payload.kind == NotifyEventKind::NeedsAttention && route.is_none() {
-        if let Some(tracker) = resolved_tracker(&report.cook_id) {
-            suppress_terminal(
-                lifecycle_store,
+    // Nobody subscribed to this Cook, and its resolved work needs no alert; an
+    // explicit subscription still hears the outcome (#15984).
+    if let Some(tracker) = resolved.filter(|_| route.is_none()) {
+        suppress_terminal(
+            lifecycle_store,
+            &report.cook_id,
+            suppressed_outcome(
                 &report.cook_id,
-                suppressed_outcome(
-                    &report.cook_id,
-                    payload.kind,
-                    "tracker_resolved",
-                    Some(&tracker),
-                ),
-            );
-            return;
-        }
+                payload.kind,
+                "tracker_resolved",
+                Some(&tracker),
+            ),
+        );
+        return;
     }
     let status = if payload.kind == NotifyEventKind::Cancelled {
         "cancelled"

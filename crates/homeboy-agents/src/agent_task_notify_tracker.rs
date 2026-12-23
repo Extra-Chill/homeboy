@@ -115,8 +115,10 @@ pub(super) fn resolved_tracker_in(
         .then(|| (*first).clone())
 }
 
-/// Production probe: the Cook's durable recipe names its trackers, and `gh`
-/// answers their state. The one answer to "was this Cook's task resolved
+/// Production probe: the Cook's durable recipe names its trackers and the pull
+/// request it published, and `gh` answers their state. The Cook's own pull
+/// request resolves it alone: once merged or closed, nothing is left to
+/// deliver, whatever its issue says (#20363). The one answer to "was this Cook's task resolved
 /// outside it" that notifications and the attempt loop both ask (#20209).
 pub(crate) fn resolved_tracker(
     store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
@@ -125,7 +127,9 @@ pub(crate) fn resolved_tracker(
     let recipe = crate::agent_task_service::CookRecipeStore::new(store.roots().clone())
         .load_recipe(cook_id)
         .ok()?;
-    resolved_tracker_in(&recipe.source_refs, gh_thread_resolved)
+    let published = crate::agent_task_service::published_cook_pull_request(store, &recipe);
+    resolved_tracker_in(published.as_slice(), gh_thread_resolved)
+        .or_else(|| resolved_tracker_in(&recipe.source_refs, gh_thread_resolved))
 }
 
 fn gh_thread_resolved(thread: &GithubIssueRef, kind: TrackerKind) -> bool {

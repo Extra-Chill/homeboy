@@ -1918,9 +1918,10 @@ fn a_failed_cook_item_error_carries_the_cooks_terminal_reason() {
 /// #20478: a batch whose member Cooks all end recoverable ends `recoverable`,
 /// not `failed`: each member keeps the command that recovers it, members stay
 /// silent while their instance runs, and the instance's end announces one
-/// notification per blocker, naming every affected Cook and its recover command.
+/// notification naming every affected Cook, whatever stopped it, and its
+/// recover command (#20363).
 #[test]
-fn a_recoverable_cook_batch_announces_each_blocker_once() {
+fn a_recoverable_cook_batch_announces_its_members_once() {
     with_isolated_home(|home| {
         let store = JobStore::open_without_reconciliation(crate::paths::observation_db().unwrap())
             .unwrap()
@@ -2001,7 +2002,7 @@ fn a_recoverable_cook_batch_announces_each_blocker_once() {
             .get_run(&instance)
             .unwrap()
             .expect("the instance records its run");
-        // Replaying the terminal checkpoint cannot resend either group, and
+        // Replaying the terminal checkpoint cannot resend the alert, and
         // the generic notifier must not also send a pass-wide alert.
         let messages = std::fs::read_to_string(&delivered).unwrap();
         super::super::workflow_notify::announce_cook_attention(&run);
@@ -2011,29 +2012,22 @@ fn a_recoverable_cook_batch_announces_each_blocker_once() {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(payloads.len(), 2, "{messages}");
-        for (payload, expected) in payloads.iter().zip([&members[3..], &members[..3]]) {
-            assert_eq!(
-                payload.kind,
-                crate::notification_payload::NotifyEventKind::NeedsAttention
-            );
-            let body = payload.render_body();
-            for (index, member) in members.iter().enumerate() {
-                let included = expected.contains(member);
-                assert_eq!(body.contains(member), included, "{body}");
-                assert_eq!(
-                    body.contains(&format!("https://example.test/issues/{}", index + 1)),
-                    included,
-                    "{body}"
-                );
-            }
-            for member in expected {
-                let command = format!("homeboy agent-task recover {member} --regate");
-                assert!(payload
-                    .actions
-                    .iter()
-                    .any(|action| action.command == command));
-            }
+        assert_eq!(payloads.len(), 1, "{messages}");
+        let payload = &payloads[0];
+        assert_eq!(
+            payload.kind,
+            crate::notification_payload::NotifyEventKind::NeedsAttention
+        );
+        let body = payload.render_body();
+        for (index, member) in members.iter().enumerate() {
+            assert!(body.contains(member), "{body}");
+            let task_url = format!("https://example.test/issues/{}", index + 1);
+            assert!(body.contains(&task_url), "{body}");
+            let command = format!("homeboy agent-task recover {member} --regate");
+            assert!(payload
+                .actions
+                .iter()
+                .any(|action| action.command == command));
         }
     });
 }

@@ -2858,6 +2858,18 @@ pub(super) fn latest_published_attempt(
         .map(|(_, pr, record)| (pr, record)))
 }
 
+/// The pull request this Cook last published, `None` when it published none or
+/// its records cannot be read.
+pub(crate) fn published_cook_pull_request(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    recipe: &super::cook_recipe::AgentTaskCookRecipe,
+) -> Option<String> {
+    latest_published_attempt(store, recipe)
+        .ok()
+        .flatten()
+        .map(|(pr, _)| pr)
+}
+
 /// The newest published attempt numbered below `before`, with its PR.
 fn latest_published_attempt_before(
     store: &agent_task_lifecycle::AgentTaskLifecycleStore,

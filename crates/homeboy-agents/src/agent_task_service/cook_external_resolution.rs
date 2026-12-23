@@ -28,6 +28,9 @@ use std::path::Path;
 pub(crate) enum ExternalResolution {
     /// The tracker at `url` is closed as completed, merged, or closed.
     TrackerResolved { url: String },
+    /// Admission or dispatch refused the Cook because its task's pull request
+    /// already merged or closed; `refusal` says which and when (#20363).
+    TaskPullRequestEnded { refusal: String },
     /// The candidate's changes are already in `base` at `base_sha`.
     CandidateOnBase {
         base: String,
@@ -37,13 +40,25 @@ pub(crate) enum ExternalResolution {
 }
 
 impl ExternalResolution {
-    fn reason(&self) -> String {
+    /// The resolution an [`super::closed_cook_pull_request`] refusal proves.
+    pub(super) fn from_refusal(error: &Error) -> Option<Self> {
+        matches!(
+            error.code,
+            homeboy_core::ErrorCode::PrAlreadyMerged | homeboy_core::ErrorCode::PrClosed
+        )
+        .then(|| Self::TaskPullRequestEnded {
+            refusal: error.message.clone(),
+        })
+    }
+
+    pub(crate) fn reason(&self) -> String {
         match self {
             Self::TrackerResolved { url } => {
                 format!(
                     "task resolved outside Homeboy: {url} is closed as completed, merged, or closed without merging"
                 )
             }
+            Self::TaskPullRequestEnded { refusal } => refusal.clone(),
             Self::CandidateOnBase {
                 base,
                 base_sha,
@@ -163,9 +178,36 @@ pub(super) fn supersede(
     }))
 }
 
-/// Record the `resolved_externally` blocker that projects the run as
-/// superseded, returning its reason.
-fn record_resolution(
+/// Settle a daemon-step Cook refused before its first attempt because its
+/// task's pull request already merged or closed. The refusal still reaches the
+/// caller; the Cook's own record is what its workflow and status read (#20363).
+pub fn supersede_refused_cook(cook_id: &str, refusal: &Error) -> Result<()> {
+    let Some(resolution) = ExternalResolution::from_refusal(refusal) else {
+        return Ok(());
+    };
+    let store = AgentTaskLifecycleStore::from_environment()?;
+    let latest = agent_task_lifecycle::resolve_run_id_in_store(&store, cook_id)?;
+    let record = if store.record_exists(&latest)? {
+        store.read_record(&latest)?
+    } else {
+        agent_task_lifecycle::record_detached_cook_handoff_parent_in_store(&store, cook_id)?
+    };
+    if record.state().is_terminal() {
+        return Ok(());
+    }
+    let mut report = crate::agent_task_notify::terminal_attempt_report(
+        cook_id,
+        &record.run_id,
+        CookStatus::Superseded,
+    );
+    report.stop_reason = Some(record_resolution(&store, &record.run_id, &resolution)?);
+    crate::agent_task_notify::cook_terminal_in_store(&store, &report, None, 0);
+    Ok(())
+}
+
+/// Record the `resolved_externally` blocker and settle the run as superseded,
+/// returning its reason.
+pub(crate) fn record_resolution(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
     resolution: &ExternalResolution,
@@ -183,6 +225,13 @@ fn record_resolution(
             target_move: None,
             output: None,
         },
+    )?;
+    agent_task_lifecycle::record_cook_terminal_result_with_reason_in_store(
+        lifecycle_store,
+        run_id,
+        CookStatus::Superseded,
+        0,
+        Some(&reason),
     )?;
     Ok(reason)
 }

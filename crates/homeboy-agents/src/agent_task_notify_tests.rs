@@ -1336,27 +1336,60 @@ fn routed_stuck_finalization_shares_the_cooks_terminal_marker() {
 }
 
 #[test]
-fn routed_terminal_outcomes_enqueue_once_even_if_tracker_is_resolved() {
-    for (status, exit, kind) in [
-        ("green_no_finalize", 0, NotifyEventKind::Completed),
-        ("provider_failure", 1, NotifyEventKind::NeedsAttention),
-        ("gate_failed", 1, NotifyEventKind::NeedsAttention),
-        ("finalization_failed", 1, NotifyEventKind::NeedsAttention),
+fn routed_terminal_outcomes_enqueue_once_and_a_resolved_tracker_completes_them() {
+    let resolved = "https://github.com/o/r/pull/9";
+    for (status, exit, tracker, kind) in [
+        ("green_no_finalize", 0, None, NotifyEventKind::Completed),
+        ("provider_failure", 1, None, NotifyEventKind::NeedsAttention),
+        ("gate_failed", 1, None, NotifyEventKind::NeedsAttention),
+        (
+            "finalization_failed",
+            1,
+            None,
+            NotifyEventKind::NeedsAttention,
+        ),
+        (
+            "candidate_recoverable",
+            1,
+            Some(resolved),
+            NotifyEventKind::Completed,
+        ),
+        ("gate_failed", 1, Some(resolved), NotifyEventKind::Completed),
     ] {
         homeboy_core::test_support::with_isolated_home(|_| {
             install_transport("extension", vec!["false"]);
             seed_run_with_route("cook-abc", "request-thread");
             let mut report = report(status, None);
             report.stop_reason = Some(format!("blocker in {status}"));
+            if tracker.is_some() {
+                // The Cook's own outcome is already recorded when it announces.
+                report.latest_run_id = Some("cook-abc".into());
+                crate::agent_task_lifecycle::record_cook_terminal_result_with_reason_in_store(
+                    &test_lifecycle_store(),
+                    "cook-abc",
+                    report.status,
+                    exit,
+                    report.stop_reason.as_deref(),
+                )
+                .unwrap();
+            }
             for _ in 0..2 {
-                cook_terminal_with(&report, None, exit, |_| Some("resolved tracker".into()));
+                cook_terminal_with(&report, None, exit, |_| tracker.map(str::to_string));
             }
             let pending = notify_outbox::pending_entries();
             assert_eq!(pending.len(), 1, "{status}");
             let event = &pending[0].event;
             assert_eq!(event.route.as_deref(), Some("request-thread"));
-            assert_eq!(event.kind, kind);
-            if exit != 0 {
+            assert_eq!(event.kind, kind, "{status}");
+            if let Some(url) = tracker {
+                let facts = &event.payload.as_ref().unwrap().facts;
+                assert!(facts
+                    .iter()
+                    .any(|fact| fact.label == "Resolved externally" && fact.value.contains(url)));
+                let record = test_lifecycle_store().read_record("cook-abc").unwrap();
+                let state = crate::agent_task_lifecycle::CookRunState::of(&record);
+                assert_eq!(state.status.as_str(), "superseded", "{status}");
+            } else if exit != 0 {
                 let payload = event.payload.as_ref().unwrap();
                 assert!(payload
                     .facts
@@ -1449,7 +1482,7 @@ fn needs_attention_for_a_resolved_tracker_is_recorded_but_not_delivered() {
         assert_eq!(outcome["status"], "suppressed");
         assert_eq!(outcome["suppression_reason"], "tracker_resolved");
         assert_eq!(outcome["tracker"], tracker);
-        assert_eq!(outcome["event_kind"], "needs_attention");
+        assert_eq!(outcome["event_kind"], "completed");
         assert!(cook_terminal_announced("cook-abc"));
         assert!(
             !crate::agent_task_lifecycle::claim_cook_terminal_notification_in_store(
