@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.23] - 2026-12-23
+
+### Changed
+- delivery and publication state as typed fields
+- deliver finished steps without waiting for the next poll
+
 ## [0.565.22] - 2026-12-23
 
 ### Changed
