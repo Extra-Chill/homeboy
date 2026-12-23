@@ -735,56 +735,61 @@ fn scheduler_deadline_lets_a_stopped_agent_settle_its_candidate() {
         "what_changed": ["Keep the guard."],
         "completion": "complete"
     }}});
-    for (settle, expected) in [
-        (
-            format!(
-                "case \"$*\" in *--no-tools*) exit 1;; esac\nprintf 'fixed\\n' > provider-change.txt\n{}",
-                FakePi::answer(&form.to_string())
+    // Each case waits out its own deadline, so run them side by side.
+    std::thread::scope(|cases| {
+        for (settle, expected) in [
+            (
+                format!(
+                    "case \"$*\" in *--no-tools*) exit 1;; esac\nprintf 'fixed\\n' > provider-change.txt\n{}",
+                    FakePi::answer(&form.to_string())
+                ),
+                "fixed\n",
             ),
-            "fixed\n",
-        ),
-        ("exit 1".to_string(), "broken\n"),
-    ] {
-        let confirms = expected == "fixed\n";
-        let temp = tempfile::tempdir().expect("tempdir");
-        let source = linked_cook_source(&temp);
-        let fake = FakePi::new(&format!(
-            "if [ -e \"$0.stopped\" ]; then\n{settle}\nexit\nfi\n: > \"$0.stopped\"\nprintf 'broken\\n' > provider-change.txt\nexec sleep 20"
-        ));
-        let mut request = fake.request("cook-timeout");
-        request.workspace.root = Some(source.display().to_string());
-        request.limits.timeout_ms = Some(3_000);
-        request.limits.max_timeout_ms = Some(3_000);
-        request.output_declarations = vec![
-            crate::agent_task_review_dossier::review_form_output_declaration(
-                crate::agent_task_review_dossier::PrTitlePolicy::ConventionalCommit,
-            ),
-        ];
+            ("exit 1".to_string(), "broken\n"),
+        ] {
+            cases.spawn(move || {
+                let confirms = expected == "fixed\n";
+                let temp = tempfile::tempdir().expect("tempdir");
+                let source = linked_cook_source(&temp);
+                let fake = FakePi::new(&format!(
+                    "if [ -e \"$0.stopped\" ]; then\n{settle}\nexit\nfi\n: > \"$0.stopped\"\nprintf 'broken\\n' > provider-change.txt\nexec sleep 20"
+                ));
+                let mut request = fake.request(&format!("cook-timeout-{confirms}"));
+                request.workspace.root = Some(source.display().to_string());
+                request.limits.timeout_ms = Some(3_000);
+                request.limits.max_timeout_ms = Some(3_000);
+                request.output_declarations = vec![
+                    crate::agent_task_review_dossier::review_form_output_declaration(
+                        crate::agent_task_review_dossier::PrTitlePolicy::ConventionalCommit,
+                    ),
+                ];
 
-        let aggregate = AgentTaskScheduler::new(Arc::new(
-            ExtensionProviderAgentTaskExecutor::with_providers(vec![fake.provider()]),
-        ))
-        .run(AgentTaskPlan::new("timeout-harvest", vec![request]));
+                let aggregate = AgentTaskScheduler::new(Arc::new(
+                    ExtensionProviderAgentTaskExecutor::with_providers(vec![fake.provider()]),
+                ))
+                .run(AgentTaskPlan::new("timeout-harvest", vec![request]));
 
-        let outcome = &aggregate.outcomes[0];
-        assert_eq!(
-            outcome.status,
-            AgentTaskOutcomeStatus::CandidateRecoverable,
-            "{outcome:#?}"
-        );
-        assert_eq!(outcome.metadata["timeout_recovery"]["incomplete"], true);
-        assert_eq!(
-            outcome.outputs["review_form"].is_object(),
-            confirms,
-            "{outcome:#?}"
-        );
-        let candidate = outcome.candidate.as_ref().expect("harvested candidate");
-        let change = homeboy_test_support::git::GitFixture::new(&source).execute(&[
-            "show",
-            &format!("{}:provider-change.txt", candidate.candidate_sha),
-        ]);
-        assert_eq!(String::from_utf8_lossy(&change.stdout), expected);
-    }
+                let outcome = &aggregate.outcomes[0];
+                assert_eq!(
+                    outcome.status,
+                    AgentTaskOutcomeStatus::CandidateRecoverable,
+                    "{outcome:#?}"
+                );
+                assert_eq!(outcome.metadata["timeout_recovery"]["incomplete"], true);
+                assert_eq!(
+                    outcome.outputs["review_form"].is_object(),
+                    confirms,
+                    "{outcome:#?}"
+                );
+                let candidate = outcome.candidate.as_ref().expect("harvested candidate");
+                let change = homeboy_test_support::git::GitFixture::new(&source).execute(&[
+                    "show",
+                    &format!("{}:provider-change.txt", candidate.candidate_sha),
+                ]);
+                assert_eq!(String::from_utf8_lossy(&change.stdout), expected);
+            });
+        }
+    });
 }
 
 /// Replace this thread's provider monitor clock until the guard drops.
@@ -891,6 +896,8 @@ setInterval(() => {}, 1000);
     let mut request = fake.request("task-deadline-tool-call");
     let provider = fake.provider();
     request.limits.timeout_ms = Some(3_000);
+    // The session write counts as progress; without a cap it earns extensions.
+    request.limits.max_timeout_ms = Some(3_000);
     let aggregate = AgentTaskScheduler::new(Arc::new(
         ExtensionProviderAgentTaskExecutor::with_providers(vec![provider]),
     ))
@@ -1061,6 +1068,67 @@ fn cargo_cache_io_failure_is_reported_before_provider_spawn() {
     });
 }
 
+/// Runs the real executor on a clock that stands still until the
+/// `stalled_model` route has written `marker`, then moves past the liveness
+/// window on every pass. The stall is therefore judged after that evidence
+/// exists, however long the fixture took to start. Other routes never run out
+/// of time.
+struct StallAfterMarker {
+    executor: ExtensionProviderAgentTaskExecutor,
+    stalled_model: &'static str,
+    marker: PathBuf,
+}
+
+impl AgentTaskExecutorAdapter for StallAfterMarker {
+    fn provider_route_capacity_key(&self, request: &AgentTaskRequest) -> String {
+        self.executor.provider_route_capacity_key(request)
+    }
+
+    fn provider_route_readiness(
+        &self,
+        request: &AgentTaskRequest,
+    ) -> crate::agent_task_scheduler::ProviderRouteReadiness {
+        self.executor.provider_route_readiness(request)
+    }
+
+    fn record_provider_outcome(
+        &self,
+        request: &AgentTaskRequest,
+        capacity_key: &str,
+        outcome: &AgentTaskOutcome,
+    ) {
+        self.executor
+            .record_provider_outcome(request, capacity_key, outcome);
+    }
+
+    fn execute(
+        &self,
+        request: AgentTaskRequest,
+        context: AgentTaskExecutionContext,
+    ) -> AgentTaskOutcome {
+        let stalls = request.executor.model() == Some(self.stalled_model);
+        let _clock = stall_clock(
+            request.limits.liveness_timeout_ms.expect("liveness limit"),
+            {
+                let marker = self.marker.clone();
+                move || stalls && fs::read(&marker).is_ok_and(|bytes| !bytes.is_empty())
+            },
+        );
+        self.executor.execute(request, context)
+    }
+}
+
+/// A provider clock that expires the liveness window once `evidence` holds.
+fn stall_clock(liveness_ms: u64, evidence: impl Fn() -> bool + 'static) -> impl Drop {
+    provider_clock(move |progress, _| {
+        std::time::Duration::from_millis(if evidence() {
+            progress + liveness_ms
+        } else {
+            1
+        })
+    })
+}
+
 #[test]
 fn stalled_provider_is_killed_and_rotates_to_configured_fallback() {
     let pid_path = unique_state_path("stalled-child");
@@ -1076,9 +1144,11 @@ fn stalled_provider_is_killed_and_rotates_to_configured_fallback() {
         "printf 'test model\\ntest fallback\\n'",
     );
     let request = routes.request("task-stalled-rotation");
-    let scheduler = AgentTaskScheduler::new(Arc::new(
-        ExtensionProviderAgentTaskExecutor::with_providers(vec![routes.provider()]),
-    ));
+    let scheduler = AgentTaskScheduler::new(Arc::new(StallAfterMarker {
+        executor: ExtensionProviderAgentTaskExecutor::with_providers(vec![routes.provider()]),
+        stalled_model: "test/model",
+        marker: pid_path.clone(),
+    }));
     let mut plan = AgentTaskPlan::new("plan-stalled-rotation", vec![request]);
     plan.options.rotation = Some(AgentTaskProviderRotationPolicy {
         entries: vec![AgentTaskProviderRotationEntry {
@@ -1455,6 +1525,10 @@ fn stalled_provider_retains_declared_attempt_workspace_artifact() {
     }];
     request.limits.liveness_timeout_ms = Some(5_000);
 
+    let partial = workspace.join("partial.patch");
+    let _clock = stall_clock(5_000, move || {
+        fs::read(&partial).is_ok_and(|bytes| bytes == b"retained partial patch\n")
+    });
     let outcome = run_provider_command_once(&request, &provider);
 
     assert_eq!(outcome.status, AgentTaskOutcomeStatus::ProviderError);

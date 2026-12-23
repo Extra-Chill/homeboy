@@ -395,11 +395,13 @@ fn resume_turn(
         stream
     });
     let deadline = Instant::now() + RESUME_TIMEOUT;
+    let mut poll_interval = Duration::from_millis(1);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline && !stopped() => {
-                std::thread::sleep(Duration::from_millis(200))
+                std::thread::sleep(poll_interval);
+                poll_interval = (poll_interval * 2).min(Duration::from_millis(200));
             }
             _ => {
                 let _ = child.terminate_live();

@@ -44,6 +44,8 @@ const REDACTED_VALUE: &str = "[redacted]";
 /// tick of the poll loop.
 const WORKSPACE_PROGRESS_CHECK_INTERVAL_FLOOR_MS: u64 = 200;
 const WORKSPACE_PROGRESS_CHECK_INTERVAL_CEIL_MS: u64 = 5_000;
+/// Longest wait between two looks at a running provider.
+const PROVIDER_POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub const PROVIDER_READINESS_RESULT_SCHEMA: &str =
     "homeboy/agent-task-provider-readiness-result/v1";
 /// Optional `mode` value a readiness request can carry (#15024). `capacity`
@@ -1441,6 +1443,9 @@ pub(super) fn run_materialized_provider_command_once(
             timeout_with_grace(deadline_ms)
         }
     };
+    // Back off from a short first poll, so a provider that finishes quickly does
+    // not wait out a whole interval to be noticed.
+    let mut poll_interval = Duration::from_millis(1);
     let (status, killed_for_liveness, timed_out, cancelled) = loop {
         match child.try_wait() {
             Ok(Some(status)) => break (Some(status), false, false, false),
@@ -1453,6 +1458,7 @@ pub(super) fn run_materialized_provider_command_once(
                 if execution.cancellation.is_cancelled() {
                     break (None, false, true, false);
                 }
+                poll_interval = (poll_interval * 2).min(PROVIDER_POLL_INTERVAL);
                 let output_progress_ms = last_progress_ms.load(Ordering::SeqCst);
                 let elapsed = started.elapsed();
                 #[cfg(test)]
@@ -1589,14 +1595,14 @@ pub(super) fn run_materialized_provider_command_once(
                     let remaining_liveness = liveness_timeout.saturating_sub(progress_age);
                     let sleep_for = remaining_liveness
                         .min(kill_at(current_deadline_ms).saturating_sub(elapsed))
-                        .min(Duration::from_millis(250));
+                        .min(poll_interval);
                     if sleep_for > Duration::ZERO {
                         std::thread::sleep(sleep_for);
                     }
                     continue;
                 }
                 std::thread::sleep(
-                    Duration::from_millis(250)
+                    poll_interval
                         .min(kill_at(current_deadline_ms).saturating_sub(elapsed)),
                 );
             }
