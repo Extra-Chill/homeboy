@@ -65,7 +65,8 @@ mod cook_budget;
 mod cook_delivery;
 /// The named readers of the artifacts the `cook_delivery` record holds.
 mod cook_delivery_artifacts;
-mod cook_external_resolution;
+pub(crate) mod cook_external_resolution;
+pub use cook_external_resolution::supersede_refused_cook;
 mod cook_summary;
 pub(crate) use cook_summary::cook_summary_in_store;
 pub use cook_summary::{
@@ -192,8 +193,8 @@ pub use cook_recovery::{
 #[cfg(test)]
 pub(crate) use cook_recovery::{cook_recovery_step, CookRecoveryInputs};
 pub(crate) use cook_recovery::{
-    incomplete_review_recovery_command, record_base_conflict, recorded_delivery_blocker,
-    regate_recovery_command,
+    incomplete_review_recovery_command, published_cook_pull_request, record_base_conflict,
+    recorded_delivery_blocker, regate_recovery_command,
 };
 pub use cook_task_pr::COOK_TASK_PR_FIELDS;
 

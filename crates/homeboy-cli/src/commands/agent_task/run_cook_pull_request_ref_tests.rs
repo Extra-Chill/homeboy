@@ -85,7 +85,6 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
         let error = cook_pull_request_refs("https://github.com/example/repo/pull/1895", false)
             .expect_err("merged PR is refused");
         assert_eq!(error.details["pull_request_state"], "MERGED", "{error:?}");
-        homeboy_test_support::write_executable(&gh, &pr_script, 0o755).expect("fake gh");
         let parse = |extra: &[&str]| {
             let mut argv = vec![
                 "homeboy",
@@ -109,6 +108,22 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
             };
             *args
         };
+        // Every launch is refused; one that a workflow step named also settles
+        // its Cook, so the workflow does not read a failure (#20363).
+        for cook_id in [None, Some("cook-workflow-member")] {
+            let mut refused = parse(&[]);
+            refused.cook_id = cook_id.map(str::to_string);
+            let error =
+                super::resolve_cook_pull_request(&mut refused).expect_err("merged PR is refused");
+            assert!(error.message.contains("nothing to cook"), "{error:?}");
+            if let Some(cook_id) = cook_id {
+                use homeboy::agents::agent_task_lifecycle as lifecycle;
+                let record = lifecycle::status(cook_id).expect("settled Cook");
+                let state = lifecycle::CookRunState::of(&record);
+                assert_eq!(state.status.as_str(), "superseded");
+            }
+        }
+        homeboy_test_support::write_executable(&gh, &pr_script, 0o755).expect("fake gh");
         // A destination handle may not exist yet (including after issue ->
         // PR routing). It must not shadow the resolved repository checkout.
         let mut pending = parse(&["--workspace", "repository@not-created"]);

@@ -697,10 +697,12 @@ impl CookDelivery {
     }
 
     /// The delivery `blocker` records before any promotion: only a recorded
-    /// harvest base conflict stops delivery there.
+    /// harvest base conflict or an already resolved task stops delivery there.
     pub(crate) fn before_promotion(blocker: &CookDeliveryBlocker) -> Option<Self> {
-        (blocker.code == CookDeliveryBlockerCode::BaseConflict
-            && blocker.evidence == RECORDED_BLOCKER_EVIDENCE)
+        (matches!(
+            blocker.code,
+            CookDeliveryBlockerCode::BaseConflict | CookDeliveryBlockerCode::ResolvedExternally
+        ) && blocker.evidence == RECORDED_BLOCKER_EVIDENCE)
             .then(|| Self {
                 state: CookDeliveryState::Blocked,
                 candidate: None,
@@ -729,8 +731,9 @@ impl CookDelivery {
             && manual_intent.is_none()
             && manual_failure.is_none()
         {
-            // A harvest base conflict stops delivery before any promotion
-            // exists; a later promotion of a candidate supersedes it (#20391).
+            // A harvest base conflict or an already resolved task stops
+            // delivery before any promotion exists; a later promotion of a
+            // candidate supersedes it (#20391, #20363).
             return recorded
                 .filter(|recorded| recorded.candidate.is_none())
                 .and_then(|recorded| recorded.blocker.as_ref())
