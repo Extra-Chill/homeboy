@@ -33,6 +33,12 @@ fn detached_handoff_authority_table() {
     let mut admitted = expired.clone();
     admitted.admission = DetachedAdmission::StepAdmitted;
     admitted.supervisor_job_id = Some("job".into());
+    let mut bound = admitted.clone();
+    bound.admission = DetachedAdmission::Supervising;
+    bound.child = live.launcher.clone();
+    let mut published = bound.clone();
+    published.admission = DetachedAdmission::Materialized;
+    published.attempt_run_id = Some("a1".into());
     let mut attached = DetachedHandoff::new(DetachedAdmission::ChildAttached);
     attached.child = live.launcher.clone();
     let supervised = DetachedHandoff::new(DetachedAdmission::Supervising);
@@ -67,6 +73,15 @@ fn detached_handoff_authority_table() {
             FailClaimed("l1", "gone"),
             false,
         ),
+        // The step's child can record before its launcher does (#21192).
+        (Queued, Some(&admitted), true, Admit("l1", "job"), true),
+        (Queued, Some(&admitted), true, Admit("l1", "other"), false),
+        (Queued, Some(&bound), true, Admit("l1", "job"), true),
+        (Queued, Some(&bound), true, Admit("l2", "job"), false),
+        (Queued, Some(&bound), true, Admit("l1", "other"), false),
+        (Running, Some(&published), true, Admit("l1", "job"), true),
+        (Cancelled, Some(&bound), true, Admit("l1", "job"), true),
+        (Cancelled, Some(&live), true, Admit("l1", "job"), false),
         (Running, Some(&attached), true, Reserve("a1"), true),
         (Running, Some(&supervised), true, Reserve("a1"), true),
         (Running, Some(&reserved), true, Reserve("a1"), true),
@@ -100,6 +115,26 @@ fn detached_handoff_authority_table() {
             "{state:?} {handoff:?} {event:?}"
         );
         assert_eq!(restored.detached_handoff(), handoff);
+        // An accepted late admission returns the stored record unchanged.
+        if matches!(event, Admit(..))
+            && handoff.is_some_and(|stored| stored.admission != DetachedAdmission::PreSupervisor)
+        {
+            store.write_record(&restored).unwrap();
+            let before = store.read_record("cook").unwrap();
+            assert_eq!(
+                (before.state(), before.detached_handoff()),
+                (state, handoff)
+            );
+            let applied = apply_cook_handoff_event(&store, "cook", event);
+            assert_eq!(applied.is_ok(), accepted, "{state:?} {handoff:?} {event:?}");
+            let after = store.read_record("cook").unwrap();
+            for record in applied.iter().chain([&after]) {
+                assert_eq!(
+                    serde_json::to_value(record).unwrap(),
+                    serde_json::to_value(&before).unwrap()
+                );
+            }
+        }
     }
 }
 

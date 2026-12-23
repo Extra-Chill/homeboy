@@ -391,10 +391,12 @@ fn cook_launch_renders_a_human_receipt_and_writes_json() {
     let status_command = format!("homeboy agent-task status {task_id}");
     assert_eq!(receipt["status_command"], status_command);
     assert_eq!(receipt["state"], "queued");
-    let reason = receipt["reason"].as_str().expect("queued reason");
+    // No wait is reported once the step's child has bound (#21192).
+    let reason = receipt["reason"].as_str();
+    let reason = reason.map_or(String::new(), |reason| format!("{reason} "));
     assert_eq!(
         stdout,
-        format!("Cook {task_id} queued. {reason} Follow it: {status_command}\n")
+        format!("Cook {task_id} queued. {reason}Follow it: {status_command}\n")
     );
 }
 
