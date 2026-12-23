@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 pub(crate) const GITHUB_RELEASE_UPLOAD_TIMEOUT_ENV: &str =
     "HOMEBOY_GITHUB_RELEASE_UPLOAD_TIMEOUT_SECS";
 const DEFAULT_GITHUB_RELEASE_UPLOAD_TIMEOUT_SECS: u64 = 30 * 60;
+/// Bound on the advisory Latest lookup, so a hung read cannot hold up a release.
+const GITHUB_LATEST_RELEASE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 const GITHUB_RELEASE_DOWNLOAD_DIAGNOSTIC_BYTES: usize = 8 * 1024;
 const GITHUB_RELEASE_DOWNLOAD_READER_CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
 const GITHUB_RELEASE_DOWNLOAD_PIPE_CHUNKS_PER_TURN: usize = 4;
@@ -704,6 +706,45 @@ pub(crate) fn github_release_upload_timeout() -> Duration {
         .filter(|seconds| *seconds > 0)
         .map(Duration::from_secs)
         .unwrap_or_else(|| Duration::from_secs(DEFAULT_GITHUB_RELEASE_UPLOAD_TIMEOUT_SECS))
+}
+
+/// Read the tag GitHub currently serves as the repository's Latest release, or
+/// `None` when the repository has none.
+///
+/// Reads GitHub on every call. Core's `latest_release_tag_for_repo` caches for
+/// the process, which would hide a newer release published while this one ran.
+pub(super) fn gh_latest_release_tag(
+    github: &GitHubRepo,
+    config: &GithubConfig,
+) -> Result<Option<String>, GitHubReleaseMetadataError> {
+    let operation = "gh api latest release";
+    let endpoint = format!("repos/{}/{}/releases/latest", github.owner, github.repo);
+    let output = run_gh_command(
+        GhClient::for_repo_with_config(github, config).command(&[
+            "api",
+            &endpoint,
+            "--jq",
+            ".tag_name",
+        ]),
+        GITHUB_LATEST_RELEASE_LOOKUP_TIMEOUT,
+    );
+    if output.timed_out || output.exit_code != Some(0) {
+        if parse_http_status(&output.stderr) == Some(404) {
+            return Ok(None);
+        }
+        return Err(GitHubReleaseMetadataError::from_command_failure(
+            gh_failure_detail(operation, &output),
+            operation,
+            &endpoint,
+            &output,
+        ));
+    }
+    match output.stdout.trim() {
+        "" => Err(GitHubReleaseMetadataError::message(format!(
+            "{endpoint} returned no tag name"
+        ))),
+        tag => Ok(Some(tag.to_string())),
+    }
 }
 
 /// Resolve release metadata for `tag`.

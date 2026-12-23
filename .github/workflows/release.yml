@@ -1503,22 +1503,22 @@ jobs:
           # resolves from latest.
           commands: review lint
 
-      - name: Verify Homeboy Action installed the published version
+      - name: Verify Homeboy Action installed the published version or newer
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs['release-tag'] }}
         run: |
           set -euo pipefail
           EXPECTED_VERSION="${RELEASE_TAG#v}"
           ACTUAL_VERSION="$(homeboy --version)"
-          case "${ACTUAL_VERSION}" in
-            *"${EXPECTED_VERSION}"*)
-              echo "::notice::Linux consumer resolved ${ACTUAL_VERSION} for ${RELEASE_TAG}"
-              ;;
-            *)
-              echo "::error::Linux consumer resolved '${ACTUAL_VERSION}', not the release just published (${RELEASE_TAG}). The action must not fall back to an older release." >&2
-              exit 1
-              ;;
-          esac
+          ACTUAL_SEMVER="$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' <<< "${ACTUAL_VERSION}" | head -n 1 || true)"
+          # Runs overlap, so a newer release may already be latest. This one
+          # then leaves the marker alone, and consumers resolve the newer build.
+          NEWEST="$(printf '%s\n' "${EXPECTED_VERSION}" "${ACTUAL_SEMVER}" | sort -V | tail -n 1)"
+          if [ "${NEWEST}" != "${ACTUAL_SEMVER}" ]; then
+            echo "::error::Linux consumer resolved '${ACTUAL_VERSION}', which is older than the release just published (${RELEASE_TAG}). The action must not fall back to an older release." >&2
+            exit 1
+          fi
+          echo "::notice::Linux consumer resolved ${ACTUAL_VERSION} for ${RELEASE_TAG}"
 
   announce:
     needs:

@@ -1,25 +1,73 @@
 //! Manual-recovery command builders, hints, and logging for failed releases.
 
-use homeboy_core::component::GithubConfig;
+use homeboy_core::component::{Component, GithubConfig};
 use homeboy_core::error::posix_quote_arg;
 use homeboy_core::git::release_download::GitHubRepo;
 
-use super::gh_cli::{gh_env_hint, gh_env_prefix, github_cli_env, safe_filename};
+use super::gh_cli::{
+    gh_env_hint, gh_env_prefix, gh_latest_release_tag, github_cli_env, safe_filename,
+};
 
-fn release_latest_arg(config: &GithubConfig) -> Option<&'static str> {
-    config
-        .release_latest
-        .map(|latest| if latest { "--latest" } else { "--latest=false" })
+/// Decide which Latest flag publishing `tag` must pass, for the publication
+/// itself and for its printed recovery commands.
+///
+/// Release runs overlap, so an older version can publish after a newer one. It
+/// must not take the marker back from a newer release of the same component,
+/// even when that component is configured to own it. Call this right before
+/// publishing: the answer goes stale as soon as another release publishes.
+pub(super) fn release_latest_arg(
+    component: &Component,
+    github: &GitHubRepo,
+    tag: &str,
+) -> Option<&'static str> {
+    let configured = match component.github.release_latest {
+        Some(false) => return Some("--latest=false"),
+        Some(true) => Some("--latest"),
+        None => None,
+    };
+    match gh_latest_release_tag(github, &component.github) {
+        Ok(Some(current)) if is_newer_release(component, &current, tag) => {
+            homeboy_core::log_status!(
+                "release",
+                "{} is newer than {} — leaving it as GitHub's Latest release",
+                current,
+                tag
+            );
+            Some("--latest=false")
+        }
+        Ok(_) => configured,
+        Err(error) => {
+            homeboy_core::log_status!(
+                "release",
+                "Could not read GitHub's Latest release, so {} was not compared with it: {}",
+                tag,
+                error
+            );
+            configured
+        }
+    }
+}
+
+/// Whether `current` is a higher version of this component than `tag`. Tags
+/// outside the component's namespace are never comparable.
+fn is_newer_release(component: &Component, current: &str, tag: &str) -> bool {
+    let version = |tag: &str| {
+        homeboy_version::component_release_tag_version(component, tag)
+            .ok()
+            .flatten()
+            .and_then(|version| semver::Version::parse(&version).ok())
+    };
+    matches!((version(current), version(tag)), (Some(current), Some(tag)) if current > tag)
 }
 
 /// Shared by every draft-publication path and its printed recovery command.
 pub(super) fn publish_release_args<'a>(
     tag: &'a str,
     repo: &'a str,
-    config: &GithubConfig,
+    latest_arg: Option<&'a str>,
 ) -> Vec<&'a str> {
     let mut args = vec!["release", "edit", tag, "--draft=false"];
-    args.extend(release_latest_arg(config));
+    args.extend(latest_arg);
     args.extend(["-R", repo]);
     args
 }
@@ -47,6 +95,7 @@ pub(crate) fn github_release_repair_commands(
     artifact_paths: &[String],
     previous_tag: Option<&str>,
     persisted_notes_path: Option<&str>,
+    latest_arg: Option<&str>,
 ) -> GitHubReleaseRepairCommands {
     github_release_repair_commands_with_env(
         tag,
@@ -55,7 +104,7 @@ pub(crate) fn github_release_repair_commands(
         previous_tag,
         persisted_notes_path,
         github_cli_env(github, config),
-        config,
+        latest_arg,
     )
 }
 
@@ -91,7 +140,7 @@ pub(crate) fn github_release_repair_commands_with_proxy(
         previous_tag,
         None,
         env,
-        &GithubConfig::default(),
+        None,
     )
 }
 
@@ -102,7 +151,7 @@ fn github_release_repair_commands_with_env(
     previous_tag: Option<&str>,
     persisted_notes_path: Option<&str>,
     env: Vec<(String, String)>,
-    config: &GithubConfig,
+    latest_arg: Option<&str>,
 ) -> GitHubReleaseRepairCommands {
     let env_prefix = gh_env_prefix(&env);
     let repo_flag = format!("{}/{}", github.owner, github.repo);
@@ -161,7 +210,7 @@ fn github_release_repair_commands_with_env(
     for path in artifact_paths {
         create.push(posix_quote_arg(path));
     }
-    if let Some(latest) = release_latest_arg(config) {
+    if let Some(latest) = latest_arg {
         create.push(latest.to_string());
     }
     create.push("-R".to_string());
@@ -184,7 +233,7 @@ fn github_release_repair_commands_with_env(
     let publish_command = format!(
         "{}gh {}",
         env_prefix,
-        publish_release_args(tag, &repo_flag, config)
+        publish_release_args(tag, &repo_flag, latest_arg)
             .iter()
             .map(|arg| posix_quote_arg(arg))
             .collect::<Vec<_>>()
