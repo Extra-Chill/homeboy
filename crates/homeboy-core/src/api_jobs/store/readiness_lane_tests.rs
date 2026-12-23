@@ -73,7 +73,6 @@ fn readiness_jobs_are_admitted_while_full_gate_capacity_and_cpu_pressure_are_exh
     // #20123: preflight-only gate jobs never run the gate command, so they
     // must not wait behind long-running gate executions.
     crate::test_support::with_isolated_home(|home| {
-        std::env::remove_var("HOMEBOY_LAB_GATE_RESERVE");
         std::env::set_var(
             crate::lab_capacity::GATE_HOST_SAMPLE_ENV,
             r#"{"cpus":32,"load_average_1m":4.0}"#,
@@ -116,8 +115,6 @@ fn readiness_jobs_are_admitted_while_full_gate_capacity_and_cpu_pressure_are_exh
             reason(&store, overflow[0]),
             crate::lab_capacity::READINESS_SLOT_REASON
         );
-        assert!(store.is_readiness_job(lane[0]).unwrap());
-        assert!(!store.is_readiness_job(full).unwrap());
         assert_eq!(store.gate_capacity()["cpu_weight"]["reserved"], 32);
 
         // A finished probe frees its lane slot; memory pressure still holds.

@@ -130,25 +130,6 @@ impl RunnerExecWork {
             source_snapshot,
             path_materialization_plan,
         } = self;
-        // A readiness job holds no gate slot, so it is not pinned to one.
-        if crate::lab_capacity::is_gate(&job_store.get(job.job_id())?)
-            && !job_store.is_readiness_job(job.job_id())?
-        {
-            let reserve = crate::lab_capacity::gate_reserve(&crate::lab_capacity::allowed_cpus());
-            if !reserve.is_empty() {
-                let slot = job_store
-                    .local_child_gate_slot(job.job_id())?
-                    .ok_or_else(|| {
-                        Error::validation_invalid_argument(
-                            "gate_slot",
-                            "reserved gate has no durable slot",
-                            Some(job.job_id().to_string()),
-                            None,
-                        )
-                    })?;
-                plan.cpus = Some(crate::lab_capacity::gate_cpu_slice(&reserve, slot));
-            }
-        }
         if let Some(limit) = plan.concurrency_limit {
             plan.env.insert(
                 "HOMEBOY_LAB_CONCURRENCY_LIMIT".to_string(),
