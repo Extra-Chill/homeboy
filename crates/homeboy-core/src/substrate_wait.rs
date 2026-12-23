@@ -48,8 +48,15 @@ pub const RUNNER_OUTAGE_REASONS: &[&str] = &["not_connected", "stale_daemon"];
 /// Whether admitted, queued work waits through this runner refusal instead
 /// of failing into recovery.
 pub fn admitted_work_waits_through(reason: &str) -> bool {
-    AdmissionVerdict::for_reasons([reason]).is_wait() || RUNNER_OUTAGE_REASONS.contains(&reason)
+    AdmissionVerdict::for_reasons([reason]).is_wait()
+        || RUNNER_OUTAGE_REASONS.contains(&reason)
+        || reason == CONTROLLER_SESSION_LOST
 }
+
+/// The controller daemon outlived its macOS login session and can reach no
+/// runner. The fault is the controller's; the next command that ensures a
+/// daemon replaces it (#21146).
+pub const CONTROLLER_SESSION_LOST: &str = "controller_login_session_lost";
 
 /// Reasons a runner reports when its controller tunnel is down. Waiting alone
 /// never clears them: someone has to run `homeboy runner connect` (#18744).
@@ -97,6 +104,7 @@ pub fn runner_wait_next_action(runner: &str, reason: &str) -> String {
             format!("homeboy runner refresh-homeboy {runner} --reconnect")
         }
         reason if controller_behind_wait(reason).is_some() => "homeboy upgrade".to_string(),
+        CONTROLLER_SESSION_LOST => "homeboy daemon ensure-running".to_string(),
         "stale_jobs" => format!("homeboy runner reconcile {runner}"),
         "capacity_reached" => "wait for runner capacity to become available".to_string(),
         "pressure" => "wait for runner resource pressure to subside".to_string(),

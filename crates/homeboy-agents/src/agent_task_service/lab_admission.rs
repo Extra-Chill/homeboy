@@ -89,6 +89,11 @@ fn binding_admission_gate(reason: &str, wait: &Value, context: &Value) -> (Strin
                 .unwrap_or_else(|| "host resource pressure".into()),
             false,
         ),
+        homeboy_core::substrate_wait::CONTROLLER_SESSION_LOST => (
+            "this controller's daemon outlived its login session and cannot reach any runner"
+                .into(),
+            false,
+        ),
         "capacity_reached" => {
             let budget = wait["effective_budget"].as_u64();
             let active = wait["active_slots"].as_u64().unwrap_or(0);
