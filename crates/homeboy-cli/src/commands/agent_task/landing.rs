@@ -519,10 +519,23 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
     if pr["mergeStateStatus"] == "DIRTY" {
         return repair(child, args, sha, Repair::conflicts("Landing found merge conflicts. Rebase onto the PR base, repair conflicts, rerun gates and update this same PR."));
     }
-    let checks = pr["statusCheckRollup"]
+    let mut checks = pr["statusCheckRollup"]
         .as_array()
         .map(|rollup| homeboy_core::git::latest_checks(rollup))
         .ok_or_else(|| Error::internal_unexpected("missing check rollup"))?;
+    // GitHub lists a job with `needs:` only once the jobs before it finish, so
+    // finished checks can belong to a workflow that has more jobs to come. Ask
+    // for its runs only when the listed checks alone would let ship act.
+    let listed_checks_decide = if checks.iter().any(pending) {
+        false
+    } else if checks.iter().all(green) {
+        may_merge && checks_green(&checks, &args.required_checks)
+    } else {
+        behind || missing_checks(&checks, &args.required_checks).is_empty()
+    };
+    if listed_checks_decide {
+        checks.extend(unfinished_runs(&child.repo, sha)?);
+    }
     // The base may hold the fix for a failed check, so a behind head gets one
     // update per failing check. A check that fails again after it is repaired
     // like one on an up-to-date head: the repair attempt starts from the live
@@ -590,13 +603,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             json!({"reason": reason, "checks": names, "sha": sha}),
         );
     }
-    let missing = args
-        .required_checks
-        .iter()
-        .filter(|required| !checks.iter().any(|c| check_name(c) == *required))
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
+    let missing = missing_checks(&checks, &args.required_checks).join(", ");
     if !missing.is_empty() {
         return child.record(
             "waiting",
@@ -865,11 +872,33 @@ fn validate_head_with(
 
 /// Every check is green and every required check is present.
 fn checks_green(checks: &[Value], required: &[String]) -> bool {
-    !checks.is_empty()
-        && checks.iter().all(green)
-        && required
-            .iter()
-            .all(|name| checks.iter().any(|c| check_name(c) == name))
+    !checks.is_empty() && checks.iter().all(green) && missing_checks(checks, required).is_empty()
+}
+/// Required checks the head does not list.
+fn missing_checks<'a>(checks: &[Value], required: &'a [String]) -> Vec<&'a str> {
+    required
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !checks.iter().any(|c| check_name(c) == *name))
+        .collect()
+}
+/// The head's unfinished workflow runs, each as a pending check. An idle check
+/// suite is not a workflow run, so an app that never reports holds nothing.
+fn unfinished_runs(repo: &str, sha: &str) -> Result<Vec<Value>> {
+    let runs = gh_json(&[
+        "api",
+        &format!("repos/{repo}/actions/runs?head_sha={sha}&per_page=100"),
+    ])?;
+    Ok(runs["workflow_runs"]
+        .as_array()
+        .ok_or_else(|| Error::internal_unexpected("missing workflow runs"))?
+        .iter()
+        .filter(|run| run["status"] != "completed")
+        .map(|run| {
+            let workflow = run["name"].as_str().unwrap_or("run");
+            json!({"name": format!("workflow {workflow}"), "status": "IN_PROGRESS"})
+        })
+        .collect())
 }
 fn check_name(c: &Value) -> &str {
     c["name"]

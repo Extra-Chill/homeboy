@@ -184,6 +184,15 @@ case "$1 $2" in
       touch seen-1
       check=PENDING
     fi
+    if [ -f staged ] && [ "$state" = OPEN ]; then
+      # The test job is listed only after the job it needs has finished.
+      echo look >> "looks-$head"
+      case $(wc -l < "looks-$head" | tr -d ' ') in
+        1) name=detect; if [ "$check" = PENDING ]; then check=SUCCESS; fi ;;
+        2) check=PENDING ;;
+      esac
+    fi
+    printf '%s %s' "$name" "$check" > "listed-$head"
     # No strict branch protection: both cached baseRefOid and CLEAN can lag.
     printf '{"state":"%s","baseRefName":"main","baseRefOid":"base-0","headRefOid":"%s","mergeStateStatus":"%s","statusCheckRollup":[{"name":"%s","detailsUrl":"https://github.com/o/r/actions/runs/5/job/7","state":"%s"}]}' "$state" "$head" "$status" "$name" "$check"
     ;;
@@ -201,6 +210,17 @@ case "$1 $2" in
     ;;
   'api repos/o/r/'*)
     case "$2" in
+      */actions/runs\?head_sha=*)
+        head=${2#*head_sha=}
+        head=${head%%&*}
+        run=completed
+        case $(cat "listed-$head") in
+          # The listed check already holds Ship; this call would be wasted.
+          *PENDING) exit 2 ;;
+          detect*) run=in_progress ;;
+        esac
+        printf '{"workflow_runs":[{"name":"CI","status":"%s"},{"name":"Lint","status":"completed"}]}' "$run"
+        ;;
       */commits/main/check-runs*) printf '{"check_runs":[]}' ;;
       */commits/update-*/check-runs*) printf '{"check_runs":[{"id":7,"name":"test","details_url":"https://github.com/o/r/actions/runs/5/job/7"}]}' ;;
       */commits/pub-*) printf '{"commit":{"tree":{"sha":"publication-tree"}}}' ;;
@@ -339,7 +359,18 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
     // The fake forge's protection is unreadable, so a green head must update.
     let green = "base protection requires up-to-date branches";
     let failed = "a check failed and the head is behind its base";
-    let rows: [(&str, &[&str], &[&str], usize, &[&str], &str); 6] = [
+    // Each head first lists one finished check, then the pending test job.
+    let staged = &[
+        "wait",
+        "wait",
+        "update 1 base-1",
+        "wait",
+        "wait",
+        "wait",
+        "merge 1",
+        "wait",
+    ];
+    let rows: [(&str, &[&str], &[&str], usize, &[&str], &str); 8] = [
         (
             "pending while the base moves",
             &[],
@@ -417,6 +448,22 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
             ],
             failed,
         ),
+        (
+            "green while the workflow has jobs to come",
+            &[],
+            &["staged"],
+            1,
+            staged,
+            green,
+        ),
+        (
+            "failed while the workflow has jobs to come",
+            &[],
+            &["staged", "red"],
+            1,
+            staged,
+            failed,
+        ),
     ];
     for (row, flags, files, children, expected, reason) in rows {
         let (result, code, actions) = run_ship(flags, files, 1, children);
@@ -428,7 +475,8 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
         assert_eq!(events[update]["detail"]["reason"], reason, "{row}");
         if files.contains(&"red") {
             assert_eq!(events[update]["detail"]["checks"], json!(["test"]), "{row}");
-        } else {
+        }
+        if !files.contains(&"red") || files.contains(&"staged") {
             assert!(update > 0, "{row}: pending checks are observed first");
         }
         let repair = events.iter().find(|e| e["action"] == "repair");
@@ -442,8 +490,12 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
                 "{row}: {feedback}"
             );
         }
-        for wait in &events[..update] {
-            assert_eq!(wait["detail"]["reason"], "checks pending: test", "{row}");
+        for (at, wait) in events[..update].iter().enumerate() {
+            let held_by = match (files.contains(&"staged"), at) {
+                (true, 0) => "checks pending: workflow CI",
+                _ => "checks pending: test",
+            };
+            assert_eq!(wait["detail"]["reason"], held_by, "{row}");
         }
     }
 
@@ -485,6 +537,7 @@ case "$1 $2" in
   'pr diff') echo src/lib.php ;;
   'run view') printf 'php\ttest\tfailed\n' ;;
   'api repos/o/r/compare/main...pub?per_page=1') printf '{"base_commit":{"sha":"base"},"behind_by":0}' ;;
+  'api repos/o/r/actions/runs?head_sha='*) printf '{"total_count":0,"workflow_runs":[]}' ;;
   'api repos/o/r/commits/main/check-runs?per_page=100') printf '{"total_count":0,"check_runs":[]}' ;;
   'api repos/o/r/commits/pub/check-runs?per_page=100') printf '{"total_count":1,"check_runs":[{"id":77,"name":"php","details_url":"https://github.com/o/r/actions/runs/55/job/77"}]}' ;;
   *) echo "No commit found for SHA: $*" >&2; exit 1 ;;
@@ -620,12 +673,14 @@ case "$1 $2" in
   'run view') echo "log of job $4" ;;
   'api -X') ;;
   'api repos/o/r/compare/main...pub-'*) printf '{"base_commit":{"sha":"base"},"behind_by":0}' ;;
+  'api repos/o/r/actions/runs?head_sha=pub-'*) cat workflow-runs.json ;;
   'api repos/o/r/commits/main/check-runs?per_page=100') printf '{"total_count":0,"check_runs":[]}' ;;
   'api repos/o/r/commits/pub-'*'/check-runs?per_page=100') cat runs.json ;;
   *) echo "unexpected forge command: $*" >&2; exit 1 ;;
 esac
 "#;
-    // Runs are (workflow, conclusion) in start order; "" is still running.
+    // Runs are (workflow, conclusion) in start order; "" is still running, and
+    // "UNLISTED" is still running with no job in the rollup yet.
     // The outcome is the last event's action and what its text must name.
     type Row = (
         &'static str,
@@ -633,7 +688,7 @@ esac
         &'static str,
         &'static str,
     );
-    let rows: [Row; 5] = [
+    let rows: [Row; 7] = [
         (
             "cancelled then passed",
             &[("CI", "CANCELLED"), ("CI", "SUCCESS")],
@@ -654,6 +709,18 @@ esac
             "checks pending: test",
         ),
         (
+            "passed while another workflow lists no job",
+            &[("CI", "SUCCESS"), ("Nightly", "UNLISTED")],
+            "waiting",
+            "checks pending: workflow Nightly",
+        ),
+        (
+            "failed while another workflow lists no job",
+            &[("CI", "FAILURE"), ("Nightly", "UNLISTED")],
+            "waiting",
+            "checks pending: workflow Nightly",
+        ),
+        (
             "two workflows share a job name",
             &[("CI", "FAILURE"), ("Nightly", "SUCCESS")],
             "repair",
@@ -672,8 +739,15 @@ esac
             let job = |id: usize| format!("https://github.com/o/r/actions/runs/{id}/job/{id}");
             let mut rollup = Vec::new();
             let mut check_runs = Vec::new();
+            let mut workflow_runs = Vec::new();
             for (at, (workflow, conclusion)) in runs.iter().enumerate() {
                 let id = at + 1;
+                let running = matches!(*conclusion, "" | "UNLISTED");
+                let run_status = if running { "in_progress" } else { "completed" };
+                workflow_runs.push(json!({"name": workflow, "status": run_status}));
+                if *conclusion == "UNLISTED" {
+                    continue;
+                }
                 let status = if conclusion.is_empty() {
                     "IN_PROGRESS"
                 } else {
@@ -692,6 +766,8 @@ esac
             std::fs::write(root.join("pr.json"), view.to_string()).unwrap();
             let runs = json!({"total_count": check_runs.len(), "check_runs": check_runs});
             std::fs::write(root.join("runs.json"), runs.to_string()).unwrap();
+            let runs = json!({"workflow_runs": workflow_runs});
+            std::fs::write(root.join("workflow-runs.json"), runs.to_string()).unwrap();
             let args = ShipArgs::from_arg_matches(
                 &ShipArgs::augment_args(clap::Command::new("ship"))
                     .try_get_matches_from(["ship", "--child", &pr(number)])
