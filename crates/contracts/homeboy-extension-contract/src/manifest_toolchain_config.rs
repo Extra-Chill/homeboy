@@ -314,6 +314,15 @@ pub struct TestConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drift: Option<TestDriftConfig>,
 
+    /// Build manifests that can change any test: dependencies, features,
+    /// profiles, workspace members, test targets. A changed-scope run that
+    /// touches one, or one of `build.lockfile_paths`, runs the full suite.
+    ///
+    /// Each entry is a path that matches at the component root and in every
+    /// nested package.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_manifests: Vec<String>,
+
     /// Extension-declared inputs for the `homeboy/test-inventory/v1` contract.
     /// Omitting this preserves the Cargo-derived defaults, so Rust extensions
     /// need no manifest change. (#12394)

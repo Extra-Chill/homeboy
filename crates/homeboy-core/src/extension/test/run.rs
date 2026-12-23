@@ -1402,25 +1402,28 @@ pub fn run_main_test_workflow(
 /// Returns `(changed_scope, receipt)`: `changed_scope` is the scope the run
 /// executes as a changed-scope run (`None` once widened, so the run takes the
 /// same path as `--scope full`), and `receipt` is the scope recorded on the
-/// result. Widen when a harness file changed, whatever tests were selected,
-/// or when source changed but no tests were selected. Inventory mode already
+/// result. Widen when a harness or build file changed, whatever tests were
+/// selected, or when source changed but no tests were selected. Inventory mode already
 /// enumerates the full inventory.
 fn plan_changed_scope_widening(
     component: &Component,
     planned: Option<TestScopeOutput>,
     inventory_mode: bool,
-) -> (Option<TestScopeOutput>, Option<TestScopeOutput>) {
+) -> homeboy_core::Result<(Option<TestScopeOutput>, Option<TestScopeOutput>)> {
     let Some(scope) = planned else {
-        return (None, None);
+        return Ok((None, None));
     };
     if inventory_mode || scope.source_changes_without_tests.is_empty() {
-        return (Some(scope.clone()), Some(scope));
+        return Ok((Some(scope.clone()), Some(scope)));
     }
-    let root = super::component_source_path(component);
+    let opts = super::resolve_drift_options(
+        component,
+        scope.changed_since.as_deref().unwrap_or_default(),
+    )?;
     let harness_files: Vec<String> = scope
         .source_changes_without_tests
         .iter()
-        .filter(|file| crate::extension::test::drift::is_test_harness_config_path(&root, file))
+        .filter(|file| opts.requires_full_suite(file))
         .cloned()
         .collect();
     use homeboy_extension_contract::test_result::{
@@ -1434,7 +1437,7 @@ fn plan_changed_scope_widening(
     } else {
         scope.widened_to_full(TEST_SCOPE_WIDENING_HARNESS_CHANGED, harness_files)
     };
-    (None, Some(widened))
+    Ok((None, Some(widened)))
 }
 
 fn run_main_test_workflow_inner(
@@ -1458,10 +1461,10 @@ fn run_main_test_workflow_inner(
     let inventory_mode = test_inventory_mode(&args.ci_env);
 
     // Missing test mappings are not evidence, and neither is a partial run of a
-    // changed harness. Run the full suite through the same path as
+    // changed harness or build. Run the full suite through the same path as
     // `--scope full` instead of failing before the runner starts.
     let (changed_scope, test_scope_receipt) =
-        plan_changed_scope_widening(component, planned_changed_scope, inventory_mode);
+        plan_changed_scope_widening(component, planned_changed_scope, inventory_mode)?;
     if let Some(widened) = test_scope_receipt
         .as_ref()
         .filter(|scope| scope.widened_from.is_some())
@@ -4618,33 +4621,12 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
         homeboy_core::test_support::with_isolated_home(|home| {
             let source = tempfile::tempdir().expect("source workspace");
             let marker = source.path().join("runner-ran");
-            let extension_dir = home
-                .path()
-                .join(".config/homeboy/extensions/zero-scope-fast-path-fixture");
-            std::fs::create_dir_all(&extension_dir).expect("extension directory");
-            std::fs::write(
-                extension_dir.join("zero-scope-fast-path-fixture.json"),
-                r#"{"name":"Zero scope fast path fixture","version":"1.0.0","test":{"extension_script":"test.sh"}}"#,
-            )
-            .expect("extension manifest");
-            std::fs::write(
-                extension_dir.join("test.sh"),
-                "#!/bin/sh\ntouch \"$HOMEBOY_COMPONENT_PATH/runner-ran\"\n",
-            )
-            .expect("runner script");
-            let component = Component {
-                id: "zero-scope-fast-path".to_string(),
-                local_path: source.path().to_string_lossy().to_string(),
-                extensions: Some(HashMap::from([(
-                    "zero-scope-fast-path-fixture".to_string(),
-                    ScopedExtensionConfig::default(),
-                )])),
-                ..Default::default()
-            };
+            let component =
+                zero_scope_fixture_component(home.path(), source.path(), "zero-scope-fast-path");
             let mut args = fixture_workflow_args(&component);
             args.changed_since = Some("base".to_string());
             args.precomputed_changed_files =
-                Some(vec!["README.md".to_string(), "Cargo.toml".to_string()]);
+                Some(vec!["README.md".to_string(), "docs/guide.md".to_string()]);
 
             let result = run_main_test_workflow(
                 &component,
@@ -4677,13 +4659,27 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
         });
     }
 
+    /// A component whose extension runs a recording `test.sh` and declares the
+    /// build files that the shipped Rust extension declares.
     fn zero_scope_fixture_component(home: &Path, source: &Path, id: &str) -> Component {
         let extension_id = format!("{id}-fixture");
         let extension_dir = home.join(".config/homeboy/extensions").join(&extension_id);
         std::fs::create_dir_all(&extension_dir).expect("extension directory");
+        let rust: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../../extensions/rust/rust.json"))
+                .expect("shipped Rust extension manifest");
+        let manifest = serde_json::json!({
+            "name": "Zero scope fixture",
+            "version": "1.0.0",
+            "build": { "lockfile_paths": rust["build"]["lockfile_paths"] },
+            "test": {
+                "extension_script": "test.sh",
+                "build_manifests": rust["test"]["build_manifests"],
+            },
+        });
         std::fs::write(
             extension_dir.join(format!("{extension_id}.json")),
-            r#"{"name":"Zero scope fixture","version":"1.0.0","test":{"extension_script":"test.sh"}}"#,
+            manifest.to_string(),
         )
         .expect("extension manifest");
         let script = extension_dir.join("test.sh");
@@ -4701,15 +4697,17 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
         }
     }
 
-    /// A `--changed-since` scope that touches a test-harness file cannot be
-    /// evidenced by zero tests, nor by only the tests that changed beside it.
+    /// A `--changed-since` scope that touches a test-harness file, or a build
+    /// manifest or lockfile that the extension declares, cannot be evidenced by
+    /// zero tests, nor by only the tests that changed beside it.
     /// The run is re-planned as a full-suite run through the same path
     /// `--scope full` uses: the runner executes with no changed-scope env, and
-    /// the receipt records the widening and the harness files that caused it.
-    /// Extra-Chill/homeboy#16237, Extra-Chill/homeboy#21078.
+    /// the receipt records the widening and the files that caused it.
+    /// Extra-Chill/homeboy#16237, Extra-Chill/homeboy#21078,
+    /// Extra-Chill/homeboy#21182.
     #[cfg(unix)]
     #[test]
-    fn a_harness_change_widens_to_the_full_suite_whatever_else_changed() {
+    fn a_harness_or_build_change_widens_to_the_full_suite_whatever_else_changed() {
         homeboy_core::test_support::with_isolated_home(|home| {
             let source = tempfile::tempdir().expect("source workspace");
             let marker = source.path().join("runner-ran");
@@ -4733,7 +4731,7 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
                 "ambient/test.rs",
             );
 
-            for (changed, harness_file) in [
+            for (changed, widening_file) in [
                 (
                     &[".github/workflows/ci.yml"][..],
                     ".github/workflows/ci.yml",
@@ -4743,6 +4741,12 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
                 (
                     &[".config/nextest.toml", "tests/some_test.rs"],
                     ".config/nextest.toml",
+                ),
+                (&["Cargo.toml"], "Cargo.toml"),
+                (&["Cargo.lock", "README.md"], "Cargo.lock"),
+                (
+                    &["crates/alpha/Cargo.toml", "tests/some_test.rs"],
+                    "crates/alpha/Cargo.toml",
                 ),
             ] {
                 let _ = std::fs::remove_file(&marker);
@@ -4757,7 +4761,7 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
                     args,
                     &RunDir::create().expect("run directory"),
                 )
-                .expect("a harness change widens to a full-suite run");
+                .expect("a harness or build change widens to a full-suite run");
 
                 let env = std::fs::read_to_string(&marker)
                     .expect("a widened run must invoke the runner for the full suite");
@@ -4776,7 +4780,7 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
                 assert_eq!(scope.mode, "full", "{changed:?}");
                 assert_eq!(scope.widened_from.as_deref(), Some("changed"));
                 assert_eq!(scope.widening_reason.as_deref(), Some("harness_changed"));
-                assert_eq!(scope.widening_files, [harness_file]);
+                assert_eq!(scope.widening_files, [widening_file]);
                 assert_eq!(scope.changed_since.as_deref(), Some("base"));
                 assert_eq!(scope.selected_count, 0);
             }

@@ -43,6 +43,9 @@ pub struct DriftOptions {
     /// separate files that reference its symbols would skip the tests sitting
     /// directly beside the change.
     pub inline_tests: bool,
+    /// Build manifests and lockfiles declared by the component's extensions,
+    /// as paths that match at the component root and in every nested package.
+    pub build_files: Vec<String>,
 }
 
 impl DriftOptions {
@@ -65,6 +68,7 @@ impl DriftOptions {
             source_patterns: glob_patterns(&config.source_dirs, extensions),
             test_patterns: glob_patterns(&config.test_dirs, extensions),
             inline_tests: config.inline_tests,
+            build_files: Vec::new(),
         }
     }
 }
@@ -506,7 +510,7 @@ pub fn is_source_relevant_change(opts: &DriftOptions, path: &str) -> bool {
     matches_any_pattern(path, &opts.source_patterns)
         || matches_any_pattern(path, &opts.test_patterns)
         || is_test_path(path)
-        || is_test_harness_config_path(&opts.root, path)
+        || opts.requires_full_suite(path)
 }
 
 /// True when `path` configures how tests are discovered, provisioned, or run.
@@ -521,7 +525,7 @@ pub fn is_source_relevant_change(opts: &DriftOptions, path: &str) -> bool {
 ///
 /// Deliberately narrow. Only the files that define test execution qualify, not
 /// configuration generally — a component's application config stays inert.
-pub fn is_test_harness_config_path(root: &Path, path: &str) -> bool {
+fn is_test_harness_config_path(root: &Path, path: &str) -> bool {
     // Cargo and nextest read these from the workspace root only.
     if path == ".config/nextest.toml" || path == CARGO_CONFIG_PATH {
         return true;
@@ -652,6 +656,19 @@ impl DriftOptions {
     pub fn has_usable_patterns(&self) -> bool {
         !self.source_patterns.is_empty() || !self.test_patterns.is_empty()
     }
+
+    /// Whether a change to `path` can affect every test, so that only the full
+    /// suite is evidence for it, whatever tests changed beside it.
+    ///
+    /// True for test-harness config and for the build manifests and lockfiles
+    /// the component's extensions declare.
+    pub fn requires_full_suite(&self, path: &str) -> bool {
+        is_test_harness_config_path(&self.root, path)
+            || self
+                .build_files
+                .iter()
+                .any(|declared| Path::new(path).ends_with(declared))
+    }
 }
 
 /// Conservative source-relevance check for when drift patterns are unconfigured.
@@ -660,8 +677,8 @@ impl DriftOptions {
 /// source-relevant, plus recognized test paths. This fails closed: an
 /// unconfigured component still flags real source changes instead of silently
 /// passing a zero-test scope. (#8927)
-pub fn is_source_relevant_change_unconfigured(root: &Path, path: &str) -> bool {
-    is_test_path(path) || is_test_harness_config_path(root, path) || !is_docs_or_config_path(path)
+pub fn is_source_relevant_change_unconfigured(opts: &DriftOptions, path: &str) -> bool {
+    is_test_path(path) || opts.requires_full_suite(path) || !is_docs_or_config_path(path)
 }
 
 /// Defined symbol names (fn/struct/enum/trait/method/class) added and removed
@@ -1009,6 +1026,7 @@ mod tests {
             source_patterns: vec!["src/**/*.rs".to_string()],
             test_patterns: vec!["tests/**/*.rs".to_string()],
             inline_tests: false,
+            build_files: Vec::new(),
         };
 
         let report = detect_drift_since_for_test("fixture", &opts).expect("drift report");
@@ -1050,6 +1068,7 @@ mod tests {
             source_patterns: vec!["inc/**/*.php".to_string()],
             test_patterns: vec!["tests/**/*.php".to_string()],
             inline_tests: false,
+            build_files: Vec::new(),
         };
 
         let report = detect_drift_since_for_test("fixture", &opts).expect("drift report");
@@ -1099,6 +1118,7 @@ mod tests {
             source_patterns: vec!["src/**/*.rs".to_string()],
             test_patterns: vec!["tests/**/*.rs".to_string()],
             inline_tests: false,
+            build_files: Vec::new(),
         };
 
         let relocated = relocation_only_source_files(
@@ -1151,6 +1171,7 @@ mod tests {
             source_patterns: vec!["src/**/*.rs".to_string()],
             test_patterns: vec!["tests/**/*.rs".to_string()],
             inline_tests: false,
+            build_files: Vec::new(),
         };
 
         let relocated = relocation_only_source_files(
@@ -1172,31 +1193,38 @@ mod tests {
     fn unconfigured_relevance_flags_source_but_not_docs() {
         // #8927: with no drift patterns, the conservative fallback must treat
         // real source as relevant (fail closed) and docs/config as irrelevant.
-        let root = Path::new("/nonexistent");
-        assert!(is_source_relevant_change_unconfigured(root, "src/lib.rs"));
+        let opts = DriftOptions {
+            root: Path::new("/nonexistent").to_path_buf(),
+            since: "HEAD".to_string(),
+            source_patterns: Vec::new(),
+            test_patterns: Vec::new(),
+            inline_tests: false,
+            build_files: Vec::new(),
+        };
+        assert!(is_source_relevant_change_unconfigured(&opts, "src/lib.rs"));
         assert!(is_source_relevant_change_unconfigured(
-            root,
+            &opts,
             "crates/foo/src/x.rs"
         ));
         assert!(is_source_relevant_change_unconfigured(
-            root,
+            &opts,
             "tests/thing_test.rs"
         ));
 
-        assert!(!is_source_relevant_change_unconfigured(root, "README.md"));
+        assert!(!is_source_relevant_change_unconfigured(&opts, "README.md"));
         assert!(!is_source_relevant_change_unconfigured(
-            root,
+            &opts,
             "docs/guide.md"
         ));
-        assert!(!is_source_relevant_change_unconfigured(root, "Cargo.toml"));
-        assert!(!is_source_relevant_change_unconfigured(root, "Cargo.lock"));
-        assert!(!is_source_relevant_change_unconfigured(root, "LICENSE"));
+        assert!(!is_source_relevant_change_unconfigured(&opts, "Cargo.toml"));
+        assert!(!is_source_relevant_change_unconfigured(&opts, "Cargo.lock"));
+        assert!(!is_source_relevant_change_unconfigured(&opts, "LICENSE"));
 
         // A CI workflow is not inert: it decides which suites run and against what, so a
         // zero-test pass on a workflow change evidences nothing about the
         // change itself. See test_harness_config_is_source_relevant.
         assert!(is_source_relevant_change_unconfigured(
-            root,
+            &opts,
             ".github/workflows/ci.yml"
         ));
     }
@@ -1206,6 +1234,14 @@ mod tests {
         // Config by extension, so no source pattern matches these; they must
         // still count as source-relevant so a change here selects tests.
         let root = Path::new("/nonexistent");
+        let opts = DriftOptions {
+            root: root.to_path_buf(),
+            since: "HEAD".to_string(),
+            source_patterns: Vec::new(),
+            test_patterns: Vec::new(),
+            inline_tests: false,
+            build_files: Vec::new(),
+        };
         for path in [
             ".github/workflows/homeboy.yml",
             ".github/workflows/booking-attachment-mysql.yml",
@@ -1222,7 +1258,7 @@ mod tests {
                 "expected {path} to be treated as test-harness config"
             );
             assert!(
-                is_source_relevant_change_unconfigured(root, path),
+                is_source_relevant_change_unconfigured(&opts, path),
                 "expected {path} to be source-relevant without drift patterns"
             );
         }
@@ -1299,6 +1335,7 @@ mod tests {
             source_patterns: vec!["**/*.php".to_string()],
             test_patterns: vec!["tests/**/*Test.php".to_string()],
             inline_tests: false,
+            build_files: Vec::new(),
         };
         assert!(is_source_relevant_change(
             &opts,
