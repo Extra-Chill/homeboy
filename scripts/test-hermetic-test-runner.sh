@@ -88,6 +88,12 @@ run_bounded sh -c 'printf "%s" "$TMPDIR" > "$1"; mkdir "$TMPDIR/sealed"; touch "
 sealed_tmp="$(cat "$scratch/sealed-tmp")"
 [ -n "$sealed_tmp" ] && [ ! -e "$sealed_tmp" ] || { echo "read-only fixture survived: $sealed_tmp" >&2; exit 1; }
 [ ! -s "$scratch/sealed.stderr" ] || { echo "cleanup was noisy" >&2; cat "$scratch/sealed.stderr" >&2; exit 1; }
+# Every wrapper on the host shares the sweep marker, so another test's wrapper
+# may have claimed this sweep and still be removing the stale run.
+deadline=$(( $(date +%s) + 30 ))
+while [ -e "$stale_run" ] && [ "$(date +%s)" -lt "$deadline" ]; do
+    sleep 0.05
+done
 [ ! -e "$stale_run" ] || { echo "stale run survived: $stale_run" >&2; exit 1; }
 [ -d "$recent_run" ] || { echo "recent run was removed" >&2; exit 1; }
 rmdir "$recent_run"
