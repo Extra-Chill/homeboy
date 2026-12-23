@@ -4157,26 +4157,6 @@ fn active_reconcile_preview_writes_nothing() {
 }
 
 #[test]
-fn reconciliation_postcondition_names_an_unresolved_runner_projection() {
-    with_isolated_home(|_| {
-        let run_id = "queued-runner-projection-postcondition";
-        agent_task_lifecycle::submit_plan(&discovery_plan(), Some(run_id)).expect("submitted");
-        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            agent_task_lifecycle::set_run_state(record, RunExecutionState::Cancelled);
-            record.tasks[0].set_state_for_test(ControlPlaneState::Cancelled);
-        })
-        .expect("terminal controller projection");
-        let record = agent_task_lifecycle::exact_record(run_id).expect("queued record");
-
-        let error = super::reconcile::verify_reconciled_postcondition(&record, false)
-            .expect_err("an unresolved runner projection cannot report reconciliation success");
-        assert!(error.message.contains(run_id));
-        assert!(error.message.contains("durable state is cancelled"));
-        assert!(error.message.contains("on the runner"));
-    });
-}
-
-#[test]
 fn upgrade_admission_keeps_ownerless_queued_runner_record_on_runner_plane_without_idle_evidence() {
     with_isolated_home(|_| {
         let run_id = "queued-without-idle-runner-evidence";
@@ -5309,7 +5289,7 @@ pub(super) struct RunnerAuthorityFixture {
 }
 
 impl RunnerAuthorityFixture {
-    fn configured_disconnected() -> Self {
+    pub(super) fn configured_disconnected() -> Self {
         Self {
             authority: agent_task_lifecycle::RunnerAuthority::Configured,
             connected: false,

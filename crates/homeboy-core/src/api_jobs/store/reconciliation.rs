@@ -74,61 +74,6 @@ impl JobStore {
         })
     }
 
-    /// Adopt every non-terminal pre-scope controller at startup.
-    /// The caller holds the exclusive daemon owner lock: all current daemons
-    /// stamp scopes, so no pre-scope owner can still be alive, regardless of lease.
-    pub fn adopt_scopeless_controller_jobs(&self) -> Result<()> {
-        let Some(scope) = self.daemon_scope.as_ref() else {
-            return Ok(());
-        };
-        self.durable_transaction(|inner| {
-            for stored in inner.jobs.values_mut().filter(|stored| {
-                stored.daemon_scope.is_none()
-                    && stored.controller_job.is_some()
-                    && !stored.job.status.is_terminal()
-            }) {
-                let controller = stored.controller_job.as_ref().expect("controller exists");
-                let invalid = crate::daemon::controller_job_driver::driver(
-                    &controller.job_type,
-                    controller.version,
-                )
-                .map_err(|_| "controller_driver_missing")
-                .and_then(|driver| {
-                    driver
-                        .execution_owner(&controller.request, controller.checkpoint.as_ref())
-                        .map_err(|_| "controller_request_invalid")
-                });
-                stored.daemon_scope = Some(scope.clone());
-                let now = timestamp_ms();
-                let reason = if let Err(reason) = invalid {
-                    stored.job.status = JobStatus::Failed;
-                    stored.job.finished_at_ms = Some(now);
-                    stored.job.stale_reason = Some(reason.into());
-                    reason
-                } else {
-                    "controller_adopted_after_owner_death"
-                };
-                stored.job.updated_at_ms = now;
-                let sequence = self.next_event_sequence.fetch_add(1, Ordering::SeqCst) + 1;
-                stored.events.push(JobEvent {
-                    sequence,
-                    job_id: stored.job.id,
-                    kind: JobEventKind::Status,
-                    timestamp_ms: now,
-                    message: Some("scope-less controller adopted after owner death".into()),
-                    data: Some(serde_json::json!({
-                        "reason": reason,
-                        "status": stored.job.status,
-                        "daemon_lease_id": stored.job.daemon_lease_id,
-                    })),
-                });
-                apply_event_retention(&mut stored.events, self.event_retention_limit());
-                stored.job.event_count = stored.events.len();
-            }
-            Ok(())
-        })
-    }
-
     /// Other daemon scopes with active jobs in the shared ledger.
     pub(crate) fn foreign_active_scopes(&self) -> Vec<DaemonScope> {
         let inner = self.inner.lock().expect("job store mutex poisoned");
@@ -877,7 +822,6 @@ impl JobStore {
         diagnostics.protected_job_ids.sort();
         diagnostics.preserved_remote_job_ids.sort();
         diagnostics.preserved_controller_job_ids.sort();
-        diagnostics.needs_attestation_job_ids.sort();
         Ok(diagnostics)
         })
     }

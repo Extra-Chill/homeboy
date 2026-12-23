@@ -442,9 +442,7 @@ pub(crate) struct StoredJob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) local_child: Option<LocalChildExecution>,
     /// Daemon scope that created or admitted this job (#16104). Records
-    /// persisted before scopes existed carry none. Startup adopts every
-    /// non-terminal scope-less controller under the exclusive owner lock,
-    /// regardless of lease identity.
+    /// persisted before scopes existed carry none and belong to no daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) daemon_scope: Option<DaemonScope>,
 }
@@ -1333,9 +1331,7 @@ impl JobStore {
     /// expires, recovers, delivers, or waits on another scope's job. A
     /// service-managed daemon first moves a proven-dead scope's jobs into its
     /// own (`adopt_scope_jobs`).
-    /// Startup adopts every non-terminal scope-less controller into this scope
-    /// under the exclusive owner lock, regardless of lease identity. A store
-    /// opened without a scope acts only for scope-less records.
+    /// A store opened without a scope acts only for scope-less records.
     pub(super) fn owns(&self, stored: &StoredJob) -> bool {
         stored.daemon_scope == self.daemon_scope
     }

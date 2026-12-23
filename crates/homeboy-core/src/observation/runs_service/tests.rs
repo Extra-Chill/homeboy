@@ -846,10 +846,6 @@ fn require_run_reads_terminal_lab_review_alias_while_runner_probe_is_stalled() {
             unreachable!("local lookup must not reconcile runner evidence")
         }
 
-        fn mirrored_runner_job_identity(&self, _run: &RunRecord) -> Option<(String, String)> {
-            None
-        }
-
         fn download_remote_artifact(
             &self,
             _path: &str,

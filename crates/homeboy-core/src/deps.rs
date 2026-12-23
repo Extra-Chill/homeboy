@@ -418,6 +418,10 @@ const DEPENDENCY_HYDRATION_MIN_NO_PROGRESS_TIMEOUT: Duration = Duration::from_se
 /// Time a hydration spent waiting on another workspace's install of the same
 /// lockfile outputs.
 pub const HYDRATION_CACHE_WAIT_PHASE: &str = "stage.dependency_hydration.cache_wait";
+/// Time a hydration spent copying cached install outputs into the workspace.
+const HYDRATION_CACHE_RESTORE_PHASE: &str = "stage.dependency_hydration.cache_restore";
+/// Time a hydration spent saving a fresh install's outputs to the cache.
+const HYDRATION_CACHE_PUBLISH_PHASE: &str = "stage.dependency_hydration.cache_publish";
 /// Time a hydration spent running the provider's install command.
 pub const HYDRATION_INSTALL_PHASE: &str = "stage.dependency_hydration.install";
 
@@ -3180,10 +3184,12 @@ esac
             assert_eq!(
                 (
                     phase_count(HYDRATION_CACHE_WAIT_PHASE),
-                    phase_count(HYDRATION_INSTALL_PHASE)
+                    phase_count(HYDRATION_INSTALL_PHASE),
+                    phase_count(HYDRATION_CACHE_PUBLISH_PHASE),
+                    phase_count(HYDRATION_CACHE_RESTORE_PHASE)
                 ),
-                (2, 1),
-                "both hydrations waited on the cache; only the first installed"
+                (2, 1, 1, 1),
+                "both waited on the cache; the first installed and published, the second restored"
             );
             assert_eq!(
                 link,

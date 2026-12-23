@@ -781,6 +781,16 @@ runs:
         # Longest prefix is "homeboy-phase-progress-" (23 chars).
         artifact_suffix="$(bound_suffix "${artifact_suffix}" 200)"
 
+        # Inside a composite action every nested invocation sees the same
+        # `github.action` (`__self`), so setting a component up and then
+        # releasing it repeats the suffix. Number the repeats within the job.
+        names="${RUNNER_TEMP}/homeboy-artifact-suffixes"
+        printf '%s\n' "${artifact_suffix}" >> "${names}"
+        repeat="$(grep -cxF -- "${artifact_suffix}" "${names}")"
+        if [ "${repeat}" -gt 1 ]; then
+          artifact_suffix="${artifact_suffix}-${repeat}"
+        fi
+
         echo "homeboy-ci-results=homeboy-ci-results-${artifact_suffix}" >> "${GITHUB_OUTPUT}"
         echo "homeboy-observations=homeboy-observations-${artifact_suffix}" >> "${GITHUB_OUTPUT}"
         echo "homeboy-phase-progress=homeboy-phase-progress-${artifact_suffix}" >> "${GITHUB_OUTPUT}"

@@ -662,26 +662,36 @@ pub(crate) fn open_initialized_connection(path: &Path) -> Result<Connection> {
     // SCHEMA_VERSION, so reopening it costs no schema query. A newer schema
     // lives in a differently named store file, never in place under this path.
     if initialized.contains(&canonical) {
-        let connection = open_connection(path)?;
-        #[cfg(any(test, feature = "test-support"))]
-        skip_disk_sync(&connection)?;
-        return Ok(connection);
+        return open_store_connection(path);
     }
-    let connection = with_initialization_lock(path, || {
-        let mut connection = open_connection(path)?;
-        let entered_wal = check_schema_initialization(&connection, path)
-            .and_then(|_| ensure_incremental_auto_vacuum(&connection))
-            .and_then(|()| ensure_wal_journal_mode(&connection))
-            .map_err(|error| classify_storage_exhaustion(path, error))?;
-        if entered_wal {
-            // Reopen so `open_connection` sees the new journal mode.
-            connection = open_connection(path)?;
-        }
-        ensure_schema(&connection, path)
-            .map_err(|error| classify_storage_exhaustion(path, error))?;
-        Ok(connection)
-    })?;
+    let connection =
+        with_initialization_lock(path, || initialize_store(path, open_store_connection))?;
     initialized.insert(canonical);
+    Ok(connection)
+}
+
+/// Bring the store at `path` to WAL and [`SCHEMA_VERSION`] through connections
+/// from `open`, and return the last one.
+fn initialize_store(path: &Path, open: impl Fn(&Path) -> Result<Connection>) -> Result<Connection> {
+    let mut connection = open(path)?;
+    let entered_wal = check_schema_initialization(&connection, path)
+        .and_then(|_| ensure_incremental_auto_vacuum(&connection))
+        .and_then(|()| ensure_wal_journal_mode(&connection))
+        .map_err(|error| classify_storage_exhaustion(path, error))?;
+    if entered_wal {
+        // Reopen so `open_connection` sees the new journal mode.
+        connection = open(path)?;
+    }
+    ensure_schema(&connection, path).map_err(|error| classify_storage_exhaustion(path, error))?;
+    Ok(connection)
+}
+
+/// [`open_connection`], except that test builds never wait for the disk. That
+/// includes creating the store, which nearly every test does.
+fn open_store_connection(path: &Path) -> Result<Connection> {
+    let connection = open_connection(path)?;
+    #[cfg(any(test, feature = "test-support"))]
+    skip_disk_sync(&connection)?;
     Ok(connection)
 }
 
@@ -1161,11 +1171,11 @@ mod tests {
         assert_eq!(synchronous(&rollback), 2);
         drop(rollback);
 
-        let first = open_initialized_connection(&path).expect("initialize");
+        // Test builds override the setting on the connections they hand out, so
+        // initialize and reopen with the opener production uses (#21057).
+        let first = initialize_store(&path, open_connection).expect("initialize");
         assert!(is_wal(&first).expect("read journal mode"));
         assert_eq!(synchronous(&first), 1);
-        // Test builds override the setting on a reopened store after this
-        // call, so read what production gets (#21057).
         let reopened = open_connection(&path).expect("reopen");
         assert_eq!(synchronous(&reopened), 1);
     }

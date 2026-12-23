@@ -11,6 +11,7 @@
 use super::provider::DependencyProviderHydrationPlan;
 use super::DependencyInstallOutputKind;
 use fs4::fs_std::FileExt;
+use homeboy_engine_primitives::phase_timing::PhaseTimer;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -120,15 +121,19 @@ impl OutputCache {
         if is_expired(last_used(&self.entry)) {
             let _ = remove_path(&self.entry);
         }
-        if !self.entry.is_dir()
-            || !restore_outputs(
-                &self.entry.join("tree"),
-                install_root,
-                &self.outputs,
-                &self.optional,
-                Some(&self.entry),
-            )
-        {
+        if !self.entry.is_dir() {
+            return false;
+        }
+        let mut phase = PhaseTimer::current().into_guard(super::HYDRATION_CACHE_RESTORE_PHASE);
+        let restored = restore_outputs(
+            &self.entry.join("tree"),
+            install_root,
+            &self.outputs,
+            &self.optional,
+            Some(&self.entry),
+        );
+        phase.complete(!restored);
+        if !restored {
             return false;
         }
         let _ = std::fs::write(self.entry.join(LAST_USED), b"");
@@ -141,6 +146,7 @@ impl OutputCache {
         if self.entry.is_dir() || super::ensure_safe_download_cache_root(&self.root).is_err() {
             return;
         }
+        let mut phase = PhaseTimer::current().into_guard(super::HYDRATION_CACHE_PUBLISH_PHASE);
         let staging = self.root.join(format!(
             ".staging-{}-{}",
             std::process::id(),
@@ -170,6 +176,7 @@ impl OutputCache {
             })
             && std::fs::write(staging.join(LAST_USED), b"").is_ok()
             && std::fs::rename(&staging, &self.entry).is_ok();
+        phase.complete(!saved);
         if !saved {
             let _ = remove_path(&staging);
         }
@@ -375,6 +382,9 @@ fn version(tool: &str, cwd: &Path, environment: &[(String, String)]) -> Option<S
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// The name predates zstd archives. Keep it: a Homeboy that only knows gzip then
+/// fails to unpack a zstd entry and reinstalls, instead of finding no archive
+/// and treating an optional output as absent.
 fn archive_path(entry: &Path, index: usize) -> PathBuf {
     entry.join(".archives").join(format!("{index}.tar.gz"))
 }
@@ -404,12 +414,24 @@ fn save_output(source: &Path, target: &Path, entry: &Path, index: usize) -> bool
     copy_preserving(source, target, false)
 }
 
+/// Other workspaces wait on the lease while this runs, and single-threaded gzip
+/// takes about 20 seconds on a large `node_modules`. zstd takes one or two at
+/// the same size, so gzip is only for hosts without it.
 #[cfg(target_os = "linux")]
 fn pack_output(source: &Path, archive: &Path) -> bool {
+    ["zstd -1 -T0", "gzip"]
+        .iter()
+        .any(|compressor| pack_with(compressor, source, archive))
+}
+
+#[cfg(target_os = "linux")]
+fn pack_with(compressor: &str, source: &Path, archive: &Path) -> bool {
     quiet(
         Command::new("tar")
             .env_remove("TAR_OPTIONS")
-            .arg("-czf")
+            .arg("--use-compress-program")
+            .arg(compressor)
+            .arg("-cf")
             .arg(archive)
             .arg("-C")
             .arg(source)
@@ -417,6 +439,7 @@ fn pack_output(source: &Path, archive: &Path) -> bool {
     )
 }
 
+/// `tar` detects the archive's compression itself.
 fn unpack_output(archive: &Path, destination: &Path) -> bool {
     let Some(parent) = destination.parent() else {
         return false;
@@ -427,7 +450,7 @@ fn unpack_output(archive: &Path, destination: &Path) -> bool {
     quiet(
         Command::new("tar")
             .env_remove("TAR_OPTIONS")
-            .arg("-xzf")
+            .arg("-xf")
             .arg(archive)
             .arg("-p")
             .arg("--no-same-owner")
@@ -488,6 +511,14 @@ mod tests {
         fs::write(source.join("tool"), &payload).unwrap();
         fs::set_permissions(source.join("tool"), fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink("tool", source.join("link")).unwrap();
+        // A missing compressor must fail, so that packing falls back to gzip.
+        assert!(!pack_with("homeboy-no-such-compressor", &source, &archive));
+        assert!(pack_with("gzip", &source, &archive));
+        assert!(unpack_output(&archive, &temp.path().join("from-gzip")));
+        assert_eq!(
+            fs::read(temp.path().join("from-gzip/tool")).unwrap(),
+            payload
+        );
         assert!(pack_output(&source, &archive));
         assert!(fs::metadata(&archive).unwrap().len() < 10 * 1024);
 

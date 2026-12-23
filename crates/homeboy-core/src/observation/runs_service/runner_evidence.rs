@@ -142,9 +142,6 @@ pub trait RunnerEvidenceProvider: Send + Sync {
         })
     }
 
-    /// The `(runner_id, job_id)` identity mirrored onto a run record, if any.
-    fn mirrored_runner_job_identity(&self, run: &RunRecord) -> Option<(String, String)>;
-
     /// Download a remote runner artifact to `output` (or a temp path).
     fn download_remote_artifact(
         &self,
@@ -191,10 +188,6 @@ impl RunnerEvidenceProvider for NoopRunnerEvidenceProvider {
         ))
     }
 
-    fn mirrored_runner_job_identity(&self, _run: &RunRecord) -> Option<(String, String)> {
-        None
-    }
-
     fn download_remote_artifact(
         &self,
         _path: &str,
@@ -235,25 +228,6 @@ pub(crate) fn reset_runner_evidence_provider_for_test() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *slot = None;
-}
-
-/// Refresh runner-owned evidence and return its authenticated runner/job
-/// identities without exposing runner-specific metadata to consumers.
-pub fn mirrored_runner_job_identities(
-    store: &ObservationStore,
-    run: &RunRecord,
-) -> Result<Vec<(String, String)>> {
-    let mut identities = with_runner_evidence(|provider| -> Result<Vec<(String, String)>> {
-        Ok(provider
-            .refresh_run(store, run)?
-            .runs
-            .iter()
-            .filter_map(|run| provider.mirrored_runner_job_identity(run))
-            .collect())
-    })?;
-    identities.sort();
-    identities.dedup();
-    Ok(identities)
 }
 
 /// Whether a runner-evidence provider is currently registered. Distinct from
@@ -326,77 +300,6 @@ mod tests {
         assert!(err.message.contains("runner evidence provider"));
     }
 
-    #[test]
-    fn mirrored_runner_job_identities_deduplicates_and_preserves_ambiguity() {
-        let _lock = provider_lock().lock().expect("provider lock");
-        struct FakeProvider;
-
-        impl RunnerEvidenceProvider for FakeProvider {
-            fn mirror_connected_runner_run(&self, _: &str) -> Result<Option<RunRecord>> {
-                Ok(None)
-            }
-            fn statuses(&self) -> Vec<RunnerConnectionInfo> {
-                Vec::new()
-            }
-            fn daemon_api_get(&self, _: &str, _: &str) -> Result<Value> {
-                Ok(Value::Null)
-            }
-            fn refresh_run(
-                &self,
-                _: &ObservationStore,
-                selected: &RunRecord,
-            ) -> Result<MirroredRunRefresh> {
-                Ok(MirroredRunRefresh {
-                    run: selected.clone(),
-                    job: None,
-                    events_pending: false,
-                    runs: match selected.id.as_str() {
-                        "duplicates" => vec![run("same"), run("same")],
-                        "none" => vec![run("no-identity")],
-                        "distinct" => vec![run("first"), run("second")],
-                        _ => Vec::new(),
-                    },
-                })
-            }
-            fn mirrored_runner_job_identity(&self, run: &RunRecord) -> Option<(String, String)> {
-                match run.id.as_str() {
-                    "same" => Some(("runner".to_string(), "job".to_string())),
-                    "first" => Some(("runner-a".to_string(), "job-a".to_string())),
-                    "second" => Some(("runner-b".to_string(), "job-b".to_string())),
-                    _ => None,
-                }
-            }
-            fn download_remote_artifact(
-                &self,
-                _: &str,
-                _: Option<PathBuf>,
-            ) -> Result<RemoteArtifactDownloadInfo> {
-                unreachable!()
-            }
-        }
-
-        let temp = tempfile::tempdir().unwrap();
-        let store = ObservationStore::open_initialized_at(temp.path().join("runs.db")).unwrap();
-        register_runner_evidence_provider(Box::new(FakeProvider));
-        assert_eq!(
-            mirrored_runner_job_identities(&store, &run("duplicates"))
-                .expect("duplicate identities"),
-            vec![("runner".to_string(), "job".to_string())]
-        );
-        assert!(mirrored_runner_job_identities(&store, &run("none"))
-            .expect("no identity")
-            .is_empty());
-        assert_eq!(
-            mirrored_runner_job_identities(&store, &run("distinct")).expect("distinct identities"),
-            vec![
-                ("runner-a".to_string(), "job-a".to_string()),
-                ("runner-b".to_string(), "job-b".to_string()),
-            ]
-        );
-
-        clear_runner_evidence_provider();
-    }
-
     struct SelectedRefreshProvider {
         calls: Arc<Mutex<Vec<String>>>,
         error: Option<Error>,
@@ -440,18 +343,6 @@ mod tests {
                 }),
                 Err,
             )
-        }
-
-        fn mirrored_runner_job_identity(&self, run: &RunRecord) -> Option<(String, String)> {
-            run.metadata_json
-                .pointer("/lab/runner/id")
-                .and_then(Value::as_str)
-                .zip(
-                    run.metadata_json
-                        .pointer("/lab/remote_job/id")
-                        .and_then(Value::as_str),
-                )
-                .map(|(runner, job)| (runner.to_string(), job.to_string()))
         }
 
         fn download_remote_artifact(

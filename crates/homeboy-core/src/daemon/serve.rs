@@ -122,7 +122,8 @@ where
         spawn_connection_workers(&job_store, analysis_runner, local_addr.ip().is_loopback());
     if production {
         helpers.spawn("self-health-watchdog", |stop| {
-            spawn_watchdog(local_addr, stop)
+            let (interval, timeout) = self_health_timing();
+            spawn_watchdog(local_addr, interval, timeout, stop)
         });
     }
 
@@ -311,7 +312,6 @@ fn recover_at_startup(job_store: &JobStore, lease_id: &str) -> Result<()> {
     // Expire only reservations that never recorded a child identity.
     job_store.reconcile_expired_local_child_reservations()?;
     job_store.reconcile_expired_admissions()?;
-    job_store.adopt_scopeless_controller_jobs()?;
     job_store.reconcile_controller_completions()?;
     if let Some(stopped_lease) = read_termination_evidence()
         .ok()
@@ -359,9 +359,25 @@ fn spawn_health_updater(
     })
 }
 
+/// The watchdog's probe interval and timeout. Test-support builds may shorten
+/// both so a subprocess test can wait for a wedged daemon to exit.
+fn self_health_timing() -> (Duration, Duration) {
+    #[cfg(feature = "test-support")]
+    if let Some(probe) = std::env::var("HOMEBOY_TEST_DAEMON_SELF_HEALTH_PROBE_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .map(Duration::from_millis)
+    {
+        return (probe, probe);
+    }
+    (SELF_HEALTH_PROBE_INTERVAL, SELF_HEALTH_PROBE_TIMEOUT)
+}
+
 /// Exit for restart when this daemon stops answering its own `/health`.
 fn spawn_watchdog(
     mut address: SocketAddr,
+    interval: Duration,
+    timeout: Duration,
     stop: mpsc::Receiver<()>,
 ) -> std::thread::JoinHandle<()> {
     if address.ip().is_unspecified() {
@@ -373,15 +389,46 @@ fn spawn_watchdog(
     }
     std::thread::spawn(move || {
         let mut failures = 0;
-        while stop.recv_timeout(SELF_HEALTH_PROBE_INTERVAL) == Err(mpsc::RecvTimeoutError::Timeout)
-        {
-            failures = health_failures(failures, probe_self_health(address).unwrap_or(false));
+        while stop.recv_timeout(interval) == Err(mpsc::RecvTimeoutError::Timeout) {
+            let Some(healthy) = probe_until_stopped(address, timeout, &stop) else {
+                return;
+            };
+            failures = health_failures(failures, healthy);
             if failures >= SELF_HEALTH_FAILURE_LIMIT {
                 eprintln!("fatal daemon self-health watchdog: /health unanswered on {address} for {failures} consecutive probes; exiting for restart");
                 std::process::exit(1);
             }
         }
     })
+}
+
+/// Probe `/health` once, or return `None` as soon as `stop` is signalled.
+///
+/// A daemon that stopped accepting never answers a probe already under way, so
+/// a stop must not wait for one (#21072). The probe runs on its own thread,
+/// which only holds a socket and reports an answer. Counting failures and
+/// ending the process stay with the watchdog, which a stop still joins, so an
+/// abandoned probe cannot act on this daemon or its successor.
+fn probe_until_stopped(
+    address: SocketAddr,
+    timeout: Duration,
+    stop: &mpsc::Receiver<()>,
+) -> Option<bool> {
+    let (answered, answer) = mpsc::channel();
+    // A probe thread that cannot start drops `answered`: an unhealthy probe.
+    let _ = std::thread::Builder::new()
+        .name("self-health-probe".to_string())
+        .spawn(move || {
+            let _ = answered.send(probe_self_health(address, timeout).unwrap_or(false));
+        });
+    while stop.recv_timeout(SHUTDOWN_POLL) == Err(mpsc::RecvTimeoutError::Timeout) {
+        match answer.try_recv() {
+            Ok(healthy) => return Some(healthy),
+            Err(mpsc::TryRecvError::Disconnected) => return Some(false),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    None
 }
 
 type ConnectionWorker = std::thread::JoinHandle<std::io::Result<()>>;
@@ -557,6 +604,35 @@ fn launch_replacement() -> Result<()> {
 #[cfg(test)]
 mod shutdown_wait_tests {
     use super::*;
+
+    #[test]
+    fn requested_stop_ends_the_watchdog_while_its_probe_is_unanswered() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        // Disconnects when the watchdog thread ends.
+        let (running, watchdog) = mpsc::channel::<()>();
+        let mut helpers = Helpers::default();
+        helpers.spawn("self-health-watchdog", |stop| {
+            // The probe cannot time out within this test.
+            let probe_timeout = Duration::from_secs(3600);
+            let thread = spawn_watchdog(address, Duration::ZERO, probe_timeout, stop);
+            std::thread::spawn(move || {
+                let _running = running;
+                thread.join().unwrap();
+            })
+        });
+        let (mut probe, _) = listener.accept().unwrap();
+        let mut request = [0; 11];
+        probe.read_exact(&mut request).unwrap();
+        assert_eq!(&request, b"GET /health");
+
+        helpers.stop(Instant::now() + HELPER_DRAIN_DEADLINE);
+
+        // The stop joined the watchdog, rather than giving up on it at the
+        // drain deadline, while this server still held the probe unanswered.
+        assert_eq!(watchdog.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        drop(probe);
+    }
 
     #[test]
     fn requested_stop_waits_only_for_steps_publishing_an_exit() {

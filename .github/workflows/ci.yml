@@ -8,13 +8,8 @@ name: CI
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
-    # Extension-, desktop- and action-only changes have their own workflows
-    # (extensions-self-checks.yml, desktop.yml, action-ci.yml); core CI runs
-    # when anything else changes.
-    paths-ignore:
-      - 'extensions/**'
-      - 'desktop/**'
-      - 'action/**'
+    # No path filters: `CI required` must report on every PR. The `changes` job
+    # decides whether the Rust jobs run.
   workflow_dispatch:
 
 concurrency:
@@ -30,8 +25,45 @@ permissions:
   issues: write
 
 jobs:
+  # Extension-, desktop- and action-only changes have their own workflows
+  # (extensions-self-checks.yml, desktop.yml, action-ci.yml); the Rust jobs run
+  # when anything else changes.
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      core: ${{ steps.detect.outputs.core }}
+    steps:
+      # On a PR this is GitHub's merge commit; depth 2 includes both parents.
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+      - id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT_NAME" != pull_request ]]; then
+            echo "core=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Fail unless HEAD is a merge commit, so HEAD^1 is the PR's base.
+          git rev-parse --verify --quiet 'HEAD^2' >/dev/null || {
+            echo "::error::Expected a pull request merge commit"
+            exit 1
+          }
+          # --no-renames lists both sides of a move out of an ignored directory.
+          files="$(git diff --name-only --no-renames 'HEAD^1' HEAD -- . \
+            ':(exclude)extensions/' ':(exclude)desktop/' ':(exclude)action/')"
+          if [[ -n "$files" ]]; then core=true; else core=false; fi
+          echo "core=$core" | tee -a "$GITHUB_OUTPUT"
+
   rustfmt:
     name: homeboy / Rustfmt
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -42,6 +74,8 @@ jobs:
 
   homeboy:
     name: homeboy
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     uses: Extra-Chill/homeboy-action/.github/workflows/ci.yml@b89cc50767e9e0c46865f20bf2cd5d0c43b5a71c
     with:
       # Lint and Test share the prepared candidate binary and retain separate
@@ -66,3 +100,26 @@ jobs:
       test-timeout-seconds: '1800'
       setup-timeout-seconds: '2400'
     secrets: inherit
+
+  # The one check for branch protection to require. GitHub counts a skipped
+  # required check as passing, so this job always runs and judges the results.
+  required:
+    name: CI required
+    needs: [changes, rustfmt, homeboy]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - env:
+          CHANGES: ${{ needs.changes.result }}
+          CORE: ${{ needs.changes.outputs.core }}
+          RUSTFMT: ${{ needs.rustfmt.result }}
+          HOMEBOY: ${{ needs.homeboy.result }}
+        run: |
+          echo "changes=$CHANGES core=$CORE rustfmt=$RUSTFMT homeboy=$HOMEBOY"
+          case "$CHANGES/$CORE/$RUSTFMT/$HOMEBOY" in
+            success/true/success/success) echo "All CI jobs passed." ;;
+            success/false/skipped/skipped) echo "Only ignored paths changed; Rust jobs not needed." ;;
+            *) echo "::error::A CI job failed, was cancelled, or was skipped unexpectedly."; exit 1 ;;
+          esac
