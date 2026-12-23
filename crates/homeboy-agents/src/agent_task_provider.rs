@@ -140,11 +140,11 @@ pub(crate) fn credentials_rejected(outcome: &crate::agent_task::AgentTaskOutcome
     }
 }
 
-/// Empty-change classification shared with the scheduler's review-form deferral
-/// guard (#15880), so both entry points reach one verdict.
+/// Empty-change checks shared with the scheduler's review-form deferral guard
+/// (#15880), so both entry points reach one verdict.
 pub(crate) use outcome_normalization::{
-    classify_empty_change_outcome, has_known_empty_change_set,
-    record_verified_unchanged_empty_attempt, verify_unchanged_empty_checkout,
+    has_known_empty_change_set, record_verified_unchanged_empty_attempt,
+    verify_unchanged_empty_checkout,
 };
 
 #[cfg(test)]

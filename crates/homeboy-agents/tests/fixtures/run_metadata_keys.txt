@@ -141,8 +141,7 @@ other generic_lab_command_replay AgentTaskPlan
 other homeboy_empty_attempt_verified AgentTaskOutcome
 other homeboy_ownership_handoff observation::RunRecord
 other homeboy_prompt_base_instructions AgentTaskRequest
-other intentional_no_change AgentTaskCookLoopOptions
-other intentional_no_change_verified AgentTaskOutcome
+other intentional_no_change AgentTaskCookLoopOptions, AgentTaskOutcome
 other lab observation::RunRecord
 other lab_priority AgentTaskPlan
 other managed_services AgentTaskRequest, AgentTaskOutcome

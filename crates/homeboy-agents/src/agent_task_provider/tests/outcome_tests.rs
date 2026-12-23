@@ -106,7 +106,7 @@ fn homeboy_local_artifact_normalization_measures_empty_nonempty_and_unavailable_
         artifact: Some(empty),
         metadata: Value::Null,
     }];
-    normalize_homeboy_local_artifact_sizes(&mut empty_outcome, root.path(), &provenance, None);
+    normalize_homeboy_local_artifact_sizes(&mut empty_outcome, root.path(), &provenance);
 
     assert_eq!(empty_outcome.status, AgentTaskOutcomeStatus::Succeeded);
     assert_eq!(empty_outcome.artifacts[0].size_bytes, Some(0));
@@ -123,7 +123,7 @@ fn homeboy_local_artifact_normalization_measures_empty_nonempty_and_unavailable_
     nonempty_outcome.status = AgentTaskOutcomeStatus::Succeeded;
     nonempty_outcome.failure_classification = None;
     nonempty_outcome.artifacts = vec![nonempty];
-    normalize_homeboy_local_artifact_sizes(&mut nonempty_outcome, root.path(), &provenance, None);
+    normalize_homeboy_local_artifact_sizes(&mut nonempty_outcome, root.path(), &provenance);
     assert_eq!(nonempty_outcome.status, AgentTaskOutcomeStatus::Succeeded);
     assert!(nonempty_outcome.artifacts[0].size_bytes.unwrap_or_default() > 0);
 
@@ -131,12 +131,7 @@ fn homeboy_local_artifact_normalization_measures_empty_nonempty_and_unavailable_
     unavailable_outcome.status = AgentTaskOutcomeStatus::Succeeded;
     unavailable_outcome.failure_classification = None;
     unavailable_outcome.artifacts = vec![unavailable];
-    normalize_homeboy_local_artifact_sizes(
-        &mut unavailable_outcome,
-        root.path(),
-        &provenance,
-        None,
-    );
+    normalize_homeboy_local_artifact_sizes(&mut unavailable_outcome, root.path(), &provenance);
     assert_eq!(
         unavailable_outcome.status,
         AgentTaskOutcomeStatus::Succeeded
@@ -181,12 +176,7 @@ fn empty_patch_with_evidence_is_accepted_only_when_the_attempt_checkout_is_uncha
         outcome.status = AgentTaskOutcomeStatus::Succeeded;
         outcome.failure_classification = None;
         outcome.artifacts = vec![empty_patch, transcript];
-        normalize_homeboy_local_artifact_sizes(
-            &mut outcome,
-            root.path(),
-            &provenance,
-            Some(workspace.path()),
-        );
+        normalize_homeboy_local_artifact_sizes(&mut outcome, root.path(), &provenance);
         assert_eq!(outcome.status, AgentTaskOutcomeStatus::Succeeded);
         outcome.status = AgentTaskOutcomeStatus::NoOp;
         outcome
@@ -274,12 +264,7 @@ fn no_op_without_change_artifact_is_verified_only_when_the_attempt_checkout_is_u
             Some(workspace.path()),
             attempt_base,
         );
-        normalize_homeboy_local_artifact_sizes(
-            &mut outcome,
-            root.path(),
-            &provenance,
-            Some(workspace.path()),
-        );
+        normalize_homeboy_local_artifact_sizes(&mut outcome, root.path(), &provenance);
         super::super::outcome_normalization::accept_verified_unchanged_empty_attempt(
             &mut outcome,
             Some(workspace.path()),
@@ -375,12 +360,7 @@ fn succeeded_without_change_artifact_is_a_verified_no_change_attempt_when_a_patc
             Some(workspace.path()),
             Some(&base),
         );
-        normalize_homeboy_local_artifact_sizes(
-            &mut outcome,
-            root.path(),
-            &provenance,
-            Some(workspace.path()),
-        );
+        normalize_homeboy_local_artifact_sizes(&mut outcome, root.path(), &provenance);
         super::super::outcome_normalization::accept_verified_unchanged_empty_attempt(
             &mut outcome,
             Some(workspace.path()),
@@ -470,12 +450,7 @@ fn review_form_only_failure_without_edits_records_the_verified_empty_patch() {
             Some(workspace.path()),
             Some(&base),
         );
-        normalize_homeboy_local_artifact_sizes(
-            &mut outcome,
-            root.path(),
-            &provenance,
-            Some(workspace.path()),
-        );
+        normalize_homeboy_local_artifact_sizes(&mut outcome, root.path(), &provenance);
         outcome
     };
     let patch_count = |outcome: &AgentTaskOutcome| {
@@ -502,89 +477,6 @@ fn review_form_only_failure_without_edits_records_the_verified_empty_patch() {
     // Uncommitted work keeps the ordinary review_form deferral path.
     fs::write(workspace.path().join("lib.rs"), "changed\n").expect("dirty");
     assert_eq!(patch_count(&normalize(&form_request(true))), 0);
-}
-
-#[test]
-fn revision_bound_no_change_verdict_without_patch_accepts_review_only_for_clean_checkout() {
-    let (workspace, revision) = base_checkout();
-    let artifacts = tempfile::tempdir().expect("artifact root");
-    let transcript_path = artifacts.path().join("review.md");
-    fs::write(&transcript_path, "No findings.\n".repeat(1024)).expect("large transcript");
-    let provenance = AgentTaskArtifactsPathProvenance {
-        owner: "homeboy".to_string(),
-        locality: "runner".to_string(),
-        plan_id: "plan".to_string(),
-        run_id: None,
-        task_id: "review".to_string(),
-        attempt: 1,
-    };
-    let mut transcript = fixture_artifact(
-        "transcript",
-        "transcript",
-        &transcript_path,
-        Some("text/markdown"),
-    );
-    transcript.size_bytes = None;
-    let mut outcome = failed_outcome_with_run_result(json!({
-        "status": "succeeded",
-        "intentional_no_change": {
-            "schema": "homeboy/intentional-no-change/v1",
-            "verdict": "investigation_only",
-            "inspected_revision": revision,
-            "next_action": "Record the review conclusion with the owning team.",
-            "source_evidence": ["provider://review/transcript"],
-        }
-    }));
-    outcome.status = AgentTaskOutcomeStatus::Succeeded;
-    outcome.failure_classification = None;
-    outcome.artifacts = vec![transcript];
-
-    normalize_homeboy_local_artifact_sizes(
-        &mut outcome,
-        artifacts.path(),
-        &provenance,
-        Some(workspace.path()),
-    );
-
-    assert_eq!(outcome.status, AgentTaskOutcomeStatus::Succeeded);
-    assert_eq!(outcome.metadata["intentional_no_change_verified"], true);
-    assert!(outcome
-        .summary
-        .as_deref()
-        .unwrap_or_default()
-        .contains("intentional no-change"));
-
-    let mut retired = outcome.clone();
-    retired.outputs["provider_run_result"]["intentional_no_change"]["verdict"] = json!("no_change");
-    normalize_homeboy_local_artifact_sizes(
-        &mut retired,
-        artifacts.path(),
-        &provenance,
-        Some(workspace.path()),
-    );
-    assert_eq!(retired.status, AgentTaskOutcomeStatus::CandidateRecoverable);
-    assert!(retired
-        .metadata
-        .get("intentional_no_change_verified")
-        .is_none());
-
-    fs::write(workspace.path().join("uncaptured.rs"), "must recover\n").expect("untracked source");
-    normalize_homeboy_local_artifact_sizes(
-        &mut outcome,
-        artifacts.path(),
-        &provenance,
-        Some(workspace.path()),
-    );
-    assert_eq!(outcome.status, AgentTaskOutcomeStatus::CandidateRecoverable);
-    assert!(outcome
-        .metadata
-        .get("intentional_no_change_verified")
-        .is_none());
-    assert!(outcome
-        .summary
-        .as_deref()
-        .unwrap_or_default()
-        .contains("checkout changed"));
 }
 
 #[test]

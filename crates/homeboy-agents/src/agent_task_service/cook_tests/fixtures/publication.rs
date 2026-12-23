@@ -600,17 +600,12 @@ pub(super) fn run_intentional_no_change_cook(
     )
     .expect("record Cook attempt");
     let mut aggregate = review_form_aggregate(&options.identity.initial_plan);
-    aggregate.outcomes[0].outputs["provider_run_result"] = serde_json::json!({
-        "status": "succeeded",
-        "intentional_no_change": {
-            "schema": "homeboy/intentional-no-change/v1",
-            "verdict": verdict,
-            "inspected_revision": "0123456789abcdef",
-            "next_action": "Retain the review evidence.",
-            "source_evidence": ["provider://review/transcript"]
-        }
+    aggregate.outcomes[0].metadata["intentional_no_change"] = serde_json::json!({
+        "schema": "homeboy/intentional-no-change/v1",
+        "verdict": verdict,
+        "inspected_revision": "0123456789abcdef",
+        "next_action": "Retain the review evidence."
     });
-    aggregate.outcomes[0].metadata["intentional_no_change_verified"] = Value::Bool(true);
     let _candidate_patch = if with_candidate {
         let patch = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n";
         let file = tempfile::NamedTempFile::new().expect("candidate patch file");

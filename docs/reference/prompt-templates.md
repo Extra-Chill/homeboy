@@ -91,9 +91,20 @@ The previous attempt finished with no file changes. Gate results on the
 unchanged workspace: {{ inputs.cook_loop.failed_gates }}
 
 Build on what that attempt learned and deliver a committed change that
-completes the task above, with tests. When the task needs no change, declare
-a verified intentional no-change verdict.
+completes the task above, with tests. When the task needs no change, leave the
+checkout unchanged and add this to your `review_form` output:
+
+"no_change": { "verdict": "already_satisfied", "next_action": "what should happen next" }
+
+`verdict` is `already_satisfied`, `blocked` or `investigation_only`.
 ```
+
+Homeboy accepts `no_change` only when the checkout is clean at the revision the
+attempt started from, and records that revision itself. The Cook then ends
+without another attempt and without running gates. On a changed checkout the
+declaration is refused. On an attempt that starts from an earlier candidate it
+is ignored, because that candidate is still unpublished work. An attempt that
+changes nothing and declares nothing is retried.
 
 `review_form`:
 

@@ -1584,13 +1584,12 @@ fn finalized_existing_candidate_status_reads_one_durable_scope() {
                 task_id: "task-a".to_string(),
                 status: AgentTaskOutcomeStatus::Succeeded,
                 summary: Some("existing candidate already satisfies the task".to_string()),
-                outputs: json!({
-                    "provider_run_result": { "intentional_no_change": {
-                        "schema": "homeboy/agent-task-intentional-no-change/v1",
+                metadata: json!({
+                    "intentional_no_change": {
+                        "schema": "homeboy/intentional-no-change/v1",
                         "verdict": "already_satisfied",
-                        "inspected_revision": "candidate",
-                        "source_evidence": ["fixture"]
-                    }}
+                        "inspected_revision": "candidate"
+                    }
                 }),
                 ..Default::default()
             }],
