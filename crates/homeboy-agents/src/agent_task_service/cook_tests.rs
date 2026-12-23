@@ -5227,7 +5227,6 @@ impl CandidateAdoptionFixture {
             "lab_handoff_preacceptance",
             None,
             None,
-            None,
             Some(&self.options.identity.initial_plan),
         )
         .unwrap();

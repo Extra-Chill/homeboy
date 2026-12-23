@@ -963,7 +963,6 @@ where
                 phase: "materializing",
                 remote_workspace: None,
                 source_checkout: None,
-                provider_rotation: None,
                 durable_plan: Some(durable_plan),
             },
         )?;
@@ -1357,7 +1356,6 @@ fn deferred_source_control(
                             phase: "source_materialization",
                             remote_workspace: None,
                             source_checkout: None,
-                            provider_rotation: None,
                             durable_plan: None,
                         },
                     )
@@ -2529,7 +2527,6 @@ fn record_checkpointed_lifecycle_phase(
         &checkpoint.runner_id,
         phase,
         checkpoint.workspace_id.as_deref(),
-        None,
         None,
         Some(&request.durable_agent_task_plan),
     )?;
@@ -8659,7 +8656,6 @@ mod tests {
                 &request.recipe.runner_id,
                 "dispatching",
                 Some("/runner/workspaces/attempt-1"),
-                None,
                 None,
                 Some(&request.durable_agent_task_plan),
             )

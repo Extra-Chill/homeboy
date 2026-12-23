@@ -1236,7 +1236,6 @@ fn routed_slow_child_streams_promotion_progress_and_replays_it_after_completion(
             None,
             None,
             None,
-            None,
         )
         .expect("persist controller proxy before daemon acceptance");
         let workspace = tempfile::tempdir().expect("workspace");
@@ -1426,7 +1425,6 @@ fn serialized_run_record_resolves_its_runner_job_and_remote_run() {
             None,
             None,
             None,
-            None,
         )
         .expect("persist run without an accepted handoff");
         record.set_runner_binding_for_test(Some("lab"), Some("daemon-job"));
@@ -1496,7 +1494,6 @@ fn foreground_portable_run_binds_the_daemon_job_before_terminal_projection(run_i
             run_id,
             "lab",
             "dispatching",
-            None,
             None,
             None,
             None,

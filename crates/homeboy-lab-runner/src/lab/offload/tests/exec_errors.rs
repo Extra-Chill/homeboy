@@ -30,7 +30,6 @@ fn lost_exec_response_reconciles_the_single_accepted_durable_job() {
             None,
             None,
             None,
-            None,
         )
         .expect("record controller proxy before daemon acceptance");
         let mut status = connected_status("homeboy-lab");

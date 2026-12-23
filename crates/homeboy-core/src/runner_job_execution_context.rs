@@ -23,6 +23,8 @@ pub const RUNNER_JOB_EXECUTION_CONTEXT_ID_ENV: &str = "HOMEBOY_RUNNER_JOB_EXECUT
 /// the daemon's durable job store, whose on-disk format is build-specific, so a
 /// child from any other build must refuse before it reads that store.
 pub const DAEMON_CHILD_BUILD_IDENTITY_ENV: &str = "HOMEBOY_DAEMON_CHILD_BUILD_IDENTITY";
+const TYPED_EVIDENCE: &str = "/runner_observation/provider_execution/execution_context";
+const OLDER_EVIDENCE: &str = "/metadata/runner_execution_context";
 const MAX_EVIDENCE_BYTES: usize = 8 * 1024;
 /// The daemon spawns a local child before it durably records the child's
 /// process identity, so the child waits for that commit while its reservation
@@ -322,6 +324,28 @@ impl RunnerJobExecutionContext {
         }))
     }
 
+    /// The evidence record in an agent-task run document another machine
+    /// served. A runner older than the typed field has it in run metadata.
+    pub fn served_evidence(run: &serde_json::Value) -> Option<&serde_json::Value> {
+        [TYPED_EVIDENCE, OLDER_EVIDENCE]
+            .into_iter()
+            .find_map(|path| run.pointer(path).filter(|value| !value.is_null()))
+    }
+
+    /// Serve the evidence record of `run` where a controller older than the
+    /// typed field reads it; that controller cannot settle the run without it.
+    pub(crate) fn serve_evidence_to_older_controllers(run: &mut serde_json::Value) {
+        let Some(evidence) = run.pointer(TYPED_EVIDENCE).cloned() else {
+            return;
+        };
+        if let Some(metadata) = run
+            .get_mut("metadata")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            metadata.insert("runner_execution_context".to_string(), evidence);
+        }
+    }
+
     pub fn from_evidence_record(evidence: &serde_json::Value) -> Result<Self> {
         if evidence.get("schema").and_then(serde_json::Value::as_str)
             != Some(RUNNER_JOB_EXECUTION_CONTEXT_EVIDENCE_SCHEMA)
@@ -456,6 +480,45 @@ mod tests {
         LocalChildStartDiscriminator, LocalRunnerJob, RunnerJobLifecycleMetadata,
     };
     use crate::test_support::{with_isolated_home, EnvVarGuard};
+
+    /// A controller older than the typed field settles a run only when the
+    /// served record has the evidence in run metadata.
+    #[test]
+    fn a_served_run_has_its_evidence_where_older_controllers_read_it() {
+        with_isolated_home(|_| {
+            let evidence = RunnerJobExecutionContext::local("homeboy")
+                .evidence_record()
+                .unwrap();
+            let store = crate::observation::ObservationStore::open_initialized().unwrap();
+            let run = store
+                .start_run(
+                    crate::observation::NewRunRecordBuilder::new("agent-task")
+                        .metadata(serde_json::json!({ "agent_task_run": {
+                            "metadata": {},
+                            "runner_observation": {
+                                "provider_execution": { "execution_context": evidence },
+                            },
+                        }}))
+                        .build(),
+                )
+                .unwrap();
+            let served = crate::http_api::handle(crate::http_api::HttpApiRequest {
+                method: crate::http_api::HttpMethod::Get,
+                path: format!("/runs/{}", run.id),
+                body: None,
+            })
+            .unwrap();
+            let served = serde_json::to_value(served).unwrap();
+            let served = &served["body"];
+            let record = &served["run"]["metadata"]["agent_task_run"];
+            assert_eq!(record["metadata"]["runner_execution_context"], evidence);
+            let stored = store.get_run(&run.id).unwrap().unwrap();
+            assert_eq!(
+                stored.metadata_json["agent_task_run"]["metadata"],
+                serde_json::json!({})
+            );
+        });
+    }
 
     #[test]
     fn daemon_child_build_skew_is_rejected_but_unstamped_daemons_are_accepted() {

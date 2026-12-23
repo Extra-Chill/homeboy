@@ -220,11 +220,6 @@ pub(super) fn reliability(
             })
             .or_else(|| {
                 run.metadata_json
-                    .pointer("/agent_task_run/metadata/control_plane/phase")
-                    .and_then(Value::as_str)
-            })
-            .or_else(|| {
-                run.metadata_json
                     .pointer("/agent_task_run/runner_phase/phase")
                     .and_then(Value::as_str)
             })

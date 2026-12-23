@@ -565,8 +565,7 @@ fn staging_controller_cancellation_fixture(
             if reconcile {
                 record.runner_phase_mut(write).kind =
                     Some(crate::agent_task_lifecycle::LabRecordKind::LabOffloadControllerProxy);
-                record.metadata["provider_state"] = json!("pending");
-                record.metadata["provider_run_ids"] = json!([]);
+                record.provider_execution_mut(write).state = Some(ProviderState::Pending);
                 record.updated_at = Some("2020-01-01T00:00:00Z".into());
             }
             true
@@ -694,7 +693,6 @@ fn detached_cook_preacceptance_failure_terminalizes_attempt_proxy() {
             phase: "materializing",
             remote_workspace: None,
             source_checkout: None,
-            provider_rotation: None,
             durable_plan: Some(&plan),
         },
         &stub_lab_offload_submission,
@@ -749,7 +747,6 @@ fn failed_lab_preacceptance_reconstructs_only_authenticated_zero_execution_recov
             phase: "materializing",
             remote_workspace: None,
             source_checkout: None,
-            provider_rotation: None,
             durable_plan: Some(&plan),
         },
         &stub_lab_offload_submission,
@@ -842,7 +839,6 @@ fn failed_lab_handoff_retry_recovers_the_materialized_user_plan() {
             phase: "materializing",
             remote_workspace: Some("pending"),
             source_checkout: None,
-            provider_rotation: None,
             durable_plan: Some(&plan),
         },
         &stub_lab_offload_submission,
@@ -901,7 +897,6 @@ fn controller_proxy_records_pre_execution_phase_progress() {
             phase: "materializing",
             remote_workspace: None,
             source_checkout: Some(&source),
-            provider_rotation: Some(&json!({"entries": [{"model": "openai/gpt-5.6-terra"}]})),
             durable_plan: None,
         },
         &stub_lab_offload_submission,
@@ -913,12 +908,11 @@ fn controller_proxy_records_pre_execution_phase_progress() {
         materializing.runner_phase().phase.as_deref(),
         Some("materializing")
     );
-    assert_eq!(materializing.metadata["provider_state"], "pending");
-    assert_eq!(materializing.metadata["source_checkout"]["head"], "abc123");
     assert_eq!(
-        materializing.metadata["provider_rotation"]["entries"][0]["model"],
-        "openai/gpt-5.6-terra"
+        materializing.provider_execution().state,
+        Some(ProviderState::Pending)
     );
+    assert_eq!(materializing.metadata["source_checkout"]["head"], "abc123");
     assert!(materializing.runner_job_id().is_none());
 
     let hydrating = record_lab_offload_phase_with_submission_in_store(
@@ -929,7 +923,6 @@ fn controller_proxy_records_pre_execution_phase_progress() {
             phase: "hydrating",
             remote_workspace: Some("/runner/workspace/repo"),
             source_checkout: Some(&source),
-            provider_rotation: None,
             durable_plan: None,
         },
         &stub_lab_offload_submission,
@@ -950,7 +943,10 @@ fn controller_proxy_records_pre_execution_phase_progress() {
     .expect("status resolves during setup")
     .record;
     assert_eq!(loaded.runner_phase().phase.as_deref(), Some("hydrating"));
-    assert_eq!(loaded.metadata["provider_state"], "pending");
+    assert_eq!(
+        loaded.provider_execution().state,
+        Some(ProviderState::Pending)
+    );
     let report = lifecycle_store
         .open_observation_initialized()
         .unwrap()
@@ -979,7 +975,6 @@ fn long_pre_submission_setup_survives_reconciliation_and_terminal_phase_writes_a
             phase: "materializing",
             remote_workspace: None,
             source_checkout: None,
-            provider_rotation: None,
             durable_plan: Some(&plan),
         },
         &stub_lab_offload_submission,
@@ -997,7 +992,6 @@ fn long_pre_submission_setup_survives_reconciliation_and_terminal_phase_writes_a
             phase: "hydrating",
             remote_workspace: Some("/runner/workspace/homeboy"),
             source_checkout: None,
-            provider_rotation: None,
             durable_plan: Some(&plan),
         },
         &stub_lab_offload_submission,
@@ -1020,7 +1014,6 @@ fn long_pre_submission_setup_survives_reconciliation_and_terminal_phase_writes_a
             phase: "provider_dispatch",
             remote_workspace: Some("/runner/workspace/homeboy"),
             source_checkout: None,
-            provider_rotation: None,
             durable_plan: Some(&plan),
         },
         &stub_lab_offload_submission,
@@ -1112,22 +1105,27 @@ fn queued_runner_child_reports_fifo_capacity_ownership_before_its_claim() {
         record.runner_phase().phase.as_deref(),
         Some("waiting_for_capacity")
     );
-    assert_eq!(record.metadata["provider_state"], "queued");
+    let execution = record.provider_execution();
+    assert_eq!(execution.state, Some(ProviderState::Queued));
+    assert_eq!(execution.runner_job_last_seen_at, record.updated_at);
     assert_eq!(
-        record.metadata["runner_queue"],
-        json!({
-            "owner_runner_id": "homeboy-lab",
-            "ordering": "fifo",
-            "dispatch_eligibility": "runner_capacity_lease",
-            "state": "waiting_for_capacity",
+        execution.runner_queue,
+        Some(RunnerQueue {
+            state: RunnerQueueState::WaitingForCapacity,
+            owner_runner_id: Some("homeboy-lab".to_string()),
         })
     );
+    assert!(record.waiting_for_runner_capacity());
 
     snapshot.job.status = homeboy_core::api_jobs::JobStatus::Running;
     reconcile_runner_job_snapshot_in_store(&lifecycle_store, &mut record, &snapshot)
         .expect("claim reconciliation");
     assert_eq!(record.runner_phase().phase.as_deref(), Some("executing"));
-    assert_eq!(record.metadata["runner_queue"]["state"], "claimed");
+    assert_eq!(
+        record.provider_execution().state,
+        Some(ProviderState::Active)
+    );
+    assert!(!record.waiting_for_runner_capacity());
 }
 
 #[test]
@@ -2750,7 +2748,6 @@ fn finished_lab_cook_attempt_fits_metadata_budget() {
                 phase: "materializing",
                 remote_workspace: Some("pending"),
                 source_checkout: None,
-                provider_rotation: None,
                 durable_plan: Some(&plan),
             },
             &stub_lab_offload_submission,
@@ -3985,7 +3982,6 @@ fn completed_generic_executor_outcome_preserves_runtime_evidence_without_provide
             .expect("canonical executor runtime evidence");
 
         assert!(record.provider_handles.is_empty());
-        assert_eq!(record.metadata["provider_run_ids"], json!([]));
         assert_eq!(runtime.backend, "pi");
         assert_eq!(runtime.state, ProviderRuntimeState::Succeeded);
         // The task keeps what was requested; the runtime names what ran.
@@ -4789,8 +4785,12 @@ fn dead_local_provider_owner_terminalizes_running_reservation_once() {
             json!("failed")
         );
         assert_eq!(
-            replay.metadata["local_provider_ownership"]["state"],
-            json!("owner_dead")
+            replay
+                .provider_execution()
+                .local_ownership
+                .as_ref()
+                .map(|ownership| ownership.state),
+            Some(LocalProviderOwnershipState::OwnerDead)
         );
         assert_eq!(
             replay
@@ -5028,7 +5028,7 @@ fn ownerless_terminal_provider_results_converge_once() {
                 assert_eq!(record.state(), run_state, "{run_id}");
                 assert_eq!(record.tasks[0].state(), task_state, "{run_id}");
                 assert_eq!(
-                    record.metadata["local_provider_ownership"]["state"],
+                    json!(record.provider_execution().local_ownership)["state"],
                     ownership
                 );
                 assert_eq!(
@@ -5097,8 +5097,12 @@ fn interrupted_foreground_owner_converges_terminal_provider_failure() {
             json!("dead")
         );
         assert_eq!(
-            terminal.metadata["local_provider_ownership"]["state"],
-            json!("provider_failed")
+            terminal
+                .provider_execution()
+                .local_ownership
+                .as_ref()
+                .map(|ownership| ownership.state),
+            Some(LocalProviderOwnershipState::ProviderFailed)
         );
     });
 }

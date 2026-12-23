@@ -163,7 +163,6 @@ pub struct LabOffloadPhaseRecord<'a> {
     pub phase: &'a str,
     pub remote_workspace: Option<&'a str>,
     pub source_checkout: Option<&'a Value>,
-    pub provider_rotation: Option<&'a Value>,
     pub durable_plan: Option<&'a AgentTaskPlan>,
 }
 
@@ -174,7 +173,6 @@ pub fn record_lab_offload_phase(
     phase: &str,
     remote_workspace: Option<&str>,
     source_checkout: Option<&Value>,
-    provider_rotation: Option<&Value>,
     durable_plan: Option<&AgentTaskPlan>,
 ) -> Result<AgentTaskRunRecord> {
     record_lab_offload_phase_in_store(
@@ -185,7 +183,6 @@ pub fn record_lab_offload_phase(
             phase,
             remote_workspace,
             source_checkout,
-            provider_rotation,
             durable_plan,
         },
     )
@@ -257,13 +254,11 @@ pub(crate) fn record_lab_offload_phase_with_submission_in_store(
                 input.phase,
                 &phase_started_at,
             );
-            let metadata = record.ensure_metadata_object();
-            metadata.insert("provider_state".to_string(), json!("pending"));
+            record.provider_execution_mut(write).state = Some(ProviderState::Pending);
             if let Some(source_checkout) = input.source_checkout {
-                metadata.insert("source_checkout".to_string(), source_checkout.clone());
-            }
-            if let Some(provider_rotation) = input.provider_rotation {
-                metadata.insert("provider_rotation".to_string(), provider_rotation.clone());
+                record
+                    .ensure_metadata_object()
+                    .insert("source_checkout".to_string(), source_checkout.clone());
             }
             true
         },
@@ -307,7 +302,6 @@ pub fn record_local_lab_identity_fallback(
     ] {
         metadata.remove(key);
     }
-    metadata.insert("provider_state".to_string(), json!("pending"));
     metadata.insert(
         "lab_identity_fallback".to_string(),
         json!({
@@ -330,6 +324,7 @@ pub fn record_local_lab_identity_fallback(
                 "local_fallback",
                 "Lab identity drift returned the attempt to controller-local execution",
             );
+            record.provider_execution_mut(write).state = Some(ProviderState::Pending);
             record.clear_runner_transport();
             record.release_run_owner(write, RunOwnerRole::LabAdmission);
             Ok(())
@@ -770,9 +765,9 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
             accepted_at.clone(),
         )
     });
-    let metadata = record.ensure_metadata_object();
-    metadata.insert("provider_state".to_string(), json!("active"));
-    metadata.insert("remote_command".to_string(), json!(input.remote_command));
+    record
+        .ensure_metadata_object()
+        .insert("remote_command".to_string(), json!(input.remote_command));
     // Fenced at the revision the acceptance was validated against: a write
     // committed since (a cancellation request, progress, a competing
     // acceptance) fails this commit instead of being overwritten (#15718).
@@ -782,6 +777,7 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
         AgentTaskAdvance::BindLabHandoff,
         |record, write| {
             record.set_lab_handoff(write, Some(accepted));
+            record.provider_execution_mut(write).state = Some(ProviderState::Active);
             record_dispatch_acceptance_receipt(
                 record.candidate_acceptance_mut(write),
                 &run_id,
@@ -1035,7 +1031,6 @@ mod admission_tests {
                 "homeboy-lab",
                 "provider_dispatch",
                 Some("/runner/workspace"),
-                None,
                 None,
                 Some(&plan),
             )

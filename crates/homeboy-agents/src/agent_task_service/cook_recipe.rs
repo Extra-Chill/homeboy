@@ -3209,9 +3209,6 @@ pub(crate) fn has_unambiguous_zero_execution(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> bool {
     record.provider_executions_consumed() == 0
-        && record.metadata["provider_run_ids"]
-            .as_array()
-            .is_some_and(Vec::is_empty)
         && record
             .metadata
             .get("provider_executions")
@@ -5031,9 +5028,6 @@ mod tests {
         let fail = |retryable: bool| {
             let mut record = lifecycle_store.read_record("retry").unwrap();
             record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Failed);
-            record
-                .ensure_metadata_object()
-                .insert("provider_run_ids".into(), serde_json::json!([]));
             record.runner_phase_for_test().pre_execution_failure = Some(serde_json::json!({
                 "phase": "lab_staging_controller",
                 "retryable": retryable,

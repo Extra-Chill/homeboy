@@ -2,8 +2,9 @@
 //! runner execution event arrays (5), then move Cook identity into the typed
 //! `cook_membership` field (6), submission identity into `submission` (7),
 //! Cook delivery into `cook_delivery` (8), the evidence accepting a candidate
-//! depends on into `candidate_acceptance` (9) and what ending or recovering a run
-//! left behind into `terminal_evidence` (10).
+//! depends on into `candidate_acceptance` (9), what ending or recovering a run
+//! left behind into `terminal_evidence` (10) and what the controller recorded
+//! about its provider into `runner_observation.provider_execution` (11).
 
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -22,7 +23,8 @@ const COOK_MEMBERSHIP_VERSION: i64 = 6;
 const SUBMISSION_VERSION: i64 = 7;
 const DELIVERY_VERSION: i64 = 8;
 const ACCEPTANCE_VERSION: i64 = 9;
-pub(super) const REPAIRED_VERSION: i64 = 10;
+const EVIDENCE_VERSION: i64 = 10;
+pub(super) const REPAIRED_VERSION: i64 = 11;
 const LEGACY_EVENTS: &str = "runner_job_events";
 const TERMINAL: &str = "runner_job_terminal";
 const RUN: &str = "$.agent_task_run";
@@ -70,6 +72,25 @@ const INTERRUPTED_OWNER_COPIES: [(&str, &str); 3] = [
     ("terminal_failure_classification", "interrupted_owner"),
     ("stop_reason", "interrupted_owner"),
 ];
+const PROVIDER_EXECUTION: &str = "runner_observation.provider_execution";
+/// Run metadata keys and the `PROVIDER_EXECUTION` field that replaced each. The
+/// last three have none: the run's plan holds the route of its first provider,
+/// which the rotation repeated, and its provider handles hold their run ids.
+const EXECUTION_KEYS: [(&str, &str); 9] = [
+    ("provider_state", "state"),
+    ("runner_queue", "runner_queue"),
+    ("runner_job_last_seen_at", "runner_job_last_seen_at"),
+    ("local_provider_ownership", "local_ownership"),
+    ("runner_execution_context", "execution_context"),
+    ("runner_execution_runtime", "execution_runtime"),
+    ("active_provider", "active_provider"),
+    ("provider_rotation", "provider_rotation"),
+    ("provider_run_ids", "provider_run_ids"),
+];
+/// The runner observation of a run that has none, with every field an older
+/// process requires.
+const EMPTY_OBSERVATION: &str =
+    r#"{"status":null,"disconnected":false,"execution":null,"synchronization":null}"#;
 /// SQL for a typed field of the run document `new`, which replaces `old`.
 type Restore = fn(&str, &str) -> String;
 /// Until #20917 a gate that failed as its base did had a status, and a candidate
@@ -120,12 +141,20 @@ impl ObservationStore {
             )
         })?;
         let evidence = [&EVIDENCE_KEYS[..], &INTERRUPTED_OWNER_COPIES[..]].concat();
-        self.migrate_run_payload_batches(REPAIRED_VERSION, "agent-task", |document| {
+        self.migrate_run_payload_batches(EVIDENCE_VERSION, "agent-task", |document| {
             self.move_whole(
                 document,
                 "terminal_evidence",
                 &evidence,
                 terminal_evidence_sql,
+            )
+        })?;
+        self.migrate_run_payload_batches(REPAIRED_VERSION, "agent-task", |document| {
+            self.move_whole(
+                document,
+                PROVIDER_EXECUTION,
+                &EXECUTION_KEYS,
+                provider_execution_sql,
             )
         })
     }
@@ -310,8 +339,8 @@ impl ObservationStore {
         Ok(changed)
     }
 
-    /// Move `keys` into the typed `target` together, or not at all when one of
-    /// them cannot be read.
+    /// Move `keys` into the typed `target`, a path inside the run, together, or
+    /// not at all when one of them cannot be read.
     fn move_whole(
         &self,
         document: &mut Value,
@@ -339,9 +368,18 @@ impl ObservationStore {
                 }
             }
         }
+        if let Some((parent, _)) = target.split_once('.') {
+            if let Some(parent) = record.get_mut(parent) {
+                inline_reference(self, parent)?;
+            }
+        }
+        let pointer = format!("/{}", target.replace('.', "/"));
         // As for the submission, the run stands in for the row it replaces.
-        let mut run = json!({ "agent_task_run": { "metadata": &record["metadata"] } });
-        run["agent_task_run"][target] = json!(record.get(target));
+        let mut run = json!({ "agent_task_run": {
+            "metadata": &record["metadata"],
+            "provider_handles": record.get("provider_handles"),
+        }});
+        *field_at(&mut run["agent_task_run"], target) = json!(record.pointer(&pointer));
         let typed: Option<String> = self
             .connection
             .query_row(
@@ -356,7 +394,7 @@ impl ObservationStore {
         };
         let typed: Value =
             serde_json::from_str(&typed).map_err(|e| Error::internal_json(e.to_string(), None))?;
-        let mut changed = record.get(target) != Some(&typed);
+        let mut changed = record.pointer(&pointer) != Some(&typed);
         if !in_use {
             if let Some(metadata) = record["metadata"].as_object_mut() {
                 for (key, _) in keys {
@@ -364,9 +402,18 @@ impl ObservationStore {
                 }
             }
         }
-        record[target] = typed;
+        if target == PROVIDER_EXECUTION && record["runner_observation"].is_null() {
+            record["runner_observation"] =
+                serde_json::from_str(EMPTY_OBSERVATION).expect("constant JSON");
+        }
+        *field_at(record, target) = typed;
         Ok(changed)
     }
+}
+
+/// The value at the dotted `path` inside `record`, created when missing.
+fn field_at<'a>(record: &'a mut Value, path: &str) -> &'a mut Value {
+    path.split('.').fold(record, |value, key| &mut value[key])
 }
 
 fn is_pending(record: &Value) -> bool {
@@ -397,22 +444,31 @@ fn may_have_older_process(record: &Value) -> bool {
 /// repaired stores carry these triggers. They can go once no process that old
 /// can still be writing.
 fn typed_field_triggers() -> String {
-    let fields: [(&str, Restore); 5] = [
+    let fields: [(&str, Restore); 6] = [
         ("cook_membership", cook_membership_sql),
         ("submission", submission_sql),
         ("cook_delivery", cook_delivery_sql),
         ("candidate_acceptance", candidate_acceptance_sql),
         ("terminal_evidence", terminal_evidence_sql),
+        (PROVIDER_EXECUTION, provider_execution_sql),
     ];
     let mut triggers = String::new();
     for (field, restore) in fields {
+        let trigger = field.rsplit('.').next().expect("a field name");
+        let document = if field == PROVIDER_EXECUTION {
+            format!(
+                "json_insert(metadata_json, '{RUN}.runner_observation', json('{EMPTY_OBSERVATION}'))"
+            )
+        } else {
+            "metadata_json".to_string()
+        };
         for (name, event, replaced) in [
             ("insert", "INSERT", "NULL"),
             ("update", "UPDATE OF metadata_json", "OLD.metadata_json"),
         ] {
             let restored = restore("NEW.metadata_json", replaced);
             triggers.push_str(&format!(
-                "CREATE TRIGGER IF NOT EXISTS runs_keep_{field}_on_{name}
+                "CREATE TRIGGER IF NOT EXISTS runs_keep_{trigger}_on_{name}
                  AFTER {event} ON runs
                  WHEN NEW.kind = 'agent-task'
                    AND json_type(NEW.metadata_json, '{RUN}.run_id') = 'text'
@@ -420,7 +476,7 @@ fn typed_field_triggers() -> String {
                    AND {restored} IS NOT NULL
                  BEGIN
                    UPDATE runs
-                   SET metadata_json = json_set(metadata_json, '{RUN}.{field}', json({restored}))
+                   SET metadata_json = json_set({document}, '{RUN}.{field}', json({restored}))
                    WHERE id = NEW.id;
                  END;"
             ));
@@ -731,6 +787,75 @@ fn terminal_evidence_sql(new: &str, old: &str) -> String {
         copies.join(" AND "),
         moved_keys_sql(new, old, "terminal_evidence", &columns)
     )
+}
+
+/// SQL for the `PROVIDER_EXECUTION` of the run document `new`, which replaces
+/// `old`.
+fn provider_execution_sql(new: &str, old: &str) -> String {
+    let kind =
+        |path: &str| format!("COALESCE(json_type({new}, '{RUN}.metadata.{path}'), 'absent')");
+    let value = |path: &str| format!("json_extract({new}, '{RUN}.metadata.{path}')");
+    let optional_text = |path: &str| format!("{} IN ('text', 'null', 'absent')", kind(path));
+    // Patching an empty object leaves out the fields that are NULL.
+    let object = |key: &str, fields: &[&str]| {
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|field| format!("'{field}', {}", value(&format!("{key}.{field}"))))
+            .collect();
+        format!("json_patch('{{}}', json_object({}))", fields.join(", "))
+    };
+    let columns = EXECUTION_KEYS.map(|(key, field)| MovedKey {
+        key,
+        field,
+        value: match key {
+            // The ordering and eligibility recorded beside it never varied.
+            "runner_queue" => object(key, &["state", "owner_runner_id"]),
+            "active_provider" | "provider_rotation" | "provider_run_ids" => "NULL".to_string(),
+            _ => json_text(new, &format!("{RUN}.metadata.{key}")),
+        },
+        readable: match key {
+            "provider_state" => format!(
+                "{} IN ('pending', 'queued', 'active', 'synchronizing', 'failed')",
+                value(key)
+            ),
+            "runner_queue" => format!(
+                "{} IN ('waiting_for_capacity', 'claimed') AND {}
+                 AND COALESCE({}, 'fifo') = 'fifo'
+                 AND COALESCE({}, 'runner_capacity_lease') = 'runner_capacity_lease'",
+                value("runner_queue.state"),
+                optional_text("runner_queue.owner_runner_id"),
+                value("runner_queue.ordering"),
+                value("runner_queue.dispatch_eligibility"),
+            ),
+            "runner_job_last_seen_at" => format!("{} = 'text'", kind(key)),
+            "local_provider_ownership" => format!(
+                "{} IN ('owner_dead', 'provider_failed', 'provider_cancelled')
+                 AND {} = 'text' AND {} = 'array' AND NOT EXISTS (
+                   SELECT 1 FROM json_each({new}, '{RUN}.metadata.{key}.recovery_identity') AS owner
+                   WHERE owner.type NOT IN ('text', 'null'))",
+                value("local_provider_ownership.state"),
+                kind("local_provider_ownership.reconciled_at"),
+                kind("local_provider_ownership.recovery_identity"),
+            ),
+            // Its reader still checks the digest.
+            "runner_execution_context" => format!(
+                "{} = 'text' AND {} = 'text' AND {} = 'object'",
+                kind("runner_execution_context.schema"),
+                kind("runner_execution_context.content_sha256"),
+                kind("runner_execution_context.context"),
+            ),
+            "provider_run_ids" => format!(
+                "{} = 'array' AND NOT EXISTS (
+                   SELECT 1 FROM json_each({new}, '{RUN}.metadata.{key}') AS id
+                   WHERE NOT EXISTS (
+                     SELECT 1 FROM json_each({new}, '{RUN}.provider_handles') AS handle
+                     WHERE json_extract(handle.value, '$.provider_run_id') IS id.value))",
+                kind(key)
+            ),
+            _ => format!("{} = 'object'", kind(key)),
+        },
+    });
+    moved_keys_sql(new, old, PROVIDER_EXECUTION, &columns)
 }
 
 /// One metadata key moving into a field of a typed object: SQL for the value it

@@ -3881,9 +3881,11 @@ fn control_plane_reconciliation_completes_its_effect_across_runner_terminal_proj
                 Some("homeboy-lab"),
                 Some(execution_context.runner_job_id()),
             );
-            record.metadata["runner_execution_context"] = execution_context
-                .evidence_record()
-                .expect("execution context evidence");
+            record.provider_execution_for_test().execution_context = Some(
+                execution_context
+                    .evidence_record()
+                    .expect("execution context evidence"),
+            );
             record.release_run_owner(
                 &crate::agent_task_lifecycle::SealedWrite::for_test(),
                 crate::agent_task_lifecycle::RunOwnerRole::Runner,

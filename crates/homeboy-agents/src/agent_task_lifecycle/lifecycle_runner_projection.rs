@@ -9,6 +9,7 @@
 
 use super::terminal_transition::TerminalRecordCommit;
 use super::*;
+use homeboy_core::runner_job_execution_context::RunnerJobExecutionContext;
 
 /// Whether a verified runner execution context was dispatched for `run_id`.
 ///
@@ -68,11 +69,10 @@ pub(crate) fn project_terminal_runner_record(
     let (Some(runner_id), Some(job_id)) = (record.runner_id(), record.runner_job_id()) else {
         return Ok(false);
     };
-    let context = homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::from_evidence_record(
-        remote.metadata.get("runner_execution_context").ok_or_else(|| {
-            Error::internal_unexpected("terminal runner record has no durable execution context")
-        })?,
-    )?.assertion();
+    let evidence = RunnerJobExecutionContext::served_evidence(value).ok_or_else(|| {
+        Error::internal_unexpected("terminal runner record has no durable execution context")
+    })?;
+    let context = RunnerJobExecutionContext::from_evidence_record(evidence)?.assertion();
     let identity_matches = source.id == record.run_id
         && remote.run_id == record.run_id
         && remote.plan_id == record.plan_id
@@ -156,7 +156,7 @@ pub(crate) fn project_terminal_runner_record(
     let aggregate = projected_runner_aggregate(record, &aggregate);
     record.verify_lab_placement_outcome()?;
     let recovery = json!({"source": "durable_runner_run_record", "run_id": source.id, "runner_job_id": job_id, "state": remote.state(),
-        "source_finished_at": source.finished_at, "execution_context": remote.metadata["runner_execution_context"]});
+        "source_finished_at": source.finished_at, "execution_context": evidence});
     lifecycle_store.prepare_transition(record, |record, write| {
         record.runner_phase_mut(write).terminal_transport_recovery = Some(recovery);
     });
@@ -358,8 +358,6 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
                 let had_provider_activity = reconciled.provider_activity.is_some();
                 reconciled.observe_runner_job_events(&snapshot.events);
                 reconciled.runner_observation_mut().status = Some(snapshot.job.status);
-                let metadata = reconciled.ensure_metadata_object();
-                metadata.insert("runner_job_last_seen_at".to_string(), json!(last_seen_at));
                 let queued = snapshot.job.status == homeboy_core::api_jobs::JobStatus::Queued;
                 let phase = snapshot.events.iter().rev().find_map(|event| {
                     (event.kind == homeboy_core::api_jobs::JobEventKind::Progress)
@@ -406,28 +404,18 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
                 {
                     reconciled.provider_activity = Some(Box::new(activity));
                 }
-                let metadata = reconciled.ensure_metadata_object();
-                metadata.insert(
-                    "provider_state".to_string(),
-                    json!(if queued { "queued" } else { "active" }),
-                );
-                metadata.insert(
-                    "runner_queue".to_string(),
-                    json!({
-                        "owner_runner_id": snapshot.job.target_runner_id,
-                        "ordering": "fifo",
-                        "dispatch_eligibility": "runner_capacity_lease",
-                        "state": if queued { "waiting_for_capacity" } else { "claimed" },
-                    }),
-                );
-                if let Some(provider) = metadata
-                    .get("provider_rotation")
-                    .and_then(|rotation| rotation.get("entries"))
-                    .and_then(Value::as_array)
-                    .and_then(|entries| entries.first())
-                {
-                    metadata.insert("active_provider".to_string(), provider.clone());
-                }
+                let (state, queue_state) = if queued {
+                    (ProviderState::Queued, RunnerQueueState::WaitingForCapacity)
+                } else {
+                    (ProviderState::Active, RunnerQueueState::Claimed)
+                };
+                let execution = reconciled.provider_execution_mut(write);
+                execution.state = Some(state);
+                execution.runner_job_last_seen_at = last_seen_at;
+                execution.runner_queue = Some(RunnerQueue {
+                    state: queue_state,
+                    owner_runner_id: snapshot.job.target_runner_id.clone(),
+                });
                 merge_live_provider_handles(reconciled, &snapshot.events);
             }
             homeboy_core::api_jobs::JobStatus::Succeeded
@@ -723,9 +711,7 @@ fn record_pending_runner_synchronization(
         "awaiting_runner_synchronization",
         "runner job is terminal; awaiting its authoritative agent-task aggregate",
     );
-    record
-        .ensure_metadata_object()
-        .insert("provider_state".to_string(), json!("synchronizing"));
+    record.provider_execution_mut(write).state = Some(ProviderState::Synchronizing);
 }
 
 /// A cancelled daemon job has no inner aggregate when it was cancelled before
@@ -810,9 +796,8 @@ fn project_terminal_runner_job_snapshot(
     record.runner_observation_mut().synchronization = Some(RunnerSynchronization::Projected {
         error_sequence: None,
     });
-    let metadata = record.ensure_metadata_object();
     if succeeded {
-        metadata.insert(
+        record.ensure_metadata_object().insert(
             "runner_result_projection".to_string(),
             crate::agent_task_lifecycle::agent_task_lifecycle_event::runner_result_projection_failure(
                 &snapshot.events,
@@ -821,7 +806,7 @@ fn project_terminal_runner_job_snapshot(
     }
     // The terminal phase and provider state are `record.state()`; drop the
     // in-flight values rather than restating it.
-    metadata.remove("provider_state");
+    record.provider_execution_mut(write).state = None;
     let phase = record.runner_phase_mut(write);
     phase.phase = None;
     phase.phase_activity = Some("authoritative runner daemon result projected".to_owned());
@@ -1146,9 +1131,7 @@ fn annotate_runner_pre_provider_failure(
     if !terminalized {
         return;
     }
-    record
-        .ensure_metadata_object()
-        .insert("provider_state".to_string(), json!("failed"));
+    record.provider_execution_mut(write).state = Some(ProviderState::Failed);
     let phase = record.runner_phase_mut(write);
     phase.enter(
         RUNNER_PRE_PROVIDER_FAILURE_PHASE,

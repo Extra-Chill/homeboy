@@ -2347,7 +2347,6 @@ where
     let mut metadata = json!({
         "task_count": plan.tasks.len(),
         "max_concurrency": plan.options.max_concurrency,
-        "provider_run_ids": [],
         "lifecycle_schema": RUN_LIFECYCLE_RECORD_SCHEMA,
         "note": "submitted tasks are durable; provider run ids are recorded after an executor returns them as generic artifacts or evidence refs"
     });
@@ -2399,13 +2398,15 @@ where
         validate_acceptance_requirement(requirement)?;
     }
     let mut bound_job_id = None;
+    let mut execution_context_evidence = None;
     if let Some(runner_id) = execution_runner_id.as_deref() {
         if let Some(execution_context) =
             homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::from_direct_daemon_child_environment(
                 runner_id,
             )?
         {
-            project_runner_execution_context(&mut metadata, &execution_context)?;
+            execution_context.verify_integrity()?;
+            execution_context_evidence = Some(execution_context.evidence_record()?);
             bound_job_id = Some(execution_context.runner_job_id().to_owned());
         }
     }
@@ -2613,6 +2614,9 @@ where
         } else {
             record.bind_delivery_repair_base(write, plan.delivery_repair_base.as_ref());
         }
+        if let Some(evidence) = &execution_context_evidence {
+            record.provider_execution_mut(write).execution_context = Some(evidence.clone());
+        }
         if let Some(requirement) = &acceptance_requirement {
             record.candidate_acceptance_mut(write).requirement = Some(requirement.clone());
         }
@@ -2713,7 +2717,9 @@ where
                 record.metadata
                     [homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY] =
                     controller_runtime;
-                record.metadata["runner_execution_runtime"] = admission.clone();
+                lifecycle_store.prepare_transition(&mut record, |record, write| {
+                    record.provider_execution_mut(write).execution_runtime = Some(admission);
+                });
             } else {
                 record.metadata
                     [homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY] =
@@ -2731,17 +2737,22 @@ where
                 // kept rather than overwritten by this pre-wait copy (#15718).
                 let key = homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY;
                 let runtime = record.metadata[key].clone();
-                let runner_runtime = record.metadata.get("runner_execution_runtime").cloned();
-                if let Some(updated) = lifecycle_store.mutate_record(&run_id, |stored| {
+                let pin = |stored: &mut AgentTaskRunRecord| {
                     if stored.state().is_terminal() {
                         return false;
                     }
                     stored.metadata[key] = runtime;
-                    if let Some(runner_runtime) = runner_runtime {
-                        stored.metadata["runner_execution_runtime"] = runner_runtime;
-                    }
                     true
-                })? {
+                };
+                let runner_runtime = record.provider_execution().execution_runtime.clone();
+                let updated = match runner_runtime {
+                    Some(_) => lifecycle_store.advance_runner_phase(&run_id, |stored, write| {
+                        stored.provider_execution_mut(write).execution_runtime = runner_runtime;
+                        pin(stored)
+                    }),
+                    None => lifecycle_store.mutate_record(&run_id, pin),
+                }?;
+                if let Some(updated) = updated {
                     record = updated;
                 }
             }
@@ -2767,15 +2778,6 @@ where
         }
     }
     Ok(record)
-}
-
-pub(crate) fn project_runner_execution_context(
-    metadata: &mut Value,
-    execution_context: &homeboy_core::runner_job_execution_context::RunnerJobExecutionContext,
-) -> Result<()> {
-    execution_context.verify_integrity()?;
-    metadata["runner_execution_context"] = execution_context.evidence_record()?;
-    Ok(())
 }
 
 pub(crate) fn persist_controller_plan_in_store(
@@ -4226,7 +4228,7 @@ pub(crate) enum LocalProviderOwnerDecision {
         has_succeeded: bool,
         has_failed: bool,
         has_cancelled: bool,
-        recovery_identity: Vec<Value>,
+        recovery_identity: Vec<Option<String>>,
     },
 }
 
@@ -4271,7 +4273,7 @@ pub(crate) fn annotate_local_provider_ownership(
                 has_succeeded |= execution["state"] == json!("succeeded");
                 has_failed |= execution["state"] == json!("failed");
                 has_cancelled |= execution["state"] == json!("cancelled");
-                recovery_identity.push(execution["owner_identity"].clone());
+                recovery_identity.push(execution["owner_identity"].as_str().map(str::to_owned));
                 execution["owner_state"] = owner_state.clone();
             }
             _ => {}

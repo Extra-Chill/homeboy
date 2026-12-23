@@ -1749,6 +1749,7 @@ impl AgentTaskLifecycleStore {
             record.keep_cook_delivery_from(&SealedWrite(()), stored.as_ref());
             record.keep_candidate_acceptance_from(&SealedWrite(()), stored.as_ref());
             record.replace_terminal_evidence_of(&SealedWrite(()), stored.as_ref());
+            record.replace_provider_execution_of(&SealedWrite(()), stored.as_ref());
             let committed = write_record_fenced(
                 self,
                 record,
@@ -1948,6 +1949,7 @@ impl AgentTaskLifecycleStore {
             let delivery = record.cook_delivery().clone();
             let acceptance = record.candidate_acceptance().clone();
             let evidence = record.terminal_evidence().clone();
+            let provider_execution = record.provider_execution().clone();
             let mutation = mutate(&mut record).into();
             let changed = if matches!(mutation, RecordMutation::Skip) {
                 None
@@ -1961,6 +1963,8 @@ impl AgentTaskLifecycleStore {
                 Some("only a typed transition can change the candidate acceptance")
             } else if *record.terminal_evidence() != evidence {
                 Some("only a typed transition can change the terminal evidence")
+            } else if *record.provider_execution() != provider_execution {
+                Some("only a typed transition can change the provider execution")
             } else {
                 None
             };

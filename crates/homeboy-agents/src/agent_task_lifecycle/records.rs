@@ -745,6 +745,9 @@ pub(crate) struct RunnerObservation {
     pub(crate) disconnected: bool,
     pub(crate) execution: Option<homeboy_core::runner_execution_envelope::RunnerExecutionRecord>,
     pub(crate) synchronization: Option<RunnerSynchronization>,
+    /// Sealed, unlike the fields above: see [`super::ProviderExecution`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_execution: Option<Box<super::ProviderExecution>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2000,6 +2003,7 @@ impl AgentTaskRunRecord {
             self.candidate_acceptance = Some(Box::default());
         }
         self.replace_terminal_evidence_of(write, Some(existing));
+        self.replace_provider_execution_of(write, Some(existing));
     }
 
     pub fn cook_workspace_binding(&self) -> Option<&super::CookWorkspaceBinding> {
@@ -2334,7 +2338,66 @@ impl AgentTaskRunRecord {
 
     pub(crate) fn clear_runner_transport(&mut self) {
         self.remote_workspace = None;
-        self.runner_observation = None;
+        // What was recorded about the provider outlives the transport.
+        self.runner_observation = self
+            .runner_observation
+            .take()
+            .and_then(|observation| observation.provider_execution)
+            .map(|execution| {
+                Box::new(RunnerObservation {
+                    provider_execution: Some(execution),
+                    ..Default::default()
+                })
+            });
+    }
+
+    /// What is recorded about the provider execution; empty when nothing is.
+    pub fn provider_execution(&self) -> &super::ProviderExecution {
+        static EMPTY: std::sync::OnceLock<super::ProviderExecution> = std::sync::OnceLock::new();
+        self.runner_observation
+            .as_ref()
+            .and_then(|observation| observation.provider_execution.as_deref())
+            .unwrap_or_else(|| EMPTY.get_or_init(Default::default))
+    }
+
+    pub(crate) fn provider_execution_mut(
+        &mut self,
+        _: &SealedWrite,
+    ) -> &mut super::ProviderExecution {
+        self.runner_observation_mut()
+            .provider_execution
+            .get_or_insert_with(Box::default)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn provider_execution_for_test(&mut self) -> &mut super::ProviderExecution {
+        self.provider_execution_mut(&SealedWrite::for_test())
+    }
+
+    /// Replace `stored`'s provider execution with this record's own, recording
+    /// an empty one when it has none.
+    pub(crate) fn replace_provider_execution_of(
+        &mut self,
+        write: &SealedWrite,
+        stored: Option<&Self>,
+    ) {
+        if stored.is_some_and(Self::has_provider_execution) {
+            self.provider_execution_mut(write);
+        }
+    }
+
+    pub(crate) fn has_provider_execution(&self) -> bool {
+        self.runner_observation
+            .as_ref()
+            .is_some_and(|observation| observation.provider_execution.is_some())
+    }
+
+    /// Whether the runner holds the job in its queue until it has capacity.
+    pub fn waiting_for_runner_capacity(&self) -> bool {
+        self.provider_execution()
+            .runner_queue
+            .as_ref()
+            .is_some_and(|queue| queue.state == super::RunnerQueueState::WaitingForCapacity)
     }
 
     pub(crate) fn set_remote_workspace(&mut self, workspace: &str) {
