@@ -2169,6 +2169,16 @@ fn plan_cook_recovery_for_cook(
             agent_task_lifecycle::exact_record(&run_id)?
         }
     };
+    // The Cook itself is the subject, and none of its attempts, only when it
+    // was cancelled before its attempt was recorded.
+    if run_id == recipe.cook_id
+        && !recipe
+            .attempts
+            .iter()
+            .any(|attempt| attempt.run_id == run_id)
+    {
+        return Ok(fenced_cook_recovery_plan(&recipe.cook_id, run_id));
+    }
     let status = agent_task_lifecycle::CookRunState::of(&record)
         .status
         .to_string();

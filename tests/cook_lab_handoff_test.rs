@@ -908,6 +908,208 @@ fn cancelling_interrupted_pre_projection_launcher_leaves_no_admitted_orphan() {
     );
 }
 
+/// The orders in which a cancel and the daemon step's durable writes can
+/// commit. The step or the cancel is held at the other side's commit, so each
+/// order is exact rather than timed (#21148).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CancelOrder {
+    BeforeRecipeSave,
+    AfterRecipeSave,
+    BeforeAttemptRecord,
+}
+
+#[test]
+fn a_cook_cancelled_before_its_recipe_is_saved_stays_cancelled() {
+    assert_cancellation_is_final(CancelOrder::BeforeRecipeSave);
+}
+
+#[test]
+fn a_cook_cancelled_after_its_recipe_is_saved_stays_cancelled() {
+    assert_cancellation_is_final(CancelOrder::AfterRecipeSave);
+}
+
+#[test]
+fn a_cook_cancelled_before_its_attempt_is_recorded_admits_no_attempt() {
+    assert_cancellation_is_final(CancelOrder::BeforeAttemptRecord);
+}
+
+fn assert_cancellation_is_final(order: CancelOrder) {
+    let context = HermeticTestContext::new();
+    let (_checkout_guard, checkout) =
+        homeboy_core::test_support::shared_committed_git_repo_fixture("cancel-recipe-save");
+    let (_task_handle, task_worktree) =
+        native_task_worktree(&context, "cancel-recipe-save", &checkout, "race");
+    std::fs::write(
+        context.config_dir().join("homeboy.json"),
+        r#"{"retention":{"reconstructable_artifact_reserve_bytes":0}}"#,
+    )
+    .expect("disable host-capacity admission for fixture worktree");
+    let cook_id = "cancel-around-recipe-save";
+    let gate = |name: &str| context.root().join(format!("{name}.gate"));
+    let (bind, save, saved, commit) = (gate("bind"), gate("save"), gate("saved"), gate("commit"));
+    let reached = |gate: &Path| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !std::fs::read_to_string(gate).is_ok_and(|pid| !pid.is_empty()) {
+            assert!(Instant::now() < deadline, "{} not reached", gate.display());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let release = |gate: &Path| std::fs::write(gate.with_extension("release"), "").unwrap();
+    let before = order != CancelOrder::AfterRecipeSave;
+
+    let mut launch = context.command(TestBinary::HomeboyFixture);
+    if before {
+        launch.env("HOMEBOY_TEST_COOK_ADMISSION_GATE", &bind).env(
+            if order == CancelOrder::BeforeRecipeSave {
+                "HOMEBOY_TEST_COOK_RECIPE_SAVE_GATE"
+            } else {
+                "HOMEBOY_TEST_COOK_ATTEMPT_COMMIT_GATE"
+            },
+            &save,
+        );
+    } else {
+        launch.env("HOMEBOY_TEST_COOK_RECIPE_SAVED_GATE", &saved);
+    }
+    launch.args([
+        "--placement",
+        "local",
+        "agent-task",
+        "cook",
+        "--run-id",
+        cook_id,
+        "--repo",
+        "cancel-recipe-save",
+        "--backend",
+        "fixture",
+        "--prompt",
+        "cancel around the recipe save",
+        "--base",
+        "main",
+        "--cwd",
+        task_worktree.to_str().expect("task worktree path"),
+        "--to-worktree",
+        task_worktree.to_str().expect("task worktree path"),
+        "--verify",
+        "true",
+        "--max-attempts",
+        "1",
+        "--no-finalize",
+    ]);
+    let launched = bounded_output(launch);
+    assert!(launched.status.success(), "{launched:?}");
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let job_id = store
+        .read_record(cook_id)
+        .expect("admitted Cook")
+        .detached_handoff()
+        .and_then(|handoff| handoff.supervisor_job_id.clone())
+        .expect("admitted Cook step");
+    let step_ended = || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let job_id = job_id.parse().expect("step job id");
+        loop {
+            let jobs = JobStore::open_without_reconciliation(
+                context
+                    .data_dir()
+                    .join(homeboy_core::paths::OBSERVATION_DB_FILENAME),
+            )
+            .expect("open controller job store");
+            if jobs.get(job_id).expect("Cook step").status.is_terminal() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the Cook step never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // The step is held before it binds, so the cancel finds no process to
+    // stop; or after its save, so the cancel stops it with the recipe durable.
+    reached(if before { &bind } else { &saved });
+    let mut cancel = context.command(TestBinary::HomeboyFixture);
+    cancel
+        .env("HOMEBOY_TEST_CANCEL_COMMIT_GATE", &commit)
+        .args(["agent-task", "cancel", cook_id]);
+    let cancelled = std::thread::spawn(move || bounded_output(cancel));
+    reached(&commit);
+    if before {
+        release(&bind);
+        reached(&save);
+    } else {
+        // The daemon settles the stopped step's exit before the cancel commits.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !store
+            .read_record(cook_id)
+            .expect("Cook")
+            .state()
+            .is_terminal()
+        {
+            assert!(Instant::now() < deadline, "the step's exit never settled");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    release(&commit);
+    let cancelled = cancelled.join().expect("cancel");
+    assert!(cancelled.status.success(), "{cancelled:?}");
+    release(&save);
+    step_ended();
+
+    let run = |args: &[&str]| {
+        let mut command = context.command(TestBinary::HomeboyFixture);
+        command.args(args);
+        bounded_output(command)
+    };
+    let recipe: Option<serde_json::Value> = std::fs::read(
+        context
+            .data_dir()
+            .join("agent-task-cooks")
+            .join(cook_id)
+            .join("recipe.json"),
+    )
+    .ok()
+    .map(|raw| serde_json::from_slice(&raw).expect("durable recipe"));
+    let mut ids = vec![cook_id.to_string()];
+    ids.extend(recipe.iter().map(|recipe| {
+        recipe["attempts"][0]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }));
+    let statuses = ids.iter().flat_map(|id| {
+        [
+            vec!["agent-task", "status", id, "--json"],
+            vec!["agent-task", "status", id, "--exact", "--json"],
+        ]
+    });
+    for args in statuses {
+        let status = run(&args);
+        let stdout = String::from_utf8_lossy(&status.stdout);
+        assert!(status.status.success(), "{args:?}: {stdout}");
+        let status: serde_json::Value = serde_json::from_str(&stdout).expect("status JSON");
+        assert_eq!(status["data"]["state"], "cancelled", "{stdout}");
+        assert!(!stdout.contains("agent-task recover"), "{stdout}");
+    }
+    let diagnose = run(&["agent-task", "diagnose", cook_id]);
+    let diagnose = String::from_utf8_lossy(&diagnose.stdout);
+    assert!(!diagnose.contains("agent-task recover"), "{diagnose}");
+    // An operator who asks for the cancelled work anyway is refused too.
+    for id in &ids {
+        let recover = run(&["agent-task", "recover", id]);
+        let stdout = String::from_utf8_lossy(&recover.stdout);
+        assert!(!recover.status.success(), "{stdout}");
+        let recover: serde_json::Value = serde_json::from_str(&stdout).expect("recover JSON");
+        assert_eq!(recover["status"], "cancelled", "{stdout}");
+    }
+    assert_eq!(
+        recipe.is_none(),
+        order == CancelOrder::BeforeRecipeSave,
+        "a cancelled Cook saved {recipe:?}"
+    );
+    assert!(!store.cook_index_exists(cook_id), "no attempt is admitted");
+    for id in &ids[1..] {
+        assert!(!store.record_exists(id).unwrap(), "{id} was admitted");
+    }
+}
+
 /// A launcher that crashes after its Cook step was admitted leaves a
 /// daemon-owned Cook, not an orphan, and no second launcher can start another
 /// attempt for the same Cook id (#14528).

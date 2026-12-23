@@ -672,7 +672,18 @@ impl CookRecipeStore {
                 created: false,
             });
         }
-        if persist_recipe_exclusively(self, &recipe)? {
+        #[cfg(feature = "test-support")]
+        homeboy_core::test_support::wait_at_file_gate("HOMEBOY_TEST_COOK_RECIPE_SAVE_GATE")?;
+        // Cancellation commits under this same lock, so either the cancel is
+        // visible here and no recipe is saved, or the recipe was saved first
+        // and the cancelled parent already answers for it (#21148).
+        let lifecycle_store = self.lifecycle_store();
+        if lifecycle_store.with_store_lock(|| {
+            lifecycle_store.require_detached_cook_handoff_fence_open(&recipe.cook_id)?;
+            persist_recipe_exclusively(self, &recipe)
+        })? {
+            #[cfg(feature = "test-support")]
+            homeboy_core::test_support::wait_at_file_gate("HOMEBOY_TEST_COOK_RECIPE_SAVED_GATE")?;
             return Ok(InitialRecipeMaterialization {
                 recipe,
                 created: true,
@@ -3211,10 +3222,14 @@ pub fn cook_subject_run_id(cook_or_attempt_id: &str) -> Result<String> {
     if recipe_exists(cook_or_attempt_id)? {
         return resolve_cook_continuation_run_id(cook_or_attempt_id);
     }
-    agent_task_lifecycle::resolve_cook_reader_run_id_in_store(
-        &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
-        cook_or_attempt_id,
-    )
+    let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+    let run_id =
+        agent_task_lifecycle::resolve_cook_reader_run_id_in_store(&store, cook_or_attempt_id)?;
+    if !store.record_exists(&run_id)? {
+        // Only a recipe can still say which run speaks for this attempt.
+        return Ok(resolve_cook_continuation_run_id(&run_id).unwrap_or(run_id));
+    }
+    Ok(run_id)
 }
 
 /// Resolve a Cook identifier to its latest durable attempt. Candidate selection
@@ -3233,7 +3248,8 @@ pub fn resolve_cook_continuation_run_id(cook_or_attempt_id: &str) -> Result<Stri
 /// The attempt a Cook continues from, with the lifecycle record the
 /// resolution read for it, so a caller planning on that attempt does not
 /// read it again (#20473). `record` is `None` when the attempt has no
-/// readable lifecycle record.
+/// readable lifecycle record. An attempt that never got one because its Cook
+/// was cancelled first resolves to the cancelled Cook's own record.
 #[derive(Debug, Clone)]
 pub struct CookContinuationSubject {
     pub run_id: String,
@@ -3272,12 +3288,16 @@ pub fn resolve_cook_continuation_in_store(
         Ok(recipe) => recipe,
         Err(cook_error) => {
             let record = read_once(lifecycle_store, read, cook_or_attempt_id);
-            store
+            let recipe = store
                 .load_recipe_for_attempt(cook_or_attempt_id, record.as_ref())?
                 .ok_or(cook_error)?;
-            return Ok(CookContinuationSubject {
-                run_id: cook_or_attempt_id.to_string(),
-                record,
+            let run_id = cook_or_attempt_id.to_string();
+            return Ok(match record {
+                Some(record) => CookContinuationSubject {
+                    run_id,
+                    record: Some(record),
+                },
+                None => unrecorded_attempt_subject(lifecycle_store, &recipe, run_id),
             });
         }
     };
@@ -3317,6 +3337,29 @@ pub(crate) fn read_once(
     }
 }
 
+/// The subject for a declared attempt with no lifecycle record: the cancelled
+/// Cook itself when its cancellation closed the handoff fence, otherwise the
+/// attempt, which `recover` can still materialize.
+fn unrecorded_attempt_subject(
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    recipe: &AgentTaskCookRecipe,
+    run_id: String,
+) -> CookContinuationSubject {
+    match agent_task_lifecycle::cancelled_detached_cook_handoff_in_store(
+        lifecycle_store,
+        &recipe.cook_id,
+    ) {
+        Some(parent) => CookContinuationSubject {
+            run_id: parent.run_id.clone(),
+            record: Some(parent),
+        },
+        None => CookContinuationSubject {
+            run_id,
+            record: None,
+        },
+    }
+}
+
 /// A latest cancelled or failed attempt without candidate, gate, or executor
 /// evidence has nothing to continue. Retryable pre-provider failures remain
 /// selected so they can be retried. The Cook still owns earlier
@@ -3330,10 +3373,7 @@ fn continuation_source(
 ) -> CookContinuationSubject {
     use homeboy_lifecycle_contract::RunExecutionState;
     let Some(latest) = read_once(lifecycle_store, read, &latest_run_id) else {
-        return CookContinuationSubject {
-            run_id: latest_run_id,
-            record: None,
-        };
+        return unrecorded_attempt_subject(lifecycle_store, recipe, latest_run_id);
     };
     let keep_latest = |latest| CookContinuationSubject {
         run_id: latest_run_id.clone(),
