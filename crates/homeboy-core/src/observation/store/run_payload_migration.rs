@@ -3,8 +3,9 @@
 //! `cook_membership` field (6), submission identity into `submission` (7),
 //! Cook delivery into `cook_delivery` (8), the evidence accepting a candidate
 //! depends on into `candidate_acceptance` (9), what ending or recovering a run
-//! left behind into `terminal_evidence` (10) and what the controller recorded
-//! about its provider into `runner_observation.provider_execution` (11).
+//! left behind into `terminal_evidence` (10), what the controller recorded
+//! about its provider into `runner_observation.provider_execution` (11) and the
+//! source it was materialized from into `materialization` (12).
 
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -24,7 +25,8 @@ const SUBMISSION_VERSION: i64 = 7;
 const DELIVERY_VERSION: i64 = 8;
 const ACCEPTANCE_VERSION: i64 = 9;
 const EVIDENCE_VERSION: i64 = 10;
-pub(super) const REPAIRED_VERSION: i64 = 11;
+const EXECUTION_VERSION: i64 = 11;
+pub(super) const REPAIRED_VERSION: i64 = 12;
 const LEGACY_EVENTS: &str = "runner_job_events";
 const TERMINAL: &str = "runner_job_terminal";
 const RUN: &str = "$.agent_task_run";
@@ -86,6 +88,15 @@ const EXECUTION_KEYS: [(&str, &str); 9] = [
     ("active_provider", "active_provider"),
     ("provider_rotation", "provider_rotation"),
     ("provider_run_ids", "provider_run_ids"),
+];
+/// Run metadata keys and the `materialization` field that replaced each. The
+/// last three have none, as nothing read them: two never varied, and hydration
+/// job ids are also in the staging receipt and hydration plan step.
+const MATERIALIZATION_KEYS: [(&str, &str); 4] = [
+    ("source_checkout", "source_checkout"),
+    ("materialization_execution_ids", "execution_ids"),
+    ("materialization_owner", "owner"),
+    ("materialization_resume", "resume"),
 ];
 /// The runner observation of a run that has none, with every field an older
 /// process requires.
@@ -149,12 +160,20 @@ impl ObservationStore {
                 terminal_evidence_sql,
             )
         })?;
-        self.migrate_run_payload_batches(REPAIRED_VERSION, "agent-task", |document| {
+        self.migrate_run_payload_batches(EXECUTION_VERSION, "agent-task", |document| {
             self.move_whole(
                 document,
                 PROVIDER_EXECUTION,
                 &EXECUTION_KEYS,
                 provider_execution_sql,
+            )
+        })?;
+        self.migrate_run_payload_batches(REPAIRED_VERSION, "agent-task", |document| {
+            self.move_whole(
+                document,
+                "materialization",
+                &MATERIALIZATION_KEYS,
+                materialization_sql,
             )
         })
     }
@@ -444,13 +463,14 @@ fn may_have_older_process(record: &Value) -> bool {
 /// repaired stores carry these triggers. They can go once no process that old
 /// can still be writing.
 fn typed_field_triggers() -> String {
-    let fields: [(&str, Restore); 6] = [
+    let fields: [(&str, Restore); 7] = [
         ("cook_membership", cook_membership_sql),
         ("submission", submission_sql),
         ("cook_delivery", cook_delivery_sql),
         ("candidate_acceptance", candidate_acceptance_sql),
         ("terminal_evidence", terminal_evidence_sql),
         (PROVIDER_EXECUTION, provider_execution_sql),
+        ("materialization", materialization_sql),
     ];
     let mut triggers = String::new();
     for (field, restore) in fields {
@@ -856,6 +876,99 @@ fn provider_execution_sql(new: &str, old: &str) -> String {
         },
     });
     moved_keys_sql(new, old, PROVIDER_EXECUTION, &columns)
+}
+
+/// SQL for the `materialization` of the run document `new`, which replaces
+/// `old`.
+fn materialization_sql(new: &str, old: &str) -> String {
+    let kind =
+        |path: &str| format!("COALESCE(json_type({new}, '{RUN}.metadata.{path}'), 'absent')");
+    let value = |path: &str| format!("json_extract({new}, '{RUN}.metadata.{path}')");
+    // Every one of these `source_checkout` fields holds one of `kinds`.
+    let checkout = |fields: &[&str], kinds: &str| {
+        let checks: Vec<_> = fields
+            .iter()
+            .map(|field| format!("{} IN ({kinds})", kind(&format!("source_checkout.{field}"))))
+            .collect();
+        checks.join(" AND ")
+    };
+    const TEXT: &str = "'text'";
+    const OPTIONAL_TEXT: &str = "'text', 'null', 'absent'";
+    let texts = |path: &str| {
+        format!(
+            "NOT EXISTS (SELECT 1 FROM json_each({new}, '{RUN}.metadata.{path}') AS item
+               WHERE item.type <> 'text')"
+        )
+    };
+    let observed = format!(
+        "{} IS 'homeboy/lab-source-checkout/v1' AND {} AND {} AND {}",
+        value("source_checkout.schema"),
+        checkout(&["local_path"], TEXT),
+        checkout(&["git_branch", "git_sha", "git_remote"], OPTIONAL_TEXT),
+        checkout(&["dirty"], "'true', 'false', 'null', 'absent'"),
+    );
+    const EXCEPTIONS: &str = "source_checkout.repository_integrity_evidence.symlink_exceptions";
+    let exceptions = ["path", "reason", "target_base64"]
+        .map(|field| format!("json_type({new}, item.fullkey || '.{field}') IS NOT 'text'"));
+    let evidence = format!(
+        "({} OR ({} AND {} = 'array' AND NOT EXISTS (
+           SELECT 1 FROM json_each({new}, '{RUN}.metadata.{EXCEPTIONS}') AS item WHERE {})))",
+        checkout(&["repository_integrity_evidence"], "'null', 'absent'"),
+        checkout(
+            &[
+                "repository_integrity_evidence.origin",
+                "repository_integrity_evidence.sha256",
+            ],
+            TEXT,
+        ),
+        kind(EXCEPTIONS),
+        exceptions.join(" OR "),
+    );
+    let synced = format!(
+        "{} AND {} AND {} AND {} AND {} AND {} AND {} AND {} AND {evidence}",
+        checkout(&["schema"], "'absent'"),
+        checkout(
+            &["runner_id", "sync_mode", "snapshot_hash", "synced_at"],
+            TEXT
+        ),
+        checkout(&["dirty"], "'true', 'false'"),
+        checkout(
+            &[
+                "local_path",
+                "remote_path",
+                "workspace_root",
+                "git_branch",
+                "git_sha",
+                "workspace_snapshot_identity",
+                "prepared_workspace_original_snapshot_identity",
+                "synthetic_checkout_commit",
+                "synthetic_checkout_ref",
+                "synthetic_checkout_tree",
+            ],
+            OPTIONAL_TEXT,
+        ),
+        checkout(&["sync_excludes"], "'array'"),
+        texts("source_checkout.sync_excludes"),
+        checkout(&["prepared_workspace_update_lineage"], "'array', 'absent'"),
+        texts("source_checkout.prepared_workspace_update_lineage"),
+    );
+    let columns = MATERIALIZATION_KEYS.map(|(key, field)| MovedKey {
+        key,
+        field,
+        value: match key {
+            "source_checkout" => json_text(new, &format!("{RUN}.metadata.{key}")),
+            _ => "NULL".to_string(),
+        },
+        readable: match key {
+            "source_checkout" => format!("(({observed}) OR ({synced}))"),
+            "materialization_execution_ids" => {
+                format!("{} = 'array' AND {}", kind(key), texts(key))
+            }
+            "materialization_owner" => format!("{} IS 'controller_job'", value(key)),
+            _ => format!("{} = 'text'", kind(key)),
+        },
+    });
+    moved_keys_sql(new, old, "materialization", &columns)
 }
 
 /// One metadata key moving into a field of a typed object: SQL for the value it

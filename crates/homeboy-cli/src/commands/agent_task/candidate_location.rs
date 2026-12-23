@@ -73,9 +73,10 @@ fn probes(
     push(
         "source_checkout",
         record
-            .metadata
-            .pointer("/source_checkout/local_path")
-            .and_then(Value::as_str),
+            .materialization()
+            .source_checkout
+            .as_ref()
+            .and_then(|checkout| checkout.local_path()),
     );
     if let Some(component) = record
         .repository_component()
@@ -343,12 +344,16 @@ mod tests {
     /// A real durable lifecycle record, so the projection reads exactly what
     /// status reads.
     fn record_with(mut metadata: Value) -> AgentTaskRunRecord {
+        let checkout = metadata["source_checkout"].take();
         let delivery = metadata["cook_delivery"].take();
         let run_id = "cook-attempt-1-a";
         let plan = crate::commands::agent_task::tests::support::test_plan();
         homeboy::agents::agent_task_lifecycle::submit_plan(&plan, Some(run_id)).unwrap();
         homeboy::agents::agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.metadata = metadata.clone();
+            record.materialization_for_test().source_checkout = checkout.as_str().map(|path| {
+                homeboy::agents::agent_task_lifecycle::SourceCheckout::at_path_for_test(path)
+            });
             if !delivery.is_null() {
                 record.set_cook_delivery_for_test(delivery.clone());
             }
@@ -381,7 +386,7 @@ mod tests {
                 .is_some_and(|code| code != 0));
 
             let record = record_with(json!({
-                "source_checkout": {"local_path": source},
+                "source_checkout": source,
                 "cook_delivery": {"artifacts": {"promotion": {
                     "target": {"path": unrelated},
                     "candidate_ref": "refs/homeboy/candidates/cook",

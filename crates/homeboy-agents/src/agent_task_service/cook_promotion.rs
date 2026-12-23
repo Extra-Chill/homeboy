@@ -684,26 +684,12 @@ fn admitted_repository_integrity_evidence(
     run_id: &str,
 ) -> Result<Option<homeboy_core::repository_integrity::RepositoryIntegrityEvidence>> {
     let record = lifecycle_store.read_record(run_id)?;
-    let evidence = record
-        .metadata
-        .pointer("/source_checkout/repository_integrity_evidence")
-        .or_else(|| {
-            record
-                .metadata
-                .pointer("/source_snapshot/repository_integrity_evidence")
-        });
-    evidence
-        .map(|evidence| {
-            serde_json::from_value(evidence.clone()).map_err(|error| {
-                Error::validation_invalid_argument(
-                    "source_snapshot.repository_integrity_evidence",
-                    format!("persisted source snapshot evidence is invalid: {error}"),
-                    Some(run_id.to_string()),
-                    None,
-                )
-            })
-        })
-        .transpose()
+    Ok(record
+        .materialization()
+        .source_checkout
+        .as_ref()
+        .and_then(|checkout| checkout.repository_integrity_evidence())
+        .cloned())
 }
 
 /// The provider outcome a continuation promotes, with its aggregate.
@@ -5813,7 +5799,6 @@ pub(crate) fn cook_failure_context_with_probe_policy(
             }
             unfingerprinted_timeout_worktree_recovery(
                 &recipe,
-                record.as_ref(),
                 &chronological_latest_run_id,
                 diagnostic.as_ref(),
                 lifecycle_store,
@@ -6358,7 +6343,6 @@ fn dirty_candidate_adoption_recovery_actions(
 /// until an operator inspects that checkout.
 fn unfingerprinted_timeout_worktree_recovery(
     recipe: &super::AgentTaskCookRecipe,
-    record: Option<&agent_task_lifecycle::AgentTaskRunRecord>,
     run_id: &str,
     diagnostic: Option<&Value>,
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
@@ -6377,7 +6361,7 @@ fn unfingerprinted_timeout_worktree_recovery(
     if !message.contains("fingerprinted artifact") {
         return None;
     }
-    let worktree = timeout_worktree_path(recipe, record, run_id, lifecycle_store)?;
+    let worktree = timeout_worktree_path(recipe, run_id, lifecycle_store)?;
     let prefix = prefix.unwrap_or_else(|| super::cook_recovery_command_prefix(run_id));
     let command = |args: &[&str]| super::cook_recovery_command_with_prefix(&prefix, args);
     let inspect = super::AgentTaskCookRecoveryAction {
@@ -6406,7 +6390,6 @@ fn unfingerprinted_timeout_worktree_recovery(
 
 fn timeout_worktree_path(
     recipe: &super::AgentTaskCookRecipe,
-    record: Option<&agent_task_lifecycle::AgentTaskRunRecord>,
     run_id: &str,
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
 ) -> Option<String> {
@@ -6434,14 +6417,6 @@ fn timeout_worktree_path(
                 .and_then(|attempt| attempt.plan.tasks.first())
                 .and_then(|task| task.workspace.root.clone())
                 .filter(|root| !root.is_empty())
-        })
-        .or_else(|| {
-            record
-                .and_then(|record| record.metadata.get("source_checkout"))
-                .and_then(|checkout| checkout.get("path").or_else(|| checkout.get("root")))
-                .and_then(Value::as_str)
-                .filter(|path| !path.is_empty())
-                .map(str::to_string)
         })
         .or_else(|| {
             super::reconstruct_options(recipe)

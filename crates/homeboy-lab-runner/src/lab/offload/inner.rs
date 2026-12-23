@@ -500,8 +500,8 @@ pub(crate) fn exec_lab_context(
     let pre_dispatch_started = std::time::Instant::now();
     let source_checkout = context
         .source_snapshot
-        .as_ref()
-        .and_then(|snapshot| serde_json::to_value(snapshot).ok());
+        .clone()
+        .map(|snapshot| agent_task_lifecycle::SourceCheckout::Synced(Box::new(snapshot)));
     if let Some(run_id) = context.agent_task_run_id.as_deref() {
         agent_task_lifecycle::record_lab_offload_phase_in_store(
             &lab_lifecycle_store,
@@ -1622,7 +1622,9 @@ pub(crate) fn run_lab_offload_inner(
     if let Some(warning) = misplaced_runner_exec_wait_timeout_warning(request.normalized_args) {
         messages.push(warning);
     }
-    let source_checkout = lab_source_checkout_metadata(&source_path);
+    let source_checkout = lab_source_checkout(&source_path);
+    let recorded_checkout = agent_task_lifecycle::SourceCheckout::Observed(source_checkout.clone());
+    let source_checkout = serde_json::json!(source_checkout);
     // Every non-resident execution owns a mutable checkout. Durable agent-task
     // attempts provide their own stable identity; ordinary commands get a fresh
     // job identity so concurrent same-ref reviews cannot share a reapable cwd.
@@ -1647,7 +1649,7 @@ pub(crate) fn run_lab_offload_inner(
                 runner_id,
                 phase: "validation",
                 remote_workspace: None,
-                source_checkout: Some(&source_checkout),
+                source_checkout: Some(&recorded_checkout),
                 durable_plan: request.durable_agent_task_plan,
             },
         )?;
@@ -1658,7 +1660,7 @@ pub(crate) fn run_lab_offload_inner(
                 runner_id,
                 phase: "materializing",
                 remote_workspace: None,
-                source_checkout: Some(&source_checkout),
+                source_checkout: Some(&recorded_checkout),
                 durable_plan: request.durable_agent_task_plan,
             },
         )?;
@@ -2089,7 +2091,7 @@ pub(crate) fn run_lab_offload_inner(
                 runner_id,
                 phase: "hydrating",
                 remote_workspace: Some(&remote_cwd),
-                source_checkout: Some(&source_checkout),
+                source_checkout: Some(&recorded_checkout),
                 durable_plan: request.durable_agent_task_plan,
             },
         )?;
@@ -2122,7 +2124,7 @@ pub(crate) fn run_lab_offload_inner(
                 runner_id,
                 phase: "dispatching",
                 remote_workspace: Some(&remote_cwd),
-                source_checkout: Some(&source_checkout),
+                source_checkout: Some(&recorded_checkout),
                 durable_plan: request.durable_agent_task_plan,
             },
         )?;

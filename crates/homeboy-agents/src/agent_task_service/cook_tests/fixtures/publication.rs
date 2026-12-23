@@ -127,7 +127,9 @@ pub(super) fn normal_cook_promotion_fixture(cancel_gate: bool) {
         )
         .unwrap();
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["source_checkout"] = serde_json::to_value(&snapshot).unwrap();
+            record.materialization_for_test().source_checkout = Some(
+                agent_task_lifecycle::SourceCheckout::Synced(Box::new(snapshot.clone())),
+            );
         })
         .unwrap();
 

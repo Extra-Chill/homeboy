@@ -3474,9 +3474,10 @@ fn review_candidate_diff(
         delivery.and_then(|delivery| delivery.destination.as_ref()?.path.as_deref()),
         recipe_source,
         record
-            .metadata
-            .pointer("/source_checkout/local_path")
-            .and_then(Value::as_str),
+            .materialization()
+            .source_checkout
+            .as_ref()
+            .and_then(|checkout| checkout.local_path()),
     ];
     let metrics = paths.into_iter().flatten().find_map(|path| {
         let path = std::path::Path::new(path);

@@ -162,7 +162,7 @@ pub struct LabOffloadPhaseRecord<'a> {
     pub runner_id: &'a str,
     pub phase: &'a str,
     pub remote_workspace: Option<&'a str>,
-    pub source_checkout: Option<&'a Value>,
+    pub source_checkout: Option<&'a SourceCheckout>,
     pub durable_plan: Option<&'a AgentTaskPlan>,
 }
 
@@ -172,7 +172,7 @@ pub fn record_lab_offload_phase(
     runner_id: &str,
     phase: &str,
     remote_workspace: Option<&str>,
-    source_checkout: Option<&Value>,
+    source_checkout: Option<&SourceCheckout>,
     durable_plan: Option<&AgentTaskPlan>,
 ) -> Result<AgentTaskRunRecord> {
     record_lab_offload_phase_in_store(
@@ -256,9 +256,7 @@ pub(crate) fn record_lab_offload_phase_with_submission_in_store(
             );
             record.provider_execution_mut(write).state = Some(ProviderState::Pending);
             if let Some(source_checkout) = input.source_checkout {
-                record
-                    .ensure_metadata_object()
-                    .insert("source_checkout".to_string(), source_checkout.clone());
+                record.materialization_mut(write).source_checkout = Some(source_checkout.clone());
             }
             true
         },
@@ -333,44 +331,6 @@ pub fn record_local_lab_identity_fallback(
     Ok(record)
 }
 
-/// The store-rooted counterpart of [`record_lab_offload_phase_executions`].
-///
-/// The terminal guard is read from the same record the execution ids are
-/// written back onto, so a staging job cannot be recorded against a run that
-/// another installation already finished (#7505).
-pub fn record_lab_offload_phase_executions_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    phase: &str,
-    execution_ids: impl IntoIterator<Item = String>,
-) -> Result<AgentTaskRunRecord> {
-    let run_id = sanitize_run_id(run_id);
-    let execution_ids: Vec<String> = execution_ids
-        .into_iter()
-        .filter(|id| !id.trim().is_empty())
-        .collect();
-    advance_live_runner_phase(lifecycle_store, &run_id, |record, write| {
-        record.updated_at = Some(now_timestamp());
-        let phase_started_at = record.updated_at.clone().unwrap_or_else(now_timestamp);
-        enter_lab_offload_phase(
-            lifecycle_store,
-            &run_id,
-            record.runner_phase_mut(write),
-            phase,
-            &phase_started_at,
-        );
-        let metadata = record.ensure_metadata_object();
-        metadata.insert(
-            "materialization_execution_ids".to_string(),
-            json!(execution_ids),
-        );
-        metadata.insert(
-            "materialization_resume".to_string(),
-            json!("resume reuses the controller proxy and recorded completed staging"),
-        );
-    })
-}
-
 /// The store-rooted counterpart of [`record_lab_staging_controller_job`].
 ///
 /// The staging job id is the controller's only handle on a materialization it
@@ -404,7 +364,6 @@ pub fn record_lab_staging_controller_job_in_store(
                 "lab_staging_controller_runner_id".to_string(),
                 json!(runner_id),
             );
-            metadata.insert("materialization_owner".to_string(), json!("controller_job"));
         },
     )
 }
@@ -939,40 +898,44 @@ fn record_lab_offload_proxy_in_store(
     if record.state().is_terminal() {
         return Ok(record);
     }
-    lifecycle_store.advance_when(&run_id, AgentTaskAdvance::BindRunnerExecution, |stored, write| {
-        if stored.state().is_terminal() || stored.lab_handoff() != record.lab_handoff() {
-            return false;
-        }
-        stored.plan_path.clone_from(&record.plan_path);
-        stored.set_runner_binding(write, Some(runner_id), None);
-        if remote_workspace != "pending" {
-            stored.set_remote_workspace(remote_workspace);
-        }
-        stored.runner_observation_mut().execution = Some(homeboy_core::runner_execution_envelope::RunnerExecutionRecord::planned(&run_id, runner_id, "daemon"));
-        let phase = stored.runner_phase_mut(write);
-        phase.kind = Some(LabRecordKind::LabOffloadControllerProxy);
-        phase.retryable = Some(true);
-        let metadata = stored.ensure_metadata_object();
-        if !durable_plan
-            .map(|plan| plan.services.is_empty())
-            .unwrap_or(true)
-        {
-            metadata.insert(
-                "managed_service_supervisor".to_string(),
-                json!({
-                    "runner_id": runner_id,
-                    "remote_workspace": remote_workspace,
-                    "state_ref": format!("homeboy://runner/{runner_id}/agent-task-runs/{run_id}/service-supervisor/state"),
-                    "operations": ["status", "stop", "reconcile"],
-                }),
+    lifecycle_store.advance_when(
+        &run_id,
+        AgentTaskAdvance::BindRunnerExecution,
+        |stored, write| {
+            if stored.state().is_terminal() || stored.lab_handoff() != record.lab_handoff() {
+                return false;
+            }
+            stored.plan_path.clone_from(&record.plan_path);
+            stored.set_runner_binding(write, Some(runner_id), None);
+            if remote_workspace != "pending" {
+                stored.set_remote_workspace(remote_workspace);
+            }
+            stored.runner_observation_mut().execution = Some(
+                homeboy_core::runner_execution_envelope::RunnerExecutionRecord::planned(
+                    &run_id, runner_id, "daemon",
+                ),
             );
-        }
-        if !remote_command.is_empty() {
-            metadata.insert("remote_command".to_string(), json!(remote_command));
-        }
-        stored.updated_at = Some(now_timestamp());
-        true
-    })?;
+            let phase = stored.runner_phase_mut(write);
+            phase.kind = Some(LabRecordKind::LabOffloadControllerProxy);
+            phase.retryable = Some(true);
+            if !durable_plan
+                .map(|plan| plan.services.is_empty())
+                .unwrap_or(true)
+            {
+                stored.materialization_mut(write).service_supervisor = Some(ServiceSupervisor {
+                    runner_id: runner_id.to_string(),
+                    remote_workspace: remote_workspace.to_string(),
+                });
+            }
+            if !remote_command.is_empty() {
+                stored
+                    .ensure_metadata_object()
+                    .insert("remote_command".to_string(), json!(remote_command));
+            }
+            stored.updated_at = Some(now_timestamp());
+            true
+        },
+    )?;
     lifecycle_store.read_record(&run_id)
 }
 
