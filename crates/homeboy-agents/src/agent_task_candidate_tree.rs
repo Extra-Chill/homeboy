@@ -52,21 +52,7 @@ pub(crate) fn current_workspace_candidate(
     let commit = if tree == head_tree {
         head.clone()
     } else {
-        run_git_trimmed(
-            root,
-            &[
-                "-c",
-                "user.name=Homeboy",
-                "-c",
-                "user.email=homeboy@localhost",
-                "commit-tree",
-                &tree,
-                "-p",
-                &head,
-                "-m",
-                "homeboy: current Cook baseline",
-            ],
-        )?
+        commit_on(root, &head, &tree)?
     };
     Ok(crate::agent_task::AgentTaskCandidate {
         excluded_dependency_paths: 0,
@@ -74,6 +60,25 @@ pub(crate) fn current_workspace_candidate(
         candidate_sha: commit,
         tree_sha: tree,
     })
+}
+
+/// An unreferenced commit of `tree` on `parent`.
+pub(crate) fn commit_on(root: &Path, parent: &str, tree: &str) -> Result<String> {
+    run_git_trimmed(
+        root,
+        &[
+            "-c",
+            "user.name=Homeboy",
+            "-c",
+            "user.email=homeboy@localhost",
+            "commit-tree",
+            tree,
+            "-p",
+            parent,
+            "-m",
+            "homeboy: current Cook baseline",
+        ],
+    )
 }
 
 /// The tree `git add --all` would commit in `root`, built in a private index

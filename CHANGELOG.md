@@ -4,6 +4,20 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.8] - 2026-12-22
+
+### Fixed
+- skip the service restart when the daemon already runs the selected binary
+
+## [0.565.7] - 2026-12-22
+
+### Changed
+- pack the dependency cache with zstd
+- settle runs whose runner job has ended
+
+### Fixed
+- stop without waiting for an unanswered health probe
+
 ## [0.565.6] - 2026-12-22
 
 ### Changed

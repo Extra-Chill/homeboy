@@ -151,7 +151,11 @@ For a service-managed runner:
   jobs keep running.
 - **Refresh** never rotates daemons. It builds the new binary, drains
   through the active-job guard (which counts every controller's jobs), rewrites
-  the unit, repoints the unit's link, and restarts the unit. Because the
+  the unit, repoints the unit's link, and restarts the unit. It skips all of
+  that and only attaches when the unit's healthy daemon already executes, through
+  that link, a file identical to the selected binary with this runner's policy
+  env; the link then keeps naming the slot another controller published, which
+  `runner cache-prune` protects. Because the
   session records the build the shared daemon runs, refresh refuses to select
   an older one unless `--allow-downgrade` is passed. The daemon's own startup recovers anything a previous owner left
   behind; other controllers reconnect with `homeboy runner connect`.

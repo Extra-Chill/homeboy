@@ -32,7 +32,7 @@ use super::mirror::{
     import_mirrored_artifact_with_downloader, mirror_daemon_evidence, mirror_job_run,
     mirror_job_run_request, mirror_remote_observation_runs_by_id_with,
     mirror_remote_observation_runs_by_id_with_downloader, mirrored_patch_result,
-    mirrored_runner_job_identity, primary_mirrored_run, refresh_mirrored_daemon_evidence_with,
+    primary_mirrored_run, refresh_mirrored_daemon_evidence_with,
     runner_job_log_snapshot_with_owner_recovery_with, MirrorEvidenceRequest,
     MIRRORED_REMOTE_EVENT_LIMIT, MIRRORED_REMOTE_EVENT_MESSAGE_LIMIT,
 };
@@ -42,28 +42,6 @@ use super::tokens::{
     RemoteArtifactToken,
 };
 use super::util::runner_exec_run_label;
-
-#[test]
-fn runner_execution_record_resolves_its_authoritative_job_identity() {
-    let run = RunRecord {
-        metadata_json: json!({
-            "runner_execution_record": {
-                "runner_id": "homeboy-lab",
-                "job_id": "c2d54086-5e83-4268-88a7-51232fa05a0c",
-                "status": "running"
-            }
-        }),
-        ..Default::default()
-    };
-
-    assert_eq!(
-        mirrored_runner_job_identity(&run),
-        Some((
-            "homeboy-lab".to_string(),
-            "c2d54086-5e83-4268-88a7-51232fa05a0c".to_string()
-        ))
-    );
-}
 
 #[test]
 fn mirror_refresh_recovers_terminal_evidence_from_the_exact_retained_generation() {

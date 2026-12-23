@@ -41,9 +41,12 @@ jobs:
         run: bash scripts/run-tests.sh
 
   # The portable containment backend the action uses off Linux can only be
-  # proven on macOS (see action/.github/workflows/self-test.yml).
+  # proven on macOS (see action/.github/workflows/self-test.yml). It runs on pull
+  # requests only: GitHub often has no macOS runner to give, and a cancelled job
+  # here would skip the release of a change its pull request already tested.
   portable-containment:
     name: Action / Portable containment (macOS)
+    if: github.event_name == 'pull_request'
     runs-on: macos-latest
     timeout-minutes: 15
     defaults:

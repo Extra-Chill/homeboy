@@ -19042,6 +19042,9 @@ fn exhausted_gate_failure_publishes_incomplete_draft_but_still_fails() {
                 r#"{"id":"fixture","remote_url":"https://github.com/example/fixture.git"}"#,
             )
             .unwrap();
+            // Publication advances only a clean destination, and the fake PR
+            // reports the destination's HEAD as its head.
+            std::fs::write(path.join(".git/info/exclude"), "homeboy.json\n").unwrap();
             let registrations = home.path().join(".config/homeboy/components");
             std::fs::create_dir_all(&registrations).unwrap();
             std::fs::write(

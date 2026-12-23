@@ -312,7 +312,6 @@ fn recover_at_startup(job_store: &JobStore, lease_id: &str) -> Result<()> {
     // Expire only reservations that never recorded a child identity.
     job_store.reconcile_expired_local_child_reservations()?;
     job_store.reconcile_expired_admissions()?;
-    job_store.adopt_scopeless_controller_jobs()?;
     job_store.reconcile_controller_completions()?;
     if let Some(stopped_lease) = read_termination_evidence()
         .ok()
