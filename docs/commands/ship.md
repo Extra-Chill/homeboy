@@ -48,7 +48,7 @@ conflict depends on its checks:
 | pending, or a required check not reported yet | Wait, without spending the update budget. |
 | green, not its turn to merge | Wait. |
 | green, its turn | Merge as is when the base does not require up-to-date branches, the merge is clean and the base changed none of the head's files. Otherwise update and wait for checks on the new head. |
-| failed, none pending | Update, since the base may hold the fix. |
+| failed, none pending | Update, since the base may hold the fix. A check that fails again after that update goes to repair instead, even if the base moved again. |
 
 A head that needs an update with no update budget left is blocked with a reason
 starting `stale_base:`. A required check from a workflow the base gained after

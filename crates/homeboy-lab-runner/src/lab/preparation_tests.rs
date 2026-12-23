@@ -285,7 +285,6 @@ fn in_process_connect_authority_keeps_its_owned_tunnel_alive_through_admission_a
         active_job_state: RunnerActiveJobState::NotQueried,
         active_job_source: None,
         active_job_error: None,
-        active_job_recovery_evidence: None,
         recent_observation_failure: None,
         session_path: "/tmp/lab.json".to_string(),
     };
@@ -906,7 +905,6 @@ fn status_report(
         active_job_state: RunnerActiveJobState::NotQueried,
         active_job_source: None,
         active_job_error: None,
-        active_job_recovery_evidence: None,
         recent_observation_failure: None,
         session_path: "/tmp/lab.json".to_string(),
     }
@@ -1000,7 +998,6 @@ fn connected_direct_status(
         active_job_state: RunnerActiveJobState::Available,
         active_job_source: None,
         active_job_error: None,
-        active_job_recovery_evidence: None,
         recent_observation_failure: None,
         session_path: "/tmp/lab.json".to_string(),
     }
@@ -1030,7 +1027,6 @@ fn unreachable_health_status(runner_id: &str, connected: bool) -> RunnerStatusRe
         active_job_state: RunnerActiveJobState::Unavailable,
         active_job_source: None,
         active_job_error: None,
-        active_job_recovery_evidence: None,
         recent_observation_failure: None,
         session_path: "/tmp/lab-unreachable-health.json".to_string(),
     }
@@ -1049,7 +1045,6 @@ fn connected_direct_connect_report(runner_id: &str) -> RunnerConnectReport {
         remote_daemon_address: Some("127.0.0.1:5678".to_string()),
         tunnel_pid: None,
         remote_daemon_pid: Some(42),
-        connection_warning: None,
         homeboy_version: Some("homeboy 0.0.0".to_string()),
         homeboy_build_identity: Some("homeboy 0.0.0+test".to_string()),
         session_path: Some("/tmp/lab-unreachable-health.json".to_string()),

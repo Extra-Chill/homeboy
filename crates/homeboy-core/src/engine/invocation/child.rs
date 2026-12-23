@@ -109,23 +109,6 @@ pub fn register_child_process_in_root(
     Ok(InvocationChildGuard { path })
 }
 
-pub fn cleanup_invocation_children_in_root(
-    config_root: &Path,
-    invocation_id: &str,
-) -> Result<usize> {
-    let mut cleaned = 0;
-    for path in InvocationChildRecord::files_for_invocation_in_root(config_root, invocation_id)? {
-        let Some(record) = InvocationChildRecord::decode(&path)? else {
-            continue;
-        };
-        if record.cleanup() {
-            cleaned += 1;
-        }
-        let _ = fs::remove_file(path);
-    }
-    Ok(cleaned)
-}
-
 pub fn cleanup_stale_child_records_in_root(config_root: &Path) -> Result<usize> {
     let mut cleaned = 0;
     let root = InvocationChildRecord::root_in_root(config_root);
@@ -189,13 +172,6 @@ impl InvocationChildRecord {
         root_pid: u32,
     ) -> PathBuf {
         Self::children_dir_in_root(config_root, invocation_id).join(format!("{}.json", root_pid))
-    }
-
-    fn files_for_invocation_in_root(
-        config_root: &Path,
-        invocation_id: &str,
-    ) -> Result<Vec<PathBuf>> {
-        Self::files_in_dir(&Self::children_dir_in_root(config_root, invocation_id))
     }
 
     fn files_in_dir(dir: &Path) -> Result<Vec<PathBuf>> {

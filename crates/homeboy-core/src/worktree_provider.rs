@@ -20,29 +20,6 @@ pub enum WorktreeWorkspaceKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorktreeSafety {
-    pub dirty: bool,
-    pub unpushed: bool,
-    pub primary: bool,
-    pub missing: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorktreeWorkspace {
-    pub ownership: WorktreeOwnership,
-    pub repository: Option<String>,
-    pub owner_run_ref: Option<String>,
-    pub created_at: Option<String>,
-    pub terminal_disposition: Option<String>,
-    pub safety: WorktreeSafety,
-}
-
-#[derive(Debug, Clone)]
-pub struct WorktreeListReport {
-    pub native: worktree::WorktreeListOutput,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeMutationTarget {
     pub handle: String,
     pub path: PathBuf,
@@ -100,33 +77,6 @@ impl WorktreeTerminalDisposition {
             Self::Interrupted => "interrupted",
         }
     }
-
-    pub fn owner_outcome(self) -> &'static str {
-        match self {
-            Self::Succeeded => "success",
-            Self::Failed | Self::Cancelled | Self::TimedOut | Self::Interrupted => "failure",
-        }
-    }
-
-    pub fn lifecycle_state(self) -> &'static str {
-        match self {
-            Self::Succeeded => "completed",
-            Self::Failed => "failed",
-            Self::Cancelled => "cancelled",
-            Self::TimedOut => "timed_out",
-            Self::Interrupted => "interrupted",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct WorktreeFinalization {
-    pub provider_id: String,
-    pub handle: String,
-    pub disposition: WorktreeTerminalDisposition,
-    pub owner_outcome: String,
-    pub lifecycle_state: String,
-    pub inspection_path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,15 +114,8 @@ pub struct WorktreeProvision {
     pub orphan: Option<worktree::WorktreeOrphanDisposition>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WorktreeFinalizationLookup {
-    Finalized(WorktreeFinalization),
-    Unsupported,
-    NotFound,
-}
-
 /// Native worktree lifecycle boundary. It keeps registry identity, safety
-/// validation, provisioning, and terminal finalization in one authority.
+/// validation, and provisioning in one authority.
 pub struct NativeWorktreeProvider;
 
 fn missing_active_task(record: &worktree::WorkspaceRefRecord) -> bool {
@@ -256,85 +199,6 @@ impl NativeWorktreeProvider {
             task_url,
             provenance,
         }))
-    }
-
-    fn workspaces_from_records(
-        records: impl IntoIterator<Item = worktree::WorkspaceRefRecord>,
-    ) -> (
-        Vec<WorktreeWorkspace>,
-        Vec<worktree::WorktreeListDiagnostic>,
-    ) {
-        let mut workspaces = Vec::new();
-        let mut diagnostics = Vec::new();
-        for record in records {
-            if !record.state().holds_checkout() {
-                continue;
-            }
-            match Self::workspace_from_record(&record) {
-                Ok(workspace) => workspaces.push(workspace),
-                Err(error) => diagnostics.push(worktree::WorktreeListDiagnostic::from_error(
-                    error,
-                    Some(record.handle().to_string()),
-                    Some(record.path().to_string()),
-                )),
-            }
-        }
-        (workspaces, diagnostics)
-    }
-
-    fn workspace_from_record(record: &worktree::WorkspaceRefRecord) -> Result<WorktreeWorkspace> {
-        let (kind, branch, task_url, repository, owner_run_ref, terminal_disposition, safety) =
-            match record {
-                worktree::WorkspaceRefRecord::Task(record) => {
-                    let safety = worktree::safety_report_for_provider(record)?;
-                    (
-                        WorktreeWorkspaceKind::TaskWorktree,
-                        Some(record.branch.clone()),
-                        record.task_url.clone(),
-                        Some(record.component_id.clone()),
-                        record.run_id.clone(),
-                        record.terminal_disposition.clone(),
-                        WorktreeSafety {
-                            dirty: safety.dirty,
-                            unpushed: safety.unpushed_commits > 0,
-                            primary: safety.primary_checkout,
-                            missing: safety.worktree_missing,
-                        },
-                    )
-                }
-                worktree::WorkspaceRefRecord::Adopted(record) => (
-                    WorktreeWorkspaceKind::AdoptedWorkspace,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    WorktreeSafety {
-                        dirty: false,
-                        unpushed: false,
-                        primary: false,
-                        missing: !Path::new(&record.path).is_dir(),
-                    },
-                ),
-            };
-        Ok(WorktreeWorkspace {
-            ownership: WorktreeOwnership {
-                handle: record.handle().to_string(),
-                path: record.path().to_string(),
-                kind,
-                branch,
-                task_url,
-                provenance: record.provenance().cloned(),
-            },
-            repository,
-            owner_run_ref,
-            created_at: Some(match record {
-                worktree::WorkspaceRefRecord::Task(record) => record.created_at.clone(),
-                worktree::WorkspaceRefRecord::Adopted(record) => record.created_at.clone(),
-            }),
-            terminal_disposition,
-            safety,
-        })
     }
 
     pub fn resolve_for_mutation(&self, reference: &str) -> Result<Option<WorktreeMutationTarget>> {
@@ -473,49 +337,6 @@ impl NativeWorktreeProvider {
             orphan: created.orphan,
         })
     }
-
-    pub fn finalize(
-        &self,
-        handle: &str,
-        lifecycle: &WorktreeProvisionLifecycle,
-        disposition: WorktreeTerminalDisposition,
-    ) -> Result<WorktreeFinalizationLookup> {
-        self.finalize_with_effect_fence(handle, lifecycle, disposition, || Ok(()))
-    }
-
-    pub fn finalize_with_effect_fence(
-        &self,
-        handle: &str,
-        lifecycle: &WorktreeProvisionLifecycle,
-        disposition: WorktreeTerminalDisposition,
-        before_effect: impl FnOnce() -> Result<()>,
-    ) -> Result<WorktreeFinalizationLookup> {
-        let Some(workspace) = worktree::resolve_workspace_ref_if_present(handle)? else {
-            return Ok(WorktreeFinalizationLookup::NotFound);
-        };
-        let worktree::WorkspaceRefRecord::Task(record) = workspace else {
-            return Ok(WorktreeFinalizationLookup::Unsupported);
-        };
-        if record.id != handle {
-            return Err(handle_mismatch_error(&record.id, handle));
-        }
-        let record = worktree::finalize_provider_lifecycle_with_effect_fence(
-            handle,
-            &lifecycle.owner_run_ref,
-            disposition,
-            before_effect,
-        )?;
-        Ok(WorktreeFinalizationLookup::Finalized(
-            WorktreeFinalization {
-                provider_id: "native".to_string(),
-                handle: record.id,
-                disposition,
-                owner_outcome: disposition.owner_outcome().to_string(),
-                lifecycle_state: disposition.lifecycle_state().to_string(),
-                inspection_path: record.worktree_path,
-            },
-        ))
-    }
 }
 
 fn handle_mismatch_error(record_handle: &str, requested_handle: &str) -> Error {
@@ -576,17 +397,6 @@ fn native_provision_intent(intent: &WorktreeProvisionIntent) -> Result<WorktreeP
     Ok(intent.clone())
 }
 
-pub fn resolve_worktree_ownership(handle: &str) -> Result<WorktreeOwnership> {
-    NativeWorktreeProvider.resolve(handle)?.ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "to_worktree",
-            format!("native worktree `{handle}` was not found"),
-            Some(handle.to_string()),
-            None,
-        )
-    })
-}
-
 pub fn resolve_worktree_ownership_if_present(handle: &str) -> Result<Option<WorktreeOwnership>> {
     NativeWorktreeProvider.resolve(handle)
 }
@@ -630,20 +440,6 @@ pub fn require_linked_worktree_mutation_path(path: &Path, reference: &str) -> Re
         "reason": reason.message,
     });
     Err(error)
-}
-
-pub fn list_worktree_inventory() -> Result<Vec<WorktreeWorkspace>> {
-    let (workspaces, _) =
-        NativeWorktreeProvider::workspaces_from_records(worktree::list_workspace_refs()?);
-    Ok(workspaces)
-}
-
-pub fn list_worktrees() -> Result<WorktreeListReport> {
-    let mut native = worktree::list()?;
-    let (_, mut diagnostics) =
-        NativeWorktreeProvider::workspaces_from_records(worktree::list_workspace_refs()?);
-    native.diagnostics.append(&mut diagnostics);
-    Ok(WorktreeListReport { native })
 }
 
 pub fn ensure_worktree_provision(
@@ -690,23 +486,6 @@ pub fn plan_worktree_provision(
             },
         },
     ))
-}
-
-pub fn finalize_worktree(
-    handle: &str,
-    lifecycle: &WorktreeProvisionLifecycle,
-    disposition: WorktreeTerminalDisposition,
-) -> Result<WorktreeFinalizationLookup> {
-    NativeWorktreeProvider.finalize(handle, lifecycle, disposition)
-}
-
-pub fn finalize_worktree_with_effect_fence(
-    handle: &str,
-    lifecycle: &WorktreeProvisionLifecycle,
-    disposition: WorktreeTerminalDisposition,
-    before_effect: impl FnOnce() -> Result<()>,
-) -> Result<WorktreeFinalizationLookup> {
-    NativeWorktreeProvider.finalize_with_effect_fence(handle, lifecycle, disposition, before_effect)
 }
 
 pub fn worktree_provision_idempotency_key(intent: &WorktreeProvisionIntent) -> String {
@@ -808,8 +587,9 @@ mod tests {
             .expect("provider creates the validated handle");
             assert_eq!(created.destination.ownership, destination.ownership);
             assert_eq!(
-                resolve_worktree_ownership(&intent.handle).expect("resolve created handle"),
-                created.destination.ownership
+                resolve_worktree_ownership_if_present(&intent.handle)
+                    .expect("resolve created handle"),
+                Some(created.destination.ownership)
             );
             let error = validate_native_handle("hb-s6i@fix-16731", &repo, &intent.head)
                 .expect_err("directory-name handle is not an alias");
@@ -839,20 +619,12 @@ mod tests {
                 ownership.provenance,
                 Some(serde_json::json!({ "owner": "contract-test" }))
             );
-            assert!(matches!(
-                NativeWorktreeProvider
-                    .finalize(
-                        "fixture@adopted",
-                        &WorktreeProvisionLifecycle {
-                            purpose: "test".to_string(),
-                            owner_run_ref: "run".to_string(),
-                            cleanup_policy: WorktreeCleanupPolicy::RemoveOnSuccess,
-                        },
-                        WorktreeTerminalDisposition::Succeeded,
-                    )
-                    .expect("adopted finalization"),
-                WorktreeFinalizationLookup::Unsupported
-            ));
+            assert!(worktree::finalize_provider_lifecycle(
+                "fixture@adopted",
+                "run",
+                WorktreeTerminalDisposition::Succeeded,
+            )
+            .is_err());
             std::fs::remove_dir(&path).expect("simulate missing adopted checkout");
             assert!(NativeWorktreeProvider.resolve("fixture@adopted").is_err());
             assert!(resolve_native_worktree_mutation_target("fixture@adopted").is_err());
@@ -876,97 +648,6 @@ mod tests {
             assert!(resolve_native_worktree_mutation_target_by_path(&primary)
                 .expect("primary path lookup")
                 .is_none());
-        });
-    }
-
-    #[test]
-    fn list_report_keeps_valid_inventory_when_a_record_source_is_unrecoverable() {
-        crate::test_support::with_isolated_home(|home| {
-            let source = tempfile::tempdir_in(home.path()).expect("source checkout");
-            for args in [
-                vec!["init", "-q", "-b", "main"],
-                vec!["config", "user.email", "homeboy@example.test"],
-                vec!["config", "user.name", "Homeboy Test"],
-            ] {
-                assert!(homeboy_test_support::git::GitFixture::new(source.path())
-                    .try_execute(&args)
-                    .map(|output| output.status)
-                    .expect("initialize source")
-                    .success());
-            }
-            std::fs::write(source.path().join("README"), "fixture\n").expect("source file");
-            assert!(homeboy_test_support::git::GitFixture::new(source.path())
-                .try_execute(&["add", "README"])
-                .map(|output| output.status)
-                .expect("stage source")
-                .success());
-            assert!(homeboy_test_support::git::GitFixture::new(source.path())
-                .try_execute(&["commit", "-q", "-m", "fixture"])
-                .map(|output| output.status)
-                .expect("commit source")
-                .success());
-            crate::test_support::write_component_registration(
-                home.path(),
-                "fixture",
-                source.path(),
-            );
-            let valid = home.path().join("fixture@valid");
-            assert!(homeboy_test_support::git::GitFixture::new(source.path())
-                .try_execute(&[
-                    "worktree",
-                    "add",
-                    "-b",
-                    "valid",
-                    valid.to_str().expect("UTF-8 worktree path"),
-                ])
-                .map(|output| output.status)
-                .expect("create native worktree")
-                .success());
-            worktree::record_active_for_test("fixture@valid", &valid);
-            let records = crate::paths::observation_db()
-                .expect("observation database")
-                .parent()
-                .expect("observation database parent")
-                .join("task-worktrees");
-            let valid_record = records.join(format!(
-                "{}.json",
-                crate::paths::sanitize_path_segment("fixture@valid")
-            ));
-            let missing_record = records.join(format!(
-                "{}.json",
-                crate::paths::sanitize_path_segment("missing@source")
-            ));
-            let mut record: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(valid_record).expect("valid record"))
-                    .expect("parse valid record");
-            record["id"] = serde_json::json!("missing@source");
-            record["component_id"] = serde_json::json!("unrecoverable-component");
-            record["workspace_identity"] =
-                serde_json::json!(worktree::task_worktree_workspace_identity(
-                    "unrecoverable-component",
-                    "missing@source"
-                )
-                .expect("workspace identity"));
-            record["source_checkout"] = serde_json::json!(home.path().join("missing-source"));
-            record["worktree_path"] = serde_json::json!(home.path().join("missing-worktree"));
-            std::fs::write(
-                missing_record,
-                serde_json::to_vec_pretty(&record).expect("serialize missing record"),
-            )
-            .expect("write missing record");
-
-            let report = list_worktrees().expect("list report");
-            assert!(report
-                .native
-                .worktrees
-                .iter()
-                .any(|record| record.id == "fixture@valid"));
-            assert!(report
-                .native
-                .worktrees
-                .iter()
-                .any(|record| record.id == "missing@source"));
-            assert!(!report.native.diagnostics.is_empty());
         });
     }
 

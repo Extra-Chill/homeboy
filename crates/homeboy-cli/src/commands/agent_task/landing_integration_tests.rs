@@ -58,6 +58,17 @@ fn publish(cook: &str, number: usize) {
     lifecycle::record_run_aggregate_in_store(&store, cook, &plan, &aggregate).unwrap();
 }
 
+/// A published Cook whose candidate passed its gates, so it can be repaired.
+#[cfg(unix)]
+fn publish_gated(cook: &str, number: usize) {
+    publish(cook, number);
+    lifecycle::rewrite_record_for_test(cook, |record| {
+        let proof = json!({"publication_sha": format!("pub-{number}")});
+        record.metadata["cook_delivery"] = super::tests::gated_cook(proof)["cook_delivery"].take();
+    })
+    .unwrap();
+}
+
 #[test]
 fn ship_batch_resolves_published_cooks_in_instance_order() {
     crate::test_support::with_isolated_home(|_| {
@@ -162,7 +173,7 @@ base=$(wc -l < merges | tr -d ' ')
 case "$1 $2" in
   'pr view')
     n=${3##*/}
-    state=OPEN status=CLEAN check=SUCCESS head=pub-$n
+    state=OPEN status=CLEAN name=test check=SUCCESS head=pub-$n
     if [ -f "head-$n" ]; then head=$(cat "head-$n"); fi
     if grep -qx "$n" merges; then
       state=MERGED
@@ -170,6 +181,11 @@ case "$1 $2" in
       state=CLOSED
     elif [ "$n" = 1 ] && [ -f red ] && [ "$head" = pub-1 ]; then
       check=FAILURE
+    elif [ "$head" = update-1-1 ] && { [ -f red-again ] || [ -f red-other ]; }; then
+      # The updated head fails too, and the base has moved again.
+      echo 0 >> merges
+      check=FAILURE
+      if [ -f red-other ]; then name=lint; fi
     elif [ "$n" = 1 ] && [ -f busy ] && [ "$base" -lt 4 ]; then
       # The base moves again on every look at a pending head.
       echo 0 >> merges
@@ -181,7 +197,7 @@ case "$1 $2" in
     draft=false
     if [ -f draft ]; then draft=true; fi
     # No strict branch protection: both cached baseRefOid and CLEAN can lag.
-    printf '{"state":"%s","isDraft":%s,"baseRefName":"main","baseRefOid":"base-0","headRefOid":"%s","mergeStateStatus":"%s","statusCheckRollup":[{"name":"test","state":"%s"}]}' "$state" "$draft" "$head" "$status" "$check"
+    printf '{"state":"%s","isDraft":%s,"baseRefName":"main","baseRefOid":"base-0","headRefOid":"%s","mergeStateStatus":"%s","statusCheckRollup":[{"name":"%s","detailsUrl":"https://github.com/o/r/actions/runs/5/job/7","state":"%s"}]}' "$state" "$draft" "$head" "$status" "$name" "$check"
     ;;
   'pr update-branch')
     n=${3##*/}
@@ -197,6 +213,8 @@ case "$1 $2" in
     if [ -f draft ]; then rm draft; echo "ready ${3##*/}" >> actions; fi
     cut ready-reply 4
     ;;
+  'pr diff') echo src/lib.rs ;;
+  'run view') [ "$4" = 7 ] && echo 'assertion failed in the branch' ;;
   'pr merge')
     n=${3##*/}
     cut merge 4
@@ -208,6 +226,8 @@ case "$1 $2" in
     ;;
   'api repos/o/r/'*)
     case "$2" in
+      */commits/main/check-runs*) printf '{"check_runs":[]}' ;;
+      */commits/update-*/check-runs*) printf '{"check_runs":[{"id":7,"name":"test","details_url":"https://github.com/o/r/actions/runs/5/job/7"}]}' ;;
       */commits/pub-*) printf '{"commit":{"tree":{"sha":"publication-tree"}}}' ;;
       */commits/update-*)
         head=${2##*/}
@@ -253,7 +273,7 @@ esac
         argv.extend(flags.iter().map(|flag| flag.to_string()));
         for number in 1..=children {
             let cook = format!("cook-{number}");
-            publish(&cook, number);
+            publish_gated(&cook, number);
             argv.extend(["--child".to_string(), format!("{cook}={}", pr(number))]);
         }
         let Commands::AgentTask(AgentTaskArgs {
@@ -344,7 +364,7 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
     // The fake forge's protection is unreadable, so a green head must update.
     let green = "base protection requires up-to-date branches";
     let failed = "a check failed and the head is behind its base";
-    let rows: [(&str, &[&str], &[&str], usize, &[&str], &str); 4] = [
+    let rows: [(&str, &[&str], &[&str], usize, &[&str], &str); 7] = [
         (
             "pending while the base moves",
             &[],
@@ -397,16 +417,63 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
             &["update 1 base-1", "wait", "wait", "merge 1", "wait"],
             failed,
         ),
+        (
+            "failed again after the update",
+            &["--max-updates", "2"],
+            &["red", "red-again"],
+            1,
+            // Repaired, not updated a second time.
+            &["update 1 base-1", "wait"],
+            failed,
+        ),
+        (
+            "failed again after an update whose reply was lost",
+            &["--max-updates", "2"],
+            &["red", "red-again", "cut-update-reply"],
+            1,
+            &["update 1 base-1", "wait"],
+            failed,
+        ),
+        (
+            "another check failed after the update",
+            &["--max-updates", "2"],
+            &["red", "red-other"],
+            1,
+            &[
+                "update 1 base-1",
+                "wait",
+                "update 1 base-2",
+                "wait",
+                "wait",
+                "merge 1",
+                "wait",
+            ],
+            failed,
+        ),
     ];
     for (row, flags, files, children, expected, reason) in rows {
         let (result, code, actions) = run_ship(flags, files, 1, children);
-        assert_eq!(code, 0, "{row}: {result}");
-        assert_eq!(actions, expected, "{row}");
+        assert_eq!(actions, expected, "{row}: {result}");
+        let repaired = files.contains(&"red-again");
+        assert_eq!(code, i32::from(repaired), "{row}: {result}");
         let events = result["children"][0]["events"].as_array().unwrap();
         let update = events.iter().position(|e| e["action"] == "update").unwrap();
         assert_eq!(events[update]["detail"]["reason"], reason, "{row}");
-        if files != ["red"] {
+        if files.contains(&"red") {
+            assert_eq!(events[update]["detail"]["checks"], json!(["test"]), "{row}");
+        } else {
             assert!(update > 0, "{row}: pending checks are observed first");
+        }
+        let repair = events.iter().find(|e| e["action"] == "repair");
+        assert_eq!(repair.is_some(), repaired, "{row}");
+        if let Some(repair) = repair {
+            assert_eq!(repair["detail"]["failure"], "check:test", "{row}");
+            assert_eq!(repair["detail"]["sha"], "update-1-1", "{row}");
+            let feedback = repair["detail"]["feedback"].as_str().unwrap();
+            assert!(
+                feedback.contains("assertion failed in the branch"),
+                "{row}: {feedback}"
+            );
         }
         for wait in &events[..update] {
             assert_eq!(wait["detail"]["reason"], "checks pending: test", "{row}");
@@ -637,7 +704,7 @@ esac
 #[cfg(unix)]
 #[test]
 fn ship_judges_each_check_by_its_latest_run() {
-    use super::{advance, tests::gated_cook, Child, ShipArgs};
+    use super::{advance, Child, ShipArgs};
     use clap::{Args, FromArgMatches};
     use homeboy::core::test_support::EnvVarGuard;
 
@@ -707,12 +774,7 @@ esac
         for (index, (row, runs, action, names)) in rows.into_iter().enumerate() {
             let number = index + 1;
             let cook = format!("cook-{number}");
-            publish(&cook, number);
-            lifecycle::rewrite_record_for_test(&cook, |record| {
-                let proof = json!({"publication_sha": format!("pub-{number}")});
-                record.metadata["cook_delivery"] = gated_cook(proof)["cook_delivery"].take();
-            })
-            .unwrap();
+            publish_gated(&cook, number);
             let job = |id: usize| format!("https://github.com/o/r/actions/runs/{id}/job/{id}");
             let mut rollup = Vec::new();
             let mut check_runs = Vec::new();

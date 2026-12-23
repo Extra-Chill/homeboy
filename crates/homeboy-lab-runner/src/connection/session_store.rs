@@ -1688,7 +1688,6 @@ pub(super) fn failed_connect(
             remote_daemon_address: None,
             tunnel_pid: None,
             remote_daemon_pid: None,
-            connection_warning: None,
             homeboy_version: None,
             homeboy_build_identity: None,
             session_path: Some(session_path.display().to_string()),

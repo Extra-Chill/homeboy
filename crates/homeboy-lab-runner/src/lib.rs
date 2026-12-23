@@ -510,12 +510,12 @@ pub use execution::{
     record_scheduled_terminal_runner_exec_recovery_child_spawn_failure,
     record_scheduled_terminal_runner_exec_recovery_spawn_failure,
     run_scheduled_terminal_runner_exec_recovery, run_scheduled_terminal_runner_exec_recovery_child,
-    runner_exec_failure_error, runner_exec_orchestration_provenance,
-    runner_exec_structured_summary, runner_job_cancel, runner_job_cancel_for_session,
-    runner_job_cancel_projection, schedule_terminal_runner_exec_recovery, ExtensionParityProbe,
-    ExtensionShowOutput, RunnerExecDiagnostics, RunnerExecOptions, RunnerExecOutput,
-    RunnerExecPromotedOutput, RunnerExecRecoveryChildSchedule, RunnerExecRecoveryDiagnostic,
-    RunnerExecRequest, RunnerExecStructuredSummary,
+    runner_exec_orchestration_provenance, runner_exec_structured_summary, runner_job_cancel,
+    runner_job_cancel_for_session, runner_job_cancel_projection,
+    schedule_terminal_runner_exec_recovery, ExtensionParityProbe, ExtensionShowOutput,
+    RunnerExecDiagnostics, RunnerExecOptions, RunnerExecOutput, RunnerExecPromotedOutput,
+    RunnerExecRecoveryChildSchedule, RunnerExecRecoveryDiagnostic, RunnerExecRequest,
+    RunnerExecStructuredSummary,
 };
 pub use execution::{RUNNER_HOSTED_EXEC_ENV, RUNNER_ID_ENV, RUNNER_PLACEMENT_RESOLVED_ENV};
 pub(crate) use extension_materialization::extension_source_content_hash;
@@ -580,10 +580,10 @@ pub use session::{
     RunnerBinaryConvergence, RunnerBinaryConvergenceStatus, RunnerChangedRuntimePath,
     RunnerConnectReport, RunnerDaemonLeaseVerdict, RunnerDaemonVerification,
     RunnerDisconnectReport, RunnerFailureKind, RunnerJob, RunnerLifecycleOwner,
-    RunnerMutationArtifacts, RunnerNamedWorkspaceLease, RunnerRecoveryState, RunnerResult,
-    RunnerSession, RunnerSessionRole, RunnerSessionState, RunnerStaleDaemonWarning,
-    RunnerStaleRuntimePath, RunnerStatusReport, RunnerTunnelMode, RunnerTunnelProcessStartIdentity,
-    RunnerVersionSkew, RunnerVersionSkewState, RunnerWorkspaceLease, RunnerWorkspaceLeaseSet,
+    RunnerMutationArtifacts, RunnerNamedWorkspaceLease, RunnerResult, RunnerSession,
+    RunnerSessionRole, RunnerSessionState, RunnerStaleDaemonWarning, RunnerStaleRuntimePath,
+    RunnerStatusReport, RunnerTunnelMode, RunnerTunnelProcessStartIdentity, RunnerVersionSkew,
+    RunnerVersionSkewState, RunnerWorkspaceLease, RunnerWorkspaceLeaseSet,
 };
 pub use tool_registry::{RunnerToolRegistry, RunnerToolSpec};
 pub use transport::RunnerTransport;
@@ -2343,7 +2343,6 @@ mod tests {
             active_job_state: RunnerActiveJobState::Available,
             active_job_source: None,
             active_job_error: None,
-            active_job_recovery_evidence: None,
             recent_observation_failure: None,
             session_path: "test".to_string(),
         };
@@ -2387,7 +2386,6 @@ mod tests {
             active_job_state: RunnerActiveJobState::Available,
             active_job_source: None,
             active_job_error: None,
-            active_job_recovery_evidence: None,
             recent_observation_failure: None,
             session_path: "test".to_string(),
         };
@@ -2442,7 +2440,6 @@ mod tests {
             active_job_state: RunnerActiveJobState::Available,
             active_job_source: None,
             active_job_error: None,
-            active_job_recovery_evidence: None,
             recent_observation_failure: None,
             session_path: "test".to_string(),
         };
@@ -2549,7 +2546,6 @@ mod tests {
             active_job_state: RunnerActiveJobState::Available,
             active_job_source: None,
             active_job_error: None,
-            active_job_recovery_evidence: None,
             recent_observation_failure: None,
             session_path: "fixture".to_string(),
         }
@@ -3833,30 +3829,21 @@ mod tests {
     #[test]
     fn runner_availability_blocks_on_hard_reasons_and_treats_a_failed_job_poll_as_soft() {
         use RunnerActiveJobState::{Available, Unavailable};
-        // (connected, active jobs, job poll, capacity, reasons, capacity exhausted)
-        let cases: [(
-            bool,
-            usize,
-            RunnerActiveJobState,
-            Option<usize>,
-            &[&str],
-            bool,
-        ); 6] = [
-            (true, 0, Available, Some(8), &[], false),
+        // (connected, active jobs, job poll, capacity, reasons)
+        let cases: [(bool, usize, RunnerActiveJobState, Option<usize>, &[&str]); 6] = [
+            (true, 0, Available, Some(8), &[]),
             // A transient /jobs poll failure must not block a connected,
             // under-capacity runner.
-            (true, 0, Unavailable, Some(8), &[], false),
-            (true, 8, Available, Some(8), &["capacity_reached"], true),
-            (true, 1, Available, None, &["capacity_unknown"], false),
+            (true, 0, Unavailable, Some(8), &[]),
+            (true, 8, Available, Some(8), &["capacity_reached"]),
+            (true, 1, Available, None, &["capacity_unknown"]),
             (
                 false,
                 0,
                 Unavailable,
                 Some(8),
                 &["not_connected", "active_jobs_unavailable"],
-                false,
             ),
-            // Substrate failures are not queueable capacity.
             (
                 false,
                 1,
@@ -3867,11 +3854,10 @@ mod tests {
                     "capacity_reached",
                     "active_jobs_unavailable",
                 ],
-                false,
             ),
         ];
 
-        for (connected, jobs, poll, capacity, reasons, exhausted) in cases {
+        for (connected, jobs, poll, capacity, reasons) in cases {
             let availability = RunnerAvailability::from_status_parts(
                 "homeboy-lab",
                 connected,
@@ -3883,7 +3869,6 @@ mod tests {
             let label = format!("connected={connected} jobs={jobs} poll={poll:?} cap={capacity:?}");
             assert_eq!(availability.reasons, reasons, "{label}");
             assert_eq!(availability.accepts_jobs, reasons.is_empty(), "{label}");
-            assert_eq!(availability.is_capacity_exhausted(), exhausted, "{label}");
         }
     }
 }

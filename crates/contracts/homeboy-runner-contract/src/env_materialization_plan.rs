@@ -136,3 +136,56 @@ fn normalize_source_env_bindings(
         .into_values()
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalized_plan_keeps_its_public_wire_shape() {
+        let secret_ref = |name: &str, owner: Option<&str>| EnvSecretRef {
+            name: name.to_string(),
+            owner: owner.map(str::to_string),
+        };
+        let mut plan = EnvMaterializationPlan {
+            secret_refs: vec![
+                secret_ref("FALLBACK_API_TOKEN", None),
+                secret_ref(" API_TOKEN ", Some("runner")),
+            ],
+            source_env_bindings: vec![EnvSourceEnvBinding {
+                name: "API_TOKEN".to_string(),
+                source_env_refs: vec![
+                    "PRIMARY_API_TOKEN".to_string(),
+                    "FALLBACK_API_TOKEN".to_string(),
+                ],
+            }],
+            materialized_handoff: Some(EnvMaterializedHandoffMetadata {
+                handoff_ref: "runner-artifact://run/env-handoff.json".to_string(),
+                artifact_ref: Some("artifact://env-handoff".to_string()),
+                env_names: vec!["API_TOKEN".to_string()],
+            }),
+            ..EnvMaterializationPlan::default()
+        };
+        plan.normalize();
+
+        assert_eq!(
+            serde_json::to_value(&plan).expect("public materialization metadata"),
+            serde_json::json!({
+                "schema": "homeboy/env-materialization-plan/v1",
+                "secret_refs": [
+                    {"name": "API_TOKEN", "owner": "runner"},
+                    {"name": "FALLBACK_API_TOKEN"}
+                ],
+                "source_env_bindings": [{
+                    "name": "API_TOKEN",
+                    "source_env_refs": ["FALLBACK_API_TOKEN", "PRIMARY_API_TOKEN"]
+                }],
+                "materialized_handoff": {
+                    "handoff_ref": "runner-artifact://run/env-handoff.json",
+                    "artifact_ref": "artifact://env-handoff",
+                    "env_names": ["API_TOKEN"]
+                }
+            })
+        );
+    }
+}

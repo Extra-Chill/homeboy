@@ -132,6 +132,14 @@ fn test_cleanup_stale_child_records() {
         let mut child = spawn_isolated_sleep();
         let pid = child.id();
         write_test_child_record("inv-stale", 999_999, pid, Some(pid as i32));
+        let mut owned = spawn_isolated_sleep();
+        let owned_pid = owned.id();
+        write_test_child_record(
+            "inv-live",
+            std::process::id(),
+            owned_pid,
+            Some(owned_pid as i32),
+        );
 
         // The test is its own boundary: resolve once, then use the rooted
         // form for both the cleanup and the assertion below, so they cannot
@@ -145,30 +153,13 @@ fn test_cleanup_stale_child_records() {
         assert!(
             !InvocationChildRecord::record_path_in_root(&config_root, "inv-stale", pid).exists()
         );
-    });
-}
-
-#[cfg(unix)]
-#[test]
-fn test_cleanup_invocation_children() {
-    with_isolated_home(|_| {
-        let mut first = spawn_isolated_sleep();
-        let mut second = spawn_isolated_sleep();
-        let first_pid = first.id();
-        let second_pid = second.id();
-        write_test_child_record("inv-first", 999_999, first_pid, Some(first_pid as i32));
-        write_test_child_record("inv-second", 999_999, second_pid, Some(second_pid as i32));
-
-        let config_root = crate::paths::homeboy().expect("config root");
-        let cleaned = cleanup_invocation_children_in_root(&config_root, "inv-first")
-            .expect("cleanup first invocation");
-
-        assert_eq!(cleaned, 1);
-        assert_child_exits(&mut first);
-        assert!(pid_is_alive(second_pid as libc::pid_t));
-
-        let _ = cleanup_invocation_children_in_root(&config_root, "inv-second");
-        assert_child_exits(&mut second);
+        assert!(pid_is_alive(owned_pid as libc::pid_t));
+        assert!(
+            InvocationChildRecord::record_path_in_root(&config_root, "inv-live", owned_pid)
+                .exists()
+        );
+        owned.kill().expect("stop live-owner child");
+        owned.wait().expect("reap live-owner child");
     });
 }
 
