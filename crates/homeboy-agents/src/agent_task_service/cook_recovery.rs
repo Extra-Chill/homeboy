@@ -5762,10 +5762,10 @@ mod tests {
         let mut record = lifecycle_record(
             homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
             serde_json::json!({
-                "cook_id": "cook-17976",
                 "cook_progress": { "phase": "terminal" },
             }),
         );
+        record.set_cook_id_for_test("cook-17976");
         record.set_runner_binding_for_test(Some("homeboy-lab"), Some("job-17976"));
         let state = agent_task_lifecycle::CookRunState::of(&record);
         assert_eq!(
@@ -5830,10 +5830,10 @@ mod tests {
         let mut record = lifecycle_record(
             homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
             serde_json::json!({
-                "cook_id": "cook-17384",
                 "cook_progress": { "phase": "terminal" },
             }),
         );
+        record.set_cook_id_for_test("cook-17384");
         let phase = record.runner_phase_for_test();
         phase.kind = Some(crate::agent_task_lifecycle::LabRecordKind::LabOffloadControllerProxy);
         phase.phase = Some("retry".into());
@@ -5930,7 +5930,6 @@ mod tests {
             )).unwrap();
             store
                 .advance_runner_phase(run_id, |record, write| {
-                    record.set_cook_id_for_test("capacity-stopped-cook");
                     // A capacity refusal an earlier controller classified as
                     // invalid input.
                     let failure = record
@@ -5941,6 +5940,11 @@ mod tests {
                     failure["retryable"] = serde_json::json!(false);
                     failure["failure_classification"] = serde_json::json!("invalid_input");
                     true
+                })
+                .unwrap();
+            store
+                .rewrite_record_for_test(run_id, |record| {
+                    record.set_cook_id_for_test("capacity-stopped-cook")
                 })
                 .unwrap();
             let (report, code) = control_plane_recover(run_id);

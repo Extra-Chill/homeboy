@@ -43,16 +43,9 @@ fn list_active_folds_attempts_into_one_row_per_cook_across_repos() {
         let beta_url = "https://github.com/example/beta/issues/2";
         persist_run("cook-alpha", "alpha", alpha_url, 30, json!({}));
         let now = chrono::Utc::now().to_rfc3339();
-        persist_run(
-            "cook-alpha-attempt-1",
-            "alpha",
-            alpha_url,
-            20,
-            json!({
-                "cook_id": "cook-alpha",
-            }),
-        );
+        persist_run("cook-alpha-attempt-1", "alpha", alpha_url, 20, json!({}));
         agent_task_lifecycle::rewrite_record_for_test("cook-alpha-attempt-1", |record| {
+            record.set_cook_id_for_test("cook-alpha");
             record.set_promotion_progress_for_test(Some(
                 serde_json::from_value(json!({
                     "active": true, "phase": "gate", "gate": "cargo test",
