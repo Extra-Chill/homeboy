@@ -89,5 +89,32 @@ for out in homeboy-ci-results homeboy-observations homeboy-phase-progress; do
     || { echo "FAIL: ${out} is not derived from the shared suffix"; fail=1; }
 done
 
+# A generated composite calls the action twice for one component, setup then
+# release, and both see `github.action` as `__self`. Run the real step twice
+# with identical values: the names must still differ, and the first stays as is.
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
+awk '/^    - name: Resolve artifact names$/ { step = 1; next }
+     step && /^    - name: / { exit }
+     step && /^      run: \|$/ { body = 1; next }
+     body { sub(/^        /, ""); print }' "${ROOT_DIR}/action.yml" > "${work}/step.sh"
+invoke() {
+  : > "${work}/$1"
+  PORTABLE_ID_VALUE="$2" COMMANDS_VALUE='' OPERATIONS_COMMANDS_VALUE='' PHP_VALUE=8.5 NODE_VALUE=24 \
+    JOB_VALUE=monorepo ACTION_INSTANCE_VALUE=__self RUNNER_OS_VALUE=Linux \
+    RUNNER_TEMP="${work}" GITHUB_OUTPUT="${work}/$1" bash --noprofile --norc -e -o pipefail "${work}/step.sh"
+}
+name() { sed -n "s/^$2=//p" "${work}/$1"; }
+invoke setup extrachill-docs
+invoke other extrachill-docs-extra
+invoke release extrachill-docs
+for out in homeboy-ci-results homeboy-observations homeboy-phase-progress operations-stem; do
+  differs "nested setup and release invocations get distinct ${out}" "$(name setup "${out}")" "$(name release "${out}")"
+done
+check "a first invocation keeps its plain name" "$(name setup homeboy-ci-results)" \
+  "homeboy-ci-results-extrachill-docs-monorepo-__self-Linux-php8.5-node24"
+check "another component is not counted as a repeat" "$(name other homeboy-ci-results)" \
+  "homeboy-ci-results-extrachill-docs-extra-monorepo-__self-Linux-php8.5-node24"
+
 [ "$fail" -eq 0 ] || exit 1
 echo "All artifact name uniqueness checks passed."

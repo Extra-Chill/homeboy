@@ -233,6 +233,10 @@ mod timeout_tests {
         });
     }
 
+    /// Task 2's whole execution budget, so it must outlast scheduling delays on
+    /// a busy host.
+    const QUEUED_TASK_BUDGET_MS: u64 = 1_000;
+
     struct SlowFirstTaskExecutor;
 
     impl AgentTaskExecutorAdapter for SlowFirstTaskExecutor {
@@ -242,7 +246,7 @@ mod timeout_tests {
             _context: AgentTaskExecutionContext,
         ) -> AgentTaskOutcome {
             if request.task_id == "task-1" {
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(QUEUED_TASK_BUDGET_MS + 100));
             }
             outcome(request.task_id, AgentTaskOutcomeStatus::Succeeded)
         }
@@ -257,7 +261,7 @@ mod timeout_tests {
         let mut plan = plan_with_tasks(2);
         plan.options.max_concurrency = 1;
         plan.tasks[1].limits.execution_deadline_unix_ms =
-            Some(crate::agent_task_timeout::now_unix_ms() + 100);
+            Some(crate::agent_task_timeout::now_unix_ms() + QUEUED_TASK_BUDGET_MS);
 
         let aggregate = scheduler.run(plan);
 

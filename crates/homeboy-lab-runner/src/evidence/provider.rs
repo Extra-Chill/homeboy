@@ -102,10 +102,6 @@ impl RunnerEvidenceProvider for RunnerEvidence {
         super::mirror::refresh_mirrored_daemon_evidence(store, run)
     }
 
-    fn mirrored_runner_job_identity(&self, run: &RunRecord) -> Option<(String, String)> {
-        super::mirror::mirrored_runner_job_identity(run)
-    }
-
     fn download_remote_artifact(
         &self,
         path: &str,

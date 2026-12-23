@@ -1923,23 +1923,22 @@ mod tests {
             let spawned_pid = Arc::clone(&spawned_pid);
             Arc::new(move |data: Value| {
                 *spawned_pid.lock().expect("pid lock") = data["process"]["root_pid"].as_u64();
-                wait_for_path(&callback_pid_file);
+                wait_for_pid(&callback_pid_file);
                 Err(Error::internal_io(
                     "durable progress unavailable",
                     Some("test progress persistence".to_string()),
                 ))
             })
         };
+        // The descendant publishes its PID once it ignores TERM, so only KILL
+        // stops it. It ends with the tempdir if cleanup misses it.
         let mut command = Command::new("sh");
-        command.args([
-            "-c",
-            &format!(
-                "sh -c 'trap \"\" TERM; while :; do :; done' & echo $! > {}; wait",
-                homeboy_engine_primitives::shell::quote_path(
-                    &descendant_pid_file.display().to_string()
-                )
-            ),
-        ]);
+        command
+            .args([
+                "-c",
+                "sh -c 'trap \"\" TERM; echo $$ > \"$PID_FILE\"; while [ -e \"$PID_FILE\" ]; do :; done' & wait",
+            ])
+            .env("PID_FILE", &descendant_pid_file);
 
         let error = measured_command_output_until_cancelled_with_progress(
             &mut command,
@@ -1959,22 +1958,20 @@ mod tests {
             .expect("pid lock")
             .expect("initial callback received PID") as u32;
         assert!(!homeboy_engine_primitives::command::process_is_running(pid));
-        let descendant_pid = std::fs::read_to_string(&descendant_pid_file)
-            .expect("descendant pid")
-            .trim()
-            .parse::<libc::pid_t>()
-            .expect("numeric descendant pid");
-        assert!(
-            !homeboy_engine_primitives::command::process_is_running(descendant_pid as u32),
-            "initial identity persistence failure left descendant {descendant_pid} runnable"
-        );
+        // The supervisor sends SIGKILL before the call returns, but it can stop
+        // waiting before a busy host has finished the exit.
+        homeboy_core::test_support::wait_for_killed_process(wait_for_pid(&descendant_pid_file));
     }
 
     #[cfg(unix)]
-    fn wait_for_path(path: &std::path::Path) {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !path.exists() {
-            assert!(Instant::now() < deadline, "timed out waiting for {path:?}");
+    fn wait_for_pid(path: &std::path::Path) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let contents = std::fs::read_to_string(path).unwrap_or_default();
+            if let Ok(pid) = contents.trim().parse() {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "no PID published at {path:?}");
             std::thread::sleep(Duration::from_millis(10));
         }
     }

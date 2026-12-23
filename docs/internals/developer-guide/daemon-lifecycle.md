@@ -20,8 +20,9 @@ One daemon serves one state directory (`HOMEBOY_DAEMON_STATE_DIR`, normally
 
 At startup, `serve` holds `owner.lock` and sweeps superseded job-store and
 legacy generation files before publishing its lease. This also clears abandoned
-lease-write temporaries and the retired `state.drain` marker without racing a
-heartbeat. The sweep skips the old
+lease-write temporaries and the retired `state.drain` marker without racing the
+lease write. That startup write is the only one; requests read the lease and
+never write it. The sweep skips the old
 layout if its registry lock or a nested generation's owner lock is held.
 
 ## Decisions and their owners

@@ -51,6 +51,7 @@ impl RestartedDaemon {
         lease_file: PathBuf,
         gate_holds_reservation: bool,
         re_adoptable: bool,
+        new_pid: u32,
     ) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("restarted daemon");
         listener
@@ -95,10 +96,10 @@ impl RestartedDaemon {
                                 "fresh": true,
                                 "restartable": false,
                                 "lease_id": if restarted { NEW_LEASE } else { OLD_LEASE },
-                                "pid": if restarted { NEW_PID } else { 41 },
+                                "pid": if restarted { new_pid } else { 41 },
                                 "active_jobs": 1,
                             },
-                            "pid": if restarted { NEW_PID } else { 41 },
+                            "pid": if restarted { new_pid } else { 41 },
                         }),
                     ),
                     "/version" => (
@@ -114,7 +115,7 @@ impl RestartedDaemon {
                         serde_json::json!({"success": true, "data": {"body": {
                             "schema": "homeboy/runner-service-observation/v1",
                             "lease_id": if restarted { NEW_LEASE } else { OLD_LEASE },
-                            "freshness": {"fresh": restarted, "stale_reason_code": if restarted { serde_json::Value::Null } else { serde_json::json!("lab_contract_version_mismatch") }, "restartable": false, "lease_id": if restarted { NEW_LEASE } else { OLD_LEASE }, "pid": if restarted { NEW_PID } else { 41 }, "active_jobs": 1},
+                            "freshness": {"fresh": restarted, "stale_reason_code": if restarted { serde_json::Value::Null } else { serde_json::json!("lab_contract_version_mismatch") }, "restartable": false, "lease_id": if restarted { NEW_LEASE } else { OLD_LEASE }, "pid": if restarted { new_pid } else { 41 }, "active_jobs": 1},
                             "active_runner_job_count": 1,
                             "active_runner_jobs": [active],
                             "stale_runner_jobs": []
@@ -298,6 +299,7 @@ case "$*" in
   "--user start homeboy-runner.service")
     printf '__NEW_LEASE__' > '__LEASE__'
     ;;
+  *"--property=MainPID"*) printf '%s\n' '__PID__';;
 esac
 "#;
 
@@ -326,6 +328,7 @@ fn connected_runner_with_re_adoptable_job(
     home: &tempfile::TempDir,
     service_managed: bool,
     re_adoptable: bool,
+    new_pid: u32,
 ) -> RestartFixture {
     let job_uuid = uuid::Uuid::new_v4();
     let job_id = job_uuid.to_string();
@@ -355,6 +358,7 @@ fn connected_runner_with_re_adoptable_job(
         home.path().join("remote-daemon-lease"),
         !service_managed,
         re_adoptable,
+        new_pid,
     );
 
     let homeboy = home.path().join("remote-homeboy");
@@ -362,7 +366,7 @@ fn connected_runner_with_re_adoptable_job(
     let systemctl_log = home.path().join("systemctl.log");
     let lease_file = home.path().join("remote-daemon-lease");
     std::fs::write(&lease_file, OLD_LEASE).expect("seed the running lease");
-    let pid = NEW_PID.to_string();
+    let pid = new_pid.to_string();
     let replacements = [
         ("__LOG__", homeboy_log.to_str().expect("log path")),
         (
@@ -628,7 +632,7 @@ fn seed_release_upgrade(home: &tempfile::TempDir, fixture: &RestartFixture) -> (
 #[test]
 fn upgrade_under_gate_load_converges_without_cancelling_the_gate() {
     crate::test_support::with_isolated_home(|home| {
-        let fixture = connected_runner_with_re_adoptable_job(home, false, true);
+        let fixture = connected_runner_with_re_adoptable_job(home, false, true, NEW_PID);
         let (promoted, promoted_log) = seed_release_upgrade(home, &fixture);
         let (updated, skipped) =
             crate::upgrade_runners::upgrade_configured_runners(Some(NEW_IDENTITY), &[], &[], None)
@@ -700,7 +704,7 @@ fn upgrade_under_gate_load_converges_without_cancelling_the_gate() {
 #[test]
 fn upgrade_defers_the_restart_while_a_job_would_not_be_re_adopted() {
     crate::test_support::with_isolated_home(|home| {
-        let fixture = connected_runner_with_re_adoptable_job(home, false, false);
+        let fixture = connected_runner_with_re_adoptable_job(home, false, false, NEW_PID);
         let (promoted, promoted_log) = seed_release_upgrade(home, &fixture);
         let (updated, skipped) =
             crate::upgrade_runners::upgrade_configured_runners(Some(NEW_IDENTITY), &[], &[], None)
@@ -748,7 +752,7 @@ fn upgrade_defers_the_restart_while_a_job_would_not_be_re_adopted() {
 #[test]
 fn service_refresh_repoints_and_restarts_the_unit_in_place_and_keeps_its_re_adoptable_job() {
     crate::test_support::with_isolated_home(|home| {
-        let fixture = connected_runner_with_re_adoptable_job(home, true, true);
+        let fixture = connected_runner_with_re_adoptable_job(home, true, true, NEW_PID);
         let promoted = home.path().join("promoted-homeboy");
         std::fs::copy(&fixture.homeboy, &promoted).expect("promote binary");
 
@@ -846,5 +850,257 @@ fn service_refresh_repoints_and_restarts_the_unit_in_place_and_keeps_its_re_adop
         assert_eq!(session.local_url, Some(fixture.daemon.url()));
         assert_owner_rebound_to_restarted_lease(&fixture);
         assert_observer_follows_job_to_terminal(&fixture);
+    });
+}
+
+/// The unit's live daemon process. Its executable is a copy of bash, so
+/// `/proc/<pid>/exe` is a real file whose bytes a refresh can compare; the
+/// same copy serves as a selectable `homeboy`, because `bash self identity`
+/// runs the `self` script it finds on PATH.
+#[cfg(target_os = "linux")]
+struct ServiceProcess(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl ServiceProcess {
+    fn spawn(binary: &Path) -> Self {
+        Self(
+            std::process::Command::new(binary)
+                .args(["-c", "read -r _"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("service daemon process"),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ServiceProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A service daemon already restarted onto a build by another controller, and
+/// this controller's refresh selecting its own copy. Every build here reports
+/// the same version and identity, so only the live process can tell them apart.
+#[cfg(target_os = "linux")]
+struct SharedService {
+    /// This controller already holds a session on the running daemon.
+    connected: bool,
+    same_bytes: bool,
+    link_follows_process: bool,
+    fresh: bool,
+    policy_env: serde_json::Value,
+    /// A job a restart would lose. Only a skipped restart proceeds past it.
+    busy: bool,
+    restarts: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl SharedService {
+    fn idle() -> Self {
+        Self {
+            connected: false,
+            same_bytes: true,
+            link_follows_process: true,
+            fresh: true,
+            policy_env: serde_json::json!({}),
+            busy: false,
+            restarts: true,
+        }
+    }
+}
+
+/// #21100: the restart would change nothing, so it neither happens nor waits
+/// for the job it would have lost.
+#[test]
+#[cfg(target_os = "linux")]
+fn service_refresh_onto_the_running_digest_does_not_restart() {
+    assert_service_refresh(SharedService {
+        busy: true,
+        restarts: false,
+        ..SharedService::idle()
+    });
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn connected_service_refresh_onto_the_running_digest_keeps_its_lease() {
+    assert_service_refresh(SharedService {
+        connected: true,
+        busy: true,
+        restarts: false,
+        ..SharedService::idle()
+    });
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn service_refresh_onto_a_different_digest_restarts() {
+    assert_service_refresh(SharedService {
+        same_bytes: false,
+        ..SharedService::idle()
+    });
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn service_refresh_restarts_when_the_link_names_another_file() {
+    assert_service_refresh(SharedService {
+        link_follows_process: false,
+        ..SharedService::idle()
+    });
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn service_refresh_restarts_an_unhealthy_daemon() {
+    assert_service_refresh(SharedService {
+        fresh: false,
+        ..SharedService::idle()
+    });
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn service_refresh_restarts_to_apply_changed_policy_env() {
+    assert_service_refresh(SharedService {
+        policy_env: serde_json::json!({"HOMEBOY_DAEMON_IDLE_TIMEOUT_SECS": "61"}),
+        ..SharedService::idle()
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn assert_service_refresh(case: SharedService) {
+    crate::test_support::with_isolated_home(|home| {
+        let bytes = std::fs::read("/bin/bash").expect("bash");
+        let publish = |root: &str, bytes: &[u8]| {
+            let binary = home.path().join(root).join("homeboy");
+            std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+            homeboy_test_support::write_executable(&binary, bytes, 0o755).unwrap();
+            binary
+        };
+        let running = publish("controller-a", &bytes);
+        let selected = if case.same_bytes {
+            publish("controller-b", &bytes)
+        } else {
+            publish("controller-b", &[bytes.as_slice(), b"rebuilt"].concat())
+        };
+        let process = ServiceProcess::spawn(&running);
+        let fixture =
+            connected_runner_with_re_adoptable_job(home, true, !case.busy, process.0.id());
+        // Another controller already moved the service to the new build.
+        std::fs::write(&fixture.lease_file, NEW_LEASE).unwrap();
+        if case.connected {
+            let mut live = fixture.previous.clone();
+            live.remote_daemon_address = Some(fixture.daemon.address.clone());
+            live.local_port = fixture
+                .daemon
+                .address
+                .rsplit(':')
+                .next()
+                .unwrap()
+                .parse()
+                .ok();
+            live.local_url = Some(fixture.daemon.url());
+            live.remote_daemon_pid = Some(process.0.id());
+            live.remote_daemon_lease_id = Some(NEW_LEASE.to_string());
+            live.homeboy_version = NEW_VERSION.to_string();
+            live.homeboy_build_identity = Some(NEW_IDENTITY.to_string());
+            let roots = homeboy_core::paths::PathRoots::from_environment().unwrap();
+            let path = homeboy_core::paths::runner_controller_session_file_in_root(
+                roots.config(),
+                RUNNER,
+                &crate::connection::controller_id(),
+            );
+            std::fs::write(path, serde_json::to_vec(&live).unwrap()).unwrap();
+            assert!(crate::connection::status(RUNNER).unwrap().is_connected());
+        }
+        let mut fake = std::fs::read_to_string(&fixture.homeboy).unwrap();
+        if !case.busy {
+            fake = fake.replace("\"active_jobs\":1", "\"active_jobs\":0");
+        }
+        if !case.fresh {
+            // Unhealthy until the unit is started again.
+            let started = format!(
+                "grep -q ' start ' '{}' 2>/dev/null || stale=1\ncase \"$1 $2\" in",
+                fixture.systemctl_log.display()
+            );
+            fake = fake.replacen("case \"$1 $2\" in", &started, 1).replace(
+                "  \"daemon status\")\n",
+                "  \"daemon status\")\n    if [ -n \"${stale:-}\" ]; then lease=stale; fi\n",
+            );
+        }
+        homeboy_test_support::write_executable(&fixture.homeboy, fake, 0o755).unwrap();
+        for command in ["self", "daemon"] {
+            homeboy_test_support::write_executable(
+                home.path().join(".local/bin").join(command),
+                format!("exec '{}' {command} \"$@\"\n", fixture.homeboy.display()),
+                0o755,
+            )
+            .unwrap();
+        }
+        let link = home.path().join(crate::connection::service_binary_link());
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        let linked = if case.link_follows_process {
+            &running
+        } else {
+            &selected
+        };
+        std::os::unix::fs::symlink(linked, &link).unwrap();
+        let units = home.path().join(".config/systemd/user");
+        std::fs::create_dir_all(&units).unwrap();
+        std::fs::write(
+            units.join(crate::connection::runner_service_unit_name()),
+            "",
+        )
+        .unwrap();
+        crate::merge(
+            Some(RUNNER),
+            &serde_json::json!({ "env": case.policy_env }).to_string(),
+            &[],
+        )
+        .unwrap();
+
+        let (output, exit_code) =
+            crate::refresh_homeboy_binary(crate::HomeboyBinaryRefreshOptions {
+                runner_id: RUNNER.to_string(),
+                mode: crate::HomeboyBinaryRefreshMode::Select {
+                    binary_path: selected.display().to_string(),
+                },
+                git_ref: None,
+                allow_downgrade: true,
+                dry_run: false,
+            })
+            .unwrap_or_else(|error| panic!("{error:?}"));
+
+        assert_eq!(exit_code, 0, "{output:?}");
+        let phase = |phase: &str| output.phase_summary.iter().any(|p| p.name == phase);
+        let systemctl = std::fs::read_to_string(&fixture.systemctl_log).unwrap();
+        let unit = crate::connection::runner_service_unit_name();
+        assert_eq!(
+            systemctl.contains(&format!("--user stop {unit}")),
+            case.restarts,
+            "{systemctl}"
+        );
+        assert_eq!(phase("service_restart"), case.restarts);
+        assert_eq!(phase("restart_not_needed"), !case.restarts);
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            if case.restarts { &selected } else { &running }.as_path()
+        );
+        // The controller records its own selection and attaches either way.
+        assert_eq!(
+            crate::load(RUNNER)
+                .unwrap()
+                .settings
+                .homeboy_path
+                .as_deref(),
+            selected.to_str()
+        );
+        let session = crate::connection::read_session(RUNNER).unwrap().unwrap();
+        assert_eq!(session.remote_daemon_lease_id.as_deref(), Some(NEW_LEASE));
+        assert_eq!(session.local_url, Some(fixture.daemon.url()));
     });
 }

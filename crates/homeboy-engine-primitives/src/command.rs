@@ -49,8 +49,6 @@ const EXECUTION_PROTOCOL_COMPLETE: u8 = 0;
 #[cfg(target_os = "linux")]
 const EXECUTION_PROTOCOL_INCOMPLETE: u8 = 1;
 #[cfg(target_os = "linux")]
-const EXECUTION_PROTOCOL_INCOMPLETE_NO_ROOT: u8 = 2;
-#[cfg(target_os = "linux")]
 const PROTOCOL_TERM_DELIVERED: u8 = 1 << 6;
 #[cfg(target_os = "linux")]
 const PROTOCOL_KILL_DELIVERED: u8 = 1 << 7;
@@ -2681,10 +2679,14 @@ fn execution_supervisor_loop(
     let mut poll = Duration::from_millis(1);
 
     loop {
+        let mut adopted_unsignalled = false;
         loop {
             let mut status = 0;
             let reaped = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
             if reaped > 0 {
+                // Its children are ours now, and may have left the root's
+                // group, so no earlier signal reached them.
+                adopted_unsignalled = true;
                 if reaped == root_pid as libc::pid_t {
                     root_wait_status = status;
                     root_reaped = true;
@@ -2733,13 +2735,15 @@ fn execution_supervisor_loop(
                 } else {
                     PROCESS_TREE_KILL_GRACE
                 });
-            } else {
-                let tag = if root_reaped {
-                    EXECUTION_PROTOCOL_INCOMPLETE
-                } else {
-                    EXECUTION_PROTOCOL_INCOMPLETE_NO_ROOT
-                };
-                supervisor_finish(protocol_write_fd, tag | delivered, root_wait_status);
+            } else if root_reaped && !adopted_unsignalled {
+                // Until the root is reaped, its descendants outside its group
+                // are not ours to signal. Leaving earlier would abandon them;
+                // the controller bounds its own wait.
+                supervisor_finish(
+                    protocol_write_fd,
+                    EXECUTION_PROTOCOL_INCOMPLETE | delivered,
+                    root_wait_status,
+                );
             }
         }
 
@@ -3017,9 +3021,6 @@ fn read_execution_protocol_outcome(fd: RawFd) -> io::Result<ExecutionOutcome> {
                 signals,
             })
         }
-        EXECUTION_PROTOCOL_INCOMPLETE_NO_ROOT => Err(io::Error::other(
-            "execution owner cleanup did not complete before root status was observed",
-        )),
         tag => Err(io::Error::other(format!(
             "execution owner protocol tag {tag} is invalid"
         ))),
@@ -5178,6 +5179,55 @@ mod tests {
         assert!(saved.exists(), "workload was killed during its TERM grace");
         assert_eq!(outcome.cleanup, ExecutionCleanup::Complete);
         assert_eq!(outcome.root_status.code(), Some(0));
+    }
+
+    /// A descendant that left the root's process group is only signalled once
+    /// the supervisor adopts it. A supervisor descheduled past its kill
+    /// deadline just after killing the root used to adopt the descendant and
+    /// exit in the same pass, leaving it running.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stalled_supervisor_kills_descendant_adopted_after_its_deadline() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let pid_file = temp.path().join("descendant.pid");
+        let mut command = Command::new("sh");
+        // The descendant ends with the tempdir if cleanup misses it.
+        command
+            .args([
+                "-c",
+                "setsid sh -c 'echo $$ > \"$PID_FILE\"; while [ -e \"$PID_FILE\" ]; do sleep 0.05; done' & wait",
+            ])
+            .env("PID_FILE", &pid_file);
+        let mut owner = ExecutionOwner::spawn(&mut command).expect("spawn owner");
+        let identity = owner.identity();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let wait_until = |what: &str, condition: &dyn Fn() -> bool| {
+            while !condition() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let descendant = || {
+            std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|pid| pid.trim().parse::<u32>().ok())
+        };
+        wait_until("descendant started", &|| descendant().is_some());
+        let descendant = descendant().expect("descendant pid");
+
+        // A stopped root cannot act on TERM, so only the kill phase ends it.
+        signal_pid(identity.root_pid, libc::SIGSTOP).expect("stop root");
+        // Controller loss has the shortest graces.
+        owner.guard.close_liveness_write();
+        wait_until("root killed", &|| !process_is_running(identity.root_pid));
+        signal_pid(identity.wait_pid, libc::SIGSTOP).expect("stall supervisor");
+        thread::sleep(CONTROLLER_LOSS_KILL_GRACE * 2);
+        signal_pid(identity.wait_pid, libc::SIGCONT).expect("resume supervisor");
+        let _ = owner.drain_and_reap();
+
+        wait_until("descendant adopted after the deadline was killed", &|| {
+            !process_is_running(descendant)
+        });
     }
 
     #[cfg(unix)]

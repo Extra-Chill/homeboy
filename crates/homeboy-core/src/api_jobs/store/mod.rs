@@ -442,9 +442,7 @@ pub(crate) struct StoredJob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) local_child: Option<LocalChildExecution>,
     /// Daemon scope that created or admitted this job (#16104). Records
-    /// persisted before scopes existed carry none. Startup adopts every
-    /// non-terminal scope-less controller under the exclusive owner lock,
-    /// regardless of lease identity.
+    /// persisted before scopes existed carry none and belong to no daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) daemon_scope: Option<DaemonScope>,
 }
@@ -1333,9 +1331,7 @@ impl JobStore {
     /// expires, recovers, delivers, or waits on another scope's job. A
     /// service-managed daemon first moves a proven-dead scope's jobs into its
     /// own (`adopt_scope_jobs`).
-    /// Startup adopts every non-terminal scope-less controller into this scope
-    /// under the exclusive owner lock, regardless of lease identity. A store
-    /// opened without a scope acts only for scope-less records.
+    /// A store opened without a scope acts only for scope-less records.
     pub(super) fn owns(&self, stored: &StoredJob) -> bool {
         stored.daemon_scope == self.daemon_scope
     }
@@ -3779,16 +3775,17 @@ impl JobStore {
                     && PendingAdmission::reason_of(data) == reason.map(String::as_str)
             })
         });
+        let gate_host = crate::lab_capacity::GateHost::observe();
         let mut queued = inner
             .jobs
             .values()
             .filter(|candidate| self.owns(candidate) && candidate.job.status == JobStatus::Queued)
-            .map(|candidate| (candidate.job.created_at_ms, candidate.job.id))
+            .map(|candidate| gate_weight::queue_rank(candidate, gate_host.cpus))
             .collect::<Vec<_>>();
         queued.sort();
         let position = queued
             .iter()
-            .position(|(_, id)| *id == job_id)
+            .position(|(_, _, id)| *id == job_id)
             .map(|index| index + 1);
         let reservation = stored
             .events
@@ -3810,7 +3807,6 @@ impl JobStore {
                     .or_else(|| reservation.map(|_| "reservation")),
             )
         };
-        let gate_host = crate::lab_capacity::GateHost::observe();
         let gate_weight = Self::gate_weight_evidence(&stored, &gate_host);
         let mut holders = if gate_weight.is_null() {
             Vec::new()

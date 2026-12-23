@@ -452,7 +452,7 @@ pub struct VerifyGateArgs {
     /// its measured demand (e.g. `--verify-weight "16=cargo test --workspace"`).
     /// COMMAND matches a `--verify`/`--private-verify` command exactly.
     /// Unmeasured, undeclared gates reserve `HOMEBOY_LAB_GATE_CPU_WEIGHT`
-    /// (default 8). Repeatable.
+    /// (default 3). Repeatable.
     #[arg(long = "verify-weight", value_name = "CPUS=COMMAND", value_parser = parse_verify_weight)]
     pub verify_weight: Vec<(usize, String)>,
     /// Durable source metadata emitted by Homeboy-generated promotion commands.

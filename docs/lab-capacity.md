@@ -141,8 +141,9 @@ The weight comes from one model that local admission also uses:
   same identity the gate baseline uses, without the base. A gate's weight is
   the p90 of its last 20 runs, rounded up and clamped to `[1, cpus]`.
 - **Default**: a gate never measured reserves `HOMEBOY_LAB_GATE_CPU_WEIGHT` from
-  the controller's environment, or a conservative 8 CPUs (a multi-core test
-  suite) when that is unset.
+  the controller's environment, or 3 CPUs (the measured p90 of unseen gates,
+  rounded up) when that is unset. The load and pressure holds guard against an
+  unseen gate that turns out to be heavier.
 
 The runner clamps every weight to its CPU count. Direct jobs that declare no
 weight hold only their child slot.
@@ -150,9 +151,11 @@ weight hold only their child slot.
 The daemon holds a new gate while gates already running would reserve more than
 the runner's CPUs with it (`pending_admission_reason: gate_cpu_weight`), or while
 the measured one-minute load exceeds the CPU count (`gate_load`). An idle gate
-lane always admits one gate. Held gates start in arrival order; a gate behind an
-earlier waiting gate reports `gate_queue`. The check runs again inside the child
-reservation transaction, so admitted weight never exceeds the CPU count.
+lane always admits one gate. Held gates start by `HOMEBOY_LAB_PRIORITY` lane
+(`high` before `normal`), then in arrival order. A gate behind a higher-ranked
+waiting gate reports `gate_queue`, and `queue_position` uses the same order. The
+check runs again inside the child reservation transaction, so admitted weight
+never exceeds the CPU count.
 
 A light gate is one with a measured weight of 1 and a p90 wall time under 60
 seconds, such as a JSON check or a lint of a few files. Light gates ride their

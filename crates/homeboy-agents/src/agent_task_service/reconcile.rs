@@ -206,8 +206,6 @@ pub(crate) enum ReconcileVerdict {
     ExpireAdmission,
     /// Cancel the run through the lifecycle cancel path.
     Cancel { reason: String },
-    /// Runner ownership is not authoritatively released; refuse to act.
-    Refuse { reason: String },
 }
 
 /// Evidence a [`ReconcileVerdict`] is decided from, gathered once per record.
@@ -217,9 +215,6 @@ pub(crate) struct ReconcileEvidence {
     pub liveness: AgentTaskLiveness,
     pub stale_reason: Option<String>,
     pub runner_job: Option<agent_task_lifecycle::RunnerJobEvidence>,
-    /// A runner job no longer blocks local action: its runner is removed or
-    /// idle for an ownerless zero-artifact record.
-    pub runner_released: bool,
     pub orphaned_admission: bool,
     pub expired_admission: bool,
 }
@@ -252,15 +247,6 @@ impl ReconcileEvidence {
             runner_job: actionable
                 .then(|| agent_task_lifecycle::observe_runner_job_in_store(store, record))
                 .flatten(),
-            runner_released: !actionable
-                || record
-                    .runner_id()
-                    .filter(|_| record.runner_job_id().is_some())
-                    .is_none_or(|runner_id| {
-                        agent_task_lifecycle::runner_authority(runner_id)
-                            == agent_task_lifecycle::RunnerAuthority::Removed
-                            || record.is_locally_reconcilable_after_runner_idle()
-                    }),
         }
     }
 }
@@ -350,28 +336,15 @@ pub(crate) fn reconcile_verdict(
     {
         return ReconcileVerdict::RunnerOwned { reason: None };
     }
-    // A stale projection never proves its runner job is gone. The job is live,
-    // heartbeating, or simply unverifiable, so its owning daemon settles it.
-    if let Some(runner_job) = evidence
-        .runner_job
-        .as_ref()
-        .filter(|runner_job| !runner_job.permits_cancellation())
+    // A stale projection never proves its runner job is gone. Unless evidence
+    // shows that exact job ended, its owning daemon settles it; a job without
+    // evidence is never cancelled.
+    let runner_job = evidence.runner_job.as_ref();
+    if record.runner_job_id().is_some()
+        && !runner_job.is_some_and(|runner_job| runner_job.permits_cancellation())
     {
         return ReconcileVerdict::RunnerOwned {
-            reason: Some(runner_job.reason),
-        };
-    }
-    // This guard protects work a runner is actually executing. A submission
-    // that never produced a runner job identity has no remote owner to defer
-    // to, so refusing it would strand the record as permanently unreconcilable.
-    if let Some(runner_id) = record
-        .runner_id()
-        .filter(|_| record.runner_job_id().is_some() && !evidence.runner_released)
-    {
-        return ReconcileVerdict::Refuse {
-            reason: format!(
-                "runner `{runner_id}` ownership is not authoritatively removed; reconcile it through homeboy runner reconcile {runner_id}"
-            ),
+            reason: runner_job.map(|runner_job| runner_job.reason),
         };
     }
     // A queued Cook admission is durable daemon work, never an ownerless
@@ -386,54 +359,28 @@ pub(crate) fn reconcile_verdict(
     // The runner job, when there is one, was verified gone or terminal above.
     // Name that evidence, not the projection.
     ReconcileVerdict::Cancel {
-        reason: evidence
-            .runner_job
-            .as_ref()
+        reason: runner_job
             .map(|runner_job| runner_job.reason.to_string())
             .or_else(|| evidence.stale_reason.clone())
             .unwrap_or_else(|| format!("reconciled stale-{} run", evidence.liveness.as_str())),
     }
 }
 
-/// Read back the durable record and its runner projection after an apply. A
-/// successful reconcile must mean the selected record is no longer a blocking
-/// projection, not merely that its cancellation write returned.
+/// Read back the durable record after an apply. A successful reconcile must
+/// mean the record is terminal, not merely that its write returned. The verdict
+/// already proved any runner job ended, so the runner is not consulted again.
 fn verified_reconciled_status(
     lifecycle_store: &LifecycleStore,
     run_id: &str,
 ) -> Result<AgentTaskRunRecord> {
     let record = rooted_status(lifecycle_store, run_id, true)?;
-    // Only an accepted runner job leaves a projection behind. A submission that
-    // never obtained a job identity has nothing for the runner to resolve, so
-    // requiring an Idle report would make it permanently unreconcilable.
-    let runner_projection_resolved = record.runner_job_id().is_none()
-        || record.runner_id().is_none_or(|runner_id| {
-            agent_task_lifecycle::runner_authority(runner_id)
-                == agent_task_lifecycle::RunnerAuthority::Removed
-                || agent_task_lifecycle::runner_live_job_authority(runner_id)
-                    == agent_task_lifecycle::RunnerLiveJobAuthority::Idle
-        });
-    verify_reconciled_postcondition(&record, runner_projection_resolved)?;
-    Ok(record)
-}
-
-pub(super) fn verify_reconciled_postcondition(
-    record: &AgentTaskRunRecord,
-    runner_projection_resolved: bool,
-) -> Result<()> {
-    if record.state().is_terminal() && runner_projection_resolved {
-        return Ok(());
+    if record.state().is_terminal() {
+        return Ok(record);
     }
-
     Err(Error::internal_unexpected(format!(
-        "agent-task reconciliation did not satisfy its postcondition for `{}`: durable state is {}, unresolved projection remains {}",
+        "agent-task reconciliation did not satisfy its postcondition for `{}`: durable state is {}",
         record.run_id,
         run_state_label(record.state()),
-        if !runner_projection_resolved {
-            "on the runner"
-        } else {
-            "non-terminal"
-        },
     )))
 }
 
@@ -905,7 +852,6 @@ fn apply_verdict(
     Ok(match verdict {
         ReconcileVerdict::Live | ReconcileVerdict::RunnerOwned { .. } => ("no-op", state, None),
         _ if dry_run => ("would-reconcile", state, None),
-        ReconcileVerdict::Refuse { reason } => ("failed", state, Some(reason.clone())),
         ReconcileVerdict::ExpireAdmission => {
             match agent_task_lifecycle::expire_detached_cook_admission_in_store(store, run_id) {
                 Ok(true) => verified(state),
@@ -1032,7 +978,6 @@ mod tests {
             liveness,
             stale_reason: Some("missing_runner_pid".to_string()),
             runner_job: None,
-            runner_released: true,
             orphaned_admission: false,
             expired_admission: false,
         }
@@ -1110,28 +1055,31 @@ mod tests {
     }
 
     #[test]
-    fn verdict_refuses_runner_jobs_whose_runner_is_not_released() {
+    fn verdict_cancels_a_runner_job_only_with_evidence_that_it_ended() {
+        use agent_task_lifecycle::RunnerJobObservation as Observation;
         with_isolated_home(|_| {
-            let record = verdict_record("verdict-refuse", |record| {
+            let record = verdict_record("verdict-runner-job", |record| {
                 record.set_runner_binding_for_test(Some("lab"), Some("job-1"));
             });
-            let mut evidence = verdict_evidence(AgentTaskLiveness::Stale);
-            evidence.runner_job = Some(runner_job_evidence(
-                agent_task_lifecycle::RunnerJobObservation::Terminal,
-            ));
-            evidence.runner_released = false;
-            let verdict = reconcile_verdict(&record, &evidence);
-            assert!(
-                matches!(&verdict, ReconcileVerdict::Refuse { reason } if reason.contains("runner `lab`")),
-                "{verdict:?}"
-            );
-            evidence.runner_released = true;
-            assert_eq!(
-                reconcile_verdict(&record, &evidence),
-                ReconcileVerdict::Cancel {
-                    reason: "runner_job_terminal".to_string()
-                }
-            );
+            for (observation, expected) in [
+                (None, ReconcileVerdict::RunnerOwned { reason: None }),
+                (
+                    Some(Observation::Unverifiable),
+                    ReconcileVerdict::RunnerOwned {
+                        reason: Some("runner_job_unverifiable"),
+                    },
+                ),
+                (
+                    Some(Observation::Terminal),
+                    ReconcileVerdict::Cancel {
+                        reason: "runner_job_terminal".to_string(),
+                    },
+                ),
+            ] {
+                let mut evidence = verdict_evidence(AgentTaskLiveness::Stale);
+                evidence.runner_job = observation.map(runner_job_evidence);
+                assert_eq!(reconcile_verdict(&record, &evidence), expected);
+            }
         });
     }
 
@@ -2557,7 +2505,7 @@ mod tests {
     }
 
     #[test]
-    fn fleet_reconcile_names_a_terminal_runner_job() {
+    fn fleet_reconcile_cancels_a_terminal_job_of_a_configured_runner() {
         with_isolated_home(|_| {
             register_orchestration_driver();
             let jobs = local_job_store();
@@ -2566,7 +2514,7 @@ mod tests {
             jobs.cancel(job.id, "runner job ended")
                 .expect("runner job terminal");
             let _runner = agent_task_lifecycle::RunnerContinuationTestGuard::install(Box::new(
-                super::super::tests::RunnerAuthorityFixture::removed(),
+                super::super::tests::RunnerAuthorityFixture::configured_disconnected(),
             ));
             let run_id = "reconcile-terminal-runner-job";
             stale_runner_backed_run(run_id, &job.id.to_string());

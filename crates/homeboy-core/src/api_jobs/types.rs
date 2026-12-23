@@ -318,10 +318,6 @@ pub struct DaemonLeaseJobDiagnostics {
     /// by generic child reconciliation before its retained outcome is observed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preserved_controller_job_ids: Vec<Uuid>,
-    /// Running jobs with no recorded child identity, left untouched until an
-    /// operator runs `homeboy daemon recover --attest-absent`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub needs_attestation_job_ids: Vec<Uuid>,
 }
 
 /// Read-only recovery evidence for one active daemon job.
@@ -407,7 +403,6 @@ impl DaemonLeaseJobDiagnostics {
             .saturating_sub(self.protected_count())
             .saturating_sub(self.preserved_remote_job_ids.len())
             .saturating_sub(self.preserved_controller_job_ids.len())
-            .saturating_sub(self.needs_attestation_job_ids.len())
     }
 }
 
