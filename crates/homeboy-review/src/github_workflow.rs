@@ -106,7 +106,8 @@ pub fn plan(
     let diff_base = base.as_deref().unwrap_or_else(|| fallback_diff_base(root));
     let changed_files = match files {
         Some(files) => files,
-        None => changed_paths(root, diff_base)?,
+        // GitHub path filters match deletions and both sides of a rename.
+        None => git::get_changes_since(&root.to_string_lossy(), diff_base)?.all_paths(),
     };
     let mut plan = WorkflowPlan {
         base_ref: diff_base.to_owned(),
@@ -164,40 +165,6 @@ fn fallback_diff_base(root: &Path) -> &'static str {
     } else {
         "HEAD"
     }
-}
-
-// Workflow filters care about deletions and both sides of renames, unlike
-// Homeboy's lintable-file diff. Compare the worktree with the PR merge base.
-fn changed_paths(root: &Path, base: &str) -> Result<Vec<String>> {
-    let merge_base = git::resolve_merge_base(&root.to_string_lossy(), base)?;
-    let commands: [&[&str]; 2] = [
-        &[
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            &merge_base,
-            "--",
-        ],
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    ];
-    let mut files = Vec::new();
-    for args in commands {
-        let output = git::run_git_output(root, args, "resolve workflow changed paths")?;
-        if !output.status.success() {
-            return Err(Error::git_command_failed(
-                String::from_utf8_lossy(&output.stderr).trim(),
-            ));
-        }
-        files.extend(
-            String::from_utf8_lossy(&output.stdout)
-                .split_terminator('\0')
-                .map(str::to_owned),
-        );
-    }
-    files.sort();
-    files.dedup();
-    Ok(files)
 }
 
 fn pull_request(workflow: &Value) -> Option<&Value> {

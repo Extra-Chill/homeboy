@@ -85,10 +85,9 @@ pub fn run_lint_fix(request: LintFixRequest) -> homeboy_core::Result<LintFixRun>
     ensure_clean_enough_for_write(&request)?;
 
     let changed_since_files = match (&request.selected_files, request.changed_since.as_deref()) {
-        (None, Some(git_ref)) => Some(git::get_files_changed_since(
-            &request.root.to_string_lossy(),
-            git_ref,
-        )?),
+        (None, Some(git_ref)) => {
+            Some(git::get_changes_since(&request.root.to_string_lossy(), git_ref)?.lintable_paths())
+        }
         _ => None,
     };
 

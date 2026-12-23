@@ -62,7 +62,7 @@ pub(super) fn resolve_scoped_lint_runs(
     } else if let Some(ref git_ref) = args.changed_since {
         let changed_files = match &args.precomputed_changed_files {
             Some(files) => files.clone(),
-            None => git::get_files_changed_since(&component.local_path, git_ref)?,
+            None => git::get_changes_since(&component.local_path, git_ref)?.lintable_paths(),
         };
 
         let changed_files = component_scoped_changed_files(component, changed_files);

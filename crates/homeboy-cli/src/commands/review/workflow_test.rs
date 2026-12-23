@@ -53,7 +53,7 @@ pub(crate) fn resolve(args: &TestArgs) -> Result<Option<(std::path::PathBuf, Wor
         &root,
         &source.component_id,
         args.changed.changed_since(),
-        args.changed.resolve()?,
+        args.changed.resolve()?.map(|changes| changes.all_paths()),
         !configured,
     )?;
     Ok(select_plan(plan, configured, args.preview || args.preflight_only).map(|plan| (root, plan)))

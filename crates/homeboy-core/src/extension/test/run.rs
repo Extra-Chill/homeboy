@@ -15,6 +15,7 @@ use homeboy_core::component::Component;
 use homeboy_core::engine::run_dir::{self, RunDir};
 use homeboy_core::error::{Error, ErrorCode};
 use homeboy_core::finding::HomeboyFinding;
+use homeboy_core::git::ChangeSet;
 use homeboy_core::observation::homeboy_findings_from_test_analysis_input;
 use homeboy_core::validation_progress::{write_command_artifact, ValidationProgressRecorder};
 use homeboy_engine_primitives::baseline::BaselineFlags;
@@ -54,7 +55,7 @@ pub struct TestRunWorkflowArgs {
     pub analyze: bool,
     pub baseline_flags: BaselineFlags,
     pub changed_since: Option<String>,
-    pub precomputed_changed_files: Option<Vec<String>>,
+    pub precomputed_changed_files: Option<ChangeSet>,
     pub json_summary: bool,
     pub restore_checkout: bool,
     pub ci_env: Vec<(String, String)>,
@@ -1425,10 +1426,8 @@ fn run_main_test_workflow_inner(
 ) -> homeboy_core::Result<TestRunWorkflowResult> {
     let planned_changed_scope = if let Some(ref git_ref) = args.changed_since {
         Some(match args.precomputed_changed_files.as_ref() {
-            Some(changed_files) => crate::extension::test::compute_changed_test_scope_for_files(
-                component,
-                git_ref,
-                changed_files,
+            Some(changes) => crate::extension::test::compute_changed_test_scope_for_files(
+                component, git_ref, changes,
             )?,
             None => compute_changed_test_scope(component, git_ref)?,
         })
@@ -4420,8 +4419,9 @@ mod tests {
                 let _ = std::fs::remove_file(&marker);
                 let mut args = fixture_workflow_args(&component);
                 args.changed_since = Some("base".to_string());
-                args.precomputed_changed_files =
-                    Some(changed_files.iter().map(|file| file.to_string()).collect());
+                args.precomputed_changed_files = Some(ChangeSet::from_edited_paths(
+                    changed_files.iter().map(|file| file.to_string()),
+                ));
                 args.ci_env = vec![
                     (TEST_INVENTORY_ONLY_ENV.to_string(), "1".to_string()),
                     (
@@ -4540,7 +4540,8 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
             let run_dir = RunDir::create().expect("run directory");
             let mut args = fixture_workflow_args(&component);
             args.changed_since = Some("base".to_string());
-            args.precomputed_changed_files = Some(vec!["README.md".to_string()]);
+            args.precomputed_changed_files =
+                Some(ChangeSet::from_edited_paths(["README.md".to_string()]));
             args.ci_env = vec![
                 (TEST_INVENTORY_ONLY_ENV.to_string(), "1".to_string()),
                 (
@@ -4597,8 +4598,10 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
                 zero_scope_fixture_component(home.path(), source.path(), "zero-scope-fast-path");
             let mut args = fixture_workflow_args(&component);
             args.changed_since = Some("base".to_string());
-            args.precomputed_changed_files =
-                Some(vec!["README.md".to_string(), "docs/guide.md".to_string()]);
+            args.precomputed_changed_files = Some(ChangeSet::from_edited_paths([
+                "README.md".to_string(),
+                "docs/guide.md".to_string(),
+            ]));
 
             let result = run_main_test_workflow(
                 &component,
@@ -4718,8 +4721,9 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
                 let _ = std::fs::remove_file(&marker);
                 let mut args = fixture_workflow_args(&component);
                 args.changed_since = Some("base".to_string());
-                args.precomputed_changed_files =
-                    Some(changed.iter().map(|file| file.to_string()).collect());
+                args.precomputed_changed_files = Some(ChangeSet::from_edited_paths(
+                    changed.iter().map(|file| file.to_string()),
+                ));
 
                 let result = run_main_test_workflow(
                     &component,
@@ -4772,7 +4776,8 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
             );
             let mut args = fixture_workflow_args(&component);
             args.changed_since = Some("HEAD".to_string());
-            args.precomputed_changed_files = Some(vec!["src/lib.rs".to_string()]);
+            args.precomputed_changed_files =
+                Some(ChangeSet::from_edited_paths(["src/lib.rs".to_string()]));
 
             let result = run_main_test_workflow(
                 &component,
@@ -4883,7 +4888,7 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
     ) -> TestRunWorkflowArgs {
         let mut args = fixture_workflow_args(component);
         args.changed_since = Some("base".to_string());
-        args.precomputed_changed_files = Some(changed_files.to_vec());
+        args.precomputed_changed_files = Some(ChangeSet::from_edited_paths(changed_files.to_vec()));
         args
     }
 

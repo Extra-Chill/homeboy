@@ -343,8 +343,12 @@ local component.
 ## Scope flags
 
 - `--changed-since <REF>`: Scope lint and test to changes since this git ref
-  (branch, tag, or SHA). Triple-dot diff against `HEAD`, excludes deletes, and
-  handles shallow CI clones automatically. Mutually exclusive with `--changed-only`.
+  (branch, tag, or SHA). Triple-dot diff against `HEAD` that handles shallow
+  CI clones automatically. Mutually exclusive with `--changed-only`. Lint skips
+  deleted files and files renamed without edits. Test scope counts a deleted file
+  and both paths of a rename as changed, so a deleted script runs the full suite,
+  and deleted source that no selected test covers does too. A deleted test is
+  never selected to run.
   Rust test-support files such as `src/test_support.rs` select the owning crate's
   tests. When changed source maps to no tests, `review test` runs the full suite
   instead. Only documentation can skip test execution: Markdown and similar

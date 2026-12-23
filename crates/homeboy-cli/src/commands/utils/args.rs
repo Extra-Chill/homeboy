@@ -11,6 +11,7 @@ use clap::{Arg, ArgAction, Args, Command, CommandFactory, Parser};
 use crate::cli_surface::{Cli, Commands};
 use crate::command_capability::argv_separator_index;
 use homeboy::core::component::{self, Component};
+use homeboy::core::git::ChangeSet;
 use homeboy::core::scope::{Scope, ScopeKind};
 
 pub(crate) const EXPLICIT_PASSTHROUGH_SENTINEL: &str = "__homeboy_explicit_passthrough__";
@@ -697,9 +698,10 @@ pub struct ChangedSinceArgs {
 
     /// Caller-injected changeset. Not a CLI surface — `review` and the Lab
     /// handoff populate this so a downstream phase reuses one `git diff`
-    /// instead of recomputing it per stage.
+    /// instead of recomputing it per stage. Lint reads its lintable paths; test
+    /// scope reads all of it.
     #[arg(skip)]
-    pub precomputed_changed_files: Option<Vec<String>>,
+    pub precomputed_changed_files: Option<ChangeSet>,
 }
 
 impl ChangedSinceArgs {
@@ -713,11 +715,11 @@ impl ChangedSinceArgs {
         self.changed_since.is_some() || self.precomputed_changed_files.is_some()
     }
 
-    /// Resolve the effective changed-file list for this run.
+    /// Resolve the effective change set for this run.
     ///
     /// A caller-injected changeset always wins; there is no Lab payload at
     /// this layer.
-    pub fn resolve(&self) -> homeboy::core::Result<Option<Vec<String>>> {
+    pub fn resolve(&self) -> homeboy::core::Result<Option<ChangeSet>> {
         Ok(self.precomputed_changed_files.clone())
     }
 }
@@ -744,30 +746,30 @@ impl LabChangedScopeArgs {
         self.since.is_scoped() || self.lab_changed_files_json.is_some()
     }
 
-    /// Resolve the effective changed-file list for this run.
+    /// Resolve the effective change set for this run.
     ///
     /// Precedence: caller-injected changeset, then the Lab handoff payload.
     /// This replaces the two byte-identical `changed_files_from_args`
     /// helpers that lived in `lint.rs` and `test.rs`.
-    pub fn resolve(&self) -> homeboy::core::Result<Option<Vec<String>>> {
+    pub fn resolve(&self) -> homeboy::core::Result<Option<ChangeSet>> {
         if self.since.precomputed_changed_files.is_some() {
             return Ok(self.since.precomputed_changed_files.clone());
         }
         self.lab_changed_files_json
             .as_deref()
-            .map(parse_lab_changed_files_json)
+            .map(|raw| parse_lab_changed_files_json(raw).map(ChangeSet::from_edited_paths))
             .transpose()
     }
 
     pub(crate) fn resolve_for_source(
         &self,
         source: &std::path::Path,
-    ) -> homeboy::core::Result<Option<Vec<String>>> {
+    ) -> homeboy::core::Result<Option<ChangeSet>> {
         if let Some(files) = self.resolve()? {
             return Ok(Some(files));
         }
         match (self.changed_since(), gate_diff_head()) {
-            (Some(base), Some(head)) => homeboy::core::git::get_committed_files_changed_between(
+            (Some(base), Some(head)) => homeboy::core::git::get_committed_changes_between(
                 &source.to_string_lossy(),
                 base,
                 &head,
@@ -806,8 +808,8 @@ impl ChangedScopeArgs {
         !self.is_scoped()
     }
 
-    /// Resolve the effective changed-file list for this run.
-    pub fn resolve(&self) -> homeboy::core::Result<Option<Vec<String>>> {
+    /// Resolve the effective change set for this run.
+    pub fn resolve(&self) -> homeboy::core::Result<Option<ChangeSet>> {
         self.lab.resolve()
     }
 }
@@ -836,7 +838,7 @@ pub(crate) fn parse_lab_changed_files_json(raw: &str) -> homeboy::core::Result<V
 
 #[cfg(test)]
 mod changed_scope_tests {
-    use super::{ChangedScopeArgs, ChangedSinceArgs, LabChangedScopeArgs};
+    use super::{ChangeSet, ChangedScopeArgs, ChangedSinceArgs, LabChangedScopeArgs};
     use clap::Parser;
 
     #[derive(Parser)]
@@ -877,13 +879,14 @@ mod changed_scope_tests {
         };
         assert_eq!(
             args.resolve().expect("lab payload resolves"),
-            Some(vec!["from-lab.rs".to_string()])
+            Some(ChangeSet::from_edited_paths(["from-lab.rs".to_string()]))
         );
 
-        args.since.precomputed_changed_files = Some(vec!["injected.rs".to_string()]);
+        args.since.precomputed_changed_files =
+            Some(ChangeSet::from_edited_paths(["injected.rs".to_string()]));
         assert_eq!(
             args.resolve().expect("precomputed wins"),
-            Some(vec!["injected.rs".to_string()])
+            Some(ChangeSet::from_edited_paths(["injected.rs".to_string()]))
         );
     }
 
