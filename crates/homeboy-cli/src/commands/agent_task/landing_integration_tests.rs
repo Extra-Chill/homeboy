@@ -129,6 +129,9 @@ fn run_ordered_ship(closed: bool, skip_blocked: bool) -> (Value, i32, Vec<String
 
 /// Run Ship against a fake forge. `files` toggle forge behavior, `merged_before`
 /// advances the base tip before Ship starts, and `children` are PRs 1..=n.
+/// Returned actions hold each update and merge, and `wait` where Ship sat out a
+/// poll interval; the interval itself does not pass, since only Ship's own
+/// reads and actions change the fake forge.
 #[cfg(unix)]
 fn run_ship(
     flags: &[&str],
@@ -136,7 +139,9 @@ fn run_ship(
     merged_before: usize,
     children: usize,
 ) -> (Value, i32, Vec<String>) {
+    use super::super::{AgentTaskArgs, AgentTaskCommand};
     use homeboy::core::test_support::EnvVarGuard;
+    use std::io::Write;
 
     // Model a base that changes with each merge. A branch update creates a
     // real-looking merge lineage, so Ship must authenticate each updated head.
@@ -226,10 +231,20 @@ esac
             publish(&cook, number);
             argv.extend(["--child".to_string(), format!("{cook}={}", pr(number))]);
         }
-        let Commands::AgentTask(args) = Cli::try_parse_from(argv).unwrap().command else {
+        let Commands::AgentTask(AgentTaskArgs {
+            command: AgentTaskCommand::Ship(args),
+        }) = Cli::try_parse_from(argv).unwrap().command
+        else {
             unreachable!()
         };
-        let (result, code) = super::super::run(args).unwrap();
+        let (result, code) = super::land_with(args, |_| {
+            let mut actions = std::fs::OpenOptions::new()
+                .append(true)
+                .open(root.join("actions"))
+                .unwrap();
+            writeln!(actions, "wait").unwrap();
+        })
+        .unwrap();
         let actions = std::fs::read_to_string(root.join("actions")).unwrap();
         (result, code, actions.lines().map(str::to_string).collect())
     })
@@ -240,14 +255,22 @@ esac
 fn ordered_ship_refreshes_each_green_child_only_on_its_turn() {
     let (result, code, actions) = run_ordered_ship(false, false);
     assert_eq!(code, 0, "{result}");
+    // Each request to GitHub is followed by a wait, but a confirmed merge hands
+    // the turn to the next child without one.
     assert_eq!(
         actions,
         [
+            "wait",
             "merge 1",
+            "wait",
             "update 2 base-1",
+            "wait",
             "merge 2",
+            "wait",
             "update 3 base-2",
-            "merge 3"
+            "wait",
+            "merge 3",
+            "wait"
         ]
     );
     let children = result["children"].as_array().unwrap();
@@ -270,7 +293,17 @@ fn ordered_ship_stops_on_a_block_unless_skipping_is_explicit() {
         assert_eq!(blocked["state"], "blocked");
         assert_eq!(blocked["operator_reason"], "PR is closed without merging");
         if skip {
-            assert_eq!(actions, ["merge 2", "update 3 base-1", "merge 3"]);
+            assert_eq!(
+                actions,
+                [
+                    "merge 2",
+                    "wait",
+                    "update 3 base-1",
+                    "wait",
+                    "merge 3",
+                    "wait"
+                ]
+            );
         } else {
             assert!(actions.is_empty(), "{actions:?}");
             assert_eq!(result["children"][1]["timed_out"], false);
@@ -292,7 +325,16 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
             &[],
             &["busy"],
             1,
-            &["update 1 base-4", "merge 1"],
+            &[
+                "wait",
+                "wait",
+                "wait",
+                "wait",
+                "update 1 base-4",
+                "wait",
+                "merge 1",
+                "wait",
+            ],
             green,
         ),
         (
@@ -300,7 +342,17 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
             &["--ordered"],
             &[],
             2,
-            &["update 1 base-1", "merge 1", "update 2 base-2", "merge 2"],
+            &[
+                "wait",
+                "update 1 base-1",
+                "wait",
+                "merge 1",
+                "wait",
+                "update 2 base-2",
+                "wait",
+                "merge 2",
+                "wait",
+            ],
             green,
         ),
         (
@@ -308,7 +360,7 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
             &[],
             &[],
             1,
-            &["update 1 base-1", "merge 1"],
+            &["wait", "update 1 base-1", "wait", "merge 1", "wait"],
             green,
         ),
         (
@@ -316,7 +368,8 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
             &[],
             &["red"],
             1,
-            &["update 1 base-1", "merge 1"],
+            // The updated head's checks start pending.
+            &["update 1 base-1", "wait", "wait", "merge 1", "wait"],
             failed,
         ),
     ];
@@ -338,7 +391,7 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
     // Without an update budget the stale head is blocked, never merged.
     let (result, code, actions) = run_ship(&["--max-updates", "0"], &[], 1, 1);
     assert_eq!(code, 1);
-    assert!(actions.is_empty(), "{actions:?}");
+    assert_eq!(actions, ["wait"]);
     let child = &result["children"][0];
     assert_eq!(child["state"], "blocked");
     assert!(child["operator_reason"]
