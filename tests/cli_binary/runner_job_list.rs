@@ -74,6 +74,7 @@ fn runner_job_list_real_binary_renders_filters_json_and_output_file() {
             .len(),
         2
     );
+    assert_eq!(json_envelope["data"]["jobs"][0]["owner"], RUNNER_ID);
 
     let output_path = context.root().join("job-list-output.json");
     let output_file_command = context
@@ -313,8 +314,9 @@ fn runner_job(job_id: &str, status: &str, command: &str) -> Value {
         "updated_at_ms": 2,
         "elapsed_ms": 1,
         "heartbeat_age_ms": 0,
+        // A runner on an older release still sends its claim fields.
         "claim_id": format!("claim-{job_id}"),
-        "claimed_by_runner_id": RUNNER_ID,
+        "claimed_by_runner_id": "claiming-runner",
         "claimed_at_ms": 1,
         "durable_run_id": format!("run-{job_id}")
     })

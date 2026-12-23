@@ -38,8 +38,8 @@ pub use summary::{active_runner_job_run_summary, active_runner_job_run_summary_i
 pub use types::{
     ActiveRunnerJobRunSummary, ActiveRunnerJobSummary, DaemonActiveJobRecoveryDisposition,
     DaemonActiveJobRecoveryEvidence, DaemonLeaseJobDiagnostics, DaemonLinkedDurableRunState,
-    DaemonScope, Job, JobClaimMetadata, JobEvent, JobEventKind, JobStatus, RunnerJobLiveOutput,
-    RunnerJobLogSnapshot, RunnerJobProjection, RunnerJobSource,
+    DaemonScope, Job, JobEvent, JobEventKind, JobStatus, RunnerJobLiveOutput, RunnerJobLogSnapshot,
+    RunnerJobProjection, RunnerJobSource,
 };
 
 /// Read-only projection for inspecting one durable daemon job without exposing

@@ -4,6 +4,7 @@ use std::sync::{Arc, Barrier};
 
 use serde_json::json;
 
+use super::store::RecoveredTerminalJob;
 use super::*;
 use crate::observation::{ArtifactRecord, RunRecord};
 
@@ -452,7 +453,7 @@ fn remote_runner_result_observation_details_are_additive() {
 }
 
 #[test]
-fn dead_daemon_recovery_preserves_queued_remote_work() {
+fn dead_daemon_recovery_preserves_queued_and_recovers_running_remote_work() {
     let store = JobStore::default().with_daemon_lease("lease-dead".to_string());
     let first = store
         .submit_runner_api_fixture(remote_runner_request("homeboy-lab", None))
@@ -460,9 +461,24 @@ fn dead_daemon_recovery_preserves_queued_remote_work() {
     let second = store
         .submit_runner_api_fixture(remote_runner_request("homeboy-lab", None))
         .expect("second remote job queues");
+    let running = store
+        .submit_runner_api_fixture(remote_runner_request("homeboy-lab", None))
+        .expect("third remote job queues");
+    store.start(running.id).expect("third remote job starts");
 
     let diagnostics = store
-        .reconcile_dead_generation_jobs("successor-lease")
+        .reconcile_dead_generation_jobs_with_child_liveness_and_terminal_result(
+            "successor-lease",
+            |_| false,
+            |_| {
+                Some(RecoveredTerminalJob::test_result(
+                    JobStatus::Succeeded,
+                    "run-linked",
+                    json!({ "exit_code": 0 }),
+                    Vec::new(),
+                ))
+            },
+        )
         .expect("remote jobs never block daemon replacement");
     assert_eq!(
         diagnostics.preserved_remote_job_ids,
@@ -478,6 +494,10 @@ fn dead_daemon_recovery_preserves_queued_remote_work() {
             JobStatus::Queued
         );
     }
+    assert_eq!(
+        store.get(running.id).expect("recovered job").status,
+        JobStatus::Succeeded
+    );
 }
 
 #[test]

@@ -2652,10 +2652,6 @@ fn cancelled_runner_job() -> homeboy_core::api_jobs::Job {
         daemon_lease_id: None,
         target_runner_id: None,
         target_project_id: None,
-        claim_id: None,
-        claimed_by_runner_id: None,
-        claimed_at_ms: None,
-        claim_expires_at_ms: None,
         artifacts: Vec::new(),
         runner_job_projection: None,
     }

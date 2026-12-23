@@ -367,10 +367,6 @@ fn lab_offload_handoff_persists_run_when_job_is_accepted() {
             daemon_lease_id: None,
             target_runner_id: None,
             target_project_id: None,
-            claim_id: None,
-            claimed_by_runner_id: None,
-            claimed_at_ms: None,
-            claim_expires_at_ms: None,
             artifacts: Vec::new(),
             runner_job_projection: None,
         };
@@ -2049,10 +2045,6 @@ fn terminal_lab_result_transport_error_preserves_recovery_ids() {
         daemon_lease_id: None,
         target_runner_id: None,
         target_project_id: None,
-        claim_id: None,
-        claimed_by_runner_id: None,
-        claimed_at_ms: None,
-        claim_expires_at_ms: None,
         artifacts: Vec::new(),
         runner_job_projection: None,
     };
@@ -2179,10 +2171,6 @@ fn daemon_polling_rejects_a_response_for_a_different_job() {
         daemon_lease_id: None,
         target_runner_id: None,
         target_project_id: None,
-        claim_id: None,
-        claimed_by_runner_id: None,
-        claimed_at_ms: None,
-        claim_expires_at_ms: None,
         artifacts: Vec::new(),
         runner_job_projection: None,
     };
@@ -2531,10 +2519,6 @@ fn running_job() -> Job {
         daemon_lease_id: None,
         target_runner_id: None,
         target_project_id: None,
-        claim_id: None,
-        claimed_by_runner_id: None,
-        claimed_at_ms: None,
-        claim_expires_at_ms: None,
         artifacts: Vec::new(),
         runner_job_projection: None,
     }

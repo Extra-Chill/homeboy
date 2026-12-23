@@ -9,9 +9,7 @@ use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::Value;
 
-use homeboy_core::api_jobs::{
-    ActiveRunnerJobSummary, JobClaimMetadata, JobStatus, RunnerJobSource,
-};
+use homeboy_core::api_jobs::{ActiveRunnerJobSummary, JobStatus, RunnerJobSource};
 use homeboy_core::daemon::{DaemonFreshnessReport, DaemonStaleReasonCode};
 use homeboy_core::error::{Error, Result};
 use homeboy_core::http_api::RunSummary;
@@ -1596,13 +1594,6 @@ fn orphaned_child_run_job(runner_id: &str, run: RunSummary) -> ActiveRunnerJobSu
         updated_at_ms: 0,
         elapsed_ms: 0,
         heartbeat_age_ms: 0,
-        claim: JobClaimMetadata {
-            claim_id: None,
-            claimed_by_runner_id: Some(runner_id.to_string()),
-            claimed_at_ms: None,
-            claim_expires_at_ms: None,
-        },
-        claim_expires_in_ms: None,
         lifecycle: None,
         durable_run_id: Some(run.id),
         stale_reason: Some("child_run_running_without_active_runner_job".to_string()),

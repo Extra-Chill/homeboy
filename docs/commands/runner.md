@@ -670,8 +670,8 @@ JSON consumers should prefer these contracts:
 
 - `RunnerSession`: persisted connection/session ownership, including mode, role,
   controller/broker references, process IDs, version identity, and heartbeat.
-- `RunnerJob`: active or inspected job state with lifecycle owner, claim lease,
-  command, status, durable run linkage, and artifact refs.
+- `RunnerJob`: active or inspected job state with lifecycle owner, command,
+  status, durable run linkage, and artifact refs.
 - `RunnerWorkspaceLease`: controller-owned local-to-runner workspace materialization
   with source ref/commit/dirty metadata.
 - `RunnerWorkspaceLeaseSet`: named workspace leases for jobs that materialize more
@@ -900,11 +900,11 @@ homeboy runner exec <runner-id> -- homeboy extension refresh <source> --id <exte
 
 Status output is also the operator handoff for active runner jobs. When the
 connected daemon can report active work, each active job
-includes lifecycle timing fields such as `updated_at_ms`, `heartbeat_age_ms`,
-`claim_id`, `claimed_by_runner_id`, `claimed_at_ms`, `claim_expires_at_ms`, and
-`claim_expires_in_ms`. The top-level `operator_commands` array gives copyable
-next actions for the current session, including job log following, cancellation,
-and artifact lookup/fetch commands when the status payload has enough context.
+includes `runner_id` and lifecycle timing fields such as `started_at_ms`,
+`updated_at_ms`, `elapsed_ms`, and `heartbeat_age_ms`. The top-level
+`operator_commands` array gives copyable next actions for the current session,
+including job log following, cancellation, and artifact lookup/fetch
+commands when the status payload has enough context.
 
 ### `peer-sessions`
 

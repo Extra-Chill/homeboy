@@ -592,7 +592,6 @@ pub(super) fn unreserved_direct_execution_runner_id(stored: &StoredJob) -> Optio
     if stored.job.status != JobStatus::Queued
         || stored.job.operation != "runner.exec"
         || stored.job.started_at_ms.is_some()
-        || stored.job.claim_id.is_some()
         || stored.job.daemon_lease_id.is_none()
         || stored.local_child.is_some()
         || stored.remote_runner.is_some()
@@ -1191,10 +1190,6 @@ impl JobStore {
             daemon_lease_id: self.daemon_lease_id.clone(),
             target_runner_id: Some(runner_id),
             target_project_id: project_id,
-            claim_id: None,
-            claimed_by_runner_id: None,
-            claimed_at_ms: None,
-            claim_expires_at_ms: None,
             artifacts: Vec::new(),
             runner_job_projection: None,
         };

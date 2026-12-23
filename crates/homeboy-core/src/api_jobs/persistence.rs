@@ -634,10 +634,6 @@ pub(super) fn stale_after_restart_classification(stored: &StoredJob) -> Value {
         "remote_runner": stored.remote_runner.as_ref().map(|_| serde_json::json!({
             "runner_id": remote_envelope.as_ref().and_then(|envelope| envelope.dispatch.as_ref()).map(|dispatch| dispatch.runner_id.clone()),
             "project_id": remote_envelope.as_ref().and_then(|envelope| envelope.dispatch.as_ref()).and_then(|dispatch| dispatch.project_id.clone()),
-            "claim_id": stored.job.claim_id.clone(),
-            "claimed_by_runner_id": stored.job.claimed_by_runner_id.clone(),
-            "claimed_at_ms": stored.job.claimed_at_ms,
-            "claim_expires_at_ms": stored.job.claim_expires_at_ms,
             "secret_execution_env_unrecoverable": remote_runner_job_has_unrecoverable_execution_env(stored),
         })),
         "artifacts": {
