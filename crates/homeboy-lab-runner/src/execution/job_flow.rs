@@ -613,8 +613,8 @@ mod tests {
             for id in [original_id, retry_id] {
                 agent_task_lifecycle::submit_plan_in_store(&store, &plan, Some(id)).unwrap();
                 store
-                    .mutate_record(id, |record| {
-                        record.metadata["cook_id"] = serde_json::json!("cancelled-observer");
+                    .rewrite_record_for_test(id, |record| {
+                        record.set_cook_id_for_test("cancelled-observer");
                         true
                     })
                     .unwrap();

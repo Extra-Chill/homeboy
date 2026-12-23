@@ -1442,8 +1442,8 @@ pub(super) fn consume_execution_terminal_in_store(
     // Settlement checks for live owners and claims notification durably, so
     // replayed terminal deliveries cannot announce the same Cook twice.
     let record = store.read_record(subject)?;
-    let cook_id = record.metadata["cook_id"]
-        .as_str()
+    let cook_id = record
+        .cook_id()
         .or_else(|| record.detached_handoff().map(|_| record.run_id.as_str()));
     if let Some(cook_id) = cook_id {
         if let Err(error) = super::cook_driver::finish_cook_terminal(store, cook_id) {

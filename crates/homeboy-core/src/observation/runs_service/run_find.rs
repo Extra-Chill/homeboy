@@ -280,7 +280,7 @@ impl RunFacts {
                 "/lab_handoff/runner_job_id",
                 "/runner_binding/job_id",
                 "/remote_run_id",
-                "/metadata/cook_id",
+                "/cook_membership/cook_id",
                 "/metadata/workflow_id",
                 "/metadata/workflow_instance_id",
             ],

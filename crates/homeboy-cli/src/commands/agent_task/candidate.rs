@@ -100,7 +100,7 @@ pub(super) fn run(command: CandidateCommand) -> crate::commands::CmdResult<Value
     let cook = recipe
         .as_ref()
         .map(|r| r.cook_id.as_str())
-        .or_else(|| record.metadata["cook_id"].as_str())
+        .or_else(|| record.cook_id())
         .unwrap_or(&cook_or_attempt);
     let reference = format!("refs/homeboy/candidates/{cook}");
     if let Some(source) = promotion.pointer("/target/path").and_then(Value::as_str) {
@@ -687,7 +687,8 @@ mod tests {
             homeboy::agents::agent_task_lifecycle::submit_plan(&plan, Some(run_id)).unwrap();
             homeboy::agents::agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Succeeded);
-                record.metadata = json!({"cook_id": "checkout-cook", "cook_delivery": {"artifacts": {"promotion": {
+                record.set_cook_id_for_test("checkout-cook");
+                record.metadata = json!({"cook_delivery": {"artifacts": {"promotion": {
                     "target": {"path": source, "branch": "cook/head"}
                 }, "candidate": {"candidate_sha": sha, "tree_sha": homeboy_test_support::git::output(&source, &["rev-parse", "HEAD^{tree}"])}}}});
             }).unwrap();

@@ -1636,7 +1636,7 @@ pub(super) fn fire_runner_direct_notification(
     // anything. Defer to the Cook lifecycle, even for a run-plan workload.
     if run.as_ref().is_some_and(|run| {
         run.metadata_json
-            .pointer("/agent_task_run/metadata/cook_id")
+            .pointer("/agent_task_run/cook_membership/cook_id")
             .and_then(serde_json::Value::as_str)
             .is_some()
     }) || !store.claim_notification(run_id).unwrap_or(false)

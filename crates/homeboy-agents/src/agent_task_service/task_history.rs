@@ -665,9 +665,7 @@ fn walk_history(
 }
 
 fn cook_id(record: &AgentTaskRunRecord) -> &str {
-    record.metadata["cook_id"]
-        .as_str()
-        .unwrap_or(&record.run_id)
+    record.cook_id().unwrap_or(&record.run_id)
 }
 
 /// Only a detached Cook root carries the typed handoff; its attempts do not.

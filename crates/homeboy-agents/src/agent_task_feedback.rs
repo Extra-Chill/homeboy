@@ -730,8 +730,9 @@ pub(crate) fn prepare_request(
     context: &crate::agent_task_schedule::AgentTaskExecutionContext,
 ) -> Result<Option<(CookFeedbackStore, String, Vec<CookFeedback>)>> {
     let local = match (&context.lifecycle_store, &context.run_id) {
-        (Some(lifecycle), Some(run_id)) => lifecycle.read_record(run_id)?.metadata["cook_id"]
-            .as_str()
+        (Some(lifecycle), Some(run_id)) => lifecycle
+            .read_record(run_id)?
+            .cook_id()
             .map(|cook_id| {
                 let store = CookFeedbackStore::new(lifecycle.data_root());
                 store

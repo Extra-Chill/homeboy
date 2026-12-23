@@ -421,7 +421,7 @@ impl CookRecipeStore {
     }
 
     /// The recipe of the Cook that owns attempt `run_id`, read from that one
-    /// Cook. The owner is the run record's `metadata.cook_id`, else the Cook
+    /// Cook. The owner is the run record's `cook_id()`, else the Cook
     /// encoded in a structural `{cook_id}-attempt-{n}-{suffix}` id. The recipe
     /// must still declare the attempt. The recipe writers stamp the owner on
     /// every attempt they declare, so a run that names no declaring Cook
@@ -443,8 +443,7 @@ impl CookRecipeStore {
                 read_record.as_ref()
             }
         };
-        let stamped =
-            record.and_then(|record| record.metadata["cook_id"].as_str().map(str::to_string));
+        let stamped = record.and_then(|record| record.cook_id().map(str::to_string));
         let structural =
             agent_task_lifecycle::canonical_control_plane_identities_for_run(run_id, None)
                 .ok()
@@ -1884,7 +1883,7 @@ fn stamp_attempt_owner(store: &CookRecipeStore, cook_id: &str, run_id: &str) -> 
     if !lifecycle.record_exists(run_id)? {
         return Ok(());
     }
-    lifecycle.record_metadata_value(run_id, "cook_id", Value::String(cook_id.to_string()))
+    lifecycle.advance_cook_owner(run_id, cook_id)
 }
 
 fn record_recipe_attempt_replacement_in_store_with_plan(
@@ -2071,7 +2070,7 @@ pub fn cook_attempt_gate_dependency_scopes(
 ) -> Option<Vec<homeboy_core::deps::DependencyScope>> {
     let recipe = agent_task_lifecycle::status(run_id)
         .ok()
-        .and_then(|record| record.metadata["cook_id"].as_str().map(str::to_string))
+        .and_then(|record| record.cook_id().map(str::to_string))
         .and_then(|cook_id| load_recipe(&cook_id).ok())
         .or_else(|| load_recipe_for_attempt(run_id, None).ok().flatten())?;
     serde_json::from_value::<crate::agent_task_gate::VerifyGateOptions>(recipe.gate_policy)
@@ -2121,7 +2120,7 @@ pub(crate) fn validate_recipe_attempt_record_with_controller_plan(
                 None,
             )
         })?;
-    let observed_cook_id = record.metadata.get("cook_id").and_then(Value::as_str);
+    let observed_cook_id = record.cook_id();
     if record.run_id != attempt.run_id
         || observed_cook_id.is_some_and(|cook_id| cook_id != recipe.cook_id)
     {
@@ -2703,8 +2702,6 @@ fn reconstruct_missing_attempt_record(
             },
         },
             "metadata": {
-                "cook_id": recipe.cook_id,
-                "cook_attempt": attempt.attempt,
                 "reconstructed_from_recipe": {
                     "schema": "homeboy/agent-task-run-record-reconstruction/v1",
                     "cook_id": recipe.cook_id,
@@ -2726,7 +2723,16 @@ fn reconstruct_missing_attempt_record(
     lifecycle_store.advance_record(
         &mut record,
         agent_task_lifecycle::AgentTaskAdvance::Submit,
-        |_, _| Ok(()),
+        |record, write| {
+            record.set_cook_membership(
+                write,
+                Some(agent_task_lifecycle::CookMembership {
+                    cook_id: recipe.cook_id.clone(),
+                    attempt: Some(attempt.attempt),
+                }),
+            );
+            Ok(())
+        },
     )?;
     Ok(true)
 }
@@ -4858,7 +4864,7 @@ mod tests {
         let (recipe, _) = persist_recipe_run(&store, &lifecycle_store);
         let mut record =
             crate::agent_task_lifecycle::status_in_store(&lifecycle_store, "run").unwrap();
-        record.ensure_metadata_object().remove("cook_id");
+        record.set_cook_membership(&agent_task_lifecycle::SealedWrite::for_test(), None);
 
         // `validate_recipe_attempt_record` is exactly this call with the
         // controller plan loaded ambiently, so the plan half is rooted here too.
@@ -4871,10 +4877,7 @@ mod tests {
         )
         .expect("immutable recipe membership resolves unbound attempt");
 
-        record.ensure_metadata_object().insert(
-            "cook_id".to_string(),
-            Value::String("other-cook".to_string()),
-        );
+        record.set_cook_id_for_test("other-cook");
         let error = validate_recipe_attempt_record_with_controller_plan(
             &recipe,
             "run",
@@ -6963,7 +6966,7 @@ mod tests {
             record.metadata["reconstructed_from_recipe"]["cook_id"],
             "cook"
         );
-        assert_eq!(record.metadata["cook_id"], "cook");
+        assert_eq!(record.cook_id(), Some("cook"));
 
         let claim = store
             .claim_continuation_for("cook", "run")

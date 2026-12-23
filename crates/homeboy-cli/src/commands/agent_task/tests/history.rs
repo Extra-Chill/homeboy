@@ -29,7 +29,7 @@ fn persist_cook_run(
         record.set_state_for_test(state);
         record.lifecycle.execution.state = state.into();
         record.lifecycle.execution.finished_at = Some(admitted_at.replace("T00", "T01"));
-        record.metadata["cook_id"] = json!(cook_id);
+        record.set_cook_id_for_test(cook_id);
         for (key, value) in facts.as_object().into_iter().flatten() {
             if key == "pre_execution_failure" {
                 record.runner_phase_for_test().pre_execution_failure = Some(value.clone());

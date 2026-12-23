@@ -12,7 +12,7 @@ pub fn cook_ship_intent(record: &AgentTaskRunRecord) -> Option<WorkIntent> {
     if !record.cook_declaration()?.ship {
         return None;
     }
-    let cook_id = record.metadata["cook_id"].as_str()?;
+    let cook_id = record.cook_id()?;
     let delivery = CookDelivery::from_run_metadata(&record.metadata)?;
     if !delivery.published() || delivery.blocker_code().is_some() {
         return None;

@@ -42,7 +42,7 @@ fn agent_task_status_distinguishes_detached_candidate_from_branch_ancestry() {
         let plan = test_plan();
         agent_task_lifecycle::submit_plan(&plan, Some(run_id)).unwrap();
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_id"] = json!(cook_id);
+            record.set_cook_id_for_test(cook_id);
         })
         .unwrap();
         agent_task_lifecycle::record_promotion(

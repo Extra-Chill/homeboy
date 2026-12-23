@@ -2042,10 +2042,8 @@ pub(super) fn cook_owns_attempt_in_store(
         return Ok(false);
     }
     let record = lifecycle_store.read_record(&options.identity.initial_run_id)?;
-    Ok(record.metadata.get("cook_id").and_then(Value::as_str)
-        == Some(options.identity.cook_id.as_str())
-        && record.metadata.get("cook_attempt").and_then(Value::as_u64)
-            == Some(u64::from(attempt.attempt)))
+    Ok(record.cook_id() == Some(options.identity.cook_id.as_str())
+        && record.cook_attempt() == Some(attempt.attempt))
 }
 
 pub(super) fn authenticate_tracked_promotion_continuation(
@@ -2110,7 +2108,7 @@ pub(super) fn record_active_cook_worktree_warning(
         .0
         .into_iter()
         .filter(|record| record.run_id != options.identity.initial_run_id)
-        .filter(|record| record.metadata.get("cook_id").is_some())
+        .filter(|record| record.cook_id().is_some())
         .filter_map(|record| {
             let plan = agent_task_lifecycle::load_plan_for_execution_in_store(
                 lifecycle_store,

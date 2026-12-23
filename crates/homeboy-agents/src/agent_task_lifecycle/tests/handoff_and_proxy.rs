@@ -2264,7 +2264,11 @@ fn cook_index_keeps_repeated_attempts_unique_with_stable_latest_alias() {
     assert_eq!(latest.run_id, second_run_id);
     assert_eq!(latest.metadata["cook_alias"], "cook-issue-6978");
     assert_eq!(
-        latest.metadata["cook_index"]["latest_run_id"],
+        latest
+            .cook_index
+            .as_ref()
+            .expect("cook index")
+            .latest_run_id,
         second_run_id
     );
 

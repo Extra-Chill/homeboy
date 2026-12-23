@@ -111,9 +111,7 @@ fn hydration_cook_parent(
     }
     let attempt = lifecycle_store.read_record(attempt_id).ok()?;
     attempt
-        .metadata
-        .get("cook_id")
-        .and_then(Value::as_str)
+        .cook_id()
         .filter(|cook_id| !cook_id.is_empty())
         .map(str::to_string)
 }

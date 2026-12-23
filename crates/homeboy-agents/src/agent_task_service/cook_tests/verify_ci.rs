@@ -219,7 +219,7 @@ fn verify_ci_red_check_dispatches_a_feedback_attempt_and_cancelled_check_repolls
         assert_eq!(receipt["status"], "ci_retrying");
         assert_eq!(receipt["successor_run_id"], successor.as_str());
         let successor_record = store.read_record(&successor).unwrap();
-        assert_eq!(successor_record.metadata["cook_attempt"], 2);
+        assert_eq!(successor_record.cook_attempt(), Some(2));
         let plan = store.read_controller_plan(&successor).unwrap();
         assert_eq!(plan.tasks[0].inputs["cook_loop"]["operator_feedback"], true);
         assert_eq!(plan.tasks[0].workspace.task_url.as_deref(), Some(pr));

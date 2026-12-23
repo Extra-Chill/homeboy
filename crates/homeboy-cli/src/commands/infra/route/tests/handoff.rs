@@ -816,7 +816,7 @@ fn controller_local_record_owns_lifecycle_reads_and_cook_retries_before_lab_sele
         );
 
         agent_task_lifecycle::rewrite_record_for_test(OWNER_LOCAL_RUN_ID, |record| {
-            record.metadata["cook_id"] = serde_json::json!("cook-owner-routing");
+            record.set_cook_id_for_test("cook-owner-routing");
             record.set_runner_binding_for_test(Some("homeboy-lab"), None);
         })
         .expect("mark the retry as Cook-owned");
