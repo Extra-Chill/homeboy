@@ -995,7 +995,6 @@ fn status_projects_detached_staging_phase_and_failure_cause() {
             "materializing",
             None,
             None,
-            None,
             Some(&plan),
         )
         .expect("record staging phase");

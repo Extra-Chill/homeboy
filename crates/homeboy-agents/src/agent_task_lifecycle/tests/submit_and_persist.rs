@@ -885,8 +885,8 @@ fn accepted_daemon_context_keeps_a_pidless_runner_submission_live() {
     set_run_state(&mut record, RunExecutionState::Running);
     record.updated_at = Some(now_timestamp());
     record.set_runner_binding_for_test(Some("homeboy-lab"), Some(context.runner_job_id()));
-    project_runner_execution_context(&mut record.metadata, &context)
-        .expect("project accepted authority");
+    let evidence = context.evidence_record().expect("accepted authority");
+    record.provider_execution_for_test().execution_context = Some(evidence);
     lifecycle_store
         .write_record(&record)
         .expect("persist runner-local record");
@@ -900,7 +900,7 @@ fn accepted_daemon_context_keeps_a_pidless_runner_submission_live() {
     .expect("runner-local status")
     .record;
     assert_eq!(status.runner_job_id(), Some(context.runner_job_id()));
-    assert!(status.metadata.get("runner_execution_context").is_some());
+    assert!(status.provider_execution().execution_context.is_some());
     assert!(!status.is_stale_running());
 }
 
@@ -3826,7 +3826,6 @@ fn pre_dispatch_failure_persists_failed_run_without_provider_handle() {
                 .any(|event| event.data["state"] == "failed"),
             "mirrored canonical logs retain the pre-dispatch failure"
         );
-        assert_eq!(loaded.metadata["provider_run_ids"], serde_json::json!([]));
         assert_eq!(
             loaded.artifact_refs[0].kind,
             "lab-offload-pre-dispatch-failure"
@@ -3946,10 +3945,6 @@ fn completed_run_persists_opaque_provider_handles_from_outcome_metadata() {
         assert_eq!(
             record.provider_handles[0].metadata["opaque"]["provider_owned"],
             json!(true)
-        );
-        assert_eq!(
-            record.metadata["provider_run_ids"],
-            json!(["provider-run-123"])
         );
         assert_eq!(
             record.provider_runtime()[0].state,

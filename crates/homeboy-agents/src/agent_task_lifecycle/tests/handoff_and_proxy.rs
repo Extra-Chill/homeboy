@@ -174,7 +174,6 @@ fn accepted_detached_handoff(run_id: &str) -> AgentTaskRunRecord {
         "lab_handoff_preacceptance",
         Some("/runner/workspace/homeboy"),
         None,
-        None,
         Some(&plan),
     )
     .expect("persist pending handoff");
@@ -204,9 +203,7 @@ fn retained_terminal_run(record: &AgentTaskRunRecord) -> homeboy_core::observati
         .unwrap()
         .evidence_record()
         .unwrap();
-    remote
-        .ensure_metadata_object()
-        .insert("runner_execution_context".to_string(), context);
+    remote.provider_execution_for_test().execution_context = Some(context);
     let aggregate = AgentTaskAggregate {
         schema: AGENT_TASK_AGGREGATE_SCHEMA.to_string(),
         plan_id: record.plan_id.clone(),
@@ -430,8 +427,9 @@ fn durable_terminal_run_rejects_unbound_or_tampered_evidence_without_mutating_st
                         json!("unrelated-job")
                 }
                 "digest" => {
-                    source.metadata_json["agent_task_run"]["metadata"]["runner_execution_context"]
-                        ["content_sha256"] = json!("sha256:tampered")
+                    source.metadata_json["agent_task_run"]["runner_observation"]
+                        ["provider_execution"]["execution_context"]["content_sha256"] =
+                        json!("sha256:tampered")
                 }
                 "aggregate" => {
                     source.metadata_json["agent_task_aggregate"]["plan_id"] =
@@ -472,8 +470,8 @@ fn durable_terminal_run_accepts_direct_dispatch_attempt_of_the_same_run() {
                 Some(controller_run_id), Some(attempt), None,
                 accepted.runner_id().unwrap(), accepted.runner_job_id().unwrap(), "homeboy", "retained-reservation",
             ).unwrap().evidence_record().unwrap();
-            source.metadata_json["agent_task_run"]["metadata"]["runner_execution_context"] =
-                evidence;
+            source.metadata_json["agent_task_run"]["runner_observation"]["provider_execution"]
+                ["execution_context"] = evidence;
             source
         };
 
@@ -529,7 +527,8 @@ fn durable_terminal_run_preserves_parent_mission_and_explicit_handoff_identity()
             Some("parent-mission"), Some(&record.run_id), Some("explicit-handoff"),
             record.runner_id().unwrap(), record.runner_job_id().unwrap(), "homeboy", "retained-reservation",
         ).unwrap().evidence_record().unwrap();
-        source.metadata_json["agent_task_run"]["metadata"]["runner_execution_context"] = evidence;
+        source.metadata_json["agent_task_run"]["runner_observation"]["provider_execution"]
+            ["execution_context"] = evidence;
         assert!(
             super::super::lifecycle_runner_projection::project_terminal_runner_record_in_store(
                 &store,
@@ -567,7 +566,6 @@ fn accepted_runner_identity_binds_before_snapshot_validation_and_survives_caller
                 phase: "provider_dispatch",
                 remote_workspace: Some("/runner/workspace/homeboy"),
                 source_checkout: None,
-                provider_rotation: None,
                 durable_plan: Some(&plan),
             },
             &stub_lab_offload_submission,
@@ -638,7 +636,6 @@ fn accepted_runner_binding_fails_if_terminalization_wins_before_identity_persist
                 phase: "provider_dispatch",
                 remote_workspace: Some("/runner/workspace/homeboy"),
                 source_checkout: None,
-                provider_rotation: None,
                 durable_plan: Some(&plan),
             },
             &stub_lab_offload_submission,
@@ -1270,7 +1267,6 @@ fn detached_cook_attempt_proxy_advances_after_daemon_acceptance() {
             phase: "materializing",
             remote_workspace: None,
             source_checkout: None,
-            provider_rotation: None,
             durable_plan: Some(&plan),
         },
         &stub_lab_offload_submission,
@@ -1307,7 +1303,7 @@ fn detached_cook_attempt_proxy_advances_after_daemon_acceptance() {
         Some("controller handoff complete; awaiting authoritative runner daemon result")
     );
     assert!(!accepted.state().is_terminal());
-    assert!(accepted.metadata.get("runner_queue").is_none());
+    assert!(accepted.provider_execution().runner_queue.is_none());
     // The accepted handoff is the one owner of the runner and job identity.
     let handoff = accepted.lab_handoff().expect("accepted handoff");
     assert_eq!(handoff.runner_id, "homeboy-lab");
@@ -1585,7 +1581,6 @@ fn preacceptance_snapshot_binds_planned_runner_job_before_validation() {
                     phase: "lab_handoff_preacceptance",
                     remote_workspace: Some("/runner/workspace/homeboy"),
                     source_checkout: None,
-                    provider_rotation: None,
                     durable_plan: Some(&plan),
                 },
                 &stub_lab_offload_submission,
@@ -1634,7 +1629,6 @@ fn foreground_terminal_projection_binds_a_pending_handoff_before_validation() {
             phase: "lab_handoff_preacceptance",
             remote_workspace: Some("/runner/workspace/homeboy"),
             source_checkout: None,
-            provider_rotation: None,
             durable_plan: Some(&plan),
         },
         &stub_lab_offload_submission,
@@ -1687,7 +1681,6 @@ fn terminal_aggregate_binds_runner_job_before_snapshot_validation() {
             phase: "lab_handoff_preacceptance",
             remote_workspace: Some("/runner/workspace/homeboy"),
             source_checkout: None,
-            provider_rotation: None,
             durable_plan: Some(&plan),
         },
         &stub_lab_offload_submission,
@@ -1786,7 +1779,6 @@ fn missing_lab_attempt_plan_is_recovered_before_handoff_or_terminalized() {
             phase: "materializing",
             remote_workspace: None,
             source_checkout: None,
-            provider_rotation: None,
             durable_plan: Some(&plan),
         },
         &stub_lab_offload_submission,
@@ -1802,7 +1794,6 @@ fn missing_lab_attempt_plan_is_recovered_before_handoff_or_terminalized() {
             phase: "dispatching",
             remote_workspace: Some("/runner/workspace/homeboy"),
             source_checkout: None,
-            provider_rotation: None,
             durable_plan: Some(&plan),
         },
         &stub_lab_offload_submission,
@@ -2079,7 +2070,10 @@ fn running_child_snapshot_persists_provider_handle_and_live_log_progress() {
         .expect("live reconciliation");
 
     assert_eq!(record.runner_phase().phase.as_deref(), Some("executing"));
-    assert_eq!(record.metadata["provider_state"], "active");
+    assert_eq!(
+        record.provider_execution().state,
+        Some(ProviderState::Active)
+    );
     assert_eq!(record.provider_handles.len(), 1);
     assert_eq!(
         record.provider_handles[0].provider_run_id,
@@ -2648,7 +2642,6 @@ fn status_keeps_fresh_planned_runner_submission_live() {
             run_id,
             "homeboy-lab",
             "materializing",
-            None,
             None,
             None,
             Some(&plan),

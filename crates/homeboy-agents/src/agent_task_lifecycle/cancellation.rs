@@ -1210,10 +1210,7 @@ fn cancel_resolved_run_in_store(
                 .is_some_and(|value| value["cause"] == "reconcile")
                 && record.state() == RunExecutionState::Queued
                 && record.provider_handles.is_empty()
-                && record.metadata["provider_state"] == "pending"
-                && record.metadata["provider_run_ids"]
-                    .as_array()
-                    .is_some_and(Vec::is_empty);
+                && record.provider_execution().state == Some(ProviderState::Pending);
             let reason = if provider_launch_lost {
                 Some("provider_launch_lost")
             } else {

@@ -5825,10 +5825,7 @@ mod tests {
                 .read_record_bounded(&admission.cook_id)
                 .unwrap();
             assert_eq!(record.metadata["cook_progress"]["phase"], "pre_supervisor");
-            assert!(record.metadata["provider_run_ids"]
-                .as_array()
-                .unwrap()
-                .is_empty());
+            assert!(record.provider_handles.is_empty());
             drop(admission);
             assert_eq!(
                 observation

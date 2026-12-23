@@ -919,11 +919,7 @@ pub(super) fn cook_continuation_status(
 ) -> Value {
     let run_id = &record.run_id;
     let runner_id = record.runner_id();
-    let waiting_for_capacity = record
-        .metadata
-        .pointer("/runner_queue/state")
-        .and_then(Value::as_str)
-        == Some("waiting_for_capacity");
+    let waiting_for_capacity = record.waiting_for_runner_capacity();
     let runner_disconnected = record.runner_disconnected();
     let placement_authority = record.execution_placement_decision().map(|decision| {
         use homeboy_lab_contract::{Placement, RunnerSelectionSource};

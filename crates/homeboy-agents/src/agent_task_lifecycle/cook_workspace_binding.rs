@@ -95,6 +95,24 @@ pub(crate) fn reject_retired_run_workspace_evidence(
             ],
         )?;
     }
+    // So does the provider execution.
+    if !record.has_provider_execution() {
+        reject_retired_workspace_evidence(
+            &record.metadata,
+            run_id,
+            &[
+                "provider_state",
+                "runner_queue",
+                "active_provider",
+                "runner_job_last_seen_at",
+                "local_provider_ownership",
+                "runner_execution_context",
+                "runner_execution_runtime",
+                "provider_rotation",
+                "provider_run_ids",
+            ],
+        )?;
+    }
     Ok(())
 }
 

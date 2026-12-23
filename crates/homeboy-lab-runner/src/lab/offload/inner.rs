@@ -511,7 +511,6 @@ pub(crate) fn exec_lab_context(
                 phase: "executor_preflight",
                 remote_workspace: Some(&remote_cwd),
                 source_checkout: source_checkout.as_ref(),
-                provider_rotation: None,
                 durable_plan: request.durable_agent_task_plan,
             },
         )?;
@@ -568,7 +567,6 @@ pub(crate) fn exec_lab_context(
                 phase: "provider_dispatch",
                 remote_workspace: Some(&remote_cwd),
                 source_checkout: source_checkout.as_ref(),
-                provider_rotation: None,
                 durable_plan: request.durable_agent_task_plan,
             },
         )?;
@@ -1641,9 +1639,6 @@ pub(crate) fn run_lab_offload_inner(
     let pre_acceptance_run_id = pre_acceptance_lifecycle
         .as_ref()
         .map(|(_, run_id)| run_id.clone());
-    let provider_rotation =
-        serde_json::to_value(homeboy_core::defaults::load_config().agent_task.rotation)
-            .unwrap_or(serde_json::Value::Null);
     if let Some(run_id) = pre_acceptance_run_id.as_deref() {
         agent_task_lifecycle::record_lab_offload_phase_in_store(
             &lab_lifecycle_store,
@@ -1653,7 +1648,6 @@ pub(crate) fn run_lab_offload_inner(
                 phase: "validation",
                 remote_workspace: None,
                 source_checkout: Some(&source_checkout),
-                provider_rotation: Some(&provider_rotation),
                 durable_plan: request.durable_agent_task_plan,
             },
         )?;
@@ -1665,7 +1659,6 @@ pub(crate) fn run_lab_offload_inner(
                 phase: "materializing",
                 remote_workspace: None,
                 source_checkout: Some(&source_checkout),
-                provider_rotation: Some(&provider_rotation),
                 durable_plan: request.durable_agent_task_plan,
             },
         )?;
@@ -2097,7 +2090,6 @@ pub(crate) fn run_lab_offload_inner(
                 phase: "hydrating",
                 remote_workspace: Some(&remote_cwd),
                 source_checkout: Some(&source_checkout),
-                provider_rotation: Some(&provider_rotation),
                 durable_plan: request.durable_agent_task_plan,
             },
         )?;
@@ -2131,7 +2123,6 @@ pub(crate) fn run_lab_offload_inner(
                 phase: "dispatching",
                 remote_workspace: Some(&remote_cwd),
                 source_checkout: Some(&source_checkout),
-                provider_rotation: Some(&provider_rotation),
                 durable_plan: request.durable_agent_task_plan,
             },
         )?;

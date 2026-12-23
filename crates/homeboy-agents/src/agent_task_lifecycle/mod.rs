@@ -148,6 +148,7 @@ mod cook_baseline;
 pub use cook_baseline::{CookBaseline, PriorAttemptCandidate};
 mod cook_membership;
 mod cook_workspace_binding;
+mod provider_execution;
 mod retry_lineage;
 mod run_submission;
 mod terminal_evidence;
@@ -161,6 +162,10 @@ pub use promotion_state::{PromotionProgress, PromotionProgressFrame};
 pub(crate) use promotion_state::{
     ReplacementGateExecution, ReplacementGateFence, ReplacementGateFenceSupersession,
     ReplacementGateJob, ReplacementGateJobAdoption,
+};
+pub use provider_execution::{
+    ActiveProvider, LocalProviderOwnership, LocalProviderOwnershipState, ProviderExecution,
+    ProviderState, RunnerQueue, RunnerQueueState,
 };
 pub use records::*;
 pub use retry_lineage::RetryLineage;

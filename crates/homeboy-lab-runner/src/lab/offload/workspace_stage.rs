@@ -3714,7 +3714,6 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
             )
             .expect("pre-acceptance lifecycle record");
             let accepted = homeboy_agents::agent_task_lifecycle::record_detached_lab_run(

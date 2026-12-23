@@ -102,28 +102,17 @@ annotation stream_uri
 annotation terminal_json_result
 annotation unavailable_reason
 annotation visibility
-decisional active_provider
-decisional control_plane
 decisional cook_operation_claims
 decisional cook_progress
 decisional current_phase
 decisional explicit_cwd_cleanliness_admission
 decisional fresh_attempt_workspace_reset
 decisional gate_guided_attempt_workspace
-decisional local_provider_ownership
 decisional managed_service_supervisor
 decisional materialization_execution_ids
 decisional materialization_owner
 decisional materialization_resume
-decisional provider_rotation
-decisional provider_run_ids
-decisional provider_state
 decisional remote_plan_path
-decisional runner_availability
-decisional runner_execution_context
-decisional runner_execution_runtime
-decisional runner_job_last_seen_at
-decisional runner_queue
 decisional source_checkout
 decisional source_snapshot
 decisional worktree_provision
@@ -140,6 +129,7 @@ other candidate_status AgentTaskOutcome
 other capability_evidence AgentTaskRequest
 other capability_requirements AgentTaskRequest
 other component AgentTaskRequest, AgentTaskPlan
+other control_plane observation::RunRecord
 other cook_admission_key AgentTaskPlan
 other cook_loop AgentTaskRequest
 other cook_provider_route_overrides AgentTaskPlan
@@ -175,6 +165,7 @@ other provider AgentTaskOutcome
 other provider_budget_consumed AgentTaskOutcome
 other provider_handle AgentTaskOutcome
 other provider_handles AgentTaskOutcome
+other provider_rotation AgentTaskRequest, AgentTaskOutcome
 other provider_run_id AgentTaskOutcome
 other publication AgentTaskRequest, AgentTaskOutcome
 other repo AgentTaskPlan

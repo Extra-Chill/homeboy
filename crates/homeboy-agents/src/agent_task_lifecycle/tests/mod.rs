@@ -357,6 +357,7 @@ mod handoff_and_proxy;
 mod lifecycle_store;
 mod non_terminal_transitions;
 mod private_attachment;
+mod provider_execution;
 mod read_projection_guard;
 mod run_id_prefix;
 mod runner_exec;

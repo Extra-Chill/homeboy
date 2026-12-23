@@ -1435,7 +1435,6 @@ mod tests {
                 "materializing",
                 None,
                 None,
-                None,
                 Some(&plan),
             )
             .expect("planned runner submission recorded");
