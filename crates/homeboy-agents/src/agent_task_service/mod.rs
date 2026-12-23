@@ -161,12 +161,14 @@ pub use cook_continuation::*;
 pub use cook_delivery::publication_receipt;
 #[cfg(any(test, feature = "test-support"))]
 pub use cook_delivery::test_support::*;
-pub(crate) use cook_delivery::CookDeliveryState;
+pub(crate) use cook_delivery::{
+    inline_only, CookDeliveryState, PartialDelivery, RecoveryReviewForm,
+};
 pub use cook_delivery::{
     CookDelivery, CookDeliveryArtifacts, CookDeliveryBlocker, CookDeliveryBlockerCode,
     CookDeliveryCandidate, CookDeliveryDestination, CookDeliveryGate, CookDeliveryLifecycle,
-    CookDeliveryPublication, CookManualPublication, CookOutcome, CookPublishedRevision,
-    COOK_DELIVERY_SCHEMA,
+    CookDeliveryPublication, CookDeliveryRecord, CookManualPublication, CookOutcome,
+    CookPublishedRevision,
 };
 pub use cook_delivery_artifacts::*;
 pub use cook_dependency_setup::{plan_cook_dependency_setup, CookDependencySetupStep};

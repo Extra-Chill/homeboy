@@ -73,7 +73,7 @@ use crate::commands::utils::watch::{
 const COMPACT_REF_LIMIT: usize = 12;
 
 fn attach_gate_cleanup_warnings(value: &mut Value, record: &AgentTaskRunRecord) {
-    let Ok(Some(promotion)) = agent_task_service::recorded_promotion_report(&record.metadata)
+    let Ok(Some(promotion)) = agent_task_service::recorded_promotion_report(record.cook_delivery())
     else {
         return;
     };
@@ -388,24 +388,19 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
         } else {
             value["terminal_outcome"] = json!(outcome.terminal_outcome());
             if let Some(revision) =
-                agent_task_service::recorded_finalization_receipt(&outcome.metadata)
+                agent_task_service::recorded_finalization_receipt(outcome.cook_delivery())
                     .and_then(|receipt| agent_task_service::publication_receipt(receipt).revision)
             {
                 value["published_revision"] = json!(revision);
             }
         }
         value["recoverable"] = json!(recoverable);
-        if let Some(promotion) = outcome
-            .metadata
-            .pointer("/cook_delivery/artifacts/promotion")
-        {
+        if let Some(promotion) = &outcome.cook_delivery().artifacts().promotion {
             value["candidate_ref"] = promotion
                 .get("candidate_ref")
                 .cloned()
                 .unwrap_or(Value::Null);
-            if let Some(delivery) =
-                agent_task_service::CookDelivery::from_run_metadata(&outcome.metadata)
-            {
+            if let Some(delivery) = outcome.cook_delivery().delivery() {
                 if let Some(sha) = delivery.gated_candidate_sha() {
                     value["gated_sha"] = json!(sha);
                 }
@@ -682,7 +677,7 @@ fn attach_promotion_replay(value: &mut Value, run_id: &str, requested_id: &str) 
         return;
     };
     let recoverable = homeboy::agents::agent_task_lifecycle::CookRunState::of(&record).recoverable
-        || CookDelivery::from_run_metadata(&record.metadata).is_some_and(|delivery| {
+        || record.cook_delivery().delivery().is_some_and(|delivery| {
             delivery.blocker_code() == Some(CookDeliveryBlockerCode::Gate(GateVerdict::GateFailed))
         });
     if !recoverable || record.cook_id().is_none() {

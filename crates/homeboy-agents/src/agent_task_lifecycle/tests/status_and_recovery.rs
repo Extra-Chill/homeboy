@@ -1833,9 +1833,15 @@ fn corrected_promotion_replaces_gate_failed_latest_proof() {
     let updated = record_promotion_in_store(&lifecycle_store, run_id, corrected.clone())
         .expect("correction recorded");
 
-    let latest: crate::agent_task_promotion::AgentTaskPromotionReport =
-        serde_json::from_value(updated.metadata["cook_delivery"]["artifacts"]["promotion"].clone())
-            .expect("latest promotion is finalization proof");
+    let latest: crate::agent_task_promotion::AgentTaskPromotionReport = serde_json::from_value(
+        updated
+            .cook_delivery()
+            .artifacts()
+            .promotion
+            .clone()
+            .unwrap(),
+    )
+    .expect("latest promotion is finalization proof");
     assert_eq!(
         latest.status,
         crate::agent_task_promotion::AgentTaskPromotionStatus::Applied
@@ -1844,13 +1850,7 @@ fn corrected_promotion_replaces_gate_failed_latest_proof() {
         latest.candidate.as_ref().unwrap().candidate_sha,
         "corrected.patch"
     );
-    assert_eq!(
-        updated.metadata["cook_delivery"]["artifacts"]["promotions"]
-            .as_array()
-            .expect("history")
-            .len(),
-        2
-    );
+    assert_eq!(updated.cook_delivery().artifacts().promotions.len(), 2);
     assert_eq!(updated.state(), RunExecutionState::CandidateRecoverable);
 }
 
@@ -2457,7 +2457,7 @@ fn live_verification_pending_promotion_heartbeat_is_visible_to_logs_and_status()
             rewrite_record_for_test(run_id, |record| {
                 set_run_state(record, RunExecutionState::Running);
                 crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                    &mut record.metadata,
+                    record.cook_delivery_for_test(),
                     "/promotion",
                     json!({
                         "status": "verification_pending"

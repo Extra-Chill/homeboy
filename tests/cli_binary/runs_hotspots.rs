@@ -20,7 +20,7 @@ fn runs_hotspots_uses_one_cohort_for_every_section() {
     ] {
         let mut run = store
             .start_run(homeboy::core::observation::NewRunRecordBuilder::new("agent-task").homeboy_version(version)
-                .metadata(json!({"agent_task_run": {"metadata": {"cook_delivery": {"delivery": {"publication": {"published": true}}}}}}))
+                .metadata(json!({"agent_task_run": {"cook_delivery": {"delivery": {"publication": {"published": true}}}}}))
                 .build()).unwrap();
         run.started_at = "2026-01-01T00:00:00Z".into();
         run.finished_at = Some("2026-01-01T00:00:01Z".into());

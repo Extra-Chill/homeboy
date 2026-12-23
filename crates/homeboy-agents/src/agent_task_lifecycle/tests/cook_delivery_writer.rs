@@ -4,7 +4,7 @@
 use super::*;
 use crate::agent_task_service::{
     recorded_finalization_receipt, recorded_promotion_report, CookDelivery,
-    CookDeliveryBlockerCode, CookDeliveryState, COOK_DELIVERY_SCHEMA,
+    CookDeliveryBlockerCode, CookDeliveryState,
 };
 use homeboy_core::cook_status::{CookStatus, GateVerdict};
 
@@ -123,11 +123,7 @@ fn published() -> Value {
 }
 
 fn persisted_delivery(record: &AgentTaskRunRecord) -> CookDelivery {
-    assert_eq!(
-        record.metadata["cook_delivery"]["schema"], COOK_DELIVERY_SCHEMA,
-        "every delivery write persists the versioned record"
-    );
-    CookDelivery::from_run_metadata(&record.metadata).expect("delivery")
+    record.cook_delivery().delivery().expect("delivery")
 }
 
 #[test]
@@ -157,10 +153,11 @@ fn the_record_is_the_only_stored_form_of_delivery() {
     let read = persisted_delivery(&record);
     assert_eq!(read.state, CookDeliveryState::Published);
     assert_eq!(
-        recorded_finalization_receipt(&record.metadata),
+        recorded_finalization_receipt(record.cook_delivery()),
         Some(&published())
     );
     for key in [
+        "cook_delivery",
         "latest_promotion",
         "promotions",
         "cook_finalization",
@@ -168,12 +165,6 @@ fn the_record_is_the_only_stored_form_of_delivery() {
     ] {
         assert!(record.metadata.get(key).is_none(), "{key} is not written");
     }
-
-    // A record of an unknown schema is not trusted.
-    let mut foreign = record.metadata.clone();
-    foreign["cook_delivery"]["schema"] = json!("homeboy/cook-delivery/v0");
-    assert_eq!(CookDelivery::from_run_metadata(&foreign), None);
-    assert_eq!(recorded_finalization_receipt(&foreign), None);
 }
 
 /// A writer that read the record before a concurrent writer committed must
@@ -207,11 +198,11 @@ fn concurrent_delivery_writers_do_not_lose_an_update() {
     );
     assert_eq!(record.revision, before.revision + 2);
     assert_eq!(
-        recorded_finalization_receipt(&record.metadata),
+        recorded_finalization_receipt(record.cook_delivery()),
         Some(&published())
     );
     assert_eq!(
-        recorded_promotion_report(&record.metadata)
+        recorded_promotion_report(record.cook_delivery())
             .unwrap()
             .expect("promotion")["status"],
         "applied"
@@ -296,7 +287,7 @@ fn a_deferred_then_executed_gate_never_stays_gate_environment_unavailable() {
             ))
         );
         assert_eq!(
-            deferred.metadata["cook_delivery"]["delivery"]["blocker"]["code"],
+            json!(deferred.cook_delivery())["delivery"]["blocker"]["code"],
             "gate_environment_unavailable"
         );
         assert_eq!(deferred.state(), RunExecutionState::CandidateRecoverable);
@@ -328,7 +319,10 @@ fn a_deferred_then_executed_gate_never_stays_gate_environment_unavailable() {
         assert_eq!(delivery.blocker_code(), blocker, "{executed}");
         assert_eq!(verified.state(), run_state, "{executed}");
         assert_eq!(delivery.lifecycle().cook_status, cook_status, "{executed}");
-        let outcome = crate::agent_task_service::CookOutcome::from_run_metadata(&verified.metadata)
+        let outcome = verified
+            .cook_delivery()
+            .outcome()
+            .cloned()
             .and_then(|outcome| outcome.status);
         assert_eq!(outcome, cook_status, "{executed}");
     }
@@ -527,4 +521,185 @@ fn every_cook_outcome_path_reports_one_status_label() {
             "{name}"
         );
     }
+}
+
+/// Runs stored before the typed `cook_delivery` field keep what they delivered.
+#[test]
+fn runs_recorded_before_typed_delivery_keep_it() {
+    use crate::agent_task_service::{PartialDelivery, RecoveryReviewForm};
+    use rusqlite::{params, Connection};
+
+    const KEYS: [&str; 4] = [
+        "cook_delivery",
+        "partial_delivery",
+        "publication_identity",
+        "recovery_review_form",
+    ];
+
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let runs = [
+        ("published", RunExecutionState::Succeeded),
+        ("running", RunExecutionState::Running),
+        ("inherited-failure", RunExecutionState::Succeeded),
+        ("unknown-schema", RunExecutionState::Succeeded),
+        ("unreadable-receipt", RunExecutionState::Succeeded),
+        ("plain", RunExecutionState::Succeeded),
+    ];
+    let partial = PartialDelivery {
+        remaining_scope: "six files".into(),
+        source: "https://github.com/o/r/issues/1".into(),
+        follow_up_url: Some("https://github.com/o/r/issues/2".into()),
+    };
+    let form: RecoveryReviewForm = serde_json::from_value(json!({
+        "submission": {
+            "form": {"summary": "fixed", "optional": null},
+            "tool": "pi", "model": "model", "operator": "chubes",
+        },
+        "provenance": {"source": "operator"},
+    }))
+    .expect("review form");
+    for (id, state) in runs {
+        store
+            .submit_plan_with_runtime_admission(&test_plan(), id, |_| Ok(json!({})))
+            .expect("submitted");
+        if id != "plain" {
+            // Large enough that the store keeps the report out of the row.
+            let mut report = promotion(id, "applied", gate("succeeded"));
+            report["changed_files"] = (0..2_000)
+                .map(|index| json!(format!("crates/large/src/module_{index:04}.rs")))
+                .collect();
+            record_promotion_in_store(&store, id, report).expect("promotion");
+            record_cook_finalization_in_store(&store, id, published()).expect("finalization");
+            store.record_partial_delivery(id, &partial).expect("scope");
+            store
+                .record_publication_identity(id, "octocat")
+                .expect("identity");
+            store.record_recovery_review_form(id, &form).expect("form");
+        }
+        store
+            .rewrite_record_for_test(id, |record| {
+                record.set_state_for_test(state);
+                record.updated_at = Some("2020-01-01T00:00:00Z".to_string());
+            })
+            .expect("state");
+    }
+
+    let db = Connection::open(store.observation_db_path()).expect("database");
+    let raw = |id: &str| -> Value {
+        let sql = "SELECT metadata_json FROM runs WHERE id = ?1";
+        let text: String = db.query_row(sql, [id], |row| row.get(0)).expect("row");
+        serde_json::from_str(&text).expect("json")
+    };
+    let write = |id: &str, document: &Value| {
+        let sql = "UPDATE runs SET metadata_json = ?1 WHERE id = ?2";
+        db.execute(sql, params![document.to_string(), id])
+            .expect("write");
+    };
+    let delivered = |id: &str| {
+        store
+            .read_record(id)
+            .expect("record")
+            .cook_delivery()
+            .clone()
+    };
+    let before = delivered("published");
+    assert!(before.delivery().expect("delivery").published());
+
+    // Rewrite each run the way builds before the typed field stored it.
+    for (id, _) in &runs[..5] {
+        let mut document = raw(id);
+        let run = &mut document["agent_task_run"];
+        let mut delivery = run
+            .as_object_mut()
+            .expect("run")
+            .remove("cook_delivery")
+            .expect("typed delivery");
+        assert!(delivery["artifacts"]["promotion"]["metadata_payload"].is_object());
+        for key in &KEYS[1..] {
+            run["metadata"][key] = delivery.as_object_mut().unwrap().remove(*key).unwrap();
+        }
+        delivery["schema"] = json!("homeboy/cook-delivery/v2");
+        match *id {
+            "inherited-failure" => {
+                delivery["delivery"]["gates"][0]["state"] = json!("accepted_inherited_failure");
+                delivery["delivery"]["blocker"] =
+                    json!({"code": "gate_baseline_red", "message": "red", "evidence": "/x"});
+            }
+            "unknown-schema" => delivery["schema"] = json!("homeboy/cook-delivery/v1"),
+            "unreadable-receipt" => run["metadata"]["partial_delivery"]["source"] = json!(7),
+            _ => {}
+        }
+        run["metadata"]["cook_delivery"] = delivery;
+        write(id, &document);
+    }
+    let running_before = raw("running");
+    let plain_before = raw("plain");
+    db.pragma_update(None, "user_version", 7)
+        .expect("data version");
+
+    assert_eq!(delivered("published"), before);
+    // Retired values read as the gate failure they were.
+    let inherited = delivered("inherited-failure").delivery().expect("delivery");
+    assert!(inherited.published());
+    assert_eq!(
+        inherited.gates[0].state,
+        crate::agent_task_gate::AgentTaskGateStatus::Failed
+    );
+    assert_eq!(
+        json!(inherited.blocker.expect("blocker").code),
+        "gate_failed"
+    );
+    let running = delivered("running");
+    assert_eq!(running.partial_delivery.as_ref(), Some(&partial));
+    assert!(running.delivery().expect("delivery").published());
+    assert_eq!(raw("plain"), plain_before);
+    let keys = |id: &str| {
+        let document = raw(id);
+        let metadata = &document["agent_task_run"]["metadata"];
+        KEYS.into_iter()
+            .filter(|key| metadata.get(key).is_some())
+            .collect::<Vec<_>>()
+    };
+    assert!(keys("published").is_empty());
+    // An older process may still read the keys of a run in flight.
+    assert_eq!(keys("running"), KEYS);
+    load_plan_for_execution_in_store(&store, "running").expect("the run continues");
+    // Delivery that cannot be read stays put and is refused, never guessed.
+    for id in ["unknown-schema", "unreadable-receipt"] {
+        assert_eq!(keys(id), KEYS, "{id}");
+        assert!(!store.read_record(id).expect("record").has_cook_delivery());
+        let error = load_plan_for_execution_in_store(&store, id).unwrap_err();
+        assert!(error.message.contains("`cook_delivery`"), "{error:?}");
+    }
+
+    let writes = || -> i64 {
+        db.pragma_query_value(None, "data_version", |row| row.get(0))
+            .expect("data version")
+    };
+    let repaired = writes();
+    store.open_observation_initialized().expect("second open");
+    assert_eq!(writes(), repaired, "a second open must not write");
+
+    // An older process commits a run it read before the repair, then one it
+    // read after, without the field it does not know.
+    write("running", &running_before);
+    assert_eq!(delivered("running"), running);
+    let mut published = raw("published");
+    published["agent_task_run"]
+        .as_object_mut()
+        .expect("run")
+        .remove("cook_delivery");
+    write("published", &published);
+    assert_eq!(delivered("published"), before);
+
+    // The old keys an older process changes are its own step.
+    let mut stepped = raw("running");
+    let run = &mut stepped["agent_task_run"];
+    run.as_object_mut().expect("run").remove("cook_delivery");
+    run["metadata"]["publication_identity"] = json!("hubot");
+    write("running", &stepped);
+    let stepped = delivered("running");
+    assert_eq!(stepped.publication_identity.as_deref(), Some("hubot"));
+    assert!(stepped.same_delivery(&running));
 }

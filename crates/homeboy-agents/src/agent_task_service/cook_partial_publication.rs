@@ -50,47 +50,40 @@ pub(super) fn prepare_publication_scope(
                 "an already partially published candidate cannot be attested as complete",
             ));
         }
-        let mut receipt = RecoveryPublicationReceipt {
-            key: "operator_acceptance",
-            excludes: "partial_delivery",
-            value: json!({
-                "evidence": evidence,
-                "remaining_scope": reason,
-                "promotion": proof.promotion,
-            }),
-        };
+        let mut acceptance = json!({
+            "evidence": evidence,
+            "remaining_scope": reason,
+            "promotion": proof.promotion,
+        });
+        let recorded = record.metadata.get("operator_acceptance");
         if infrastructure_waiver {
             let gates = proof
                 .promotion
                 .finalization_blocking_gates()
                 .map(|gate| &gate.id)
                 .collect::<Vec<_>>();
-            receipt.value["gate_ids"] = json!(gates);
-            receipt.value["infrastructure_gates"] = json!(gates
+            acceptance["gate_ids"] = json!(gates);
+            acceptance["infrastructure_gates"] = json!(gates
                 .iter()
                 .map(|id| json!({"id": id, "classification": "environment"}))
                 .collect::<Vec<_>>());
-            receipt.value["candidate_sha"] = json!(proof
+            acceptance["candidate_sha"] = json!(proof
                 .promotion
                 .candidate
                 .as_ref()
                 .map(|candidate| &candidate.candidate_sha));
-            let previous = &record.metadata[receipt.key];
-            receipt.value["operator"] = json!(previous["operator"]
-                .as_str()
+            acceptance["operator"] = json!(recorded
+                .and_then(|recorded| recorded["operator"].as_str())
                 .map(str::to_owned)
                 .unwrap_or_else(super::super::cook_recovery::local_operator));
-            receipt.value["reason"] = json!(evidence);
+            acceptance["reason"] = json!(evidence);
         }
-        if record
-            .metadata
-            .get(receipt.key)
-            .is_some_and(|value| value != &receipt.value)
-        {
+        if recorded.is_some_and(|recorded| recorded != &acceptance) {
             return Err(invalid(
                 "durable metadata already contains a different operator acceptance",
             ));
         }
+        let receipt = RecoveryPublicationReceipt::OperatorAcceptance(acceptance);
         let value = publish(preflight, Some(&receipt))?;
         return Ok(if preflight && value["status"] == "validated" {
             json!({"status": "validated", "operator_verified": true, "evidence": evidence})
@@ -128,16 +121,16 @@ pub(super) fn prepare_publication_scope(
     // The source issue tracks the remaining scope: it stays open and receives
     // the scope as a comment, which the next Cook on that issue reads. A second
     // issue per partial delivery only split one task across two open issues.
-    let recorded = record.metadata.get("partial_delivery");
-    let receipt = RecoveryPublicationReceipt {
-        key: "partial_delivery",
-        excludes: "operator_acceptance",
-        // A recorded receipt is replayed as stored: older ones also carry the
-        // follow-up issue they created.
-        value: recorded
-            .cloned()
-            .unwrap_or_else(|| json!({"remaining_scope": reason, "source": source})),
-    };
+    let recorded = record.cook_delivery().partial_delivery.as_ref();
+    // A recorded receipt is replayed as stored: older ones also carry the
+    // follow-up issue they created.
+    let receipt = RecoveryPublicationReceipt::Partial(recorded.cloned().unwrap_or_else(|| {
+        super::super::PartialDelivery {
+            remaining_scope: reason.to_string(),
+            source: source.clone(),
+            follow_up_url: None,
+        }
+    }));
     if preflight || recorded.is_none() {
         let value = publish(true, Some(&receipt))?;
         if value["status"] != "validated" {

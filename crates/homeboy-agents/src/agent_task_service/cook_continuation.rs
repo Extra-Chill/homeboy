@@ -121,7 +121,9 @@ pub(super) fn external_candidate_publication(
 
     let candidate = record.candidate.as_ref()?;
     if recipe.finalization["no_finalize"] != false
-        || super::CookDelivery::from_run_metadata(&record.metadata)
+        || record
+            .cook_delivery()
+            .delivery()
             .is_some_and(|delivery| delivery.published())
     {
         return None;

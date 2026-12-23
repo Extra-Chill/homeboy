@@ -93,14 +93,18 @@ fn resolve_cook_admission(
         .read_record(&options.identity.initial_run_id)
         .ok()
         .is_some_and(|record| {
-            super::CookDelivery::from_run_metadata(&record.metadata)
+            record
+                .cook_delivery()
+                .delivery()
                 .is_some_and(|delivery| delivery.awaits_verification())
         });
     let persisted_finalization = lifecycle_store
         .read_record(&options.identity.initial_run_id)
         .ok()
         .is_some_and(|record| {
-            super::CookDelivery::from_run_metadata(&record.metadata)
+            record
+                .cook_delivery()
+                .delivery()
                 .is_some_and(|delivery| delivery.has_publication_receipt())
         });
     // The durable reconstruction boundary must exist before an external provider
@@ -2396,7 +2400,7 @@ fn observe_cook_attempt(
         )));
     };
     validate_cook_candidate_group(&plan)?;
-    if let Some(finalization) = super::recorded_finalization_receipt(&record.metadata)
+    if let Some(finalization) = super::recorded_finalization_receipt(record.cook_delivery())
         .filter(|finalization| !finalization.is_null())
         .cloned()
     {
@@ -2509,7 +2513,9 @@ fn observe_cook_attempt(
             )));
         }
     }
-    let persisted_terminal_promotion = if super::CookDelivery::from_run_metadata(&record.metadata)
+    let persisted_terminal_promotion = if record
+        .cook_delivery()
+        .delivery()
         .is_some_and(|delivery| delivery.awaits_verification())
     {
         None
@@ -2919,16 +2925,21 @@ fn decide_cook_attempt(
     // A verification-pending marker is not a promotion report: its
     // operation owner must finish before Cook inspects candidate proof.
     let verification_pending = record
-        .metadata
-        .pointer("/cook_delivery/artifacts/promotion/status")
-        .and_then(Value::as_str)
+        .cook_delivery()
+        .artifacts()
+        .promotion
+        .as_ref()
+        .and_then(|promotion| promotion["status"].as_str())
         == Some("verification_pending");
     let review_form_unavailable = !verification_pending
         && persisted_promotion_for_attempt_in_store(lifecycle_store, &run_id)?
             .is_some_and(|promotion| promotion.applied_with_passing_verdict())
         && !matches!(review_form_from_aggregate(&aggregate), Ok(Some(form)) if form.validate(crate::agent_task_review_dossier::PrTitlePolicy::from_plan(&options.identity.initial_plan)).is_ok());
-    let recorded_status =
-        super::CookOutcome::from_run_metadata(&record.metadata).and_then(|outcome| outcome.status);
+    let recorded_status = record
+        .cook_delivery()
+        .outcome()
+        .cloned()
+        .and_then(|outcome| outcome.status);
     if let Some(status @ (CookStatus::IntentionalNoChange | CookStatus::NoCandidate)) =
         recorded_status
     {

@@ -351,7 +351,7 @@ pub fn adopt_cook_candidate(
             metadata: serde_json::json!({"adopted_candidate_ref": candidate_ref}),
             previous_failure_set: None,
         });
-        let finalization = super::recorded_finalization_receipt(&record.metadata).cloned();
+        let finalization = super::recorded_finalization_receipt(record.cook_delivery()).cloned();
         let status = finalization
             .as_ref()
             .map(|value| super::cook_delivery::publication_status(value).0)

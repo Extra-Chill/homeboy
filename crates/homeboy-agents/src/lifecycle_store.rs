@@ -1525,56 +1525,91 @@ impl AgentTaskLifecycleStore {
         .map(|_| ())
     }
 
-    /// Atomically persist a metadata value only when it is absent or already
-    /// byte-for-byte identical. This prevents concurrent recovery callers from
-    /// publishing against a receipt another caller authored.
-    pub(crate) fn compare_and_set_metadata_value(
-        &self,
-        run_id: &str,
-        key: &str,
-        value: Value,
-    ) -> Result<()> {
-        self.compare_and_set_exclusive_metadata_value(run_id, key, value, None)
-    }
-
-    pub(crate) fn compare_and_set_exclusive_metadata_value(
-        &self,
-        run_id: &str,
-        key: &str,
-        value: Value,
-        excludes: Option<&str>,
-    ) -> Result<()> {
+    /// Record the operator's acceptance of an incomplete candidate, unless the
+    /// run already holds a different one or a partial delivery.
+    pub(crate) fn record_operator_acceptance(&self, run_id: &str, value: &Value) -> Result<()> {
         let run_id = sanitize_run_id(run_id);
         let mut conflict = None;
         self.mutate_record(&run_id, |record| {
-            let metadata = record.ensure_metadata_object();
-            if let Some(other) = excludes.filter(|other| metadata.contains_key(*other)) {
-                conflict = Some(format!("durable metadata already contains {other}"));
+            if record.cook_delivery().partial_delivery.is_some() {
+                conflict = Some("the run already records a partial delivery");
                 return false;
             }
-            match metadata.get(key) {
-                Some(existing) if existing == &value => false,
+            let metadata = record.ensure_metadata_object();
+            match metadata.get("operator_acceptance") {
+                Some(existing) if existing == value => false,
                 Some(_) => {
-                    conflict =
-                        Some("durable metadata already contains a different value".to_string());
+                    conflict = Some(RECEIPT_CONFLICT);
                     false
                 }
                 None => {
-                    metadata.insert(key.to_string(), value.clone());
+                    metadata.insert("operator_acceptance".to_string(), value.clone());
                     record.updated_at = Some(super::now_timestamp());
                     true
                 }
             }
         })?;
-        if let Some(message) = conflict {
-            return Err(Error::validation_invalid_argument(
-                key,
-                message,
-                Some(run_id),
-                None,
-            ));
-        }
-        Ok(())
+        refuse_receipt_conflict("operator_acceptance", &run_id, conflict)
+    }
+
+    /// Record the operator's partial publication, unless the run already holds
+    /// a different one or an operator acceptance.
+    pub(crate) fn record_partial_delivery(
+        &self,
+        run_id: &str,
+        receipt: &crate::agent_task_service::PartialDelivery,
+    ) -> Result<()> {
+        let mut conflict = None;
+        self.advance_when(run_id, AgentTaskAdvance::CookDelivery, |record, write| {
+            conflict = record
+                .metadata
+                .get("operator_acceptance")
+                .map(|_| "the run already records an operator acceptance");
+            conflict.is_none()
+                && record_once(
+                    record,
+                    write,
+                    |delivery| &mut delivery.partial_delivery,
+                    receipt,
+                    &mut conflict,
+                )
+        })?;
+        refuse_receipt_conflict("partial_delivery", run_id, conflict)
+    }
+
+    /// Record the review form supplied for the run, unless it already holds a
+    /// different one. This keeps concurrent recoveries from publishing against
+    /// a form another caller authored.
+    pub(crate) fn record_recovery_review_form(
+        &self,
+        run_id: &str,
+        form: &crate::agent_task_service::RecoveryReviewForm,
+    ) -> Result<()> {
+        let mut conflict = None;
+        self.advance_when(run_id, AgentTaskAdvance::CookDelivery, |record, write| {
+            conflict = None;
+            record_once(
+                record,
+                write,
+                |delivery| &mut delivery.recovery_review_form,
+                form,
+                &mut conflict,
+            )
+        })?;
+        refuse_receipt_conflict("recovery_review_form", run_id, conflict)
+    }
+
+    /// Record the GitHub identity the run's publication acts as.
+    pub(crate) fn record_publication_identity(&self, run_id: &str, identity: &str) -> Result<()> {
+        self.advance_when(run_id, AgentTaskAdvance::CookDelivery, |record, write| {
+            if record.cook_delivery().publication_identity.as_deref() == Some(identity) {
+                return false;
+            }
+            record.cook_delivery_mut(write).publication_identity = Some(identity.to_string());
+            record.updated_at = Some(super::now_timestamp());
+            true
+        })
+        .map(|_| ())
     }
 
     pub fn read_record_bounded(&self, run_id: &str) -> Result<AgentTaskRunRecord> {
@@ -1714,6 +1749,7 @@ impl AgentTaskLifecycleStore {
             record.revision = stored.as_ref().map_or(0, |stored| stored.revision);
             // Remote execution identity is not custody on this controller.
             record.keep_sealed_state_from(&SealedWrite(()), stored.as_ref());
+            record.keep_cook_delivery_from(&SealedWrite(()), stored.as_ref());
             let committed = write_record_fenced(
                 self,
                 record,
@@ -1835,9 +1871,7 @@ impl AgentTaskLifecycleStore {
                 "recovered_at": super::now_timestamp(),
             });
             // The rearmed run is no longer the pre-execution failure it was.
-            crate::agent_task_service::CookOutcome::retire_pre_execution_failure(
-                &mut rebound.metadata,
-            );
+            rebound.retire_pre_execution_outcome(&SealedWrite(()));
             // Rearming replaces the terminal record with the caller's queued
             // copy, so it commits only at the revision that copy was read at.
             // The synthetic pre-execution failure aggregate is dropped with it:
@@ -1910,6 +1944,7 @@ impl AgentTaskLifecycleStore {
             let retry_lineage = record.retry_lineage().cloned();
             let cancellation = record.cancellation().cloned();
             let runner_phase = record.runner_phase().clone();
+            let delivery = record.cook_delivery().clone();
             let mutation = mutate(&mut record).into();
             if !matches!(mutation, RecordMutation::Skip)
                 && record.cancellation() != cancellation.as_ref()
@@ -1929,6 +1964,15 @@ impl AgentTaskLifecycleStore {
                     record.state(),
                     "annotate",
                     "only a typed transition can change the runner phase",
+                ));
+            }
+            if !matches!(mutation, RecordMutation::Skip) && *record.cook_delivery() != delivery {
+                return Err(super::terminal_transition::illegal_state_transition(
+                    run_id,
+                    guard.from,
+                    record.state(),
+                    "annotate",
+                    "only a typed transition can change the Cook delivery",
                 ));
             }
             match mutation {
@@ -2411,6 +2455,38 @@ fn write_record_with_aggregate_without_workspace_authority(
             record.run_id
         ))),
     }
+}
+
+const RECEIPT_CONFLICT: &str = "the run already records a different value";
+
+/// Fill an empty delivery receipt. Returns whether the record changed; a
+/// different recorded value is a conflict.
+fn record_once<T: Clone + PartialEq>(
+    record: &mut AgentTaskRunRecord,
+    write: &SealedWrite,
+    slot: impl FnOnce(&mut crate::agent_task_service::CookDeliveryRecord) -> &mut Option<T>,
+    receipt: &T,
+    conflict: &mut Option<&'static str>,
+) -> bool {
+    let slot = slot(record.cook_delivery_mut(write));
+    if let Some(recorded) = slot {
+        *conflict = (recorded != receipt).then_some(RECEIPT_CONFLICT);
+        return false;
+    }
+    *slot = Some(receipt.clone());
+    record.updated_at = Some(super::now_timestamp());
+    true
+}
+
+fn refuse_receipt_conflict(field: &str, run_id: &str, conflict: Option<&str>) -> Result<()> {
+    conflict.map_or(Ok(()), |conflict| {
+        Err(Error::validation_invalid_argument(
+            field,
+            conflict,
+            Some(run_id.to_string()),
+            None,
+        ))
+    })
 }
 
 /// SQLite JSON path of [`AgentTaskRunRecord::revision`] inside the run row.

@@ -681,7 +681,6 @@ pub fn precheck_unmaterialized_cook_admission(
 
 /// Recover or complete the atomic input-directory publication for one prepared
 /// admission, then expose its requested queue state in the same locked update.
-
 pub fn recover_unmaterialized_cook_input_publication_in_store(
     store: &AgentTaskLifecycleStore,
     cook_id: &str,
@@ -2956,9 +2955,6 @@ pub fn load_controller_plan_in_store(
 }
 
 /// Load a durable plan for a scheduler or provider execution without mutation.
-
-/// [`load_plan_for_execution`] against explicitly injected durable lifecycle
-/// roots.
 ///
 /// Alias resolution and canonical plan validation follow the same rooted store.
 pub fn load_plan_for_execution_in_store(
@@ -3290,10 +3286,6 @@ pub fn record_provider_launch_context_in_store(
     })
 }
 
-/// Seal the current controller with a caller-owned bound on FIFO admission.
-/// The request ID is also the durable Cook identity, so the queue timeout points
-/// back to the record that the caller can inspect and retry.
-
 pub fn record_provider_execution_process_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
@@ -3358,7 +3350,6 @@ pub fn record_cook_progress_in_store(
 
 /// Retain a redacted, bounded controller failure independently of continuation
 /// claim transitions. Claims describe ownership; they must not replace cause.
-
 pub fn record_cook_controller_failure_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
@@ -3440,88 +3431,106 @@ pub fn record_cook_progress_with_activity_in_store(
     activity: Option<Value>,
 ) -> Result<AgentTaskRunRecord> {
     let run_id = sanitize_run_id(run_id);
-    let record = lifecycle_store.mutate_record(&run_id, |record| {
-        let now = now_timestamp();
-        // A Cook's settled terminal outcome freezes its progress until a
-        // resumed Cook clears it; an outcome without a status is only an exit
-        // code, which the next progress write retires. A status reported
-        // before the Cook settled carries no exit code and freezes nothing.
-        match crate::agent_task_service::CookOutcome::from_run_metadata(&record.metadata) {
-            Some(outcome) if outcome.is_settled() => return true,
-            Some(outcome) if outcome.status.is_none() => {
-                crate::agent_task_service::CookOutcome::write(&mut record.metadata, None);
+    let mut settled = false;
+    let record = lifecycle_store.advance_when(
+        &run_id,
+        AgentTaskAdvance::CookDelivery,
+        |record, write| {
+            let now = now_timestamp();
+            // A Cook's settled terminal outcome freezes its progress until a
+            // resumed Cook clears it; an outcome without a status is only an exit
+            // code, which the next progress write retires. A status reported
+            // before the Cook settled carries no exit code and freezes nothing.
+            match record.cook_delivery().outcome() {
+                Some(outcome) if outcome.is_settled() => {
+                    settled = true;
+                    return false;
+                }
+                Some(outcome) if outcome.status.is_none() => {
+                    record.cook_delivery_mut(write).write_outcome(None);
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        {
-            let metadata = record.ensure_metadata_object();
-            let previous = metadata.get("cook_progress").cloned();
-            let phase_started_at = previous
-                .as_ref()
-                .filter(|previous| previous["phase"].as_str() == Some(phase))
-                .and_then(|previous| previous["phase_started_at"].as_str())
-                .unwrap_or(&now)
-                .to_string();
-            let elapsed_ms = chrono::DateTime::parse_from_rfc3339(&now)
-                .ok()
-                .zip(chrono::DateTime::parse_from_rfc3339(&phase_started_at).ok())
-                .map(|(now, started)| now.signed_duration_since(started).num_milliseconds().max(0))
-                .unwrap_or_default() as u64;
-            let wait_owner = match phase {
-                phase if phase.starts_with("worktree") => "worktree_provider",
-                phase if phase.starts_with("runtime_promotion") => "runtime_promotion",
-                phase if phase.starts_with("queue") || phase == "queued" => "cook_queue",
-                "provider_start" | "retry" => "provider_execution",
-                phase if phase.contains("readiness") || phase == "provider_ready" => {
-                    "provider_readiness"
-                }
-                phase if phase.starts_with("provider") => "provider_execution",
-                phase if phase.starts_with("gate") || phase == "promotion" => "gate_or_promotion",
-                _ => "cook_controller",
-            };
-            let mut progress = json!({
-                "phase": phase,
-                "attempt": attempt,
-                "detail": detail,
-                "updated_at": now,
-                "phase_started_at": phase_started_at,
-                "elapsed_ms": elapsed_ms,
-                "wait_owner": wait_owner,
-            });
-            match activity {
-                Some(activity) => {
-                    progress["activity"] = activity;
-                    progress["activity_observed_at"] = json!(now);
-                }
-                // A probe that could not read the worktree or the process table
-                // says nothing about the provider. Carry the last real sample
-                // forward with its own observation time so a reader can see both
-                // what was last seen and how stale it is.
-                None => {
-                    if let Some(previous) = previous.as_ref() {
-                        if let Some(retained) = previous
-                            .get("activity")
-                            .filter(|activity| !activity.is_null())
-                        {
-                            progress["activity"] = retained.clone();
-                            progress["activity_observed_at"] = previous
-                                .get("activity_observed_at")
-                                .cloned()
-                                .unwrap_or(Value::Null);
+            {
+                let metadata = record.ensure_metadata_object();
+                let previous = metadata.get("cook_progress").cloned();
+                let phase_started_at = previous
+                    .as_ref()
+                    .filter(|previous| previous["phase"].as_str() == Some(phase))
+                    .and_then(|previous| previous["phase_started_at"].as_str())
+                    .unwrap_or(&now)
+                    .to_string();
+                let elapsed_ms = chrono::DateTime::parse_from_rfc3339(&now)
+                    .ok()
+                    .zip(chrono::DateTime::parse_from_rfc3339(&phase_started_at).ok())
+                    .map(|(now, started)| {
+                        now.signed_duration_since(started).num_milliseconds().max(0)
+                    })
+                    .unwrap_or_default() as u64;
+                let wait_owner = match phase {
+                    phase if phase.starts_with("worktree") => "worktree_provider",
+                    phase if phase.starts_with("runtime_promotion") => "runtime_promotion",
+                    phase if phase.starts_with("queue") || phase == "queued" => "cook_queue",
+                    "provider_start" | "retry" => "provider_execution",
+                    phase if phase.contains("readiness") || phase == "provider_ready" => {
+                        "provider_readiness"
+                    }
+                    phase if phase.starts_with("provider") => "provider_execution",
+                    phase if phase.starts_with("gate") || phase == "promotion" => {
+                        "gate_or_promotion"
+                    }
+                    _ => "cook_controller",
+                };
+                let mut progress = json!({
+                    "phase": phase,
+                    "attempt": attempt,
+                    "detail": detail,
+                    "updated_at": now,
+                    "phase_started_at": phase_started_at,
+                    "elapsed_ms": elapsed_ms,
+                    "wait_owner": wait_owner,
+                });
+                match &activity {
+                    Some(activity) => {
+                        progress["activity"] = activity.clone();
+                        progress["activity_observed_at"] = json!(now);
+                    }
+                    // A probe that could not read the worktree or the process table
+                    // says nothing about the provider. Carry the last real sample
+                    // forward with its own observation time so a reader can see both
+                    // what was last seen and how stale it is.
+                    None => {
+                        if let Some(previous) = previous.as_ref() {
+                            if let Some(retained) = previous
+                                .get("activity")
+                                .filter(|activity| !activity.is_null())
+                            {
+                                progress["activity"] = retained.clone();
+                                progress["activity_observed_at"] = previous
+                                    .get("activity_observed_at")
+                                    .cloned()
+                                    .unwrap_or(Value::Null);
+                            }
                         }
                     }
                 }
+                metadata.insert("cook_progress".to_string(), progress);
             }
-            metadata.insert("cook_progress".to_string(), progress);
-        }
-        if !record.state().is_terminal()
-            && (!record.is_runner_backed() || record.is_controller_pre_provider_phase())
-        {
-            record.updated_at = Some(now_timestamp());
-        }
-        true
-    })?;
-    record.ok_or_else(|| Error::internal_unexpected("Cook progress record was unchanged"))
+            if !record.state().is_terminal()
+                && (!record.is_runner_backed() || record.is_controller_pre_provider_phase())
+            {
+                record.updated_at = Some(now_timestamp());
+            }
+            true
+        },
+    )?;
+    match record {
+        Some(record) => Ok(record),
+        None if settled => lifecycle_store.read_record(&run_id),
+        None => Err(Error::internal_unexpected(
+            "Cook progress record was unchanged",
+        )),
+    }
 }
 
 /// Append a landing decision to the child Cook before performing its side effect.
@@ -3693,20 +3702,20 @@ pub fn record_cook_terminal_result_with_reason_in_store(
     let record = lifecycle_store.with_store_lock(|| {
         let mut outcome = RunExecutionState::Unknown;
         let mut cook_id = run_id.clone();
-        let committed = lifecycle_store.mutate_record(&run_id, |record| {
+        let committed = lifecycle_store.transition_when(&run_id, |current, write| {
+            let mut record = Box::new(current.clone());
             cook_id = record.cook_id().unwrap_or(&run_id).to_owned();
             outcome = super::cook_run_state::admitted_state(
-                record,
-                cook_terminal_state(record, status, exit_code),
+                &record,
+                cook_terminal_state(&record, status, exit_code),
             );
-            let changed = crate::agent_task_service::CookOutcome::write(
-                &mut record.metadata,
-                Some(crate::agent_task_service::CookOutcome {
+            let changed = record.cook_delivery_mut(write).write_outcome(Some(
+                crate::agent_task_service::CookOutcome {
                     status: Some(status),
                     exit_code: Some(exit_code),
                     stop_reason: stop_reason.map(homeboy_core::redaction::redact_string),
-                }),
-            );
+                },
+            ));
             // A controller error after a completed provider is a Cook failure,
             // not a failed provider execution. Preserve the separate attempt so
             // an exact retry can return the completed successor without replay.
@@ -3716,10 +3725,13 @@ pub fn record_cook_terminal_result_with_reason_in_store(
                 && cook_id != run_id;
             if outcome != record.state() && !completed_provider {
                 record.updated_at = Some(now_timestamp());
-                set_run_state(record, outcome);
-                true
+                set_run_state(&mut record, outcome);
+                Some(AgentTaskTransition::CommitRecord { prepared: record })
             } else {
-                changed
+                changed.then_some(AgentTaskTransition::Advance {
+                    kind: AgentTaskAdvance::CookDelivery,
+                    prepared: record,
+                })
             }
         })?;
         let record = match committed {
@@ -7388,9 +7400,7 @@ pub(crate) fn attempt_preserves_candidate_or_gate(
         }
     }
     use crate::agent_task_promotion::AgentTaskPromotionStatus as Status;
-    let Some(delivery) =
-        crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
-    else {
+    let Some(delivery) = record.cook_delivery().delivery() else {
         return false;
     };
     if !delivery.gates.is_empty() {
@@ -7700,7 +7710,7 @@ pub fn record_acceptance_verdict_with_feedback_in_store(
             None,
         ));
     }
-    if !promotion_is_applied(&existing.metadata) {
+    if !promotion_is_applied(&existing) {
         return Err(Error::validation_invalid_argument(
             "acceptance",
             "acceptance requires an applied promotion with green deterministic gates",
@@ -7743,6 +7753,7 @@ pub fn record_acceptance_verdict_with_feedback_in_store(
     }
     let mut promotion_drifted = false;
     let record = lifecycle_store.mutate_record(&run_id, |record| {
+        let applied = promotion_is_applied(record);
         let Some(acceptance) = record.acceptance.as_mut() else {
             promotion_drifted = true;
             return false;
@@ -7750,7 +7761,7 @@ pub fn record_acceptance_verdict_with_feedback_in_store(
         if acceptance.requirement != expected_requirement
             || acceptance.candidate != expected_candidate
             || acceptance.base_sha != expected_base_sha
-            || !promotion_is_applied(&record.metadata)
+            || !applied
         {
             promotion_drifted = true;
             return false;
@@ -7808,15 +7819,14 @@ pub fn record_acceptance_verdict_with_feedback_in_store(
 }
 
 /// Acceptance binds to an applied promotion: its candidate's gates are green.
-fn promotion_is_applied(metadata: &Value) -> bool {
-    crate::agent_task_service::CookDelivery::from_run_metadata(metadata).is_some_and(|delivery| {
+fn promotion_is_applied(record: &AgentTaskRunRecord) -> bool {
+    record.cook_delivery().delivery().is_some_and(|delivery| {
         delivery.promotion() == Some(crate::agent_task_promotion::AgentTaskPromotionStatus::Applied)
     })
 }
 
 /// Persist the controller publication result separately from promotion so a
 /// resumed cook can prove finalization already completed before it publishes.
-
 pub fn record_cook_finalization_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
@@ -7830,7 +7840,9 @@ pub fn record_cook_finalization_in_store(
     // Feedback this attempt received was returned to pending when its
     // candidate settled unpublished (#19693); publishing that candidate
     // delivers it.
-    let published = crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
+    let published = record
+        .cook_delivery()
+        .delivery()
         .is_some_and(|delivery| delivery.published());
     if let Some(cook_id) = record.cook_id().filter(|_| published) {
         crate::agent_task_feedback::CookFeedbackStore::new(lifecycle_store.data_root())
@@ -7846,23 +7858,6 @@ pub fn record_cook_force_with_lease_receipt_in_store(
 ) -> Result<AgentTaskRunRecord> {
     record_cook_delivery(lifecycle_store, run_id, |_, draft| {
         draft.artifacts.force_with_lease = Some(receipt.clone());
-        Some(CookDeliveryCommit::FollowDelivery)
-    })
-}
-
-/// Enrich the same legacy blocker without replacing a newer delivery decision.
-pub(crate) fn retain_recovered_target_move_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    expected: &crate::agent_task_service::CookDeliveryBlocker,
-    verdict: &crate::agent_task_finalization::TargetMoveRefusal,
-) -> Result<AgentTaskRunRecord> {
-    record_cook_delivery(lifecycle_store, run_id, |_, draft| {
-        let blocker = draft.recorded.as_mut()?.blocker.as_mut()?;
-        if blocker != expected || blocker.target_move.is_some() {
-            return None;
-        }
-        blocker.target_move = Some(verdict.clone());
         Some(CookDeliveryCommit::FollowDelivery)
     })
 }

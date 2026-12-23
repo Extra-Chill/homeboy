@@ -762,7 +762,9 @@ pub fn recovery_step_projection(
     // A candidate adoption started after the step is newer evidence too: its
     // own verdict, not the step's stale refusal, describes the run (#18812).
     let state = if state == "failed"
-        && (super::CookDelivery::from_run_metadata(&record.metadata)
+        && (record
+            .cook_delivery()
+            .delivery()
             .is_some_and(|delivery| delivery.published())
             || record.candidate_adoption.as_ref().is_some_and(|adoption| {
                 adoption.superseded_recovery_intent.as_deref() == Some(intent_id)
@@ -1997,7 +1999,7 @@ mod input_tests {
             .contains("requested head"));
 
         super::super::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/finalization",
             json!({
                 "status": "succeeded_partial",

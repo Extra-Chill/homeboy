@@ -23,7 +23,7 @@ fn publish(cook: &str, number: usize) {
     lifecycle::rewrite_record_for_test(cook, |record| {
         record.set_cook_membership_for_test(cook, 1);
         homeboy_agents::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/finalization",
             json!({"status": "draft_published", "pr_url": pr(number),
                 "publication_proof": {"publication_sha": format!("pub-{number}")}}),
@@ -64,7 +64,7 @@ fn publish_gated(cook: &str, number: usize) {
     publish(cook, number);
     lifecycle::rewrite_record_for_test(cook, |record| {
         let proof = json!({"publication_sha": format!("pub-{number}")});
-        record.metadata["cook_delivery"] = super::tests::gated_cook(proof)["cook_delivery"].take();
+        record.set_cook_delivery_for_test(super::tests::gated_cook(proof));
     })
     .unwrap();
 }
@@ -654,10 +654,10 @@ esac
         lifecycle::record_cook_attempt_in_store(&store, "cook", 1, "run-1").unwrap();
         lifecycle::rewrite_record_for_test("run-1", |record| {
             let mut delivery = gated_cook(json!({"publication_sha": "pub"}));
-            delivery["cook_delivery"]["delivery"]["publication"] = json!({
+            delivery["delivery"]["publication"] = json!({
                 "status": "published", "published": true, "draft": false, "pr_url": url,
             });
-            record.metadata["cook_delivery"] = delivery["cook_delivery"].take();
+            record.set_cook_delivery_for_test(delivery);
         })
         .unwrap();
         // A gateless retry that finished in its workspace and never published.
@@ -673,14 +673,13 @@ esac
             lifecycle::rewrite_record_for_test(run, |record| {
                 record.set_state_for_test(RunExecutionState::Succeeded);
                 let local = format!("local-{run}");
-                record.metadata["cook_delivery"] = json!({
-                    "schema": homeboy::agents::agent_task_service::COOK_DELIVERY_SCHEMA,
+                record.set_cook_delivery_for_test(json!({
                     "delivery": {"state": "verified", "gates": [], "candidate": {
                         "promotion": "applied", "target_applied": true,
                         "candidate": {"base_sha": "b", "candidate_sha": local, "tree_sha": "t"},
                     }},
                     "artifacts": {"finalization": {"publication_proof": {"publication_sha": local}}},
-                });
+                }));
             })
             .unwrap();
         };

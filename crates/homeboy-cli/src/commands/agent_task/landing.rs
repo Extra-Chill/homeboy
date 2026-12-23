@@ -11,6 +11,7 @@ pub(crate) mod work;
 use behind::BehindLanding;
 use clap::Args;
 use homeboy::agents::agent_task_lifecycle::{CookRunPhase, CookRunState};
+use homeboy::agents::agent_task_service::CookDeliveryRecord;
 use homeboy::core::{Error, Result};
 use observations::{base_check_passed, observation_failures};
 use repair::{repair, Repair};
@@ -524,7 +525,7 @@ fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize)
             };
         }
     }
-    let pushed = pushed_publication_sha(&record.metadata);
+    let pushed = pushed_publication_sha(record.cook_delivery());
     if pushed != Some(sha) {
         let state = CookRunState::of(&record);
         // Provider execution can finish before its live controller publishes.
@@ -537,7 +538,7 @@ fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize)
     }
     let publication = pushed
         .map(str::to_string)
-        .or_else(|| gated_candidate_sha(&record.metadata))
+        .or_else(|| gated_candidate_sha(record.cook_delivery()))
         .ok_or_else(|| {
             Error::internal_unexpected(
                 "Cook has no verified pushed publication SHA or gated candidate",
@@ -823,8 +824,8 @@ fn compare_base(repo: &str, pr: &Value, head: &str) -> Result<(String, bool)> {
 }
 
 /// The explicit post-push identity (older receipts retain the remote read-back).
-fn pushed_publication_sha(metadata: &Value) -> Option<&str> {
-    let proof = &metadata["cook_delivery"]["artifacts"]["finalization"]["publication_proof"];
+fn pushed_publication_sha(delivery: &CookDeliveryRecord) -> Option<&str> {
+    let proof = &delivery.artifacts().finalization.as_ref()?["publication_proof"];
     [
         "/publication_sha",
         "/git_tracking/verified_remote_sha",
@@ -841,8 +842,9 @@ fn pushed_publication_sha(metadata: &Value) -> Option<&str> {
 
 /// An operator-published Cook has no push proof; once settled, its gated
 /// candidate is the publication identity.
-fn gated_candidate_sha(metadata: &Value) -> Option<String> {
-    homeboy::agents::agent_task_service::CookDelivery::from_run_metadata(metadata)?
+fn gated_candidate_sha(delivery: &CookDeliveryRecord) -> Option<String> {
+    delivery
+        .delivery()?
         .gated_candidate_sha()
         .map(str::to_string)
 }
@@ -1058,11 +1060,11 @@ esac
                 lifecycle::record_cook_attempt_in_store(&store, "cook", attempt, run).unwrap();
                 lifecycle::rewrite_record_for_test(run, |record| {
                     let mut delivery = gated_cook(json!({"publication_sha": sha}));
-                    delivery["cook_delivery"]["delivery"]["publication"] = json!({
+                    delivery["delivery"]["publication"] = json!({
                         "status": "published", "published": true, "draft": false,
                         "pr_url": "https://github.com/o/r/pull/1",
                     });
-                    record.metadata["cook_delivery"] = delivery["cook_delivery"].take();
+                    record.set_cook_delivery_for_test(delivery);
                 })
                 .unwrap();
             }
@@ -1194,8 +1196,7 @@ esac
 
     /// A Cook's delivery record whose gates passed on candidate `cand`.
     pub(super) fn gated_cook(proof: Value) -> Value {
-        json!({"cook_delivery": {
-            "schema": homeboy::agents::agent_task_service::COOK_DELIVERY_SCHEMA,
+        json!({
             "delivery": {
                 "state": "verified",
                 "candidate": {
@@ -1206,14 +1207,16 @@ esac
                 "gates": [{"state": "succeeded"}]
             },
             "artifacts": {"finalization": {"publication_proof": proof}}
-        }})
+        })
     }
 
     #[test]
     fn pr_head_must_be_the_cook_publication_or_its_gated_candidate() {
+        let recorded =
+            |proof| -> CookDeliveryRecord { serde_json::from_value(gated_cook(proof)).unwrap() };
         let pushed =
-            gated_cook(json!({"binding": {"candidate_sha": "cand", "remote_sha": "pushed"}}));
-        let operator_published = gated_cook(Value::Null);
+            recorded(json!({"binding": {"candidate_sha": "cand", "remote_sha": "pushed"}}));
+        let operator_published = recorded(Value::Null);
         assert_eq!(pushed_publication_sha(&pushed), Some("pushed"));
         assert_eq!(pushed_publication_sha(&operator_published), None);
         assert_eq!(

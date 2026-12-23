@@ -143,7 +143,7 @@ pub(crate) fn bounded_attempt_reason(reason: &str) -> Option<String> {
 /// agent's bounded reason appended (`<disposition>: <reason>`) when the
 /// attempt produced no candidate.
 fn attempt_line(attempt: u32, record: &AgentTaskRunRecord, latest: bool) -> String {
-    let delivery = CookDelivery::from_run_metadata(&record.metadata);
+    let delivery = record.cook_delivery().delivery();
     let candidate_sha = delivery
         .as_ref()
         .and_then(|delivery| delivery.candidate.as_ref())
@@ -208,7 +208,7 @@ pub struct CookStatusSummary {
 pub fn cook_status_summary(id: &str) -> homeboy_core::Result<CookStatusSummary> {
     let record = AgentTaskLifecycleStore::from_environment()?.read_cook_status_record(id)?;
     let state = CookRunState::of(&record);
-    let delivery = CookDelivery::from_run_metadata(&record.metadata);
+    let delivery = record.cook_delivery().delivery();
     let publication = delivery
         .as_ref()
         .and_then(|delivery| delivery.publication.as_ref())
@@ -240,7 +240,7 @@ pub fn cook_status_summary(id: &str) -> homeboy_core::Result<CookStatusSummary> 
 
 fn project_summary(record: &AgentTaskRunRecord) -> CookSummary {
     let state = CookRunState::of(record);
-    let delivery = CookDelivery::from_run_metadata(&record.metadata);
+    let delivery = record.cook_delivery().delivery();
     let candidate = delivery
         .as_ref()
         .and_then(|delivery| delivery.candidate.as_ref());
@@ -405,7 +405,7 @@ fn summary_gates(
     };
     // Resolve an externalized report: the raw artifact is then only a
     // payload reference with no gates in it.
-    let promotion = super::recorded_promotion_report(&record.metadata)
+    let promotion = super::recorded_promotion_report(record.cook_delivery())
         .ok()
         .flatten();
     let raw_gates: Vec<&Value> = promotion

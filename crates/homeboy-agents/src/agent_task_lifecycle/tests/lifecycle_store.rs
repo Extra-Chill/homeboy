@@ -287,8 +287,8 @@ fn runner_job_terminal_and_other_legacy_run_payloads_migrate_once() {
     });
     seed(
         "receipt",
-        "$.agent_task_run.metadata.cook_delivery.artifacts.finalization",
-        receipt.clone(),
+        "$.agent_task_run.metadata.cook_delivery",
+        json!({"schema": "homeboy/cook-delivery/v2", "artifacts": {"finalization": receipt}}),
     );
 
     let ids = ["runner", "evidence", "receipt", "current"];
@@ -331,13 +331,17 @@ fn runner_job_terminal_and_other_legacy_run_payloads_migrate_once() {
         preview
     );
     let record = store.read_record("receipt").unwrap();
-    let stored = &record.metadata["cook_delivery"]["artifacts"]["finalization"];
+    let stored = record
+        .cook_delivery()
+        .artifacts()
+        .finalization
+        .as_ref()
+        .unwrap();
     assert!(stored.get("normalized_gate_results").is_none());
     assert!(stored["publication_intent"].get("proof").is_none());
     assert!(stored["publication_proof"].get("proof").is_none());
     assert_eq!(
-        review("receipt").evidence["record"]["metadata"]["cook_delivery"]["artifacts"]
-            ["finalization"],
+        review("receipt").evidence["record"]["cook_delivery"]["artifacts"]["finalization"],
         receipt
     );
 

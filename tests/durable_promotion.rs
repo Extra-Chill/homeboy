@@ -62,11 +62,11 @@ fn aggregate_promotion_persists_a_restart_safe_idempotent_finalization_proof() {
 
     let restarted = status(run_id).expect("reload durable run");
     assert_eq!(
-        recorded_promotion_report(&restarted.metadata).expect("readable promotion"),
+        recorded_promotion_report(restarted.cook_delivery()).expect("readable promotion"),
         Some(promotion)
     );
     assert_eq!(
-        recorded_promotion_history(&restarted.metadata)
+        recorded_promotion_history(restarted.cook_delivery())
             .expect("readable history")
             .expect("promotion history")
             .len(),
@@ -118,19 +118,19 @@ fn an_externalized_promotion_report_reads_back_as_the_report() {
     assert!(
         stored
             .metadata_json
-            .pointer("/agent_task_run/metadata/cook_delivery/artifacts/promotion/metadata_payload")
+            .pointer("/agent_task_run/cook_delivery/artifacts/promotion/metadata_payload")
             .is_some(),
         "the stored report must be externalized for this test to mean anything"
     );
     assert_eq!(
-        recorded_promotion_report(&restarted.metadata).expect("resolved promotion"),
+        recorded_promotion_report(restarted.cook_delivery()).expect("resolved promotion"),
         Some(promotion.clone())
     );
     assert_eq!(
-        recorded_promotion_history(&restarted.metadata).expect("resolved history"),
+        recorded_promotion_history(restarted.cook_delivery()).expect("resolved history"),
         Some(vec![promotion])
     );
-    let typed = recorded_promotion_report_typed(&restarted.metadata)
+    let typed = recorded_promotion_report_typed(restarted.cook_delivery())
         .expect("typed promotion")
         .expect("promotion present");
     assert_eq!(typed.source.run_id.as_deref(), Some(run_id));

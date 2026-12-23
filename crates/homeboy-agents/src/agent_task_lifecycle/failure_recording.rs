@@ -318,15 +318,14 @@ fn record_interrupted_local_owner_locked(
             "updated_at": now,
         }),
     );
-    crate::agent_task_service::CookOutcome::write(
-        &mut record.metadata,
-        Some(crate::agent_task_service::CookOutcome {
-            status: None,
-            exit_code: Some(i32::from(!harvested)),
-            stop_reason: None,
-        }),
-    );
     lifecycle_store.prepare_transition(&mut record, |record, write| {
+        record.cook_delivery_mut(write).write_outcome(Some(
+            crate::agent_task_service::CookOutcome {
+                status: None,
+                exit_code: Some(i32::from(!harvested)),
+                stop_reason: None,
+            },
+        ));
         record.runner_phase_mut(write).retryable = Some(true);
     });
     // Decided under the lifecycle lock from the record read at `record.revision`;
@@ -681,13 +680,12 @@ fn record_pre_execution_failure_locked(
             .ensure_metadata_object()
             .insert("lab_pre_execution_circuit".to_string(), circuit);
     }
-    if !failed_record.has_cook_agent_progress() {
-        crate::agent_task_service::CookOutcome::record_pre_execution_failure(
-            &mut failed_record.metadata,
-            &failure,
-        );
-    }
     lifecycle_store.prepare_transition(&mut failed_record, |record, write| {
+        if !record.has_cook_agent_progress() {
+            record
+                .cook_delivery_mut(write)
+                .record_pre_execution_failure(&failure);
+        }
         let phase = record.runner_phase_mut(write);
         if retryable {
             phase.retryable = Some(true);

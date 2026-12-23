@@ -3,7 +3,6 @@
 use homeboy_core::observation::WorkIntent;
 use serde_json::{json, Value};
 
-use super::CookDelivery;
 use crate::agent_task_lifecycle::AgentTaskRunRecord;
 
 pub const COOK_SHIP_INTENT_KIND: &str = "cook-ship";
@@ -13,14 +12,14 @@ pub fn cook_ship_intent(record: &AgentTaskRunRecord) -> Option<WorkIntent> {
         return None;
     }
     let cook_id = record.cook_id()?;
-    let delivery = CookDelivery::from_run_metadata(&record.metadata)?;
+    let delivery = record.cook_delivery().delivery()?;
     if !delivery.published() || delivery.blocker_code().is_some() {
         return None;
     }
     let pr = delivery.pr_url()?;
     let candidate = delivery.gated_candidate_sha()?;
     // A partial publication is useful for review, but is never a ship target.
-    let finalization = &record.metadata["cook_delivery"]["artifacts"]["finalization"];
+    let finalization = super::recorded_finalization_receipt(record.cook_delivery())?;
     if !matches!(
         super::cook_delivery::publication_status(finalization).0,
         super::CookStatus::ReviewReady | super::CookStatus::DraftPublished

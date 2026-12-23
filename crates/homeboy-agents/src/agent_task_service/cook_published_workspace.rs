@@ -101,7 +101,10 @@ impl PublishedWorkspace<'_> {
     /// gone. Transient baselines and Lab runner paths are not that worktree.
     fn missing(&self, plan: &AgentTaskPlan) -> bool {
         let initial = &self.recipe.attempts[0].plan;
-        let destination = super::CookDelivery::from_run_metadata(&self.publication.metadata)
+        let destination = self
+            .publication
+            .cook_delivery()
+            .delivery()
             .and_then(|delivery| delivery.destination);
         let recorded = self.recipe.finalization["source_worktree_path"]
             .as_str()
@@ -177,7 +180,10 @@ impl PublishedWorkspace<'_> {
                 "the available checkout does not match the published PR repository",
             ));
         }
-        let destination = super::CookDelivery::from_run_metadata(&self.publication.metadata)
+        let destination = self
+            .publication
+            .cook_delivery()
+            .delivery()
             .and_then(|delivery| delivery.destination);
         let head = self.recipe.finalization["head"]
             .as_str()

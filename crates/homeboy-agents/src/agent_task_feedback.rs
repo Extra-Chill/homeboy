@@ -711,7 +711,9 @@ pub(crate) fn attempt_diagnostic(record: &AgentTaskRunRecord) -> String {
 
 /// Resolve the reviewed commit from the Cook delivery's typed candidate.
 pub fn candidate_sha(record: &AgentTaskRunRecord) -> Option<String> {
-    crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
+    record
+        .cook_delivery()
+        .delivery()
         .and_then(|delivery| delivery.candidate)
         .and_then(|delivery| delivery.candidate)
         .map(|candidate| candidate.candidate_sha)

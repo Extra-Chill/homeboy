@@ -342,7 +342,7 @@ impl RunFacts {
         // Cook records its branch as the finalization head.
         let branches = prefixed(
             meta,
-            AGENT_TASK_METADATA,
+            AGENT_TASK,
             &[
                 "/cook_delivery/artifacts/finalization/head",
                 "/cook_delivery/artifacts/finalization/publication_intent/target/head",
@@ -496,8 +496,8 @@ fn placement(run: &RunRecord) -> String {
 /// `cook_delivery` publication receipts, in the shapes the writer records.
 fn publication_pointers() -> [&'static str; 2] {
     [
-        "/agent_task_run/metadata/cook_delivery/delivery/publication",
-        "/agent_task_run/metadata/cook_delivery/outcome/publication",
+        "/agent_task_run/cook_delivery/delivery/publication",
+        "/agent_task_run/cook_delivery/outcome/publication",
     ]
 }
 
@@ -612,8 +612,8 @@ mod tests {
                     },
                     "runner_binding": {"runner_id": "homeboy-lab", "job_id": "daemon-job-51c2"},
                     "remote_run_id": "remote-run-88d4",
+                    "cook_delivery": {"artifacts": {"finalization": {"head": "fix/3674-import"}}},
                     "metadata": {
-                        "cook_delivery": {"artifacts": {"finalization": {"head": "fix/3674-import"}}},
                         "activity_contexts": [{
                             "task_url": "https://github.com/Automattic/static-site-importer/pull/3674",
                             "repository": "Automattic/static-site-importer",
@@ -633,11 +633,11 @@ mod tests {
                             "task_url": "https://github.com/Extra-Chill/homeboy/issues/3674",
                             "repository": "Extra-Chill/homeboy",
                         }],
-                        "cook_delivery": {"outcome": {"publication": {
-                            "pushed_sha": "abcdef123456",
-                            "pr_url": "https://github.com/Extra-Chill/homeboy/pull/3700",
-                        }}},
                     },
+                    "cook_delivery": {"outcome": {"publication": {
+                        "pushed_sha": "abcdef123456",
+                        "pr_url": "https://github.com/Extra-Chill/homeboy/pull/3700",
+                    }}},
                 }),
             ),
             RunRecord {

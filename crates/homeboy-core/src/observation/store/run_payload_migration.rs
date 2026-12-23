@@ -1,6 +1,7 @@
 //! v32 data repairs: rewrite legacy attempt payloads (4), then drop dead
 //! runner execution event arrays (5), then move Cook identity into the typed
-//! `cook_membership` field (6) and submission identity into `submission` (7).
+//! `cook_membership` field (6), submission identity into `submission` (7) and
+//! Cook delivery into `cook_delivery` (8).
 
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -16,7 +17,8 @@ const BATCH_SIZE: usize = 32;
 const ATTEMPT_PAYLOAD_VERSION: i64 = 4;
 const RUNNER_EVENTS_VERSION: i64 = 5;
 const COOK_MEMBERSHIP_VERSION: i64 = 6;
-pub(super) const REPAIRED_VERSION: i64 = 7;
+const SUBMISSION_VERSION: i64 = 7;
+pub(super) const REPAIRED_VERSION: i64 = 8;
 const LEGACY_EVENTS: &str = "runner_job_events";
 const TERMINAL: &str = "runner_job_terminal";
 const RUN: &str = "$.agent_task_run";
@@ -26,6 +28,26 @@ const SUBMISSION_KEYS: [(&str, &str); 4] = [
     ("cook_repository_identity", "repository"),
     ("fanout", "fanout"),
     ("control_plane_submission", "control_plane"),
+];
+/// Run metadata keys and the `cook_delivery` field that replaced each. The old
+/// `cook_delivery` record filled three of them.
+const DELIVERY_KEYS: [(&str, &str); 6] = [
+    ("cook_delivery", "delivery"),
+    ("cook_delivery", "artifacts"),
+    ("cook_delivery", "outcome"),
+    ("partial_delivery", "partial_delivery"),
+    ("publication_identity", "publication_identity"),
+    ("recovery_review_form", "recovery_review_form"),
+];
+/// Until #20917 a gate that failed as its base did had a status, and a candidate
+/// it stopped a blocker, of its own. Both were gate failures, and the report in
+/// the artifacts still tells them apart.
+const RETIRED_DELIVERY_VALUES: [(&str, &str); 2] = [
+    (
+        r#""state":"accepted_inherited_failure""#,
+        r#""state":"failed""#,
+    ),
+    (r#""code":"gate_baseline_red""#, r#""code":"gate_failed""#),
 ];
 
 impl ObservationStore {
@@ -50,8 +72,11 @@ impl ObservationStore {
         self.migrate_run_payload_batches(COOK_MEMBERSHIP_VERSION, "agent-task", |document| {
             self.move_cook_membership(document)
         })?;
-        self.migrate_run_payload_batches(REPAIRED_VERSION, "agent-task", |document| {
+        self.migrate_run_payload_batches(SUBMISSION_VERSION, "agent-task", |document| {
             self.move_submission(document)
+        })?;
+        self.migrate_run_payload_batches(REPAIRED_VERSION, "agent-task", |document| {
+            self.move_delivery(document)
         })
     }
 
@@ -234,6 +259,58 @@ impl ObservationStore {
         record["submission"] = submission;
         Ok(changed)
     }
+
+    fn move_delivery(&self, document: &mut Value) -> Result<bool> {
+        inline_reference(self, document)?;
+        let Some(record) = document.get_mut("agent_task_run") else {
+            return Ok(false);
+        };
+        inline_reference(self, record)?;
+        let in_use = may_have_older_process(record);
+        let Some(metadata) = record.get_mut("metadata") else {
+            return Ok(false);
+        };
+        inline_reference(self, metadata)?;
+        for (key, field) in DELIVERY_KEYS {
+            if let Some(value) = metadata.get_mut(key) {
+                inline_reference(self, value)?;
+                // Large reports inside stay references: the typed field holds
+                // them as such.
+                if let Some(value) = value.get_mut(field) {
+                    inline_reference(self, value)?;
+                }
+            }
+        }
+        // As for the submission, the run stands in for the row it replaces.
+        let run = json!({ "agent_task_run": {
+            "metadata": &record["metadata"],
+            "cook_delivery": record.get("cook_delivery"),
+        }});
+        let delivery: Option<String> = self
+            .connection
+            .query_row(
+                &format!("SELECT {}", cook_delivery_sql("?1", "?1")),
+                [run.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_error(OPERATION))?;
+        // A run with a value that did not parse keeps its keys, and is refused.
+        let Some(delivery) = delivery else {
+            return Ok(false);
+        };
+        let delivery: Value = serde_json::from_str(&delivery)
+            .map_err(|e| Error::internal_json(e.to_string(), None))?;
+        let mut changed = record.get("cook_delivery") != Some(&delivery);
+        if !in_use {
+            if let Some(metadata) = record["metadata"].as_object_mut() {
+                for (key, _) in DELIVERY_KEYS {
+                    changed |= metadata.remove(key).is_some();
+                }
+            }
+        }
+        record["cook_delivery"] = delivery;
+        Ok(changed)
+    }
 }
 
 fn is_pending(record: &Value) -> bool {
@@ -265,9 +342,10 @@ fn may_have_older_process(record: &Value) -> bool {
 /// can still be writing.
 fn typed_field_triggers() -> String {
     type Restore = fn(&str, &str) -> String;
-    let fields: [(&str, Restore); 2] = [
+    let fields: [(&str, Restore); 3] = [
         ("cook_membership", cook_membership_sql),
         ("submission", submission_sql),
+        ("cook_delivery", cook_delivery_sql),
     ];
     let mut triggers = String::new();
     for (field, restore) in fields {
@@ -367,6 +445,97 @@ fn submission_sql(new: &str, old: &str) -> String {
           FROM (SELECT {})
           WHERE COALESCE(controller_identity, repository, fanout, control_plane) IS NOT NULL)",
         columns.join(", ")
+    )
+}
+
+/// SQL for the `cook_delivery` of the run document `new`, which replaces `old`,
+/// or NULL when neither holds one or `new` holds a value that cannot be read
+/// and `old` no typed one. As for the submission, an unchanged key says nothing
+/// new and a changed one is an older process's own step; a key it removed is
+/// one it cleared.
+fn cook_delivery_sql(new: &str, old: &str) -> String {
+    let metadata = format!("{RUN}.metadata");
+    // JSON text, so that nulls inside recorded reports survive.
+    let json = |document: &str, path: &str| format!("NULLIF({document} -> '{path}', 'null')");
+    let kind = |path: &str| format!("json_type({new}, '{metadata}.{path}')");
+    let all = |paths: &[&str], expected: &str| {
+        let kinds: Vec<_> = paths
+            .iter()
+            .map(|path| format!("{} IS '{expected}'", kind(path)))
+            .collect();
+        kinds.join(" AND ")
+    };
+    let typed = format!("json_type({old}, '{RUN}.cook_delivery') IS 'object'");
+    let readable = |key: &str| match key {
+        "cook_delivery" => format!(
+            "json_extract({new}, '{metadata}.cook_delivery.schema') IS 'homeboy/cook-delivery/v2'
+             AND {}",
+            ["delivery", "artifacts", "outcome"]
+                .map(|field| format!(
+                    "COALESCE({}, 'null') IN ('object', 'null')",
+                    kind(&format!("cook_delivery.{field}"))
+                ))
+                .join(" AND ")
+        ),
+        "partial_delivery" => format!(
+            "{} AND COALESCE({}, 'null') IN ('text', 'null')",
+            all(
+                &[
+                    "partial_delivery.remaining_scope",
+                    "partial_delivery.source"
+                ],
+                "text",
+            ),
+            kind("partial_delivery.follow_up_url")
+        ),
+        "publication_identity" => all(&[key], "text"),
+        _ => format!(
+            "{} AND {}",
+            all(&["recovery_review_form.submission.form"], "object"),
+            all(
+                &["tool", "model", "operator"]
+                    .map(|field| format!("recovery_review_form.submission.{field}"))
+                    .each_ref()
+                    .map(String::as_str),
+                "text",
+            )
+        ),
+    };
+    let mut fields = Vec::new();
+    let mut present = Vec::new();
+    let mut unreadable = Vec::new();
+    for (key, field) in DELIVERY_KEYS {
+        let old_key = format!("{metadata}.{key}");
+        let current = json(new, &old_key);
+        let kept = json(old, &format!("{RUN}.cook_delivery.{field}"));
+        let readable = readable(key);
+        let value = match field {
+            "delivery" => RETIRED_DELIVERY_VALUES.iter().fold(
+                json(new, &format!("{old_key}.{field}")),
+                |sql, (old, new)| format!("replace({sql}, '{old}', '{new}')"),
+            ),
+            "artifacts" | "outcome" => json(new, &format!("{old_key}.{field}")),
+            _ => current.clone(),
+        };
+        fields.push(format!(
+            "SELECT '{field}' AS field, CASE
+               WHEN {typed} AND ({current} IS {} OR json_type({new}, '{metadata}') IS NOT 'object'
+                 OR json_type({new}, '{metadata}.metadata_payload') IS NOT NULL) THEN {kept}
+               WHEN {current} IS NULL THEN NULL
+               WHEN {readable} THEN {value}
+               ELSE {kept} END AS value",
+            json(old, &old_key)
+        ));
+        present.push(format!("{current} IS NOT NULL"));
+        unreadable.push(format!("({current} IS NOT NULL AND NOT ({readable}))"));
+    }
+    format!(
+        "(CASE WHEN {typed} OR (({}) AND NOT ({})) THEN
+            (SELECT json_group_object(field, json(value)) FROM ({}) WHERE value IS NOT NULL)
+          END)",
+        present.join(" OR "),
+        unreadable.join(" OR "),
+        fields.join(" UNION ALL ")
     )
 }
 

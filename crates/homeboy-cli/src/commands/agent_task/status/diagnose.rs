@@ -543,7 +543,9 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     attach_dependency_hydration_steps(&mut value, &record);
     super::super::candidate_location::attach_candidate_location(&mut value, &record);
     let mut gate_phases = Vec::new();
-    if let Ok(Some(promotion)) = agent_task_service::recorded_promotion_report(&record.metadata) {
+    if let Ok(Some(promotion)) =
+        agent_task_service::recorded_promotion_report(record.cook_delivery())
+    {
         gate_phases = gate_phase_spans::recorded_gate_phases(&promotion);
         if !gate_phases.is_empty() {
             value["gate_phases"] = json!(gate_phases);
@@ -1126,7 +1128,8 @@ fn attach_dependency_hydration_steps(value: &mut Value, record: &AgentTaskRunRec
             value
         })
         .collect::<Vec<_>>();
-    if let Ok(Some(report)) = agent_task_service::recorded_promotion_report_typed(&record.metadata)
+    if let Ok(Some(report)) =
+        agent_task_service::recorded_promotion_report_typed(record.cook_delivery())
     {
         for gate in report.deterministic_gates {
             if gate.lab_receipt.is_none()
@@ -1156,7 +1159,7 @@ fn attach_dependency_hydration_steps(value: &mut Value, record: &AgentTaskRunRec
 }
 
 fn recorded_gate_failure_summaries(record: &AgentTaskRunRecord) -> Vec<Value> {
-    agent_task_service::recorded_promotion_report(&record.metadata)
+    agent_task_service::recorded_promotion_report(record.cook_delivery())
         .ok()
         .flatten()
         .map(|report| agent_task_service::gate_failure_summaries(&report))
@@ -1165,7 +1168,7 @@ fn recorded_gate_failure_summaries(record: &AgentTaskRunRecord) -> Vec<Value> {
 
 /// The retained gate failure, read under the Cook's mission cancellation fence.
 fn recorded_gate_failure(record: &AgentTaskRunRecord) -> Option<Value> {
-    let report = agent_task_service::recorded_promotion_report(&record.metadata)
+    let report = agent_task_service::recorded_promotion_report(record.cook_delivery())
         .ok()
         .flatten()?;
     let fence = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
@@ -1357,7 +1360,7 @@ pub(super) fn attach_cook_completion(value: &mut Value, record: &AgentTaskRunRec
         finalization_requested,
         // `cook_completion` resolves this receipt from the selected candidate
         // whenever selection exists. This fallback only serves pre-index reports.
-        agent_task_service::recorded_finalization_receipt(&record.metadata),
+        agent_task_service::recorded_finalization_receipt(record.cook_delivery()),
         Some(&record.run_id),
     ) {
         let mut completion = serde_json::to_value(completion).expect("completion serializes");
@@ -1370,7 +1373,9 @@ pub(super) fn attach_cook_completion(value: &mut Value, record: &AgentTaskRunRec
     // The completion projection answers whether a PR exists; it does not carry
     // the PR's identity. Project that beside it so `status` can answer "is there
     // a PR, and where" without a second command (#12571).
-    if let Some(pr_url) = CookDelivery::from_run_metadata(&record.metadata)
+    if let Some(pr_url) = record
+        .cook_delivery()
+        .delivery()
         .as_ref()
         .and_then(CookDelivery::pr_url)
     {

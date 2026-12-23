@@ -198,11 +198,7 @@ pub fn seed_status_purity_fixtures_for_test() -> super::Result<Vec<StatusPurityF
         (no_change_retry, serde_json::json!({"state": "no_change"})),
     ] {
         rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_delivery"] = serde_json::json!({
-                "schema": crate::agent_task_service::COOK_DELIVERY_SCHEMA,
-                "delivery": delivery,
-                "artifacts": {},
-            });
+            record.set_cook_delivery_for_test(serde_json::json!({ "delivery": delivery }));
         })?;
     }
     push("gate_refused_cook_after_no_change_retry", no_change_retry);

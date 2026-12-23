@@ -67,7 +67,7 @@ struct Case {
 }
 
 #[test]
-fn from_run_metadata_reads_every_persisted_delivery_shape() {
+fn the_record_reads_every_persisted_delivery_shape() {
     use CookDeliveryBlockerCode as Code;
     use CookDeliveryState as State;
     let gate_failed = |status: &str| Case {
@@ -175,8 +175,7 @@ fn from_run_metadata_reads_every_persisted_delivery_shape() {
         },
     ];
     for case in cases {
-        let delivery =
-            CookDelivery::from_run_metadata(&delivery_metadata(case.metadata)).expect(case.name);
+        let delivery = delivery_record(case.metadata).delivery().expect(case.name);
         assert_eq!(delivery.state, case.state, "{}", case.name);
         assert_eq!(delivery.blocker_code(), case.blocker, "{}", case.name);
     }
@@ -185,10 +184,9 @@ fn from_run_metadata_reads_every_persisted_delivery_shape() {
 #[test]
 fn every_gate_failure_spelling_names_the_failing_gate() {
     for status in ["gate_failed", "no_changes_gate_failed"] {
-        let delivery = CookDelivery::from_run_metadata(&delivery_metadata(
-            json!({ "promotion": promotion(status, failed_gate()) }),
-        ))
-        .expect(status);
+        let delivery = delivery_record(json!({ "promotion": promotion(status, failed_gate()) }))
+            .delivery()
+            .expect(status);
         let blocker = delivery.blocker.expect(status);
         assert_eq!(
             blocker.message, "deterministic gate `cargo-test` failed: 2 tests failed",
@@ -218,10 +216,10 @@ fn a_non_executed_lab_gate_blocker_names_its_typed_cause() {
             "retryable": true,
         }
     }]);
-    let delivery = CookDelivery::from_run_metadata(&delivery_metadata(
-        json!({ "promotion": promotion("gate_environment_unavailable", gate) }),
-    ))
-    .expect("gates deferred delivery");
+    let delivery =
+        delivery_record(json!({ "promotion": promotion("gate_environment_unavailable", gate) }))
+            .delivery()
+            .expect("gates deferred delivery");
     let blocker = delivery.blocker.expect("deferred blocker");
     assert_eq!(
         blocker.code,
@@ -240,14 +238,15 @@ fn a_non_executed_lab_gate_blocker_names_its_typed_cause() {
 
 #[test]
 fn publication_refusals_keep_the_writer_code_and_message() {
-    let delivery = CookDelivery::from_run_metadata(&delivery_metadata(json!({
+    let delivery = delivery_record(json!({
         "promotion": promotion("applied", passed_gate()),
         "manual": { "failure": {
             "status": "failed",
             "phase": "publication",
             "error": { "code": "git.push_rejected", "message": "push was rejected by the remote" }
         } },
-    })))
+    }))
+    .delivery()
     .expect("delivery");
     let blocker = delivery.blocker.expect("blocker");
     assert_eq!(blocker.code, CookDeliveryBlockerCode::PublishRefused);
@@ -258,10 +257,11 @@ fn publication_refusals_keep_the_writer_code_and_message() {
 
 #[test]
 fn published_delivery_reads_candidate_destination_gates_and_publication() {
-    let delivery = CookDelivery::from_run_metadata(&delivery_metadata(json!({
+    let delivery = delivery_record(json!({
         "promotion": promotion("applied", passed_gate()),
         "finalization": published("draft_published"),
-    })))
+    }))
+    .delivery()
     .expect("delivery");
     let candidate = delivery.candidate.expect("candidate");
     assert_eq!(candidate.promotion, AgentTaskPromotionStatus::Applied);
@@ -292,26 +292,20 @@ fn a_pr_identity_without_a_publish_status_is_not_published() {
     }
 }
 
-/// Run metadata holding a `cook_delivery` record of these artifacts.
-fn delivery_metadata(artifacts: Value) -> Value {
-    test_support::cook_delivery_metadata_for_test(artifacts)
+/// A `cook_delivery` record of these artifacts.
+fn delivery_record(artifacts: Value) -> CookDeliveryRecord {
+    test_support::cook_delivery_for_test(artifacts)
 }
 
 #[test]
 fn runs_without_a_delivery_record_have_no_delivery() {
-    for metadata in [
-        json!({}),
-        // A record of another schema version is not one this binary reads.
-        json!({ "cook_delivery": { "schema": "homeboy/cook-delivery/v1", "state": "published" } }),
-        // Neither is a record without delivery evidence.
-        delivery_metadata(json!({ "promotion": null, "finalization": null })),
-        delivery_metadata(json!({ "promotion": { "status": "dry_run" } })),
+    for record in [
+        CookDeliveryRecord::default(),
+        // A record without delivery evidence holds none either.
+        delivery_record(json!({ "promotion": null, "finalization": null })),
+        delivery_record(json!({ "promotion": { "status": "dry_run" } })),
     ] {
-        assert_eq!(
-            CookDelivery::from_run_metadata(&metadata),
-            None,
-            "{metadata}"
-        );
+        assert_eq!(record.delivery(), None, "{record:?}");
     }
 }
 
@@ -351,8 +345,7 @@ fn read_model_accessors_answer_from_the_record() {
         ),
     ];
     for (name, artifacts, (awaits, receipt, published, pr_url)) in cases {
-        let delivery =
-            CookDelivery::from_run_metadata(&delivery_metadata(artifacts)).expect("delivery");
+        let delivery = delivery_record(artifacts).delivery().expect("delivery");
         assert_eq!(delivery.awaits_verification(), awaits, "{name}");
         assert_eq!(delivery.has_publication_receipt(), receipt, "{name}");
         assert_eq!(delivery.published(), published, "{name}");
@@ -369,10 +362,11 @@ fn read_model_accessors_answer_from_the_record() {
 fn a_report_without_a_typed_candidate_has_no_candidate() {
     let mut latest = promotion("applied", passed_gate());
     latest["candidate"] = Value::Null;
-    let delivery = CookDelivery::from_run_metadata(&delivery_metadata(json!({
+    let delivery = delivery_record(json!({
         "promotion": latest,
         "source_checkpoint": promotion("verification_pending", json!([])),
-    })))
+    }))
+    .delivery()
     .expect("delivery");
     let candidate = delivery.candidate.unwrap();
     assert!(candidate.candidate.is_none());
@@ -418,10 +412,9 @@ fn every_tolerated_pr_identity_path_reads_through_the_publication_receipt() {
         assert!(publication.published, "{receipt}");
         assert_eq!(publication.pr_number, number, "{receipt}");
         assert_eq!(publication.pr_url.as_deref(), url, "{receipt}");
-        let delivery = CookDelivery::from_run_metadata(&delivery_metadata(
-            json!({ "finalization": receipt.clone() }),
-        ))
-        .expect("delivery");
+        let delivery = delivery_record(json!({ "finalization": receipt.clone() }))
+            .delivery()
+            .expect("delivery");
         assert!(delivery.published(), "{receipt}");
         assert_eq!(delivery.pr_url(), url, "{receipt}");
     }

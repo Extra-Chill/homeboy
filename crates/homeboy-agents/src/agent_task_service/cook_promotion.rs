@@ -259,7 +259,9 @@ fn replay_promotion_command(
         "--dry-run".to_string(),
     ];
     // The dry-run replays the exact persisted promotion's selectors.
-    let promotion = recorded_promotion_report(&record.metadata).ok().flatten();
+    let promotion = recorded_promotion_report(record.cook_delivery())
+        .ok()
+        .flatten();
     let promotion = promotion.as_ref();
     if let Some(task_id) = promotion
         .and_then(|promotion| promotion.pointer("/source/task_id"))
@@ -357,7 +359,9 @@ fn aggregate_transport_report(
 }
 
 fn preserved_candidate_evidence(record: &agent_task_lifecycle::AgentTaskRunRecord) -> Value {
-    let promotion = recorded_promotion_report(&record.metadata).ok().flatten();
+    let promotion = recorded_promotion_report(record.cook_delivery())
+        .ok()
+        .flatten();
     let promotion = promotion.as_ref();
     json!({
         "status": promotion.and_then(|promotion| promotion.get("status")),
@@ -372,7 +376,7 @@ fn preserved_candidate_evidence(record: &agent_task_lifecycle::AgentTaskRunRecor
 }
 
 fn preserved_gate_evidence(record: &agent_task_lifecycle::AgentTaskRunRecord) -> Value {
-    recorded_promotion_report(&record.metadata)
+    recorded_promotion_report(record.cook_delivery())
         .ok()
         .flatten()
         .and_then(|mut promotion| promotion.get_mut("deterministic_gates").map(Value::take))
@@ -765,7 +769,8 @@ pub(crate) fn continuation_candidate_refusal(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Option<String> {
     if !super::cook_continuation_requires_model_provenance(record)
-        || recorded_finalization_receipt(&record.metadata).is_some_and(|receipt| !receipt.is_null())
+        || recorded_finalization_receipt(record.cook_delivery())
+            .is_some_and(|receipt| !receipt.is_null())
     {
         return None;
     }
@@ -1116,7 +1121,7 @@ pub(crate) fn persisted_promotion_from_record(
     requested_run_id: &str,
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Result<Option<AgentTaskPromotionReport>> {
-    let Some(value) = recorded_promotion_report(&record.metadata)? else {
+    let Some(value) = recorded_promotion_report(record.cook_delivery())? else {
         return Ok(None);
     };
     let mut promotion: AgentTaskPromotionReport =
@@ -1152,17 +1157,11 @@ pub(crate) fn persisted_promotion_for_attempt_in_store(
     run_id: &str,
 ) -> Result<Option<AgentTaskPromotionReport>> {
     let mut record = lifecycle_store.read_record(run_id)?;
-    if let Some(value) = record
-        .metadata
-        .pointer_mut("/cook_delivery/artifacts/promotion")
-    {
-        *value = homeboy_core::observation::store::metadata_payloads::resolve_metadata_payload(
-            value,
-            &lifecycle_store
-                .open_observation_initialized()?
-                .artifact_root()?,
-        )?;
-    }
+    record.resolve_promotion_payload(
+        &lifecycle_store
+            .open_observation_initialized()?
+            .artifact_root()?,
+    )?;
     persisted_promotion_from_record(run_id, &record)
 }
 
@@ -1323,8 +1322,8 @@ fn record_replacement_gate_proof_inner(
         return Err(error);
     }
     let record = agent_task_lifecycle::reconcile_status(run_id)?;
-    let latest = recorded_promotion_report(&record.metadata)?;
-    let history = recorded_promotion_history(&record.metadata)?;
+    let latest = recorded_promotion_report(record.cook_delivery())?;
+    let history = recorded_promotion_history(record.cook_delivery())?;
     let (original_history_index, original_history) = history
         .as_ref()
         .zip(latest.as_ref())
@@ -1416,7 +1415,7 @@ pub(super) fn validate_replacement_promotion_in_store(
     let record = store.read_record(run_id)?;
     let proof = &promotion.provenance["replacement_gate_proof"];
     let reference = &proof["original_history"];
-    let history = recorded_promotion_history(&record.metadata)?;
+    let history = recorded_promotion_history(record.cook_delivery())?;
     let original = reference["index"]
         .as_u64()
         .and_then(|index| history.as_ref()?.get(index as usize));
@@ -1456,7 +1455,9 @@ pub(super) fn validate_replacement_promotion_in_store(
     validate_replacement_proof_finalization_eligibility(run_id, promotion)?;
     // A completed publication can change HEAD and consume the dirty candidate.
     // Its durable receipt, rather than the pre-publication tree, owns replay.
-    if !super::CookDelivery::from_run_metadata(&record.metadata)
+    if !record
+        .cook_delivery()
+        .delivery()
         .is_some_and(|delivery| delivery.has_publication_receipt())
     {
         let path = promotion.target.path.as_deref().ok_or_else(|| {
@@ -2659,17 +2660,16 @@ fn publish_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
         run_id,
         serde_json::to_value(promotion).unwrap_or(Value::Null),
     )?;
-    let report = finalize_pr_with_checkpoint(finalization, backend, lifecycle_store, || {
-        if let Some(receipt) = receipt {
-            lifecycle_store.compare_and_set_exclusive_metadata_value(
-                run_id,
-                receipt.key,
-                receipt.value.clone(),
-                Some(receipt.excludes),
-            )?;
-        }
-        Ok(())
-    })?;
+    let report =
+        finalize_pr_with_checkpoint(finalization, backend, lifecycle_store, || match receipt {
+            Some(RecoveryPublicationReceipt::OperatorAcceptance(acceptance)) => {
+                lifecycle_store.record_operator_acceptance(run_id, acceptance)
+            }
+            Some(RecoveryPublicationReceipt::Partial(partial)) => {
+                lifecycle_store.record_partial_delivery(run_id, partial)
+            }
+            None => Ok(()),
+        })?;
     let mut value = serde_json::to_value(&report).unwrap_or(Value::Null);
     if let Some(override_receipt) = promotion
         .provenance
@@ -2677,10 +2677,10 @@ fn publish_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
     {
         value["operator_override"] = override_receipt.clone();
     }
-    if let Some(acceptance) =
-        receipt.filter(|receipt| receipt.value.get("infrastructure_gates").is_some())
-    {
-        value["operator_acceptance"] = acceptance.value.clone();
+    if let Some(RecoveryPublicationReceipt::OperatorAcceptance(acceptance)) = receipt {
+        if acceptance.get("infrastructure_gates").is_some() {
+            value["operator_acceptance"] = acceptance.clone();
+        }
     }
     lifecycle_store.record_cook_finalization(run_id, value.clone())?;
     Ok(value)
@@ -2765,18 +2765,33 @@ pub(crate) fn cook_finalization_options_with_stores(
     )
 }
 
-struct RecoveryPublicationReceipt {
-    key: &'static str,
-    excludes: &'static str,
-    value: Value,
+/// The explicit scope an operator publishes under, before it is recorded.
+enum RecoveryPublicationReceipt {
+    OperatorAcceptance(Value),
+    Partial(super::PartialDelivery),
 }
 
 impl RecoveryPublicationReceipt {
-    fn get<'a>(receipt: Option<&'a Self>, metadata: &'a Value, key: &str) -> Option<&'a Value> {
-        receipt
-            .filter(|receipt| receipt.key == key)
-            .map(|receipt| &receipt.value)
-            .or_else(|| metadata.get(key))
+    /// The acceptance being published, or else the one `record` holds.
+    fn acceptance<'a>(
+        receipt: Option<&'a Self>,
+        record: &'a agent_task_lifecycle::AgentTaskRunRecord,
+    ) -> Option<&'a Value> {
+        match receipt {
+            Some(Self::OperatorAcceptance(acceptance)) => Some(acceptance),
+            _ => record.metadata.get("operator_acceptance"),
+        }
+    }
+
+    /// The partial delivery being published, or else the one `record` holds.
+    fn partial<'a>(
+        receipt: Option<&'a Self>,
+        record: Option<&'a agent_task_lifecycle::AgentTaskRunRecord>,
+    ) -> Option<&'a super::PartialDelivery> {
+        match receipt {
+            Some(Self::Partial(partial)) => Some(partial),
+            _ => record?.cook_delivery().partial_delivery.as_ref(),
+        }
     }
 }
 
@@ -2840,14 +2855,8 @@ fn cook_finalization_options_with_receipt(
     )?;
     review_dossier.overrides = overrides;
     let record = lifecycle_store.read_record(successful_run_id).ok();
-    let partial_source = RecoveryPublicationReceipt::get(
-        receipt,
-        record
-            .as_ref()
-            .map_or(&Value::Null, |record| &record.metadata),
-        "partial_delivery",
-    )
-    .and_then(|partial| partial["source"].as_str());
+    let partial_source = RecoveryPublicationReceipt::partial(receipt, record.as_ref())
+        .map(|partial| partial.source.as_str());
     review_dossier.source_relationships = cook_task_issue_relationships(
         &options.workspace.source_refs,
         &options.identity.initial_plan,
@@ -3242,7 +3251,7 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
             }
             // A review the continuation recorded is the run's form (#20482).
             let supplied = match lifecycle_store.read_record(run_or_cook_id) {
-                Ok(record) => supplied_review_form_from_metadata(&record.metadata, run_or_cook_id)?,
+                Ok(record) => supplied_review_form(&record).cloned(),
                 Err(_) => None,
             };
             if supplied.is_none() {
@@ -3443,11 +3452,7 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
         && request.title.is_none()
         && request.review_form.is_none()
         && request.evidence.is_none()
-        && supplied_review_form_from_metadata(
-            &lifecycle_store.read_record(&run_id)?.metadata,
-            &run_id,
-        )?
-        .is_none()
+        && supplied_review_form(&lifecycle_store.read_record(&run_id)?).is_none()
     {
         super::cook::refuse_unconfirmed_timeout_candidate(
             lifecycle_store,
@@ -3594,7 +3599,7 @@ fn resolve_supplied_recovery_review_form(
     supplied: Option<AgentTaskSuppliedReviewForm>,
 ) -> Result<Option<AgentTaskSuppliedReviewForm>> {
     let record = agent_task_lifecycle::reconcile_status(run_id)?;
-    let persisted = supplied_review_form_from_metadata(&record.metadata, run_id)?;
+    let persisted = supplied_review_form(&record).cloned();
     match (supplied, persisted) {
         (Some(submitted), Some(existing)) if submitted != existing => Err(Error::validation_invalid_argument(
             "review_form",
@@ -3610,24 +3615,11 @@ fn resolve_supplied_recovery_review_form(
 
 /// The review form recorded on a run outside its provider execution: an
 /// operator's recovery form or the review continuation's (#20482).
-pub(super) fn supplied_review_form_from_metadata(
-    metadata: &Value,
-    run_id: &str,
-) -> Result<Option<AgentTaskSuppliedReviewForm>> {
-    metadata
-        .get("recovery_review_form")
-        .map(|value| {
-            serde_json::from_value::<AgentTaskSuppliedReviewForm>(value["submission"].clone())
-                .map_err(|_| {
-                    Error::validation_invalid_argument(
-                        "recovery_review_form",
-                        "persisted supplied review form is malformed",
-                        Some(run_id.to_string()),
-                        None,
-                    )
-                })
-        })
-        .transpose()
+pub(super) fn supplied_review_form(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> Option<&AgentTaskSuppliedReviewForm> {
+    let recorded = record.cook_delivery().recovery_review_form.as_ref()?;
+    Some(&recorded.submission)
 }
 
 /// Record `submission` as the run's supplied review form. Publishing a form
@@ -3642,24 +3634,21 @@ pub(super) fn persist_supplied_review_form(
     source: &str,
 ) -> Result<()> {
     let recorded = lifecycle_store.read_record(run_id)?;
-    if supplied_review_form_from_metadata(&recorded.metadata, run_id)?.as_ref() == Some(submission)
-    {
+    if supplied_review_form(&recorded) == Some(submission) {
         return Ok(());
     }
-    lifecycle_store.compare_and_set_metadata_value(
+    lifecycle_store.record_recovery_review_form(
         run_id,
-        "recovery_review_form",
-        serde_json::json!({
-            "schema": "homeboy/agent-task-recovery-review-form/v1",
-            "submission": submission,
-            "provenance": {
+        &super::RecoveryReviewForm {
+            submission: submission.clone(),
+            provenance: serde_json::json!({
                 "source": source,
                 "run_id": run_id,
                 "tree_sha": promotion.candidate.as_ref().map(|candidate| &candidate.tree_sha),
                 "source_refs": options.workspace.source_refs,
                 "deterministic_gates": promotion.deterministic_gates,
-            },
-        }),
+            }),
+        },
     )
 }
 
@@ -3981,7 +3970,7 @@ fn completed_finalization_receipt_for_recovery(
 
 fn completed_finalization_receipt_for_run(run_id: &str) -> Result<Option<Value>> {
     let record = agent_task_lifecycle::reconcile_status(run_id)?;
-    let Some(value) = recorded_finalization_receipt(&record.metadata) else {
+    let Some(value) = recorded_finalization_receipt(record.cook_delivery()) else {
         return Ok(None);
     };
     if value["status"].as_str() == Some("intentional_no_change_finalized") {
@@ -4093,10 +4082,9 @@ fn cook_review_dossier_with_stores_and_review_form(
         }
     });
     let record = lifecycle_store.read_record(successful_run_id)?;
-    let operator_verified =
-        RecoveryPublicationReceipt::get(receipt, &record.metadata, "operator_acceptance")
-            .and_then(|attestation| attestation.get("promotion"))
-            == serde_json::to_value(promotion).ok().as_ref();
+    let operator_verified = RecoveryPublicationReceipt::acceptance(receipt, &record)
+        .and_then(|attestation| attestation.get("promotion"))
+        == serde_json::to_value(promotion).ok().as_ref();
     let repro = if operator_verified && promotion.applied_with_passing_verdict() {
         crate::agent_task_review_dossier::AgentTaskReviewRepro::OperatorVerified
     } else {
@@ -4168,14 +4156,14 @@ fn cook_review_dossier_with_stores_and_review_form(
             url: None,
         });
     }
-    let partial = RecoveryPublicationReceipt::get(receipt, &record.metadata, "partial_delivery");
+    let partial = RecoveryPublicationReceipt::partial(receipt, Some(&record));
     if let Some(partial) = partial {
         evidence.push(AgentTaskReviewEvidence {
             summary: format!(
                 "Partial delivery. Remaining scope: {}",
                 terminal_form.incomplete_reason
             ),
-            url: partial["source"].as_str().map(str::to_string),
+            url: Some(partial.source.clone()),
         });
     }
     // Form-only continuations may substitute the implementation promotion for
@@ -4184,7 +4172,7 @@ fn cook_review_dossier_with_stores_and_review_form(
         .read_record(successful_run_id)
         .ok()
         .and_then(|record| {
-            recorded_promotion_history(&record.metadata)
+            recorded_promotion_history(record.cook_delivery())
                 .ok()
                 .flatten()
                 .and_then(|promotions| {
@@ -4584,7 +4572,7 @@ fn exact_promotion_for_contribution(
     run_id: &str,
 ) -> Result<AgentTaskPromotionReport> {
     let record = lifecycle_store.read_record(run_id)?;
-    let value = recorded_promotion_report(&record.metadata)?.ok_or_else(|| {
+    let value = recorded_promotion_report(record.cook_delivery())?.ok_or_else(|| {
         Error::validation_invalid_argument(
             "cook_delivery.artifacts.promotion",
             "Cook contribution source has no persisted promotion",
@@ -5017,7 +5005,7 @@ fn review_form_for_finalization_in_store(
             })?;
             form.validate(title_policy)?;
             let record = lifecycle_store.read_record(run_id)?;
-            if let Some(attestation) = RecoveryPublicationReceipt::get(receipt, &record.metadata, "operator_acceptance") {
+            if let Some(attestation) = RecoveryPublicationReceipt::acceptance(receipt, &record) {
                 let promotion = persisted_promotion_for_attempt_in_store(lifecycle_store, run_id)?;
                 if promotion.as_ref().is_some_and(|promotion| {
                     promotion.applied_with_passing_verdict()
@@ -5030,7 +5018,7 @@ fn review_form_for_finalization_in_store(
                     ));
                 }
             }
-            if RecoveryPublicationReceipt::get(receipt, &record.metadata, "partial_delivery").is_none() {
+            if RecoveryPublicationReceipt::partial(receipt, Some(&record)).is_none() {
                 form.ensure_publishable()?;
             }
             Ok(form)
@@ -5388,7 +5376,7 @@ fn cook_selected_candidate_provenance(
         return Some(value);
     }
     let record = lifecycle_store.read_record(&selection.run_id).ok()?;
-    if let Ok(Some(promotion)) = recorded_promotion_report(&record.metadata) {
+    if let Ok(Some(promotion)) = recorded_promotion_report(record.cook_delivery()) {
         value["applied_promotion"] = serde_json::json!({
             "identity": promotion.pointer("/candidate/tree_sha"),
             "destination": promotion.get("to_worktree"),
@@ -5551,12 +5539,14 @@ pub(crate) fn cook_failure_context_with_probe_policy(
         .filter(|claim| claim.state == agent_task_lifecycle::ClaimState::Failed)
         .and_then(|claim| claim.result.clone());
     // Display only: an unreadable report is named by the controller diagnostic.
-    let promotion = record
-        .as_ref()
-        .and_then(|record| recorded_promotion_report(&record.metadata).ok().flatten());
+    let promotion = record.as_ref().and_then(|record| {
+        recorded_promotion_report(record.cook_delivery())
+            .ok()
+            .flatten()
+    });
     let delivery = record
         .as_ref()
-        .and_then(|record| super::CookDelivery::from_run_metadata(&record.metadata));
+        .and_then(|record| record.cook_delivery().delivery());
     let finalization_claim = delivery
         .as_ref()
         .and_then(|delivery| delivery.candidate.as_ref()?.candidate.as_ref())
@@ -6559,7 +6549,7 @@ pub(crate) fn head_ahead_of_base(worktree: &std::path::Path, base: &str) -> Opti
 pub(crate) fn verified_unpublished_candidate(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> bool {
-    let delivery = super::CookDelivery::from_run_metadata(&record.metadata);
+    let delivery = record.cook_delivery().delivery();
     delivered_candidate_facts(Some(record), delivery.as_ref()).verified_unpublished
 }
 
@@ -6624,7 +6614,7 @@ fn delivered_candidate_facts(
 /// gate judged it (#19427). Such an attempt is re-gated, not re-armed.
 pub(crate) fn stranded_gate_candidate(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
     record.candidate.is_some()
-        && recorded_promotion_report(&record.metadata)
+        && recorded_promotion_report(record.cook_delivery())
             .ok()
             .flatten()
             .is_none()
@@ -7355,14 +7345,12 @@ fn infrastructure_acceptance(
         return Ok(None);
     }
     let record = store.read_record(run_id)?;
-    Ok(
-        RecoveryPublicationReceipt::get(receipt, &record.metadata, "operator_acceptance")
-            .filter(|value| {
-                value.get("infrastructure_gates").is_some()
-                    && serde_json::to_value(promotion).ok().as_ref() == value.get("promotion")
-            })
-            .cloned(),
-    )
+    Ok(RecoveryPublicationReceipt::acceptance(receipt, &record)
+        .filter(|value| {
+            value.get("infrastructure_gates").is_some()
+                && serde_json::to_value(promotion).ok().as_ref() == value.get("promotion")
+        })
+        .cloned())
 }
 
 fn gate_override_evidence(receipt: &Value, label: &str) -> AgentTaskReviewEvidence {

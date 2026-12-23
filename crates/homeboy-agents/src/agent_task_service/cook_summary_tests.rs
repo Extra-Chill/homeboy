@@ -2,13 +2,15 @@ use super::*;
 use homeboy_lifecycle_contract::RunExecutionState;
 use serde_json::json;
 
-fn record(state: RunExecutionState, metadata: Value) -> AgentTaskRunRecord {
+use crate::agent_task_service::CookDeliveryRecord;
+
+fn record(state: RunExecutionState, delivery: CookDeliveryRecord) -> AgentTaskRunRecord {
     let mut record: AgentTaskRunRecord = serde_json::from_value(json!({
         "schema": "homeboy/agent-task-run/v1", "run_id": "run", "plan_id": "plan",
         "state": state, "submitted_at": "2026-01-01T00:00:00Z", "plan_path": "/plan",
     }))
     .expect("record");
-    record.metadata = metadata;
+    *record.cook_delivery_for_test() = delivery;
     record
 }
 
@@ -32,8 +34,8 @@ fn promotion(status: &str, gates: Value) -> Value {
     })
 }
 
-fn delivery(artifacts: Value) -> Value {
-    crate::agent_task_service::cook_delivery_metadata_for_test(artifacts)
+fn delivery(artifacts: Value) -> CookDeliveryRecord {
+    crate::agent_task_service::cook_delivery_for_test(artifacts)
 }
 
 #[test]
@@ -144,7 +146,7 @@ fn why_no_pr_is_named_for_every_terminal_phase_and_absent_in_flight() {
         (RunExecutionState::Queued, false),
         (RunExecutionState::Running, false),
     ] {
-        let summary = cook_summary(&record(state, json!({})));
+        let summary = cook_summary(&record(state, Default::default()));
         summary.validate().expect("valid summary");
         assert_eq!(summary.terminal, terminal, "{state:?}");
         assert_eq!(summary.pr_url, None, "{state:?}");
@@ -229,7 +231,7 @@ fn summary_lists_every_attempt_with_sha_gates_and_disposition() {
             },
         })),
     );
-    let discarded = record(RunExecutionState::Failed, json!({}));
+    let discarded = record(RunExecutionState::Failed, Default::default());
     let summary = cook_summary_with_attempts(
         &published,
         &[(1, superseded), (2, discarded), (3, published.clone())],
@@ -254,14 +256,10 @@ fn summary_lists_every_attempt_with_sha_gates_and_disposition() {
 #[test]
 fn attempt_without_a_candidate_carries_the_agents_bounded_reason() {
     let reason = "The comment only exists in commits which aren't in this PR's history";
-    let unchanged = record(
-        RunExecutionState::Failed,
-        json!({ NO_CHANGE_REASON_KEY: format!("  {reason}\n") }),
-    );
-    let latest = record(
-        RunExecutionState::Failed,
-        json!({ NO_CHANGE_REASON_KEY: "x".repeat(400) }),
-    );
+    let mut unchanged = record(RunExecutionState::Failed, Default::default());
+    unchanged.metadata = json!({ NO_CHANGE_REASON_KEY: format!("  {reason}\n") });
+    let mut latest = record(RunExecutionState::Failed, Default::default());
+    latest.metadata = json!({ NO_CHANGE_REASON_KEY: "x".repeat(400) });
     let summary = cook_summary_with_attempts(&latest, &[(2, unchanged), (3, latest.clone())]);
     summary.validate().expect("valid summary");
     assert_eq!(
@@ -283,7 +281,7 @@ fn summary_carries_the_cooks_terminal_notification_outcome() {
     let store = crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_data_root(
         dir.path().to_path_buf(),
     );
-    let mut failed = record(RunExecutionState::Failed, json!({}));
+    let mut failed = record(RunExecutionState::Failed, Default::default());
     failed.set_cook_id_for_test("cook-1");
     assert_eq!(cook_summary_in_store(&store, &failed).notification, None);
     for (outcome, line) in [
@@ -329,7 +327,7 @@ fn declared_gate_without_evidence_never_reads_succeeded_or_verified() {
     let mut lost_promotion = promotion("applied", json!([]));
     lost_promotion["provenance"]["resume_contract"] =
         json!({ "gates": { "verify": [], "private_verify": [] } });
-    let mut no_promotion = record(RunExecutionState::Succeeded, json!({}));
+    let mut no_promotion = record(RunExecutionState::Succeeded, Default::default());
     no_promotion.candidate = Some(crate::agent_task::AgentTaskCandidate {
         excluded_dependency_paths: 0,
         base_sha: "base".to_string(),

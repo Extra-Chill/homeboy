@@ -386,7 +386,7 @@ pub(crate) fn canonical_candidate_finalization_with_stores(
         .unwrap_or_else(|| agent_task_lifecycle::exact_record(run_id))
         .ok()?;
     if record.cook_id() == Some(cook_id) {
-        if let Some(finalization) = super::recorded_finalization_receipt(&record.metadata) {
+        if let Some(finalization) = super::recorded_finalization_receipt(record.cook_delivery()) {
             return Some(finalization.clone());
         }
     }

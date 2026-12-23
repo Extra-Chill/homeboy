@@ -111,7 +111,7 @@ fn diagnostic(run: &RunRecord) -> Option<String> {
     let record = &run.metadata_json["agent_task_run"];
     let metadata = &record["metadata"];
     for (owner, path) in [
-        (metadata, "/cook_delivery/delivery/blocker"),
+        (record, "/cook_delivery/delivery/blocker"),
         (metadata, "/cook_controller_failure"),
         (&record["runner_phase"], "/pre_execution_failure"),
         (metadata, "/lab_staging_controller_failure"),
@@ -306,7 +306,7 @@ mod tests {
     fn performance_hotspots_mixed_mission_reliability() {
         let dir = tempfile::tempdir().unwrap();
         let store = ObservationStore::open_initialized_at(dir.path().join("runs.sqlite")).unwrap();
-        for (version, status, phase, metadata) in [
+        for (version, status, phase, record) in [
             (
                 "before",
                 RunStatus::Fail,
@@ -317,7 +317,7 @@ mod tests {
                 "before",
                 RunStatus::Fail,
                 "stage.transfer",
-                json!({"cook_controller_failure":{"message":"transport disconnected"}}),
+                json!({"metadata":{"cook_controller_failure":{"message":"transport disconnected"}}}),
             ),
             (
                 "before",
@@ -333,7 +333,7 @@ mod tests {
                     crate::observation::NewRunRecordBuilder::new("agent-task")
                         .component_id("engine")
                         .homeboy_version(version)
-                        .metadata(json!({"agent_task_run":{"metadata":metadata}}))
+                        .metadata(json!({"agent_task_run":record}))
                         .build(),
                 )
                 .unwrap();

@@ -371,6 +371,14 @@ pub struct AgentTaskRunRecord {
     submission: Option<Box<super::RunSubmission>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cook_membership: Option<Box<super::CookMembership>>,
+    /// Delivery facts, artifacts and outcome of the attempt, and what its
+    /// publication recorded.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent_task_service::inline_only"
+    )]
+    cook_delivery: Option<Box<crate::agent_task_service::CookDeliveryRecord>>,
     /// The attempt index of the Cook whose alias resolved to this run. A view
     /// on returned records, never stored; exact run status leaves it unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -956,6 +964,7 @@ impl AgentTaskRunRecord {
             cook_continuation_deadline_seconds: None,
             submission: None,
             cook_membership: None,
+            cook_delivery: None,
             cook_index: None,
             cook_declaration: None,
             execution_placement_decision: None,
@@ -1003,11 +1012,11 @@ impl AgentTaskRunRecord {
 
     /// Derive the terminal outcome from the current execution and delivery facts.
     pub fn terminal_outcome(&self) -> Option<CookTerminalOutcome> {
-        use crate::agent_task_service::{CookDelivery, CookDeliveryBlockerCode};
+        use crate::agent_task_service::CookDeliveryBlockerCode;
         if !self.lifecycle.execution.state.is_terminal() {
             return None;
         }
-        let delivery = CookDelivery::from_run_metadata(&self.metadata);
+        let delivery = self.cook_delivery().delivery();
         let refused_gate = delivery.as_ref().and_then(|delivery| {
             delivery
                 .gates
@@ -1275,8 +1284,72 @@ impl AgentTaskRunRecord {
     /// Drop the recorded pre-execution failure once later evidence replaces it.
     pub(crate) fn retire_pre_execution_failure(&mut self, write: &SealedWrite) -> Option<Value> {
         let failure = self.runner_phase_mut(write).pre_execution_failure.take();
-        crate::agent_task_service::CookOutcome::retire_pre_execution_failure(&mut self.metadata);
+        self.retire_pre_execution_outcome(write);
         failure
+    }
+
+    /// Retire the Cook outcome a pre-execution failure recorded once that
+    /// failure no longer describes the run.
+    pub(crate) fn retire_pre_execution_outcome(&mut self, write: &SealedWrite) {
+        if self.cook_delivery().reports_pre_execution_failure() {
+            self.cook_delivery_mut(write).write_outcome(None);
+        }
+    }
+
+    /// The run's delivery; empty when none is recorded.
+    pub fn cook_delivery(&self) -> &crate::agent_task_service::CookDeliveryRecord {
+        static EMPTY: std::sync::OnceLock<crate::agent_task_service::CookDeliveryRecord> =
+            std::sync::OnceLock::new();
+        self.cook_delivery
+            .as_deref()
+            .unwrap_or_else(|| EMPTY.get_or_init(Default::default))
+    }
+
+    /// Keep the delivery this store recorded when a record imported from another
+    /// store carries none of its own.
+    pub(crate) fn keep_cook_delivery_from(&mut self, _: &SealedWrite, stored: Option<&Self>) {
+        if self.cook_delivery.is_none() {
+            self.cook_delivery = stored.and_then(|stored| stored.cook_delivery.clone());
+        }
+    }
+
+    pub(crate) fn has_cook_delivery(&self) -> bool {
+        self.cook_delivery.is_some()
+    }
+
+    /// Load the promotion report this copy of the record holds only by
+    /// reference, from the artifact root of the store it was read from.
+    pub(crate) fn resolve_promotion_payload(&mut self, root: &std::path::Path) -> Result<()> {
+        if let Some(promotion) = self
+            .cook_delivery
+            .as_deref_mut()
+            .and_then(|delivery| delivery.artifacts_mut().promotion.as_mut())
+        {
+            *promotion =
+                homeboy_core::observation::store::metadata_payloads::resolve_metadata_payload(
+                    promotion, root,
+                )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cook_delivery_mut(
+        &mut self,
+        _: &SealedWrite,
+    ) -> &mut crate::agent_task_service::CookDeliveryRecord {
+        self.cook_delivery.get_or_insert_with(Box::default)
+    }
+
+    /// Replace the run's delivery with its stored JSON form.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_cook_delivery_for_test(&mut self, delivery: Value) {
+        *self.cook_delivery_for_test() =
+            serde_json::from_value(delivery).expect("Cook delivery record");
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn cook_delivery_for_test(&mut self) -> &mut crate::agent_task_service::CookDeliveryRecord {
+        self.cook_delivery_mut(&SealedWrite::for_test())
     }
 
     /// Whether the controller is materializing the run's source checkout.
@@ -1843,6 +1916,10 @@ impl AgentTaskRunRecord {
         }
         if keep_lab_handoff {
             self.lab_handoff = existing.lab_handoff.clone();
+        }
+        // The new execution has delivered nothing yet.
+        if existing.cook_delivery.is_some() {
+            self.cook_delivery = Some(Box::default());
         }
     }
 

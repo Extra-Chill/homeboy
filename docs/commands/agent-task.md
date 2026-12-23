@@ -1116,7 +1116,7 @@ bounded error output when visible. The install exit code is not a gate verdict:
 the gate command did not run.
 
 When Cook promotes a patch, Homeboy records the promotion report in
-the run's versioned `metadata.cook_delivery` record. That report includes the source run id, source task id,
+the run's `cook_delivery` record. That report includes the source run id, source task id,
 patch artifact id/path, target worktree, discovered target branch/head when
 available, changed files, and an operator notification. `agent-task status
 <run-id>` surfaces the latest promotion so callers can tell whether promotion

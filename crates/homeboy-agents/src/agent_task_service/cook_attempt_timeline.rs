@@ -189,7 +189,7 @@ pub fn cook_attempt_timeline_in_store(
             let spans = observation.phase_spans(&attempt.run_id)?.spans;
             let record = store.read_record_bounded(&attempt.run_id).ok();
             let promotion = record.as_ref().and_then(|record| {
-                super::recorded_promotion_report(&record.metadata)
+                super::recorded_promotion_report(record.cook_delivery())
                     .ok()
                     .flatten()
             });
@@ -561,13 +561,10 @@ mod tests {
             store.controller_plan_path(&run_id).display().to_string(),
             "2026-11-21T00:00:00Z".to_string(),
         );
-        record.metadata = json!({
-            "cook_id": cook_id,
-            "cook_delivery": {
-                "schema": super::super::cook_delivery::COOK_DELIVERY_SCHEMA,
-                "artifacts": {"promotion": {"deterministic_gates": gates}},
-            },
-        });
+        record.metadata = json!({ "cook_id": cook_id });
+        record.set_cook_delivery_for_test(
+            json!({"artifacts": {"promotion": {"deterministic_gates": gates}}}),
+        );
         record.set_state_for_test(RunExecutionState::Succeeded);
         store.write_record(&record).expect("write attempt record");
         store

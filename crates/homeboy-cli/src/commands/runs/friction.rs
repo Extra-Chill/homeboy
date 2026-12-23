@@ -104,7 +104,7 @@ pub(crate) fn friction(store: &ObservationStore, args: RunsFrictionArgs) -> CmdR
         }
         let delivery = run
             .metadata_json
-            .pointer("/agent_task_run/metadata/cook_delivery/delivery");
+            .pointer("/agent_task_run/cook_delivery/delivery");
         let stranded = delivery.is_some_and(|d| {
             matches!(d["state"].as_str(), Some("verified" | "applied"))
                 && d.pointer("/publication/published").and_then(Value::as_bool) != Some(true)

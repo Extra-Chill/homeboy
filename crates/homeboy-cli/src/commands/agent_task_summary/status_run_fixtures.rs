@@ -90,20 +90,15 @@ fn agent_task_status_published_receipt_wins_over_terminal_and_promotion_snapshot
         for status in ["review_ready", "draft_published"] {
             for promotion in ["applied", "verification_pending"] {
                 let mut value = template.clone();
-                value["metadata"]["cook_delivery"]["delivery"]["publication"]["status"] =
-                    json!(status);
-                value["metadata"]["cook_delivery"]["delivery"]["publication"]["draft"] =
+                value["cook_delivery"]["delivery"]["publication"]["status"] = json!(status);
+                value["cook_delivery"]["delivery"]["publication"]["draft"] =
                     json!(status == "draft_published");
-                value["metadata"]["cook_delivery"]["delivery"]["candidate"]["promotion"] =
-                    json!(promotion);
+                value["cook_delivery"]["delivery"]["candidate"]["promotion"] = json!(promotion);
                 let record: AgentTaskRunRecord = serde_json::from_value(value).unwrap();
                 assert!(
-                    homeboy::agents::agent_task_service::CookDelivery::from_run_metadata(
-                        &record.metadata
-                    )
-                    .is_some(),
+                    record.cook_delivery().delivery().is_some(),
                     "invalid delivery: {:?}",
-                    record.metadata
+                    record.cook_delivery()
                 );
                 import_dispatch_result(&record, &aggregate);
                 let before =

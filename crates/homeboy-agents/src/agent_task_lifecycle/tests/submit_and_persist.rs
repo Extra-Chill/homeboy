@@ -1293,7 +1293,10 @@ fn cook_progress_is_durable_across_active_and_terminal_lifecycle_states() {
         .get("terminal_success")
         .is_none());
     assert_eq!(
-        crate::agent_task_service::CookOutcome::from_run_metadata(&terminal.metadata)
+        terminal
+            .cook_delivery()
+            .outcome()
+            .cloned()
             .and_then(|outcome| outcome.exit_code),
         Some(1)
     );
@@ -1500,7 +1503,10 @@ fn cook_write_siblings_persist_progress_and_delivery_evidence() {
         .expect("read the seeded record back");
     assert_eq!(persisted.metadata["cook_progress"]["phase"], "terminal");
     assert_eq!(
-        crate::agent_task_service::CookOutcome::from_run_metadata(&persisted.metadata)
+        persisted
+            .cook_delivery()
+            .outcome()
+            .cloned()
             .and_then(|outcome| outcome.exit_code),
         Some(0)
     );
@@ -1523,7 +1529,12 @@ fn cook_write_siblings_persist_progress_and_delivery_evidence() {
     assert_eq!(supervision_events[0]["kind"], "budget_breached");
     assert_eq!(supervision_events[1]["kind"], "stop_executed");
     assert_eq!(
-        persisted.metadata["cook_delivery"]["artifacts"]["force_with_lease"]["remote_sha"],
+        persisted
+            .cook_delivery()
+            .artifacts()
+            .force_with_lease
+            .as_ref()
+            .unwrap()["remote_sha"],
         "abc123"
     );
     assert_eq!(

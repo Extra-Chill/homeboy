@@ -230,13 +230,13 @@ pub(super) fn supersede_previous_cook_candidate(
         if old.run_id == options.identity.initial_run_id || old.superseded_by_run_id().is_some() {
             continue;
         }
-        let Some(delivery) = super::CookDelivery::from_run_metadata(&old.metadata) else {
+        let Some(delivery) = old.cook_delivery().delivery() else {
             continue;
         };
         if delivery.publication.is_some() {
             continue;
         }
-        let Some(promotion) = super::recorded_promotion_report(&old.metadata)? else {
+        let Some(promotion) = super::recorded_promotion_report(old.cook_delivery())? else {
             continue;
         };
         let expected = promotion
@@ -1907,12 +1907,11 @@ pub(super) fn tracked_promotion_continuation_in_store(
             Some(options.identity.initial_run_id.clone()), None,
         ));
     }
-    if super::CookDelivery::from_run_metadata(
-        &lifecycle_store
-            .read_record(&options.identity.initial_run_id)?
-            .metadata,
-    )
-    .is_some_and(|delivery| delivery.has_publication_receipt())
+    if lifecycle_store
+        .read_record(&options.identity.initial_run_id)?
+        .cook_delivery()
+        .delivery()
+        .is_some_and(|delivery| delivery.has_publication_receipt())
     {
         return Ok(None);
     }

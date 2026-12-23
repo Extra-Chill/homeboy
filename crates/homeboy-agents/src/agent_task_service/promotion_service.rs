@@ -367,7 +367,7 @@ fn execute_promotion_inner(request: AgentTaskPromotionRequest) -> Result<AgentTa
         agent_task_lifecycle::reconcile_status(run_id)
             .ok()
             .and_then(|record| {
-                super::recorded_promotion_report(&record.metadata)
+                super::recorded_promotion_report(record.cook_delivery())
                     .ok()
                     .flatten()
             })

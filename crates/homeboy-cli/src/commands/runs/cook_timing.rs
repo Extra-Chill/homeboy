@@ -9,7 +9,7 @@ pub(super) fn submission_to_pr_ms(
 ) -> homeboy::core::Result<Option<f64>> {
     if run
         .metadata_json
-        .pointer("/agent_task_run/metadata/cook_delivery/delivery/publication/published")
+        .pointer("/agent_task_run/cook_delivery/delivery/publication/published")
         .and_then(Value::as_bool)
         != Some(true)
     {

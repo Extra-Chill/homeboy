@@ -361,7 +361,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ObservationStore::open_initialized_at(dir.path().join("runs.sqlite")).unwrap();
         let mut run = store.start_run(homeboy::core::observation::NewRunRecordBuilder::new("agent-task")
-            .metadata(json!({"agent_task_run": {"metadata": {"cook_delivery": {"delivery": {"publication": {"published": true}}}}}}))
+            .metadata(json!({"agent_task_run": {"cook_delivery": {"delivery": {"publication": {"published": true}}}}}))
             .build()).unwrap();
         run.started_at = "2026-01-01T00:00:00Z".into();
         store.upsert_imported_run(&run).unwrap();

@@ -2849,14 +2849,12 @@ fn assert_cook_rearm_queue_ownership(block_capacity: bool) {
         assert_eq!(executions.load(Ordering::SeqCst), 1, "{queued:#?}");
         assert_eq!(completed.provider_executions_consumed(), 1);
         assert!(
-            completed.metadata["cook_delivery"]["artifacts"]["promotion"]["deterministic_gates"]
+            json!(completed.cook_delivery())["artifacts"]["promotion"]["deterministic_gates"]
                 .is_array(),
             "Cook promotion and gates must run instead of the generic plan runner: {completed:#?}"
         );
         assert_eq!(
-            homeboy::agents::agent_task_service::CookOutcome::from_run_metadata(
-                &completed.metadata
-            )
+            completed.cook_delivery().outcome().cloned()
             .and_then(|outcome| outcome.status),
             Some(homeboy::core::cook_status::CookStatus::GreenNoFinalize),
             "the Cook-owned no-finalize finalization decision must close the lifecycle: {completed:#?}"
@@ -5294,12 +5292,12 @@ fn diagnose_prioritizes_current_finalization_failure_over_controller_history() {
                 "message": "resolved controller failure"
             });
             homeboy_agents::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut record.metadata,
+                record.cook_delivery_for_test(),
                 "/promotion",
                 json!({ "status": "applied" }),
             );
             homeboy_agents::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut record.metadata,
+                record.cook_delivery_for_test(),
                 "/finalization",
                 json!({
                     "status": "failed",
@@ -5337,7 +5335,7 @@ fn moving_base_blocker_is_the_reported_reason_without_a_finalization() {
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.set_state_for_test(RunExecutionState::CandidateRecoverable);
             homeboy_agents::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut record.metadata,
+                record.cook_delivery_for_test(),
                 "/promotion",
                 json!({
                     "status": "applied",
@@ -5346,7 +5344,7 @@ fn moving_base_blocker_is_the_reported_reason_without_a_finalization() {
                 }),
             );
             homeboy_agents::agent_task_service::record_cook_delivery_blocker_for_test(
-                &mut record.metadata,
+                record.cook_delivery_for_test(),
                 homeboy_agents::agent_task_service::CookDeliveryBlockerCode::BaseConflict,
                 "origin/main moved and src/lib.rs no longer applies cleanly",
                 Some("homeboy agent-task recover run-cli-moving-base-blocker"),
@@ -8785,7 +8783,7 @@ fn every_cook_read_surface_reports_the_same_canonical_verdict() {
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 record.set_state_for_test(RunExecutionState::CandidateRecoverable);
                 homeboy_agents::agent_task_service::set_cook_delivery_artifact_for_test(
-                    &mut record.metadata,
+                    record.cook_delivery_for_test(),
                     "/promotion",
                     json!({
                         "status": "verification_pending",

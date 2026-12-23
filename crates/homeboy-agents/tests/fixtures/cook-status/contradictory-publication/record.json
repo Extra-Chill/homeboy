@@ -8,16 +8,14 @@
   "plan_path":"plan.json",
   "cook_membership":{"cook_id":"cook-publication-fixture"},
   "metadata":{
-    "cook_progress":{"phase":"terminal", "terminal_status":"failed", "terminal_success":false, "exit_code":1},
-    "cook_delivery":{
-      "schema":"homeboy/cook-delivery/v2",
-      "delivery":{
-        "state":"published",
-        "candidate":{"task_id":"cook-data-liberation-agent", "promotion":"applied", "target_applied":true},
-        "gates":[{"id":"verify", "state":"succeeded"}],
-        "publication":{"status":"review_ready", "published":true, "draft":false, "pr_number":938, "pr_url":"https://github.com/Extra-Chill/data-liberation-agent/pull/938"}
-      },
-      "artifacts":{}
+    "cook_progress":{"phase":"terminal", "terminal_status":"failed", "terminal_success":false, "exit_code":1}
+  },
+  "cook_delivery":{
+    "delivery":{
+      "state":"published",
+      "candidate":{"task_id":"cook-data-liberation-agent", "promotion":"applied", "target_applied":true},
+      "gates":[{"id":"verify", "state":"succeeded"}],
+      "publication":{"status":"review_ready", "published":true, "draft":false, "pr_number":938, "pr_url":"https://github.com/Extra-Chill/data-liberation-agent/pull/938"}
     }
   }
 }
