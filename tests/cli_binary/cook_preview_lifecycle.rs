@@ -361,15 +361,17 @@ fn cook_explicit_base_must_exist_on_origin() {
         !store.record_exists_readonly(run_id).unwrap(),
         "preview created a Cook record"
     );
+    let _submitted = super::submitted_cook::SubmittedCook {
+        cook_id: run_id,
+        repo: &repo,
+        command: || fixture_command(home.path(), &repo, &path),
+    };
     let submit = cook("trunk", &[]);
     assert!(submit.status.success(), "{submit:?}");
     assert!(
         store.record_exists_readonly(run_id).unwrap(),
         "valid submission was not admitted"
     );
-    let _ = fixture_command(home.path(), &repo, &path)
-        .args(["daemon", "stop"])
-        .output();
 }
 
 #[cfg(unix)]
@@ -433,11 +435,15 @@ fn cook_validates_before_recording_and_returns_before_admission() {
     assert!(!status("preview-cook").status.success());
     assert!(!status("rejected-cook").status.success());
 
+    let _submitted = super::submitted_cook::SubmittedCook {
+        cook_id: "queued-cook",
+        repo: &repo,
+        command,
+    };
     let accepted = submit("queued-cook", "true", &[]);
     let snapshot = status("queued-cook");
-    // Release the worker even if an assertion below fails, then stop the test daemon.
+    // Cancelling a worker held at the gate takes much longer.
     std::fs::write(gate.with_extension("release"), "").unwrap();
-    let _ = command().args(["daemon", "stop"]).output();
     assert!(accepted.status.success(), "{accepted:?}");
     let receipt: Value = serde_json::from_slice(&accepted.stdout).expect("one JSON receipt");
     assert_eq!(receipt["run_id"], "queued-cook");
