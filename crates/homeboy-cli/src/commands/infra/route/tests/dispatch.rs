@@ -1224,69 +1224,102 @@ fn changed_since_review_keeps_git_scope_for_lab_runner() {
     }
 }
 
+/// Each signal alone marks a process that already runs on its Lab runner, so
+/// routing it again would recurse or demand a second controller session.
 #[test]
-fn lab_offload_subprocess_skips_recursive_lab_routing() {
-    let _env = EnvGuard::set(
-        homeboy::core::observation::LAB_OFFLOAD_METADATA_ENV,
-        r#"{"status":"offloaded"}"#,
-    );
-    let cli = Cli::parse_from([
-        "homeboy",
-        "--runner",
-        "homeboy-lab",
-        "workload",
-        "run",
-        "--kind",
-        "trace",
-        "gutenberg",
-    ]);
-    let normalized = [
-        "homeboy".to_string(),
-        "--runner".to_string(),
-        "homeboy-lab".to_string(),
-        "workload".to_string(),
-        "run".to_string(),
-        "--kind".to_string(),
-        "trace".to_string(),
-        "gutenberg".to_string(),
+fn commands_already_on_their_runner_are_not_routed_again() {
+    use homeboy::core::lab_contract::LAB_EXECUTION_RUNNER_ID_ENV;
+    use homeboy::core::observation::LAB_OFFLOAD_METADATA_ENV;
+    use homeboy::runner::{RUNNER_HOSTED_EXEC_ENV, RUNNER_ID_ENV, RUNNER_PLACEMENT_RESOLVED_ENV};
+
+    let offloaded = [(LAB_OFFLOAD_METADATA_ENV, r#"{"status":"offloaded"}"#)];
+    let hosted = [
+        (RUNNER_HOSTED_EXEC_ENV, "1"),
+        (RUNNER_PLACEMENT_RESOLVED_ENV, "1"),
+        (RUNNER_ID_ENV, "homeboy-lab"),
     ];
+    let resident = [(LAB_EXECUTION_RUNNER_ID_ENV, "homeboy-lab")];
+    let cases: [(&str, &[(&'static str, &str)], &[&str]); 5] = [
+        (
+            "offloaded subprocess",
+            &offloaded,
+            &[
+                "--runner",
+                "homeboy-lab",
+                "workload",
+                "run",
+                "--kind",
+                "trace",
+                "gutenberg",
+            ],
+        ),
+        (
+            "runner-hosted workload",
+            &hosted,
+            &[
+                "--placement",
+                "local",
+                "workload",
+                "run",
+                "--kind",
+                "bench",
+                "--extension",
+                "wordpress",
+            ],
+        ),
+        ("runner-hosted review", &hosted, &["review", "lint"]),
+        (
+            "runner-resident run-plan",
+            &resident,
+            &[
+                "--placement",
+                "local",
+                "agent-task",
+                "run-plan",
+                "--plan",
+                r#"{"plan_id":"handoff","tasks":[]}"#,
+            ],
+        ),
+        (
+            "nested cook pinned to its own runner",
+            &resident,
+            &[
+                "--runner",
+                "homeboy-lab",
+                "agent-task",
+                "cook",
+                "--to-worktree",
+                "homeboy@nested-runner-context",
+                "--prompt",
+                "run a nested workload",
+            ],
+        ),
+    ];
+    for (case, signals, args) in cases {
+        crate::test_support::with_isolated_home(|_| {
+            let env = [
+                LAB_OFFLOAD_METADATA_ENV,
+                RUNNER_HOSTED_EXEC_ENV,
+                RUNNER_PLACEMENT_RESOLVED_ENV,
+                RUNNER_ID_ENV,
+                LAB_EXECUTION_RUNNER_ID_ENV,
+            ]
+            .map(|name| {
+                let value = signals.iter().find(|(signal, _)| *signal == name);
+                (name, value.map(|(_, value)| *value))
+            });
+            let _env = EnvGuard::set_many(&env);
+            let normalized = std::iter::once("homeboy")
+                .chain(args.iter().copied())
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            let cli = Cli::parse_from(&normalized);
 
-    let outcome = route_after_parse_with_provenance(&cli, &normalized, None, None).unwrap();
+            let outcome = route_after_parse_with_provenance(&cli, &normalized, None, None)
+                .unwrap_or_else(|error| panic!("{case}: {error:?}"));
 
-    assert_eq!(outcome, None);
-}
-
-#[test]
-fn runner_hosted_execution_skips_recursive_lab_routing() {
-    let _env = EnvGuard::set_many(&[
-        (homeboy::core::observation::LAB_OFFLOAD_METADATA_ENV, None),
-        (homeboy::runner::RUNNER_HOSTED_EXEC_ENV, Some("1")),
-        (homeboy::runner::RUNNER_PLACEMENT_RESOLVED_ENV, Some("1")),
-        (homeboy::runner::RUNNER_ID_ENV, Some("homeboy-lab")),
-    ]);
-    for argv in [
-        vec![
-            "homeboy",
-            "--placement",
-            "local",
-            "workload",
-            "run",
-            "--kind",
-            "bench",
-            "--extension",
-            "wordpress",
-        ],
-        vec!["homeboy", "review", "lint"],
-    ] {
-        let normalized = argv.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
-        let cli = Cli::parse_from(&normalized);
-
-        assert_eq!(
-            route_after_parse_with_provenance(&cli, &normalized, None, None)
-                .expect("runner-hosted execution stays local"),
-            None,
-            "{argv:?}"
-        );
+            assert_eq!(outcome, None, "{case}");
+        });
     }
 }
 
@@ -1356,70 +1389,6 @@ fn explicit_local_cook_skips_the_second_interception_pass() {
         &automatic,
         Some("ready-runner")
     ));
-}
-
-#[test]
-fn runner_resident_run_plan_does_not_require_a_second_controller_session() {
-    let _env = EnvGuard::set_many(&[
-        (homeboy::core::observation::LAB_OFFLOAD_METADATA_ENV, None),
-        (homeboy::runner::RUNNER_HOSTED_EXEC_ENV, None),
-        (homeboy::runner::RUNNER_PLACEMENT_RESOLVED_ENV, None),
-        (homeboy::runner::RUNNER_ID_ENV, None),
-        (
-            homeboy::core::lab_contract::LAB_EXECUTION_RUNNER_ID_ENV,
-            Some("homeboy-lab"),
-        ),
-    ]);
-    let normalized = vec![
-        "homeboy".to_string(),
-        "--placement".to_string(),
-        "local".to_string(),
-        "agent-task".to_string(),
-        "run-plan".to_string(),
-        "--plan".to_string(),
-        r#"{"plan_id":"handoff","tasks":[]}"#.to_string(),
-    ];
-    let cli = Cli::parse_from(&normalized);
-
-    assert_eq!(
-        route_after_parse_with_provenance(&cli, &normalized, None, None)
-            .expect("runner-resident handoff stays local"),
-        None
-    );
-}
-
-#[test]
-fn nested_command_targeting_parent_runner_does_not_require_a_second_controller_session() {
-    crate::test_support::with_isolated_home(|_| {
-        let _env = EnvGuard::set_many(&[
-            (homeboy::core::observation::LAB_OFFLOAD_METADATA_ENV, None),
-            (homeboy::runner::RUNNER_HOSTED_EXEC_ENV, None),
-            (homeboy::runner::RUNNER_PLACEMENT_RESOLVED_ENV, None),
-            (homeboy::runner::RUNNER_ID_ENV, None),
-            (
-                homeboy::core::lab_contract::LAB_EXECUTION_RUNNER_ID_ENV,
-                Some("homeboy-lab"),
-            ),
-        ]);
-        let normalized = vec![
-            "homeboy".to_string(),
-            "--runner".to_string(),
-            "homeboy-lab".to_string(),
-            "agent-task".to_string(),
-            "cook".to_string(),
-            "--to-worktree".to_string(),
-            "homeboy@nested-runner-context".to_string(),
-            "--prompt".to_string(),
-            "run a nested workload".to_string(),
-        ];
-        let cli = Cli::parse_from(&normalized);
-
-        assert_eq!(
-            route_after_parse_with_provenance(&cli, &normalized, None, None)
-                .expect("runner-resident cook stays local"),
-            None
-        );
-    });
 }
 
 #[test]
@@ -2352,43 +2321,6 @@ fn controller_owned_run_materializes_plan_for_lab_execution() {
 }
 
 #[test]
-fn controller_owned_run_refuses_to_handoff_a_plan_without_a_workspace() {
-    crate::test_support::with_isolated_home(|_| {
-        let plan = homeboy::agents::agent_task_schedule::AgentTaskPlan::new(
-            "queued-controller-run-without-workspace",
-            vec![serde_json::from_value(serde_json::json!({
-                "task_id": "task",
-                "executor": { "backend": "fixture" },
-                "instructions": "run this queued task"
-            }))
-            .expect("task")],
-        );
-        agent_task_lifecycle::submit_plan(&plan, Some("controller-queued-without-workspace"))
-            .expect("submit controller run");
-        let args = [
-            "homeboy",
-            "agent-task",
-            "run",
-            "controller-queued-without-workspace",
-            "--runner",
-            "homeboy-lab",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-        let cli = Cli::parse_from(&args);
-
-        let error = materialize_agent_task_run_handoff(&cli, &args)
-            .expect_err("workspace-less controller plan must fail before Lab handoff");
-
-        assert_eq!(error.details["field"], "workspace");
-        assert!(error
-            .message
-            .contains("requires exactly one task workspace"));
-    });
-}
-
-#[test]
 fn queued_cook_admission_starts_its_scheduling_daemon_and_blocks_only_when_it_cannot() {
     use homeboy::agents::agent_task_service::with_scheduling_daemon_start;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2481,35 +2413,46 @@ fn unmaterialized_cook_run_stays_controller_local_before_lab_workspace_selection
     });
 }
 
+/// `controller_owned_run_materializes_plan_for_lab_execution` proves the run
+/// handoff takes its checkout from this decision.
 #[test]
-fn controller_owned_run_refuses_an_ambiguous_plan_workspace() {
+fn controller_owned_run_requires_exactly_one_plan_workspace() {
     let first = tempfile::tempdir().expect("first workspace");
     let second = tempfile::tempdir().expect("second workspace");
-    let plan = homeboy::agents::agent_task_schedule::AgentTaskPlan::new(
-        "ambiguous-controller-run",
-        vec![
-            serde_json::from_value(serde_json::json!({
-                "task_id": "first",
-                "executor": { "backend": "fixture" },
-                "instructions": "first task",
-                "workspace": { "root": first.path() }
-            }))
-            .expect("first task"),
-            serde_json::from_value(serde_json::json!({
-                "task_id": "second",
-                "executor": { "backend": "fixture" },
-                "instructions": "second task",
-                "workspace": { "root": second.path() }
-            }))
-            .expect("second task"),
-        ],
-    );
+    for (case, workspaces, expected) in [
+        ("none", vec![None], "requires exactly one task workspace"),
+        (
+            "two",
+            vec![Some(first.path()), Some(second.path())],
+            "multiple task workspaces",
+        ),
+    ] {
+        let tasks = workspaces
+            .into_iter()
+            .enumerate()
+            .map(|(index, root)| {
+                let mut task = serde_json::json!({
+                    "task_id": format!("task-{index}"),
+                    "executor": { "backend": "fixture" },
+                    "instructions": "run this queued task"
+                });
+                if let Some(root) = root {
+                    task["workspace"] = serde_json::json!({ "root": root });
+                }
+                serde_json::from_value(task).expect("task")
+            })
+            .collect();
+        let plan = homeboy::agents::agent_task_schedule::AgentTaskPlan::new(case, tasks);
 
-    let error = plan_primary_workspace(&plan)
-        .expect_err("multiple controller plan workspaces must fail before handoff");
+        let error = plan_primary_workspace(&plan).expect_err(case);
 
-    assert_eq!(error.details["field"], "workspace");
-    assert!(error.message.contains("multiple task workspaces"));
+        assert_eq!(error.details["field"], "workspace", "{case}");
+        assert!(
+            error.message.contains(expected),
+            "{case}: {}",
+            error.message
+        );
+    }
 }
 
 #[test]

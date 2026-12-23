@@ -1572,9 +1572,6 @@ impl CliRuntime {
         }
         commands::set_skip_deps_hydration(cli.skip_deps_hydration);
         normalize_runs_runner_options(&mut cli, &normalized);
-        // Restore command-scoped runner intent before admission and placement
-        // routing inspect the typed command. Provider readiness is runner-scoped.
-        normalize_agent_task_runner_option(&mut cli, &normalized);
         if let Err(error) = normalize_runner_hosted_pin(&mut cli, &mut normalized) {
             output_runtime::emit_json_result_for_identity(
                 Err(error),
@@ -4161,40 +4158,6 @@ fn normalize_runs_runner_options(cli: &mut Cli, normalized_args: &[String]) {
             cli.runner = args.absorb_global_runner_for_command_option(cli.runner.take());
         }
     }
-}
-
-/// Runner-scoped agent-task commands retain the explicit selection from their
-/// exact argv when a command-scoped Clap argument did not hydrate the root
-/// global field used by admission and placement routing.
-fn normalize_agent_task_runner_option(cli: &mut Cli, normalized_args: &[String]) {
-    if cli.runner.is_some()
-        || !matches!(
-            &cli.command,
-            Commands::AgentTask(crate::commands::agent_task::AgentTaskArgs {
-                command: crate::commands::agent_task::AgentTaskCommand::Cook(_)
-                    | crate::commands::agent_task::AgentTaskCommand::Providers(_),
-            })
-        )
-    {
-        return;
-    }
-    cli.runner = explicit_runner_from_args(normalized_args);
-}
-
-fn explicit_runner_from_args(args: &[String]) -> Option<String> {
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        if arg == "--" {
-            return None;
-        }
-        if arg == "--runner" {
-            return args.next().cloned();
-        }
-        if let Some(runner_id) = arg.strip_prefix("--runner=") {
-            return Some(runner_id.to_string());
-        }
-    }
-    None
 }
 
 /// Resolve a global `--runner` pin inside a runner-hosted exec before any
@@ -7101,43 +7064,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn agent_task_argv_restores_explicit_runner_before_admission() {
-        let mut cli = Cli::parse_from([
-            "homeboy",
-            "agent-task",
-            "cook",
-            "--to-worktree",
-            "homeboy@fix-explicit-runner",
-            "--prompt",
-            "fix the issue",
-            "--verify",
-            "true",
-        ]);
-        let pinned_argv = vec![
-            "/tmp/homeboy/controller-runtimes/homeboy_0_290_0/homeboy".to_string(),
-            "agent-task".to_string(),
-            "cook".to_string(),
-            "--to-worktree".to_string(),
-            "homeboy@fix-explicit-runner".to_string(),
-            "--prompt".to_string(),
-            "fix the issue".to_string(),
-            "--verify".to_string(),
-            "true".to_string(),
-            "--runner".to_string(),
-            "homeboy-lab".to_string(),
-        ];
-
-        normalize_agent_task_runner_option(&mut cli, &pinned_argv);
-
-        assert_eq!(cli.runner.as_deref(), Some("homeboy-lab"));
-        assert_eq!(
-            resource_policy_runner_hint(&cli, None),
-            Some("homeboy-lab"),
-            "hot-machine admission must receive the runner selected in pinned argv"
-        );
-    }
-
     /// Resolve `review test --runner <runner>` through the runner-intent entry
     /// point, optionally as a runner-hosted exec on `homeboy-lab`.
     fn resolve_review_test_runner_pin(
@@ -7226,7 +7152,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_readiness_argv_restores_runner_from_both_documented_positions() {
+    fn provider_readiness_accepts_a_runner_in_both_documented_positions() {
         for argv in [
             vec![
                 "homeboy".to_string(),
@@ -7249,16 +7175,10 @@ mod tests {
                 "--validate-readiness".to_string(),
             ],
         ] {
-            let mut cli = Cli::parse_from([
-                "homeboy",
-                "agent-task",
-                "providers",
-                "--backend",
-                "pi",
-                "--validate-readiness",
-            ]);
-
-            normalize_agent_task_runner_option(&mut cli, &argv);
+            let matches = Cli::command_with_scoped_lab_args()
+                .try_get_matches_from(&argv)
+                .expect("parse provider readiness command");
+            let (cli, _) = Cli::from_registered_arg_matches(&matches).expect("typed cli");
 
             assert_eq!(cli.runner.as_deref(), Some("homeboy-lab"));
             assert_eq!(resource_policy_runner_hint(&cli, None), Some("homeboy-lab"));

@@ -38,10 +38,6 @@ use std::path::{Path, PathBuf};
 ///   because the correct behavior differs per call site.
 const ACKNOWLEDGED_RAW_ARGV_FLAG_SCANS: &[(&str, &str)] = &[
     (
-        "cli_runtime.rs::explicit_runner_from_args",
-        "stops at the separator itself: returns None on the first bare separator",
-    ),
-    (
         "cli_runtime.rs::is_runs_artifact_get_runner_option",
         "scans past the separator: a forwarded runner flag can satisfy this predicate",
     ),
