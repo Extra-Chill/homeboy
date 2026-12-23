@@ -255,7 +255,19 @@ fn observed_state(event: &Value) -> (&'static str, String) {
     }
 }
 
+/// The child whose turn it is in an ordered queue.
+fn queue_front(children: &[Child]) -> Option<usize> {
+    children
+        .iter()
+        .position(|c| !c.merged && c.reason.is_none())
+}
+
 pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
+    land_with(args, std::thread::sleep)
+}
+
+/// Land with `wait` holding ship between two observations of GitHub.
+fn land_with(args: ShipArgs, mut wait: impl FnMut(Duration)) -> CmdResult<Value> {
     let inputs = match &args.batch {
         Some(instance) => {
             let client = homeboy::core::daemon::LocalControllerJobClient::connect()?;
@@ -314,9 +326,7 @@ pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
         // Fix the rank for this whole sweep. Once that PR merges, give every
         // remaining child a chance to observe the new base before promoting
         // another child on the next sweep.
-        let first = children
-            .iter()
-            .position(|c| !c.merged && c.reason.is_none());
+        let first = queue_front(&children);
         for (index, child) in children.iter_mut().enumerate() {
             if Instant::now() >= deadline {
                 break;
@@ -333,12 +343,12 @@ pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
                 }
             }
             let (state, reason) = child.state();
-            let wait = (state == "waiting").then(|| reason.unwrap_or_default().to_string());
-            if wait != announced[index] {
-                if let Some(reason) = &wait {
+            let waiting = (state == "waiting").then(|| reason.unwrap_or_default().to_string());
+            if waiting != announced[index] {
+                if let Some(reason) = &waiting {
                     eprintln!("ship: {} waiting: {reason}", child.url);
                 }
-                announced[index] = wait;
+                announced[index] = waiting;
             }
         }
         if children.iter().all(|c| c.merged || c.reason.is_some()) {
@@ -354,7 +364,13 @@ pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
             }
             break;
         }
-        std::thread::sleep(
+        // The first child was read back as merged, or was skipped as blocked, so
+        // the next child's turn starts now, with its own fresh reads. A merge
+        // that was only requested leaves the queue as it was and waits below.
+        if args.ordered && queue_front(&children) != first {
+            continue;
+        }
+        wait(
             Duration::from_secs(args.poll_seconds.max(1))
                 .min(deadline.saturating_duration_since(Instant::now())),
         );

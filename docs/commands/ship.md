@@ -35,7 +35,9 @@ command once every child has a published PR.
 
 By default, whichever child goes green first can merge. With `--ordered`, only
 the first unmerged child in input order can merge. Later children still get
-repair feedback while waiting their turn.
+repair feedback while waiting their turn. Once Ship reads back a merge, or
+skips a blocked child, the next child's turn starts at once, with fresh reads,
+not after another `--poll-seconds`.
 
 In both modes Ship compares each PR head to the current base tip. Updating a
 head restarts its CI, so what happens to a head that is behind and has no
