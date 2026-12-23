@@ -8,8 +8,9 @@ and the facts stay available as request data.
 
 At launch, Homeboy places operator amendments directly after the task, then
 appends its own execution rules once to every attempt: search only
-the workspace, its declared inputs and installed toolchains, and leave the
-declared gates to Homeboy.
+the workspace, its declared inputs and installed toolchains, wait for background
+work by process id with an upper limit instead of polling `pgrep -f`, and leave
+the declared gates to Homeboy.
 
 Templates live in `agent_task.prompt_templates`, keyed by purpose. A value is
 inline text or a stored prompt reference (`prompt:<id>`, managed with
