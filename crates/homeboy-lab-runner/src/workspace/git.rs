@@ -934,21 +934,23 @@ fn hydrate_promisor_bundle_objects(
     control: &WorkspaceControl,
 ) -> Result<()> {
     let missing = all_missing_promisor_objects(local_path, refs, control)?;
-    let mut batched_failure = None;
-    if !missing.is_empty() {
-        if let Err(error) = fetch_promisor_objects(local_path, remote, &missing, control) {
-            if error.details["workspace_sync"].is_object() {
-                return Err(error);
-            }
-            batched_failure = Some(
-                error.details["git_exit_status"]
-                    .as_i64()
-                    .map(|value| value as i32),
-            );
-        }
+    if missing.is_empty() {
+        return Ok(());
     }
+    let batched_failure = match fetch_promisor_objects(local_path, remote, &missing, control) {
+        Ok(()) => None,
+        Err(error) if error.details["workspace_sync"].is_object() => return Err(error),
+        Err(error) => Some(
+            error.details["git_exit_status"]
+                .as_i64()
+                .map(|value| value as i32),
+        ),
+    };
 
-    if batched_failure.is_none() && missing_promisor_objects(local_path, refs, control)?.is_empty()
+    // Recheck the same range. Walking each ref alone would drop the
+    // prerequisite exclusions and report history the runner already caches.
+    if batched_failure.is_none()
+        && all_missing_promisor_objects(local_path, refs, control)?.is_empty()
     {
         return Ok(());
     }
@@ -960,12 +962,13 @@ fn hydrate_promisor_bundle_objects(
     let repair = repair_promisor_closure_unfiltered(local_path, remote, refs, control)?;
     // A probe that cannot walk the closure (its commits are absent) is no
     // evidence of completeness; report the originally missing objects.
-    let still_missing = match missing_promisor_objects(local_path, refs, control) {
+    let mut still_missing = match all_missing_promisor_objects(local_path, refs, control) {
         Ok(still_missing) if still_missing.is_empty() => return Ok(()),
         Ok(still_missing) => still_missing,
         Err(error) if error.details["workspace_sync"].is_object() => return Err(error),
-        Err(_) => missing[..missing.len().min(MISSING_PROMISOR_OBJECT_DIAGNOSTIC_LIMIT)].to_vec(),
+        Err(_) => missing,
     };
+    still_missing.truncate(MISSING_PROMISOR_OBJECT_DIAGNOSTIC_LIMIT);
     let (operation, exit_status) = match batched_failure {
         Some(exit_status) => (
             "batched fetch of required promisor objects failed",
