@@ -25,6 +25,56 @@ fn record(store: &AgentTaskLifecycleStore, run_id: &str, marker: &str) -> AgentT
     }
 }
 
+/// The metadata cap can move any large value of a row to the payload store,
+/// such as a gate log inside the typed Cook baseline. Every reader follows it.
+#[test]
+fn list_readers_decode_a_record_with_a_referenced_typed_field() {
+    use rusqlite::{params, Connection};
+    use sha2::{Digest, Sha256};
+
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let roots = context.path_roots();
+    let store = AgentTaskLifecycleStore::new(roots.clone());
+    let mut attempt = record(&store, "attempt", "referenced field");
+    attempt.set_state_for_test(RunExecutionState::Running);
+    store.write_record(&attempt).unwrap();
+
+    // `plan_path` stands in for any typed string field.
+    let payload = json!(attempt.plan_path).to_string();
+    let digest = format!("{:x}", Sha256::digest(payload.as_bytes()));
+    let payload_dir = roots.artifacts().join("metadata-payloads");
+    std::fs::create_dir_all(&payload_dir).unwrap();
+    std::fs::write(payload_dir.join(&digest), &payload).unwrap();
+    let db = Connection::open(store.observation_db_path()).unwrap();
+    db.execute(
+        "UPDATE runs SET mission_id = 'cook', metadata_json = json_set(metadata_json, '$.agent_task_run.plan_path', json(?1)) WHERE id = 'attempt'",
+        params![json!({"metadata_payload": {"sha256": digest, "bytes": payload.len()}}).to_string()],
+    )
+    .unwrap();
+
+    let expected = attempt.plan_path.as_str();
+    let (mission, _, _) = store.read_mission_record_page("cook", None, 10).unwrap();
+    assert_eq!(mission[0].plan_path, expected);
+    let (page, _, _) = store.read_record_page(None, 10).unwrap();
+    assert_eq!(page[0].plan_path, expected);
+    assert_eq!(
+        store.read_cook_status_record("attempt").unwrap().plan_path,
+        expected
+    );
+    let (listed, health) = store.read_records_with_health_bounded(10).unwrap();
+    assert_eq!((listed.len(), health.malformed), (1, 0));
+
+    // A reference whose payload is gone stays a malformed row, not a failed scan.
+    std::fs::remove_file(payload_dir.join(&digest)).unwrap();
+    db.execute(
+        "UPDATE runs SET metadata_json = json_set(metadata_json, '$.agent_task_run.plan_path', json(?1)) WHERE id = 'attempt'",
+        [json!({"metadata_payload": {"sha256": "0".repeat(64), "bytes": 1}}).to_string()],
+    )
+    .unwrap();
+    let (listed, health) = store.read_records_with_health_bounded(10).unwrap();
+    assert_eq!((listed.len(), health.malformed), (0, 1));
+}
+
 #[test]
 fn status_repairs_legacy_cook_schedulers_before_strict_decode() {
     use crate::agent_task_lifecycle::{status_in_store, CookContinuationScheduler, RunOwnerRole};
