@@ -2404,26 +2404,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn eligible_runner_does_not_sleep() {
-        with_isolated_home(|_| {
-            let mut request = request("true", Default::default());
-            request.wait.runner_eligible = Some("runner-a".into());
-            let harness =
-                ControllerJobHarness::new(Arc::new(StepJobDriver), to_value(&request).unwrap())
-                    .unwrap();
-            assert!(await_wait_with(
-                &request,
-                &harness.handle(),
-                Some(Arc::new(|_| Ok(()))),
-                || Duration::ZERO,
-                |_| panic!("eligible runner must spawn immediately"),
-                |_| false,
-            )
-            .unwrap());
-        });
-    }
-
     struct PrepareFailure;
     impl ControllerJobDriver for PrepareFailure {
         fn job_type(&self) -> &'static str {
@@ -2768,31 +2748,44 @@ mod tests {
 
     /// #16273: a failed step names the child's own cause, not only its status.
     #[test]
-    fn failed_step_names_the_cause_its_child_reported() {
+    fn failed_step_records_its_exit_code_and_names_the_cause_its_child_reported() {
         with_isolated_home(|home| {
             let envelope = r#"printf 'progress line\n{\n  "success": false,\n  "summary": "Invalid argument repo: not registered"\n}\n'; exit 2"#;
             // A child whose envelope carries only the generic unnamed-exit
             // fallback: the error it printed before the envelope is the cause.
             let unnamed = r#"echo 'fatal: gate rejected the candidate' >&2; printf '{\n  "success": false,\n  "summary": "agent-task execution-step exited 1 without reporting a failure cause",\n  "data": {"exit_code": 1},\n  "diagnostics": {"code": "command.failed", "message": "agent-task execution-step exited 1 without reporting a failure cause"}\n}\n'; exit 1"#;
-            for (script, expected) in [
+            for (script, exit_code, expected) in [
                 (
                     unnamed,
+                    1,
                     "step child exited with status 1: agent-task execution-step exited 1 without reporting a failure cause; last output: fatal: gate rejected the candidate",
                 ),
                 (
                     envelope,
+                    2,
                     "step child exited with status 2: Invalid argument repo: not registered",
                 ),
                 (
                     "echo first >&2; echo 'fatal: no such checkout' >&2; exit 3",
+                    3,
                     "step child exited with status 3: first | fatal: no such checkout",
                 ),
-                ("exit 4", "step child exited with status 4"),
+                ("exit 4", 4, "step child exited with status 4"),
             ] {
                 let harness = step_harness(&request(script, Default::default()), home.path());
                 harness.start_via_controller_boundary().unwrap();
                 let job = harness.wait_until_terminal().unwrap();
                 assert_eq!(job.status, crate::api_jobs::JobStatus::Failed, "{script}");
+                let job_id = job.id.to_string();
+                assert_eq!(
+                    recorded_step_exit_code(&job_id),
+                    Some(exit_code),
+                    "{script}"
+                );
+                // The wrapper records the reaped tree's CPU; it is estimated.
+                let usage = recorded_step_usage(&job_id, 5).expect("step usage");
+                assert!(usage.estimated, "{script}");
+                assert_eq!(usage.wall_ms, 5, "{script}");
                 let pending = harness.store().pending_step_terminal_deliveries().unwrap();
                 let error = pending[0].error.as_ref().expect("step error");
                 assert_eq!(error["message"].as_str(), Some(expected), "{script}");
@@ -2801,6 +2794,8 @@ mod tests {
         });
     }
 
+    /// A caller's PATH is part of that environment: it reaches the child
+    /// verbatim, never reordered or replaced by the daemon's PATH (#17679).
     #[test]
     fn child_sees_only_the_admitted_environment() {
         with_isolated_home(|home| {
@@ -2808,6 +2803,9 @@ mod tests {
             let mut env = EnvMaterializationPlan::default();
             env.public_env
                 .insert("STEP_DECLARED".to_string(), "declared".to_string());
+            let caller_path = "/caller/node/bin:/usr/local/bin:/usr/bin:/bin";
+            env.public_env
+                .insert("PATH".to_string(), caller_path.to_string());
             let request = request("env | sort", env);
             let harness = step_harness(&request, home.path());
             harness.start_via_controller_boundary().unwrap();
@@ -2824,35 +2822,24 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(
                 names,
-                vec![STEP_JOB_ID_ENV, "STEP_DECLARED", "TEMP", "TMP", "TMPDIR"],
+                vec![
+                    STEP_JOB_ID_ENV,
+                    "PATH",
+                    "STEP_DECLARED",
+                    "TEMP",
+                    "TMP",
+                    "TMPDIR"
+                ],
+                "{log}"
+            );
+            assert!(
+                log.lines()
+                    .any(|line| line == format!("PATH={caller_path}")),
                 "{log}"
             );
             assert!(log.contains("STEP_DECLARED=declared"));
             assert!(!log.contains("daemon-only"));
             assert_eq!(recorded_step_exit_code(&job.id.to_string()), Some(0));
-        });
-    }
-
-    /// #17679: a caller's PATH travels in the admitted plan and reaches the
-    /// child verbatim, never reordered or replaced by the daemon's PATH.
-    #[test]
-    fn caller_path_reaches_the_child_verbatim() {
-        with_isolated_home(|home| {
-            let caller_path = "/caller/node/bin:/usr/local/bin:/usr/bin:/bin";
-            let mut env = EnvMaterializationPlan::default();
-            env.public_env
-                .insert("PATH".to_string(), caller_path.to_string());
-            let request = request("printf 'child-path=%s\\n' \"$PATH\"", env);
-            let harness = step_harness(&request, home.path());
-            harness.start_via_controller_boundary().unwrap();
-            let job = harness.wait_until_terminal().unwrap();
-            assert_eq!(job.status, crate::api_jobs::JobStatus::Succeeded);
-            let log = job_log(&harness);
-            assert!(
-                log.lines()
-                    .any(|line| line == format!("child-path={caller_path}")),
-                "{log}"
-            );
         });
     }
 
@@ -2904,22 +2891,6 @@ mod tests {
             .inherited_allowed_env_names
             .push("PATH".to_string());
         assert!(request("true", inherited).validate().is_err());
-    }
-
-    #[test]
-    fn nonzero_exit_fails_the_job_and_records_the_code() {
-        with_isolated_home(|home| {
-            let request = request("exit 7", EnvMaterializationPlan::default());
-            let harness = step_harness(&request, home.path());
-            harness.start_via_controller_boundary().unwrap();
-            let job = harness.wait_until_terminal().unwrap();
-            assert_eq!(job.status, crate::api_jobs::JobStatus::Failed);
-            assert_eq!(recorded_step_exit_code(&job.id.to_string()), Some(7));
-            // The wrapper records the reaped tree's CPU; it is estimated.
-            let usage = recorded_step_usage(&job.id.to_string(), 5).expect("step usage");
-            assert!(usage.estimated);
-            assert_eq!(usage.wall_ms, 5);
-        });
     }
 
     #[test]

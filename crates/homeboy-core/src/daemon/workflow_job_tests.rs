@@ -1260,55 +1260,6 @@ fn commit_without_start(
 }
 
 #[test]
-fn approval_waits_for_a_recorded_approval() {
-    with_isolated_home(|home| {
-        let runs = home.path().join("runs.log");
-        let definition = json!({
-            "schema": "homeboy/workflow/v1",
-            "id": "gated",
-            "steps": [
-                {"id": "ship", "approval": {"prompt": "ship {{instance}}?"}},
-                {"id": "after", "needs": ["ship"], "exec": sh(&format!("echo after >> {}", runs.display()))}
-            ]
-        });
-        let store = JobStore::open_without_reconciliation(
-            home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
-        )
-        .unwrap()
-        .with_daemon_lease("workflow-test".to_string());
-        let request = request(definition, home.path());
-        let job_id = admit(&store, &request);
-        assert!(
-            workflow_approve(&store, &request.instance, Some(json!({"step": "ship"}))).is_err()
-        );
-        crate::daemon::start_controller_job(job_id, &store).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let status = workflow_status(&store, &request.instance).unwrap();
-            if status["steps"]["ship"]["status"] == "awaiting_approval" {
-                assert_eq!(
-                    status["steps"]["ship"]["prompt"],
-                    format!("ship {}?", request.instance)
-                );
-                break;
-            }
-            assert!(Instant::now() < deadline, "{status}");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(!runs.exists());
-        assert!(
-            workflow_approve(&store, &request.instance, Some(json!({"step": "after"}))).is_err()
-        );
-        workflow_approve(&store, &request.instance, Some(json!({"step": "ship"}))).unwrap();
-        assert_eq!(
-            wait_terminal(&store, job_id, 15).status,
-            JobStatus::Succeeded
-        );
-        assert_eq!(std::fs::read_to_string(&runs).unwrap(), "after\n");
-    });
-}
-
-#[test]
 fn approval_decisions_route_branches_and_template_feedback() {
     for decision in ["approved", "rejected"] {
         with_isolated_home(|home| {
@@ -1316,7 +1267,7 @@ fn approval_decisions_route_branches_and_template_feedback() {
             let definition = json!({
                 "schema": "homeboy/workflow/v1", "id": "decision",
                 "steps": [
-                    {"id": "review", "approval": {"prompt": "ship?"}},
+                    {"id": "review", "approval": {"prompt": "ship {{instance}}?"}},
                     {"id": "merge", "needs": ["review"],
                      "when": {"step": "review", "output": "/decision", "equals": "approved"},
                      "exec": sh(&format!("echo merge >> {}", runs.display()))},
@@ -1334,16 +1285,31 @@ fn approval_decisions_route_branches_and_template_feedback() {
             .with_daemon_lease("workflow-test".to_string());
             let request = request(definition, home.path());
             let job_id = admit(&store, &request);
+            assert!(
+                workflow_approve(&store, &request.instance, Some(json!({"step": "review"})))
+                    .is_err(),
+                "a step that is not waiting yet cannot be approved"
+            );
             crate::daemon::start_controller_job(job_id, &store).unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 let status = workflow_status(&store, &request.instance).unwrap();
                 if status["steps"]["review"]["status"] == "awaiting_approval" {
+                    assert_eq!(
+                        status["steps"]["review"]["prompt"],
+                        format!("ship {}?", request.instance)
+                    );
                     break;
                 }
                 assert!(Instant::now() < deadline, "{status}");
                 std::thread::sleep(Duration::from_millis(50));
             }
+            assert!(!runs.exists(), "nothing runs before the decision");
+            assert!(
+                workflow_approve(&store, &request.instance, Some(json!({"step": "default"})))
+                    .is_err(),
+                "only the waiting step can be approved"
+            );
             let mut body =
                 json!({"step": "review", "reason": "fix projection", "actor": "reviewer"});
             // The existing approval API defaults to approved for compatibility.
@@ -1374,49 +1340,6 @@ fn approval_decisions_route_branches_and_template_feedback() {
             }
         });
     }
-}
-
-#[test]
-fn cancelling_the_instance_cancels_its_running_step() {
-    with_isolated_home(|home| {
-        let definition = json!({
-            "schema": "homeboy/workflow/v1",
-            "id": "long",
-            "steps": [{"id": "sleep", "exec": sh("sleep 60")}]
-        });
-        let store = JobStore::open_without_reconciliation(
-            home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
-        )
-        .unwrap()
-        .with_daemon_lease("workflow-test".to_string());
-        let request = request(definition, home.path());
-        let job_id = admit(&store, &request);
-        crate::daemon::start_controller_job(job_id, &store).unwrap();
-        let key = format!("{}/sleep/1/1", request.instance);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let child = loop {
-            if let Some(child) = store.controller_job_for_key(&key) {
-                if child.status == JobStatus::Running {
-                    break child;
-                }
-            }
-            assert!(Instant::now() < deadline, "step never started");
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        crate::daemon::cancel_controller_job(job_id, "test cancel", &store).unwrap();
-        assert_eq!(
-            wait_terminal(&store, job_id, 20).status,
-            JobStatus::Cancelled
-        );
-        assert_eq!(
-            wait_terminal(&store, child.id, 20).status,
-            JobStatus::Cancelled
-        );
-        assert_eq!(
-            workflow_status(&store, &request.instance).unwrap()["status"],
-            "cancelled"
-        );
-    });
 }
 
 #[test]
@@ -1714,29 +1637,39 @@ fn workflow_job_times_and_settlement_survive_step_compaction() {
     });
 }
 
-/// Cancelling mid-wave stops every running item and admits no further one.
+/// Cancelling mid-wave stops the plain step and every running item, and admits
+/// no further item.
 #[test]
-fn cancelling_mid_wave_stops_every_running_item() {
+fn cancelling_the_instance_stops_its_running_step_and_items() {
     with_isolated_home(|home| {
         let store = JobStore::open_without_reconciliation(
             home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
         )
         .unwrap()
         .with_daemon_lease("workflow-test".to_string());
-        let request = request(fan_out(json!("all"), "sleep 60"), home.path());
+        let mut definition = fan_out(json!("all"), "sleep 60");
+        definition["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "alone", "exec": sh("sleep 60"), "capacity": "none"}));
+        let request = request(definition, home.path());
         let job_id = admit(&store, &request);
         crate::daemon::start_controller_job(job_id, &store).unwrap();
         let key = |index: usize| format!("{}/work/1/item-{index}/1", request.instance);
         let deadline = Instant::now() + Duration::from_secs(20);
         let running = loop {
-            let running = (0..2)
-                .filter_map(|index| store.controller_job_for_key(&key(index)))
+            let running = [key(0), key(1), format!("{}/alone/1/1", request.instance)]
+                .iter()
+                .filter_map(|key| store.controller_job_for_key(key))
                 .filter(|child| child.status == JobStatus::Running)
                 .collect::<Vec<_>>();
-            if running.len() == 2 {
+            if running.len() == 3 {
                 break running;
             }
-            assert!(Instant::now() < deadline, "the first wave never started");
+            assert!(
+                Instant::now() < deadline,
+                "the step and first wave never started"
+            );
             std::thread::sleep(Duration::from_millis(50));
         };
         crate::daemon::cancel_controller_job(job_id, "operator cancel", &store).unwrap();

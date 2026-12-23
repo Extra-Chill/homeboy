@@ -6,7 +6,8 @@ use std::process::{Command, Stdio};
 use super::git;
 use crate::workspace::git::{
     git_bundle_install_command, git_snapshot, hydrate_controller_bundle_objects,
-    materialize_git_command, ref_has_missing_objects, BundleTransfer,
+    hydrate_controller_bundle_range, materialize_git_command, ref_has_missing_objects,
+    BundleTransfer,
 };
 use crate::workspace::sync::{sync_workspace, workspace_metadata_file};
 use crate::workspace::types::{RunnerWorkspaceSyncMode, RunnerWorkspaceSyncOptions};
@@ -1529,6 +1530,24 @@ fn promisor_bundle_hydration_fetches_missing_blobs_in_one_batch() {
             added <= 1,
             "hydrating {FILES} missing blobs must fetch them in one batch, not one pack per blob (added {added} packs)"
         );
+
+        // A complete closure needs no further transfer. A refetch of objects
+        // already present can leave no new pack, so watch the remote itself.
+        let contacted = source.path().join(".git/remote-contacted");
+        git(
+            source.path(),
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                &format!("touch '{}'; git-upload-pack", contacted.display()),
+            ],
+        );
+        hydrate_controller_bundle_objects(source.path(), &["HEAD".to_string()])
+            .expect("hydrate complete closure");
+        assert!(
+            !contacted.exists(),
+            "a complete closure must not contact its remote"
+        );
     });
 }
 
@@ -1610,8 +1629,22 @@ fn promisor_bundle_with_prerequisites_hydrates_thin_pack_delta_bases() {
             "the fixture must start with the prerequisite's blob promised"
         );
 
-        let bundle = source.path().join(".git/thin.bundle");
+        // The outgoing range is complete. History the runner already caches is
+        // not missing from it, and must not trigger a full refetch.
         let control = crate::workspace::WorkspaceControl::default();
+        hydrate_controller_bundle_range(
+            source.path(),
+            &["HEAD".to_string()],
+            std::slice::from_ref(&prerequisite),
+            &control,
+        )
+        .expect("hydrate outgoing range");
+        assert!(
+            git_without_lazy_fetch(source.path(), &["cat-file", "-e", &base_blob]).is_err(),
+            "hydrating a delta must not refetch history behind its prerequisite"
+        );
+
+        let bundle = source.path().join(".git/thin.bundle");
         let output = crate::workspace::git::create_controller_bundle(
             source.path(),
             &bundle,
@@ -1628,36 +1661,6 @@ fn promisor_bundle_with_prerequisites_hydrates_thin_pack_delta_bases() {
         );
         git_without_lazy_fetch(source.path(), &["cat-file", "-e", &base_blob])
             .expect("the delta base was hydrated");
-    });
-}
-
-#[test]
-fn promisor_bundle_hydration_is_a_no_op_when_the_closure_is_complete() {
-    crate::test_support::with_isolated_home(|_| {
-        let origin = tempfile::tempdir().expect("origin tempdir");
-        let source = tempfile::tempdir().expect("source tempdir");
-        git(origin.path(), &["init", "-b", "main"]);
-        git(origin.path(), &["config", "user.email", "test@example.com"]);
-        git(origin.path(), &["config", "user.name", "Test User"]);
-        git(origin.path(), &["config", "uploadpack.allowFilter", "true"]);
-        fs::write(origin.path().join("a.txt"), "a\n").expect("write");
-        git(origin.path(), &["add", "."]);
-        git(origin.path(), &["commit", "-m", "one"]);
-        git(
-            source.path(),
-            &[
-                "clone",
-                "--filter=blob:none",
-                &format!("file://{}", origin.path().display()),
-                ".",
-            ],
-        );
-        let packs_before = pack_count(source.path());
-
-        hydrate_controller_bundle_objects(source.path(), &["HEAD".to_string()])
-            .expect("hydrate complete closure");
-
-        assert_eq!(pack_count(source.path()), packs_before);
     });
 }
 
