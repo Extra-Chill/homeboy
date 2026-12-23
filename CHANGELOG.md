@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.21] - 2026-12-23
+
+### Fixed
+- skip a needless process scan and make the steer test wait for its provider
+- settle a Cook whose pull request already merged or closed without an alert
+
 ## [0.565.20] - 2026-12-23
 
 ### Fixed
