@@ -17,7 +17,7 @@ use super::cook_delivery_artifacts::{recorded_finalization_receipt, recorded_pro
 use super::cook_recipe::{observe_continuation_state, CookContinuationState, CookRecipeStore};
 use super::CookDelivery;
 use crate::agent_task::AgentTaskCandidate;
-use crate::agent_task_lifecycle::{snapshot_from_run, AgentTaskLifecycleStore, AgentTaskRunRecord};
+use crate::agent_task_lifecycle::{AgentTaskLifecycleStore, AgentTaskRunRecord};
 
 /// Whether the Cook stored as `cook_id` has settled: its recipe is readable,
 /// every attempt it declares is gone from the store, it owns no live run or
@@ -51,14 +51,16 @@ impl CookRetentionProvider for CookSettlementVerdict {
 
     fn run_ended(&self, data_root: &Path, run: &RunRecord) -> bool {
         run.metadata_json.get("agent_task_run").is_none()
-            || snapshot_from_run(run).is_ok_and(|record| attempt_ended(data_root, &record))
+            || lifecycle_in_root(data_root)
+                .decode_run(run)
+                .is_ok_and(|record| attempt_ended(data_root, &record))
     }
 
     fn retains_run(&self, data_root: &Path, run: &RunRecord, walk: &mut CookRetentionWalk) -> bool {
         if run.metadata_json.get("agent_task_run").is_none() {
             return false;
         }
-        let Ok(record) = snapshot_from_run(run) else {
+        let Ok(record) = lifecycle_in_root(data_root).decode_run(run) else {
             return true;
         };
         if !attempt_ended(data_root, &record) {

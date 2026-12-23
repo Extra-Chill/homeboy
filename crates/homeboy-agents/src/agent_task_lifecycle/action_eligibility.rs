@@ -612,8 +612,9 @@ mod tests {
             let record: AgentTaskRunRecord =
                 serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
             if legacy {
-                let custody = record.execution_custody().expect("scheduling fence");
-                assert!(custody.step.is_none() && custody.supervisor.is_none());
+                assert!(record.current_execution_intent_id().is_some());
+                assert!(record.execution_step_process().is_none());
+                assert!(record.execution_supervisor().is_none());
             }
             let state = CookRunState::of_at(&record, now, &jobs);
             let report = project_action_eligibility(&record, None, &state);

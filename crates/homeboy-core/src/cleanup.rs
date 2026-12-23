@@ -12,17 +12,15 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{ActionSafety, CapacityReserveDetails, ExecutableAction};
 use crate::observation::disk_budget::disk_budget;
-use crate::resource_cleanup_intent::ResourceCleanupIntent;
 use crate::{git, Error, Result};
 
 mod cargo_targets;
 pub use cargo_targets::{
     acquire_gate_cargo_target, acquire_isolated_cargo_target, acquire_managed_cargo_target,
     acquire_managed_cargo_target_for_environment, acquire_managed_cargo_target_with_compatibility,
-    acquire_shared_cargo_target, cargo_target_compatibility, cleanup_shared_cargo_targets,
-    shared_cargo_target_inventory, shared_cargo_target_root, shared_cargo_target_storage_status,
-    CargoTargetCleanupOptions, CargoTargetCleanupOutput, CargoTargetCompatibility,
-    CargoTargetStorageStatus, ManagedCargoTarget, SharedCargoTargetLease,
+    cargo_target_compatibility, cleanup_shared_cargo_targets, shared_cargo_target_inventory,
+    shared_cargo_target_root, CargoTargetCleanupOptions, CargoTargetCleanupOutput,
+    CargoTargetCompatibility, CargoTargetStorageStatus, ManagedCargoTarget,
 };
 mod caller_cargo_targets;
 pub use caller_cargo_targets::{
@@ -809,28 +807,6 @@ pub enum ArtifactCleanupSort {
     Size,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct ResourceCleanupOptions {
-    pub intent: ResourceCleanupIntent,
-    pub artifacts: Option<ArtifactCleanupOptions>,
-}
-
-#[derive(Debug, Serialize, PartialEq)]
-pub struct ResourceCleanupOutput {
-    pub command: &'static str,
-    pub mode: &'static str,
-    pub candidate_count: usize,
-    pub applied_count: usize,
-    pub success_count: usize,
-    pub failure_count: usize,
-    pub skipped_count: usize,
-    pub remaining_count: usize,
-    pub reclaimed_bytes: u64,
-    pub reclaimed_allocated_bytes: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub artifacts: Option<ArtifactCleanupOutput>,
-}
-
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct ArtifactCleanupOutput {
     pub command: &'static str,
@@ -1341,12 +1317,8 @@ fn artifact_cleanup_run_status(failure_count: usize) -> crate::observation::RunS
 }
 
 /// Remove declared rebuildable artifacts from one completed worktree without
-/// inspecting sibling worktrees that may still be owned by active tasks.
-pub fn cleanup_worktree_artifacts(worktree: &Path) -> Result<ArtifactCleanupOutput> {
-    cleanup_worktree_artifacts_in_root(worktree, &crate::paths::homeboy_data()?)
-}
-
-/// Clean one completed worktree using the owning lifecycle's registry.
+/// inspecting sibling worktrees that may still be owned by active tasks. Uses
+/// the owning lifecycle's registry under `data_root`.
 pub fn cleanup_worktree_artifacts_in_root(
     worktree: &Path,
     data_root: &Path,
@@ -2410,62 +2382,6 @@ pub fn artifact_cleanup_apply_command(
         command.push_str(" --apply");
     }
     command
-}
-
-pub fn cleanup_resources(mut options: ResourceCleanupOptions) -> Result<ResourceCleanupOutput> {
-    let apply = options.intent.is_apply();
-    let mut artifacts = None;
-
-    if let Some(mut artifact_options) = options.artifacts.take() {
-        artifact_options.apply = apply;
-        artifacts = Some(cleanup_artifacts(artifact_options)?);
-    }
-
-    let candidate_count = artifacts
-        .as_ref()
-        .map(|output| output.candidate_count)
-        .unwrap_or(0);
-    let applied_count = artifacts
-        .as_ref()
-        .map(|output| output.applied_count)
-        .unwrap_or(0);
-    let artifact_success_count = artifacts
-        .as_ref()
-        .map(|output| output.success_count)
-        .unwrap_or(0);
-    let artifact_failure_count = artifacts
-        .as_ref()
-        .map(|output| output.failure_count)
-        .unwrap_or(0);
-    let skipped_count = artifacts
-        .as_ref()
-        .map(|output| output.skipped_count)
-        .unwrap_or(0);
-    let remaining_count = artifacts
-        .as_ref()
-        .map(|output| output.remaining_count)
-        .unwrap_or(0);
-    let reclaimed_bytes = artifacts
-        .as_ref()
-        .map(|output| output.reclaimed_bytes)
-        .unwrap_or(0);
-    let reclaimed_allocated_bytes = artifacts
-        .as_ref()
-        .map(|output| output.reclaimed_allocated_bytes)
-        .unwrap_or(0);
-    Ok(ResourceCleanupOutput {
-        command: "cleanup.resources",
-        mode: options.intent.as_str(),
-        candidate_count,
-        applied_count,
-        success_count: artifact_success_count,
-        failure_count: artifact_failure_count,
-        skipped_count,
-        remaining_count,
-        reclaimed_bytes,
-        reclaimed_allocated_bytes,
-        artifacts,
-    })
 }
 
 fn order_and_limit_candidates(
@@ -3751,7 +3667,9 @@ mod tests {
         );
         write_file(&repo.path().join("src/lib.rs"), "changed source");
 
-        let output = cleanup_worktree_artifacts(repo.path()).expect("cleanup worktree artifacts");
+        let output =
+            cleanup_worktree_artifacts_in_root(repo.path(), &crate::paths::homeboy_data().unwrap())
+                .expect("cleanup worktree artifacts");
 
         assert_eq!(output.worktree_count, 1);
         assert_eq!(output.applied_count, 2);

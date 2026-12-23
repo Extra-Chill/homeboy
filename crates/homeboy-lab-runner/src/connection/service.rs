@@ -1008,7 +1008,6 @@ pub(crate) fn connect_service_runner(runner_id: &str) -> Result<(RunnerConnectRe
             remote_daemon_address: session.remote_daemon_address.clone(),
             tunnel_pid: session.tunnel_pid,
             remote_daemon_pid: session.remote_daemon_pid,
-            connection_warning: None,
             homeboy_version: Some(session.homeboy_version.clone()),
             homeboy_build_identity: session.homeboy_build_identity.clone(),
             session_path: Some(session_path.display().to_string()),

@@ -127,11 +127,6 @@ impl RuntimeTempOwner {
         bind_run_dir_owner(&self.path, Some(run_id), None)
     }
 
-    /// Bind an invocation lease that independently proves this workload is live.
-    pub fn bind_invocation_id(&self, invocation_id: &str) -> Result<()> {
-        bind_run_dir_owner(&self.path, None, Some(invocation_id))
-    }
-
     /// Environment variables understood by common child toolchains.
     pub fn child_env_vars(&self) -> Vec<(String, String)> {
         let path = self.exported_path.display().to_string();
@@ -1180,25 +1175,6 @@ fn runtime_temp_failure_presentation(
 }
 
 type RuntimeTempEntryRemover = fn(&Path, &fs::Metadata) -> std::io::Result<()>;
-
-pub fn cleanup_runtime_tmp(
-    apply: bool,
-    older_than_days: u64,
-    prefix: Option<&str>,
-    limit: usize,
-) -> Result<RuntimeTempCleanupOutput> {
-    cleanup_runtime_tmp_bounded(RuntimeTempCleanupOptions {
-        apply,
-        older_than_days,
-        managed_older_than_days: None,
-        prefix,
-        limit,
-        run_max_bytes: u64::MAX,
-        run_max_count: usize::MAX,
-        cursor: None,
-        deadline: None,
-    })
-}
 
 pub fn cleanup_runtime_tmp_bounded(
     options: RuntimeTempCleanupOptions<'_>,
@@ -2990,12 +2966,20 @@ mod tests {
             let stale = runtime_temp_dir(prefix).expect("temp dir");
             fs::write(stale.join("trace.json"), b"trace").expect("write trace");
 
-            let dry = cleanup_runtime_tmp(false, 0, Some(prefix), 100).expect("dry-run");
+            let dry = cleanup_runtime_tmp_bounded(RuntimeTempCleanupOptions {
+                older_than_days: 0,
+                ..bounded_options(false, Some(prefix))
+            })
+            .expect("dry-run");
             assert!(dry.dry_run);
             assert_eq!(dry.planned_count, 1);
             assert!(stale.exists());
 
-            let applied = cleanup_runtime_tmp(true, 0, Some(prefix), 100).expect("apply");
+            let applied = cleanup_runtime_tmp_bounded(RuntimeTempCleanupOptions {
+                older_than_days: 0,
+                ..bounded_options(true, Some(prefix))
+            })
+            .expect("apply");
             assert!(!applied.dry_run);
             assert_eq!(applied.removed_count, 1);
             assert!(!stale.exists());
@@ -3111,8 +3095,12 @@ mod tests {
             )
             .expect("dead owner pin");
 
-            let output = cleanup_runtime_tmp(true, 0, Some("deploy-download"), 10)
-                .expect("reclaim stale pin");
+            let output = cleanup_runtime_tmp_bounded(RuntimeTempCleanupOptions {
+                older_than_days: 0,
+                limit: 10,
+                ..bounded_options(true, Some("deploy-download"))
+            })
+            .expect("reclaim stale pin");
             assert_eq!(output.removed_count, 1);
             assert!(!stale.exists());
         });
@@ -3125,8 +3113,12 @@ mod tests {
             std::fs::write(directory.join(RUNTIME_TEMP_PIN_FILE), "not a pin\n")
                 .expect("malformed pin");
 
-            let output = cleanup_runtime_tmp(true, 0, Some("deploy-download"), 10)
-                .expect("inspect malformed pin");
+            let output = cleanup_runtime_tmp_bounded(RuntimeTempCleanupOptions {
+                older_than_days: 0,
+                limit: 10,
+                ..bounded_options(true, Some("deploy-download"))
+            })
+            .expect("inspect malformed pin");
             assert_eq!(output.removed_count, 0);
             assert_eq!(output.skipped_count, 1);
             assert!(output.rows[0].reason.contains("unrecognized contract"));

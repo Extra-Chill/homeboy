@@ -40,7 +40,7 @@
 //! ## 4. Provider command contracts
 //!
 //! Versioned JSON stdin/stdout command protocols whose other side is implemented
-//! outside Homeboy, such as [`worktree_retention`]. Core invokes these against a
+//! outside Homeboy, such as [`external_storage_retention`]. Core invokes these against a
 //! configured provider, so the shape is a promise to that provider.
 //!
 //! # Adding a type
@@ -148,7 +148,6 @@ pub mod manifest_toolchain_config;
 pub mod notification_transport_config;
 pub mod workload_kind;
 pub mod workload_result;
-pub mod worktree_retention;
 pub use notification_transport_config::{
     NotificationRouteResolverConfig, NotificationRouteResolverRequest,
     NotificationRouteResolverResponse, NotificationRouteResolverStatus,
@@ -187,14 +186,6 @@ pub use workload_kind::{
 };
 pub use workload_result::{
     WorkloadArtifact, WorkloadCase, WorkloadResult, WorkloadStatus, WORKLOAD_RESULT_SCHEMA,
-};
-pub use worktree_retention::{
-    WorktreeRetentionBlockers, WorktreeRetentionBounds, WorktreeRetentionContinuation,
-    WorktreeRetentionEffects, WorktreeRetentionInventoryCompleteness, WorktreeRetentionOperation,
-    WorktreeRetentionRef, WorktreeRetentionRequest, WorktreeRetentionResponse,
-    WorktreeRetentionState, DEFAULT_WORKTREE_RETENTION_TIMEOUT_MS,
-    MAX_WORKTREE_RETENTION_OUTPUT_BYTES, MAX_WORKTREE_RETENTION_REQUEST_BYTES,
-    WORKTREE_RETENTION_SCHEMA,
 };
 pub mod source_metadata_repair;
 pub mod test_drift;

@@ -221,10 +221,6 @@ impl SharedCargoTargetLease {
     pub fn target_dir(&self) -> &Path {
         &self.target_dir
     }
-
-    pub fn touch(&self) -> Result<()> {
-        write_lifecycle(&self.target_dir, None, SystemTime::now())
-    }
 }
 
 impl Drop for SharedCargoTargetLease {
@@ -241,14 +237,6 @@ impl Drop for SharedCargoTargetLease {
         }
         let _ = FileExt::unlock(&self.lock);
     }
-}
-
-pub fn acquire_shared_cargo_target(owner: &str) -> Result<SharedCargoTargetLease> {
-    let root = shared_cargo_target_root()?;
-    admit_shared_cargo_target(&root)?;
-    let lease = acquire_shared_cargo_target_in(&root, owner, SystemTime::now())?;
-    retain_recent_shared_cargo_targets(&root, &[lease.target_dir()]);
-    Ok(lease)
 }
 
 /// Resolve Cargo output for managed execution.
@@ -1234,16 +1222,7 @@ pub fn shared_cargo_target_inventory(
     Ok(stores)
 }
 
-/// Capacity and lifecycle facts for status and retained-storage reporting.
-pub fn shared_cargo_target_storage_status(
-    now: SystemTime,
-    older_than: Duration,
-    lease_ttl: Duration,
-) -> Result<CargoTargetStorageStatus> {
-    let root = shared_cargo_target_root()?;
-    storage_status(&root, now, older_than, lease_ttl)
-}
-
+/// Capacity and lifecycle facts for retained-storage reporting.
 fn storage_status(
     root: &Path,
     now: SystemTime,
