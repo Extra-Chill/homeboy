@@ -1,8 +1,5 @@
 use homeboy_engine_primitives::process_table;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -12,11 +9,14 @@ use crate::engine::resource::{
     ExtensionChildResourceSummary,
 };
 
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
+
 pub(crate) struct ChildResourceMonitor {
     child: ChildProcessIdentity,
     started_at: String,
     started_instant: Instant,
-    stop: Arc<AtomicBool>,
+    /// Dropping this ends sampling at once.
+    stop: Sender<()>,
     handle: Option<std::thread::JoinHandle<ChildProbeState>>,
 }
 
@@ -32,10 +32,8 @@ struct ChildProbeState {
 
 impl ChildResourceMonitor {
     pub(crate) fn start(root_pid: u32, command_label: String) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_for_thread = Arc::clone(&stop);
-        let handle =
-            std::thread::spawn(move || sample_child_until_stopped(root_pid, stop_for_thread));
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || sample_child_until_stopped(root_pid, stopped));
 
         Self {
             child: ChildProcessIdentity {
@@ -49,8 +47,10 @@ impl ChildResourceMonitor {
         }
     }
 
+    /// Stop sampling and summarize. Call it once the child has exited: no
+    /// further sample is taken, because there is no process left to find.
     pub(crate) fn finish(mut self) -> ExtensionChildResourceSummary {
-        self.stop.store(true, Ordering::Relaxed);
+        drop(self.stop);
         let mut state = self
             .handle
             .take()
@@ -77,7 +77,7 @@ impl ChildResourceMonitor {
     }
 }
 
-fn sample_child_until_stopped(root_pid: u32, stop: Arc<AtomicBool>) -> ChildProbeState {
+fn sample_child_until_stopped(root_pid: u32, stopped: Receiver<()>) -> ChildProbeState {
     let mut state = ChildProbeState::default();
     let started = Instant::now();
 
@@ -109,10 +109,9 @@ fn sample_child_until_stopped(root_pid: u32, stop: Arc<AtomicBool>) -> ChildProb
             Err(warning) => state.warnings.push(warning),
         }
 
-        if stop.load(Ordering::Relaxed) {
+        if stopped.recv_timeout(SAMPLE_INTERVAL) != Err(RecvTimeoutError::Timeout) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
 
     state

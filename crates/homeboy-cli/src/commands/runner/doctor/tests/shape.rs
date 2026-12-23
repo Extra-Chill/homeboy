@@ -59,7 +59,6 @@ fn runner_health_verdict_doctor_renders_one_line_for_compact_and_full_reports() 
                 active_job_state: homeboy::runner::runners::RunnerActiveJobState::Available,
                 active_job_source: None,
                 active_job_error: None,
-                active_job_recovery_evidence: None,
                 recent_observation_failure: None,
                 session_path: String::new(),
             };

@@ -4,6 +4,25 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.17] - 2026-12-23
+
+### Fixed
+- repair a check that still fails after one base update
+
+## [0.565.16] - 2026-12-23
+
+### Changed
+- notice a finished command without waiting out the poll interval
+- delete uncalled runner and contract code
+
+### Fixed
+- follow payload references in every run record reader
+
+## [0.565.15] - 2026-12-23
+
+### Changed
+- delete uncalled worktree and cleanup code
+
 ## [0.565.14] - 2026-12-23
 
 ### Changed

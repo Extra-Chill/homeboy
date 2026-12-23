@@ -138,7 +138,7 @@ pub use lifecycle_store::{cook_index_from_observations, AgentTaskLifecycleStore,
 #[cfg(any(test, feature = "test-support"))]
 pub use lifecycle_store::{observation_opens_for_test, record_reads_for_test};
 pub(crate) use lifecycle_store::{
-    run_state_from_observations, snapshot_from_run, AgentTaskRecordPageRecord, SealedWrite,
+    run_state_from_observations, AgentTaskRecordPageRecord, SealedWrite,
 };
 pub use lifecycle_transport_proxy::*;
 pub use logs_projection::*;

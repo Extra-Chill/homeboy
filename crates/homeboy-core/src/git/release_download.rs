@@ -2179,17 +2179,28 @@ mod tests {
             })
             .expect("pin runtime download");
             let second = lease.clone();
+            let cleanup = || {
+                crate::engine::temp::cleanup_runtime_tmp_bounded(
+                    crate::engine::temp::RuntimeTempCleanupOptions {
+                        apply: true,
+                        older_than_days: 0,
+                        managed_older_than_days: None,
+                        prefix: Some("deploy-download"),
+                        limit: 10,
+                        run_max_bytes: u64::MAX,
+                        run_max_count: usize::MAX,
+                        cursor: None,
+                        deadline: None,
+                    },
+                )
+            };
 
-            let pinned =
-                crate::engine::temp::cleanup_runtime_tmp(true, 0, Some("deploy-download"), 10)
-                    .expect("cleanup while pinned");
+            let pinned = cleanup().expect("cleanup while pinned");
             assert_eq!(pinned.removed_count, 0);
             assert!(directory.exists());
 
             drop(lease);
-            let still_pinned =
-                crate::engine::temp::cleanup_runtime_tmp(true, 0, Some("deploy-download"), 10)
-                    .expect("cleanup with second lease");
+            let still_pinned = cleanup().expect("cleanup with second lease");
             assert_eq!(still_pinned.removed_count, 0);
             assert!(directory.exists());
 
@@ -2198,9 +2209,7 @@ mod tests {
                 !directory.join(".homeboy-runtime-temp-pin-v1").exists(),
                 "the final lease removes its cleanup pin"
             );
-            let reclaimed =
-                crate::engine::temp::cleanup_runtime_tmp(true, 0, Some("deploy-download"), 10)
-                    .expect("cleanup after final lease");
+            let reclaimed = cleanup().expect("cleanup after final lease");
             assert_eq!(reclaimed.removed_count, 1);
             assert!(!directory.exists());
         });

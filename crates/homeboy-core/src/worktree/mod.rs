@@ -15,7 +15,6 @@ pub mod cook_baselines;
 mod queue_ops;
 mod reaping;
 mod reclaim;
-pub mod stale_destination;
 mod store_ops;
 mod types;
 mod unrecorded;
@@ -962,10 +961,6 @@ pub fn reclaim(options: WorktreeReclaimOptions) -> Result<WorktreeReclaimOutput>
     reclaim_with_store(options, &metadata_dir()?)
 }
 
-/// Read the reaping audit trail under the current Homeboy data root.
-pub fn read_task_worktree_reaping_audit() -> Result<Vec<TaskWorktreeReapingAudit>> {
-    read_task_worktree_reaping_audit_in_root(&paths::homeboy_data()?)
-}
 pub use reaping::append_reaping_audit_in_root as publish_task_worktree_reaping_audit_in_root;
 
 /// Register an active task-worktree record against the current test home.
@@ -1093,12 +1088,6 @@ fn write_test_record(
     };
     let store = metadata_dir().expect("task worktree store");
     write_record(&store, &record).expect("write task worktree record");
-}
-
-pub(crate) fn safety_report_for_provider(
-    record: &TaskWorktreeRecord,
-) -> Result<WorktreeSafetyReport> {
-    safety_report(record)
 }
 
 pub(crate) fn resolve_active_task_for_provider_admission(id: &str) -> Result<TaskWorktreeRecord> {

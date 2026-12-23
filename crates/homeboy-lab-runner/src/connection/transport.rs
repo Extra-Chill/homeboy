@@ -265,7 +265,6 @@ fn open_transport(
         lease_id: owner.remote_daemon_lease_id.clone(),
         version: Some(owner.homeboy_version.clone()),
         build_identity: owner.homeboy_build_identity.clone(),
-        inspected_freshness: None,
         service_managed: true,
     };
     let session_path = session_path(runner_id)?;
