@@ -750,10 +750,6 @@ pub(super) fn read_session_for_controller(
     ))
 }
 
-pub(super) fn read_ownership(runner_id: &str) -> Result<Option<RunnerSession>> {
-    read_session_at(&paths::runner_session_file(runner_id)?)
-}
-
 fn read_session_at(path: &Path) -> Result<Option<RunnerSession>> {
     if !path.exists() {
         return Ok(None);
@@ -830,32 +826,11 @@ fn close_replaced_tunnels(previous: &RunnerSession, current: &RunnerSession) {
     terminate_tunnel_if_owned(&retired);
 }
 
-pub(super) fn remove_session(runner_id: &str) -> Result<()> {
-    let path = session_path(runner_id)?;
-    if let Some(session) = read_session_at(&path)? {
-        terminate_tunnel_if_owned(&session);
-        std::fs::remove_file(&path).map_err(|err| {
-            Error::internal_io(err.to_string(), Some(format!("delete {}", path.display())))
-        })?;
-    }
-    Ok(())
-}
-
 /// Delete only the snapshot this controller inspected. A changed session is a
 /// new connection and must be left for its owner to manage.
 pub(super) fn remove_session_if_matches(runner_id: &str, expected: &RunnerSession) -> Result<bool> {
     let path = session_path(runner_id)?;
     remove_session_at_if_matches(&path, expected)
-}
-
-pub(super) fn remove_ownership(runner_id: &str) -> Result<()> {
-    let path = paths::runner_session_file(runner_id)?;
-    if path.exists() {
-        std::fs::remove_file(&path).map_err(|err| {
-            Error::internal_io(err.to_string(), Some(format!("delete {}", path.display())))
-        })?;
-    }
-    Ok(())
 }
 
 pub(super) fn remove_ownership_if_matches(
@@ -879,49 +854,6 @@ fn remove_session_at_if_matches(path: &PathBuf, expected: &RunnerSession) -> Res
         Error::internal_io(err.to_string(), Some(format!("delete {}", path.display())))
     })?;
     Ok(true)
-}
-
-pub(super) fn has_live_peer_session(session: &RunnerSession) -> Result<bool> {
-    let directory = paths::runner_sessions_dir()?.join(&session.runner_id);
-    has_live_peer_session_in(&directory, session, session_is_live)
-}
-
-fn has_live_peer_session_in(
-    directory: &PathBuf,
-    session: &RunnerSession,
-    is_live: impl Fn(&RunnerSession) -> bool,
-) -> Result<bool> {
-    let entries = match std::fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            return Err(Error::internal_io(
-                error.to_string(),
-                Some("read runner controller sessions".to_string()),
-            ))
-        }
-    };
-    for entry in entries {
-        let entry = entry.map_err(|error| {
-            Error::internal_io(
-                error.to_string(),
-                Some("read runner controller session".to_string()),
-            )
-        })?;
-        if !is_controller_session_file(&entry.path()) {
-            continue;
-        }
-        let Some(peer) = read_session_at(&entry.path())? else {
-            continue;
-        };
-        if peer.controller_id != session.controller_id
-            && peer.remote_daemon_lease_id == session.remote_daemon_lease_id
-            && is_live(&peer)
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn live_peer_session_in(
@@ -1380,14 +1312,6 @@ mod tests {
         .expect("resolve live peer")
         .expect("live peer");
         assert_eq!(live_peer, peer);
-        assert!(
-            !has_live_peer_session_in(&root.path().to_path_buf(), &owner, |_| false)
-                .expect("scan reserved sidecar without a live peer")
-        );
-        assert!(
-            has_live_peer_session_in(&root.path().to_path_buf(), &owner, |_| true)
-                .expect("check live peer")
-        );
     }
 
     #[test]
@@ -1402,12 +1326,6 @@ mod tests {
             })
             .is_err()
         );
-        assert!(has_live_peer_session_in(
-            &root.path().to_path_buf(),
-            &session("controller-owner", "lease-live"),
-            |_| true,
-        )
-        .is_err());
     }
 
     #[test]
@@ -1786,7 +1704,6 @@ pub(super) fn failed_connect(
                     RunnerFailureKind::DaemonStartupFailure => "daemon_startup".to_string(),
                     RunnerFailureKind::TunnelFailure => "tunnel".to_string(),
                 },
-                remote_start_command: None,
                 known_remote_pid: None,
                 known_remote_lease_id: None,
                 remote_address: None,
@@ -1795,7 +1712,6 @@ pub(super) fn failed_connect(
                 durability_stage: None,
                 health_attempt_count: 0,
                 health_attempts: Vec::new(),
-                failure_evidence_ref: None,
             }),
             binary_convergence: None,
         },

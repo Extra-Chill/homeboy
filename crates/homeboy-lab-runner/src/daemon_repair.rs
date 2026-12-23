@@ -126,9 +126,10 @@ pub(crate) fn diagnose_action(runner_id: &str) -> ExecutableAction {
     )
 }
 
-/// The explicit restart repair for a restartable daemon: stop it and connect
-/// afresh. Re-establishing only the transport is never this plan; that is
-/// `ensure_transport`, which cannot restart a daemon.
+/// The explicit repair for a restartable daemon: drop this controller's session
+/// and connect afresh, which starts the runner's service unit when its daemon is
+/// down. Re-establishing only the transport is never this plan; that is
+/// `ensure_transport`, which cannot start a daemon.
 pub(crate) fn restart_plan(runner_id: &str) -> Vec<DaemonRepairStep> {
     vec![
         DaemonRepairStep::executable(RUNNER_DISCONNECT, disconnect_action(runner_id)),

@@ -61,7 +61,6 @@ struct SelfIdentityReport {
     build_identity: build_identity::BuildIdentity,
     lab_contract_version: u32,
     lab_handoff_capabilities: Vec<homeboy_lab_contract::LabCapabilityVersion>,
-    daemon_recovery_capabilities: Vec<homeboy_lab_contract::LabCapabilityVersion>,
     runner_optional_capabilities: Vec<homeboy_lab_contract::LabCapabilityVersion>,
 }
 
@@ -74,7 +73,6 @@ pub(crate) fn identity_report() -> Value {
         build_identity: build_identity::current(),
         lab_contract_version: homeboy_lab_contract::LAB_CONTRACT_VERSION,
         lab_handoff_capabilities: homeboy_lab_contract::required_lab_handoff_capabilities(),
-        daemon_recovery_capabilities: homeboy_lab_contract::daemon_recovery_capabilities(),
         runner_optional_capabilities: homeboy_lab_contract::runner_optional_capabilities(),
     })
     .expect("identity report serializes")
@@ -394,11 +392,6 @@ mod tests {
             "id": homeboy_lab_contract::GATE_READINESS_RESOLVE_ONLY_CAPABILITY,
             "version": 1,
         })));
-        assert_eq!(
-            report["daemon_recovery_capabilities"],
-            serde_json::to_value(homeboy_lab_contract::daemon_recovery_capabilities())
-                .expect("capabilities serialize")
-        );
         assert_eq!(
             report["lab_handoff_capabilities"],
             serde_json::to_value(homeboy_lab_contract::required_lab_handoff_capabilities())

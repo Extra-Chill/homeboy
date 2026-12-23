@@ -238,11 +238,7 @@ fn replay_promotion_command(
     resolved: &str,
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Option<String> {
-    let cook_id = record
-        .metadata
-        .get("cook_id")
-        .and_then(Value::as_str)
-        .unwrap_or(requested_id);
+    let cook_id = record.cook_id().unwrap_or(requested_id);
     let recipe = super::load_recipe(cook_id).ok().or_else(|| {
         super::load_recipe_for_attempt(resolved, None)
             .ok()

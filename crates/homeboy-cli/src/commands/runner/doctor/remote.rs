@@ -52,7 +52,7 @@ pub fn report(
         )
     });
     let mut checks = match disconnected {
-        Some(report) if scoped => return with_unit_check(report, runner, client),
+        Some(report) if scoped => return with_unit_check(report, client),
         Some(report) => report.checks,
         None => Vec::new(),
     };
@@ -104,12 +104,10 @@ pub fn report(
         format!("SSH runner {} is reachable", runner_id),
         ssh_details,
     ));
-    if runner.settings.service_managed {
-        checks.push(checks::runner_unit_check(
-            runner_id,
-            homeboy::runner::probe_runner_unit_state(client),
-        ));
-    }
+    checks.push(checks::runner_unit_check(
+        runner_id,
+        homeboy::runner::probe_runner_unit_state(client),
+    ));
 
     let homeboy_command = runner.settings.homeboy_path.as_deref().unwrap_or("homeboy");
     let local_homeboy_identity = homeboy_product_identity::build_identity();
@@ -586,18 +584,12 @@ pub(super) fn unreachable_report(
     }
 }
 
-/// A disconnected service-managed runner also reports why its unit is down.
-fn with_unit_check(
-    mut report: RunnerDoctorOutput,
-    runner: &Runner,
-    client: &SshClient,
-) -> RunnerDoctorOutput {
-    if runner.settings.service_managed {
-        report.checks.push(checks::runner_unit_check(
-            &report.runner_id,
-            homeboy::runner::probe_runner_unit_state(client),
-        ));
-    }
+/// A disconnected SSH runner also reports why its unit is down.
+fn with_unit_check(mut report: RunnerDoctorOutput, client: &SshClient) -> RunnerDoctorOutput {
+    report.checks.push(checks::runner_unit_check(
+        &report.runner_id,
+        homeboy::runner::probe_runner_unit_state(client),
+    ));
     report
 }
 

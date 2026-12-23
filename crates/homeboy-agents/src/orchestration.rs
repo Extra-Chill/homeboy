@@ -2267,12 +2267,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
                                 .is_ok()
                             {
                                 "mission fenced".to_string()
-                            } else if observed
-                                .metadata
-                                .get("cook_id")
-                                .and_then(Value::as_str)
-                                .is_some()
-                            {
+                            } else if observed.cook_id().is_some() {
                                 "attempt cancelled; mission continues".to_string()
                             } else {
                                 "run cancelled".to_string()
@@ -2415,7 +2410,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
                         Some(retry_action_run_id(&record, request, &parameters));
                     match retry(&resolved, &parameters, request) {
                         Ok(retry) => {
-                            let cook_retry = retry.record.metadata["cook_id"].is_string();
+                            let cook_retry = retry.record.cook_id().is_some();
                             let outcome = if cook_retry && retry.record.state().is_terminal() {
                                 ControlPlaneActionOutcome::Failed
                             } else if cook_retry {
@@ -2524,10 +2519,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
                 }
                 result = cancel_result_payload(receipt);
                 message = Some(summary);
-            } else if let Some(cook_id) = record.metadata["cook_id"]
-                .as_str()
-                .filter(|id| *id != record.run_id)
-            {
+            } else if let Some(cook_id) = record.cook_id().filter(|id| *id != record.run_id) {
                 let stopped = cook_cancellation_fence(&self.lookup.store, &record).is_some();
                 let current = self
                     .lookup
@@ -2772,8 +2764,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
                             Some(redacted_bounded(
                                 &format!(
                                     "run is candidate_recoverable holding an unpromoted candidate; resume only re-reads terminal evidence and cannot verify it: recover the cook with `homeboy agent-task recover {}`",
-                                    record.metadata["cook_id"]
-                                        .as_str()
+                                    record.cook_id()
                                         .unwrap_or(record.run_id.as_str())
                                 ),
                                 MESSAGE_BOUND,
@@ -4778,7 +4769,7 @@ fn project_live_gate_verification(resource: &mut ControlPlaneRun, record: &Agent
         project_live_gate_owner(resource, record, &gate);
         return;
     }
-    if record.metadata.get("cook_id").is_some() {
+    if record.cook_id().is_some() {
         return;
     }
     let Ok(store) = crate::agent_task_service::CookRecipeStore::from_current_data_root() else {
@@ -4841,18 +4832,13 @@ fn project_live_gate_verification_in(
 /// The Cook whose recovery step a run projects, or `None` for a run that is
 /// not a Cook.
 fn cook_recovery_subject(record: &AgentTaskRunRecord) -> Option<String> {
-    record
-        .metadata
-        .get("cook_id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| {
-            // A live admission is rearmed by continuing the run; only a
-            // terminal one is recovered as a Cook (`recovers_as_run`).
-            (record.state().is_terminal()
-                && crate::agent_task_lifecycle::is_unmaterialized_cook_admission(record))
-            .then(|| record.run_id.clone())
-        })
+    record.cook_id().map(str::to_string).or_else(|| {
+        // A live admission is rearmed by continuing the run; only a
+        // terminal one is recovered as a Cook (`recovers_as_run`).
+        (record.state().is_terminal()
+            && crate::agent_task_lifecycle::is_unmaterialized_cook_admission(record))
+        .then(|| record.run_id.clone())
+    })
 }
 
 /// The recorded-evidence recovery plan of the run's Cook, built once per
@@ -5140,7 +5126,7 @@ fn fanout_mission(record: &AgentTaskRunRecord) -> Result<Option<MissionId>, Cont
 }
 
 pub(crate) fn run_state(record: &AgentTaskRunRecord) -> ControlPlaneState {
-    if record.metadata.get("cook_id").is_some() {
+    if record.cook_id().is_some() {
         use crate::agent_task_lifecycle::{CookRunPhase, CookRunState};
         return match CookRunState::of(record).phase {
             CookRunPhase::Queued => ControlPlaneState::Queued,
@@ -7471,7 +7457,6 @@ mod tests {
                 "provider_run_id": "sess-1"
             }],
             "metadata": {
-                "cook_attempt": 1,
                 "cook_progress": { "phase": "terminal" },
                 "controller_runtime": {
                     "originating": { "build_identity": "homeboy 0.1.0+test" }
@@ -7558,7 +7543,7 @@ mod tests {
     fn live_gate_owner_projects_a_gating_cook_attempt_as_verifying() {
         let mut record = live_gate_driver_candidate();
         let now = chrono::Utc::now();
-        record.metadata["cook_id"] = json!(AGENT_TASK_COOK);
+        record.set_cook_id_for_test(AGENT_TASK_COOK);
         record.set_promotion_progress_for_test(Some(
             serde_json::from_value(json!({
                 "active": true,
@@ -8898,7 +8883,7 @@ mod tests {
         with_isolated_home(|_| {
             let store = AgentTaskLifecycleStore::from_environment().expect("store");
             let mut persisted = record(AGENT_TASK_RUN);
-            persisted.metadata["cook_id"] = json!("unverified-cook");
+            persisted.set_cook_id_for_test("unverified-cook");
             // The stored outcome is authoritative even without an aggregate (#19398).
             persisted.set_state_for_test(RunExecutionState::CandidateRecoverable);
             store.write_record(&persisted).expect("record");
@@ -9105,15 +9090,14 @@ mod tests {
             let latest_id = "preserved-gate-cook-attempt-2";
             let mut candidate = record(candidate_id);
             candidate.set_state_for_test(RunExecutionState::CandidateRecoverable);
-            candidate.metadata["cook_id"] = json!(cook_id);
+            candidate.set_cook_id_for_test(cook_id);
             crate::agent_task_service::set_cook_delivery_artifact_for_test(
                 &mut candidate.metadata,
                 "/promotion",
                 json!({ "status": "gate_failed" }),
             );
             let mut latest = record(latest_id);
-            latest.metadata["cook_id"] = json!(cook_id);
-            latest.metadata["cook_attempt"] = json!(2);
+            latest.set_cook_membership_for_test(cook_id, 2);
             crate::agent_task_service::set_cook_delivery_artifact_for_test(
                 &mut latest.metadata,
                 "/promotion",
@@ -9674,9 +9658,9 @@ mod tests {
                 )
                 .expect("attempt");
                 store
-                    .mutate_record(&attempt_id, |record| {
+                    .rewrite_record_for_test(&attempt_id, |record| {
                         record.set_state_for_test(RunExecutionState::CandidateRecoverable);
-                        record.metadata["cook_id"] = json!(cook_id);
+                        record.set_cook_id_for_test(&cook_id);
                         if continuing {
                             record.set_cook_continuation_for_test(Some(
                                 crate::agent_task_lifecycle::CookContinuation::claimed_by_this_process_for_test(&cook_id),
@@ -9851,9 +9835,9 @@ mod tests {
                 )
                 .expect("attempt");
                 store
-                    .mutate_record(&attempt_id, |record| {
+                    .rewrite_record_for_test(&attempt_id, |record| {
                         record.set_state_for_test(RunExecutionState::Running);
-                        record.metadata["cook_id"] = json!(cook_id);
+                        record.set_cook_id_for_test(&cook_id);
                         record.metadata["provider_executions"] = json!([{ "state": "succeeded" }]);
                         record.set_run_owner_for_test(
                             crate::agent_task_lifecycle::StoredRunOwner::for_test(
@@ -9975,9 +9959,9 @@ mod tests {
                 let (worker_pid, step_pid) = (worker.id(), step.id());
                 let (worker_identity, step_identity) = (identity(worker_pid), identity(step_pid));
                 store
-                    .mutate_record(&attempt_id, |record| {
+                    .rewrite_record_for_test(&attempt_id, |record| {
                         record.set_state_for_test(RunExecutionState::CandidateRecoverable);
-                        record.metadata["cook_id"] = json!(cook_id);
+                        record.set_cook_id_for_test(&cook_id);
                         record.set_cook_continuation_for_test(Some(
                             crate::agent_task_lifecycle::CookContinuation::claimed_by_for_test(
                                 &cook_id,
@@ -10518,9 +10502,8 @@ mod tests {
             stranded.set_state_for_test(RunExecutionState::CandidateRecoverable);
             stranded.artifact_refs.clear();
             stranded.provider_handles.clear();
-            stranded.metadata = json!({
-                "cook_id": "cook-15668",
-            });
+            stranded.metadata = json!({});
+            stranded.set_cook_id_for_test("cook-15668");
             store.write_record(&stranded).expect("record");
             store
                 .write_controller_plan(AGENT_TASK_RUN, &AgentTaskPlan::new("plan", Vec::new()))
@@ -11396,7 +11379,7 @@ mod tests {
         for label in ["plain", "fenced", "continuing"] {
             let mut record = record(AGENT_TASK_RUN);
             record.set_state_for_test(RunExecutionState::CandidateRecoverable);
-            record.metadata["cook_id"] = json!("candidate-cook");
+            record.set_cook_id_for_test("candidate-cook");
             if label == "continuing" {
                 record.set_cook_continuation_for_test(Some(
                     crate::agent_task_lifecycle::CookContinuation::claimed_by_this_process_for_test(

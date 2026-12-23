@@ -283,7 +283,8 @@ fn summary_carries_the_cooks_terminal_notification_outcome() {
     let store = crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_data_root(
         dir.path().to_path_buf(),
     );
-    let failed = record(RunExecutionState::Failed, json!({ "cook_id": "cook-1" }));
+    let mut failed = record(RunExecutionState::Failed, json!({}));
+    failed.set_cook_id_for_test("cook-1");
     assert_eq!(cook_summary_in_store(&store, &failed).notification, None);
     for (outcome, line) in [
         (
@@ -316,6 +317,7 @@ fn declaring(mut record: AgentTaskRunRecord) -> AgentTaskRunRecord {
         publication_requested: true,
         ship: false,
     }));
+    record.set_cook_id_for_test("cook-gated");
     record
 }
 
@@ -327,18 +329,14 @@ fn declared_gate_without_evidence_never_reads_succeeded_or_verified() {
     let mut lost_promotion = promotion("applied", json!([]));
     lost_promotion["provenance"]["resume_contract"] =
         json!({ "gates": { "verify": [], "private_verify": [] } });
-    let mut no_promotion = record(
-        RunExecutionState::Succeeded,
-        json!({ "cook_id": "cook-gated" }),
-    );
+    let mut no_promotion = record(RunExecutionState::Succeeded, json!({}));
     no_promotion.candidate = Some(crate::agent_task::AgentTaskCandidate {
         excluded_dependency_paths: 0,
         base_sha: "base".to_string(),
         candidate_sha: "432244a4bfd3".to_string(),
         tree_sha: "tree".to_string(),
     });
-    let mut lost = delivery(json!({ "promotion": lost_promotion }));
-    lost["cook_id"] = json!("cook-gated");
+    let lost = delivery(json!({ "promotion": lost_promotion }));
     for (record, class, names) in [
         (
             declaring(no_promotion),
@@ -366,12 +364,11 @@ fn declared_gate_without_evidence_never_reads_succeeded_or_verified() {
 
     // Every declared gate passed: the candidate is verified, but the
     // requested publication never happened, so it is still not a success.
-    let mut verified = delivery(json!({
+    let verified = delivery(json!({
         "promotion": promotion("applied", json!([{
             "id": "cargo-test", "status": "succeeded", "command": ["cargo", "test"], "exit_code": 0
         }])),
     }));
-    verified["cook_id"] = json!("cook-gated");
     let summary = cook_summary(&declaring(record(RunExecutionState::Succeeded, verified)));
     assert_eq!(summary.status, "candidate_recoverable");
     assert!(summary
@@ -386,12 +383,11 @@ fn declared_gate_without_evidence_never_reads_succeeded_or_verified() {
 #[test]
 fn status_renders_the_reverifying_line_while_the_driver_reverifies() {
     let now = chrono::Utc::now();
-    let mut verified = delivery(json!({
+    let verified = delivery(json!({
         "promotion": promotion("applied", json!([{
             "id": "cargo-test", "status": "succeeded", "command": ["cargo", "test"], "exit_code": 0
         }])),
     }));
-    verified["cook_id"] = json!("cook-gated");
     let mut record = declaring(record(RunExecutionState::Succeeded, verified));
     record.set_promotion_progress_for_test(Some(
         serde_json::from_value(json!({
@@ -473,14 +469,14 @@ fn live_driver_publication_reads_queued_then_in_progress_not_unattempted() {
         let store = AgentTaskLifecycleStore::from_environment().expect("store");
         crate::agent_task_lifecycle::record_cook_attempt_in_store(&store, cook_id, 1, run_id)
             .expect("index attempt");
-        let mut metadata = delivery(json!({
+        let metadata = delivery(json!({
             "promotion": promotion("applied", json!([{
                 "id": "cargo-test", "status": "succeeded", "command": ["cargo", "test"], "exit_code": 0
             }])),
         }));
-        metadata["cook_id"] = json!(cook_id);
         let mut record = declaring(record(RunExecutionState::Succeeded, metadata));
         record.run_id = run_id.to_string();
+        record.set_cook_id_for_test(cook_id);
 
         let (release, released) = std::sync::mpsc::channel::<()>();
         let (held, holding) = std::sync::mpsc::channel();

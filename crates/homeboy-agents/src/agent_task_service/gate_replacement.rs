@@ -38,10 +38,7 @@ pub fn replace_live_gate(
     if agent_task_lifecycle::live_gate_owner(&record).is_none() {
         return Ok(None);
     }
-    let cook_id = record.metadata["cook_id"]
-        .as_str()
-        .unwrap_or(id)
-        .to_string();
+    let cook_id = record.cook_id().unwrap_or(id).to_string();
     let replacement = agent_task_lifecycle::request_gate_replacement_in_store(
         &store,
         &run_id,

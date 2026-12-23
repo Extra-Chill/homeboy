@@ -1148,7 +1148,7 @@ pub(super) fn runner_followups(
             command: format!(
                 "homeboy runner disconnect {runner_arg} && homeboy runner connect {runner_arg}"
             ),
-            purpose: "Restart the runner daemon so offload uses the currently configured Homeboy binary.".to_string(),
+            purpose: "Reattach to the runner daemon and converge the runner's Homeboy binary on this controller's release.".to_string(),
         },
         LabFollowup {
             label: "homeboy_binary_upgrade".to_string(),

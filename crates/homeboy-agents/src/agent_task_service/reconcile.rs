@@ -1255,7 +1255,7 @@ mod tests {
                 .spawn()
                 .expect("start the Cook's owner");
             agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
-                record.metadata["cook_id"] = serde_json::json!(cook_id);
+                record.set_cook_id_for_test(cook_id);
                 for role in [
                     agent_task_lifecycle::RunOwnerRole::Runner,
                     agent_task_lifecycle::RunOwnerRole::Promotion,
@@ -1795,8 +1795,8 @@ mod tests {
                     &crate::agent_task_lifecycle::SealedWrite::for_test(),
                     crate::agent_task_lifecycle::RunOwnerRole::Runner,
                 );
+                record.set_cook_id_for_test(cook_id);
                 let metadata = record.metadata.as_object_mut().expect("metadata object");
-                metadata.insert("cook_id".to_string(), serde_json::json!(cook_id));
                 metadata.insert(
                     "cook_progress".to_string(),
                     serde_json::json!({"phase": "worktree_provider_lookup", "attempt": 1}),

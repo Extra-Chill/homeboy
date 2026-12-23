@@ -765,7 +765,7 @@ pub(crate) fn run_next_with_cook_dispatcher_and_queue_preflight(
         scoped_run_ids.sort();
         for run_id in scoped_run_ids {
             let record = agent_task_lifecycle::exact_record(run_id)?;
-            let Some(cook_id) = record.metadata.get("cook_id").and_then(Value::as_str) else {
+            let Some(cook_id) = record.cook_id() else {
                 continue;
             };
             let Some(claim) = super::claim_continuation_for(cook_id, run_id)? else {
@@ -872,16 +872,14 @@ fn execute_claimed_queue_record(
     skipped: Vec<AgentTaskRunNextSkip>,
     queue_admission: AgentTaskQueueAdmission,
 ) -> Result<AgentTaskRunNextResult> {
-    if record.metadata["cook_id"].is_string()
+    if record.cook_id().is_some()
         && (record.retry_of().is_some()
             || record
                 .execution_scheduling()
                 .is_some_and(|scheduling| scheduling.runtime_deferred))
     {
         let store = super::CookRecipeStore::from_current_data_root()?;
-        let cook_id = record.metadata["cook_id"]
-            .as_str()
-            .expect("checked Cook id metadata");
+        let cook_id = record.cook_id().expect("checked Cook membership");
         let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
         let cook = super::CookService::advance(
             cook_id,
@@ -918,7 +916,7 @@ fn execute_claimed_queue_record(
 pub(super) fn queued_cook_placement(
     record: &AgentTaskRunRecord,
 ) -> Result<Option<PlacementDirective>> {
-    let Some(cook_id) = record.metadata.get("cook_id").and_then(Value::as_str) else {
+    let Some(cook_id) = record.cook_id() else {
         return Ok(None);
     };
     let recipe = super::load_recipe(cook_id)?;
@@ -959,7 +957,7 @@ pub(super) fn execute_exact_queued_intent(
     let Some(record) = record else {
         return Ok(0);
     };
-    if !record.metadata["cook_id"].is_string() {
+    if !record.cook_id().is_some() {
         let plan = agent_task_lifecycle::load_controller_plan_in_store(store, &record.run_id)?;
         if let Some(exit) = transport.dispatch_queued(&record, &plan, intent)? {
             return Ok(exit);
@@ -985,7 +983,7 @@ pub(super) fn prepare_reserved_cook_retry(
 ) -> Result<()> {
     let record = lifecycle_store.read_record(run_id)?;
     if record.retry_of() != Some(preparation.source_run_id.as_str())
-        || record.metadata["cook_id"].as_str() != Some(preparation.cook_id.as_str())
+        || record.cook_id() != Some(preparation.cook_id.as_str())
     {
         return Err(Error::validation_invalid_argument(
             "retry_preparation",
@@ -1096,9 +1094,7 @@ fn retry_reservation(
         plan: retry.plan.clone(),
     };
     let recipe = recipes.load_recipe(&retry.cook_id)?;
-    let metadata = serde_json::Map::from_iter([("cook_id".into(), json!(retry.cook_id))]);
     Ok(agent_task_lifecycle::RetryReservation {
-        metadata,
         cook_placement: recipe
             .promotion_transport
             .get("attempt_dispatch")
@@ -2374,7 +2370,7 @@ fn retryable_cook_attempt(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     source: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Result<Option<CookRetryAttempt>> {
-    let Some(cook_id) = source.metadata["cook_id"].as_str() else {
+    let Some(cook_id) = source.cook_id() else {
         return Ok(None);
     };
     agent_task_lifecycle::reject_retired_attempt_evidence(
@@ -2384,17 +2380,9 @@ fn retryable_cook_attempt(
         &source.run_id,
     )?;
     super::cook::ensure_cook_attempt_admitted(lifecycle_store, cook_id)?;
-    let Some(source_attempt) = source.metadata["cook_attempt"].as_u64() else {
+    let Some(attempt) = source.cook_attempt() else {
         return Ok(None);
     };
-    let attempt = u32::try_from(source_attempt).map_err(|_| {
-        Error::validation_invalid_argument(
-            "cook_attempt",
-            "durable Cook attempt number exceeds the supported range",
-            Some(source.run_id.clone()),
-            None,
-        )
-    })?;
     let recipe_store = super::cook_recipe::CookRecipeStore::for_lifecycle_store(lifecycle_store);
     let recipe = recipe_store.load_recipe(cook_id)?;
     let source_recipe_attempt = recipe.attempts.iter().find(|recipe_attempt| {
@@ -2529,8 +2517,8 @@ fn retryable_cook_attempt(
             &recipe_attempt.run_id,
         )?;
         let mut owned_replacement = materialized_attempt_seen
-            && record.metadata["cook_id"] == cook_id
-            && record.metadata["cook_attempt"] == recipe_attempt.attempt;
+            && record.cook_id() == Some(cook_id)
+            && record.cook_attempt() == Some(recipe_attempt.attempt);
         if materialized_attempt_seen
             && !owned_replacement
             && record.state() == homeboy_lifecycle_contract::RunExecutionState::Queued
@@ -2541,8 +2529,8 @@ fn retryable_cook_attempt(
                     lifecycle_store,
                     &recipe_attempt.run_id,
                 )?;
-                owned_replacement = record.metadata["cook_id"] == cook_id
-                    && record.metadata["cook_attempt"] == recipe_attempt.attempt;
+                owned_replacement = record.cook_id() == Some(cook_id)
+                    && record.cook_attempt() == Some(recipe_attempt.attempt);
                 if owned_replacement {
                     break;
                 }
@@ -2931,9 +2919,7 @@ fn resolve_retry_run_id_in_store(
     } else {
         let record = store.read_record_bounded(id)?;
         record
-            .metadata
-            .get("cook_id")
-            .and_then(serde_json::Value::as_str)
+            .cook_id()
             .filter(|cook_id| recipes.recipe_exists(cook_id))
             .map(str::to_string)
     };
@@ -3027,15 +3013,13 @@ fn retry_admission_in_store(
 ) -> Result<Option<CookRetryAttempt>> {
     let recipe_store = super::cook_recipe::CookRecipeStore::for_lifecycle_store(lifecycle_store);
     let has_cook_ownership = source
-        .metadata
-        .get("cook_id")
-        .and_then(serde_json::Value::as_str)
+        .cook_id()
         .map(|cook_id| recipe_store.recipe_exists(cook_id))
         .unwrap_or(false);
     let retry = retryable_cook_attempt(lifecycle_store, source)?;
     if require_latest_attempt && has_cook_ownership {
-        let cook_id = source.metadata["cook_id"]
-            .as_str()
+        let cook_id = source
+            .cook_id()
             .expect("recipe-backed Cook ownership has a cook id");
         let latest = recipe_store
             .load_recipe(cook_id)?
@@ -3886,8 +3870,7 @@ mod tests {
                         &crate::agent_task_lifecycle::SealedWrite::for_test(),
                         crate::agent_task_lifecycle::RunOwnerRole::Runner,
                     );
-                    record.metadata["cook_id"] = json!(cook_id);
-                    record.metadata["cook_attempt"] = json!(1);
+                    record.set_cook_membership_for_test(cook_id, 1);
                     // The runner this Lab attempt named was removed, and its
                     // projection heartbeat aged out.
                     let runner = record.runner_id().unwrap_or("homeboy-lab").to_owned();
@@ -3970,10 +3953,9 @@ mod tests {
         agent_task_lifecycle::submit_plan_in_store(&store, &plan, Some(run_id))
             .expect("persist source attempt");
         store
-            .mutate_record(run_id, |record| {
+            .rewrite_record_for_test(run_id, |record| {
                 record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Failed);
-                record.metadata["cook_id"] = json!(cook_id);
-                record.metadata["cook_attempt"] = json!(1);
+                record.set_cook_membership_for_test(cook_id, 1);
                 true
             })
             .expect("fail source attempt");

@@ -41,9 +41,7 @@ pub fn live_cook_baseline_paths(store: &AgentTaskLifecycleStore) -> Result<HashS
         {
             continue;
         }
-        let cook_id = record.metadata["cook_id"]
-            .as_str()
-            .unwrap_or(&record.run_id);
+        let cook_id = record.cook_id().unwrap_or(&record.run_id);
         if let Some(index) = super::lifecycle_store::projected_cook_index_in_store(store, cook_id)?
         {
             runs.extend(index.attempts.into_iter().map(|entry| entry.run_id));
@@ -97,9 +95,7 @@ pub(crate) fn live_cook_use(store: &AgentTaskLifecycleStore) -> Result<LiveCookU
         return Ok(used);
     }
     for record in store.read_live_cook_candidates()? {
-        let cook_id = record.metadata["cook_id"]
-            .as_str()
-            .unwrap_or(&record.run_id);
+        let cook_id = record.cook_id().unwrap_or(&record.run_id);
         if let Some(index) = super::lifecycle_store::projected_cook_index_in_store(store, cook_id)?
         {
             used.runs

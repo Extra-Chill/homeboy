@@ -690,8 +690,8 @@ esac
         let run_id = "cook-bare-route-attempt-1-aaaa";
         seed_run_with_route(run_id, "1577038563906818199");
         store
-            .mutate_record(run_id, |record| {
-                record.metadata["cook_id"] = serde_json::json!(cook_id);
+            .rewrite_record_for_test(run_id, |record| {
+                record.set_cook_id_for_test(cook_id);
                 true
             })
             .unwrap();
@@ -1000,8 +1000,8 @@ fn intentionally_skipped_notification_is_final_and_never_hides_a_terminal() {
         let run_id = "cook-skip-attempt-1-aaaa";
         seed_run_with_route(run_id, "thread-42");
         store
-            .mutate_record(run_id, |record| {
-                record.metadata["cook_id"] = serde_json::json!(cook_id);
+            .rewrite_record_for_test(run_id, |record| {
+                record.set_cook_id_for_test(cook_id);
                 true
             })
             .unwrap();
@@ -1143,8 +1143,8 @@ fn failed_terminal_delivery_reports_its_reason_and_retry_progress_on_cook_status
         let plan = crate::agent_task_scheduler::AgentTaskPlan::new("notify-plan", Vec::new());
         crate::agent_task_lifecycle::submit_plan(&plan, Some("run-1")).expect("durable run");
         test_lifecycle_store()
-            .mutate_record("run-1", |record| {
-                record.metadata["cook_id"] = serde_json::json!("cook-abc");
+            .rewrite_record_for_test("run-1", |record| {
+                record.set_cook_id_for_test("cook-abc");
                 true
             })
             .expect("index cook");

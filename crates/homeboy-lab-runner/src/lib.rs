@@ -19,7 +19,6 @@ pub(crate) use homeboy_agents::agent_task_lifecycle::agent_task_lifecycle_event;
 // runner terminal result into a typed, contract-keyed handoff event so the
 // controller stops depending on the offloaded command's output format (#7530).
 pub(crate) use homeboy_agents::agent_task_lifecycle::agent_task_handoff_event;
-mod admission_fence;
 mod apply;
 pub mod artifact_attach;
 mod availability_provider;
@@ -464,13 +463,12 @@ pub use command_path::preflight_remote_argv_path_translation;
 pub(crate) use command_path::set_homeboy_command_selection;
 pub use connection::reserve;
 pub use connection::{
-    close_transport, connect, connect_converging_binary, connect_with_live_lease_adoption,
-    diagnostic_status, disconnect, disconnect_local_recovery, ensure_transport,
-    peer_session_maintenance, persisted_status, persisted_status_until, persisted_statuses,
-    reconcile_status, reconcile_status_with_remote_attestation, reconcile_terminal_jobs,
-    remote_lifecycle_plan, status, statuses, statuses_indexed, transport_is_live,
-    PeerSessionMaintenanceReport, RunnerReconcileWithAttestationOutcome, TransportFailure,
-    TransportLifetime,
+    close_transport, connect, connect_converging_binary, diagnostic_status, disconnect,
+    ensure_transport, peer_session_maintenance, persisted_status, persisted_status_until,
+    persisted_statuses, reconcile_status, reconcile_status_with_remote_attestation,
+    reconcile_terminal_jobs, remote_lifecycle_plan, status, statuses, statuses_indexed,
+    transport_is_live, PeerSessionMaintenanceReport, RunnerReconcileWithAttestationOutcome,
+    TransportFailure, TransportLifetime,
 };
 pub(crate) use connection::{
     configured_runner_homeboy_build_identity, configured_runner_homeboy_handshake_evidence,

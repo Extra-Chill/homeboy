@@ -764,7 +764,7 @@ impl LivePublication {
         {
             return None;
         }
-        let cook_id = record.metadata.get("cook_id")?.as_str()?;
+        let cook_id = record.cook_id()?;
         let ambient;
         let store = match store {
             Some(store) => store,
@@ -1830,9 +1830,9 @@ mod tests {
                 super::super::submit_plan_in_store(&store, &plan, Some("run-published"))
                     .expect("run");
                 store
-                    .mutate_record("run-published", |record| {
+                    .rewrite_record_for_test("run-published", |record| {
                         record.set_state_for_test(RunExecutionState::Running);
-                        record.metadata["cook_id"] = serde_json::json!("run-published");
+                        record.set_cook_id_for_test("run-published");
                         true
                     })
                     .expect("running Cook");
@@ -1865,15 +1865,14 @@ mod tests {
         use crate::agent_task_service::set_cook_delivery_artifact_for_test;
         let now = chrono::Utc::now();
         let gating_with = |promotion: &str, phase: &str, pid: u64, heartbeat_age: i64| {
-            let mut metadata = serde_json::json!({
-                "cook_id": "cook",
-            });
+            let mut metadata = serde_json::json!({});
             set_cook_delivery_artifact_for_test(
                 &mut metadata,
                 "/promotion",
                 serde_json::json!({ "status": promotion }),
             );
             let mut record = record(RunExecutionState::CandidateRecoverable, metadata);
+            record.set_cook_id_for_test("cook");
             record.set_promotion_progress_for_test(Some(
                 serde_json::from_value(serde_json::json!({
                     "active": true,

@@ -638,7 +638,6 @@ fn refresh_homeboy_binary_inner_in_roots(
 
     let runner = load(&plan.runner_id)?;
     let previous_homeboy_path = runner.settings.homeboy_path.clone();
-    let service_managed = runner.settings.service_managed;
     let fresh_ssh_bootstrap = fresh_ssh_bootstrap_eligible_in_roots(&runner)?;
     let ssh_maintenance = runner.kind == RunnerKind::Ssh;
     set_refresh_live_sub_phase(if plan.mode == "materialize" {
@@ -694,8 +693,7 @@ fn refresh_homeboy_binary_inner_in_roots(
     };
     // Never stop a daemon whose work the restart would cost (#20228). Checked
     // before promotion, so a deferred refresh changes nothing.
-    let already_running = service_managed
-        && ssh_maintenance
+    let already_running = ssh_maintenance
         && super::connection::service_already_runs(&plan.runner_id, &selected_binary_path);
     let replacement = match post_lease_status.as_ref() {
         _ if already_running => ReplacementTarget::NoRestart,
@@ -705,8 +703,8 @@ fn refresh_homeboy_binary_inner_in_roots(
                     .then_some(status.active_jobs.as_slice()),
             )
         }
-        _ if service_managed && ssh_maintenance => ReplacementTarget::UnconnectedService(
-            super::connection::service_daemon_active_jobs(&plan.runner_id),
+        _ if ssh_maintenance => ReplacementTarget::UnconnectedService(
+            super::connection::service_daemon_active_jobs(&plan.runner_id, &selected_binary_path),
         ),
         _ => ReplacementTarget::NoRestart,
     };
@@ -858,7 +856,7 @@ fn refresh_homeboy_binary_inner_in_roots(
         .flatten();
     let refresh_owned_lease = refresh_session.clone().and_then(refresh_owned_lease);
     if runner.kind != RunnerKind::Ssh && refresh_session.is_none() {
-        // Direct connect serves SSH runners only. A non-SSH runner with no
+        // Connect serves SSH runners only. A non-SSH runner with no
         // live daemon runs the promoted binary on its next job, so there is
         // nothing to restart.
         return Ok((
@@ -884,10 +882,9 @@ fn refresh_homeboy_binary_inner_in_roots(
     // Preserve custody by restarting on the connected daemon's state directory.
     if already_running {
         phase_summary.push(refresh_phase("restart_not_needed", true, 0));
-    } else if refresh_session.is_none() && service_managed {
-        // No daemon is connected. Point
-        // the unit at the promoted binary and restart it; the reconnect
-        // below attaches to the restarted daemon.
+    } else if refresh_session.is_none() {
+        // No daemon is connected. Point the unit at the promoted binary and
+        // restart it; the reconnect below attaches to the restarted daemon.
         if let Err(error) = super::connection::repoint_and_restart_runner_service(
             &plan.runner_id,
             &selected_binary_path,
@@ -1751,7 +1748,7 @@ fn reconciled_refresh_admission_in_roots(
         .is_some_and(|error| error.code == super::connection::PRE_DESCRIBE_CAPABILITY_MISSING)
     {
         let runner = load(runner_id)?;
-        if runner.settings.service_managed {
+        if runner.kind == RunnerKind::Ssh {
             let upgrade_status = super::connection::pre_describe_upgrade_status(&admission.status)?;
             let upgrade = super::runner_admission_snapshot_for_status(
                 upgrade_status,

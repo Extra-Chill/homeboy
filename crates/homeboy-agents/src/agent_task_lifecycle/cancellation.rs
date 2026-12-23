@@ -420,9 +420,7 @@ pub fn cook_cancellation_fence(
     store: &AgentTaskLifecycleStore,
     record: &AgentTaskRunRecord,
 ) -> Option<Value> {
-    let cook_id = record.metadata["cook_id"]
-        .as_str()
-        .unwrap_or(&record.run_id);
+    let cook_id = record.cook_id().unwrap_or(&record.run_id);
     store
         .read_cook_index(cook_id)
         .ok()
@@ -1950,9 +1948,9 @@ mod tests {
                 submit_plan(&AgentTaskPlan::new(id, Vec::new()), Some(id)).unwrap();
                 record_cook_attempt_in_store(&store, cook, attempt, id).unwrap();
                 store
-                    .mutate_record(id, |record| {
+                    .rewrite_record_for_test(id, |record| {
                         set_run_state(record, state);
-                        record.metadata["cook_id"] = json!(cook);
+                        record.set_cook_id_for_test(cook);
                         record.metadata["candidate_evidence"] = json!("preserved");
                         true
                     })

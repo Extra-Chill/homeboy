@@ -160,8 +160,8 @@ pub fn cook_recovery_placement_decision(
     }) {
         return recorded;
     }
-    record.metadata["cook_id"]
-        .as_str()
+    record
+        .cook_id()
         .and_then(|cook_id| super::load_recipe(cook_id).ok())
         .as_ref()
         .and_then(super::cook_pre_execution::recipe_attempt_dispatch_placement)
@@ -1445,12 +1445,7 @@ pub(crate) fn cook_driver_owns_unspawned_attempt(
     {
         return false;
     }
-    let Some(cook_id) = record
-        .metadata
-        .get("cook_id")
-        .and_then(serde_json::Value::as_str)
-        .filter(|id| !id.is_empty())
-    else {
+    let Some(cook_id) = record.cook_id().filter(|id| !id.is_empty()) else {
         return false;
     };
     CookRecipeStore::for_lifecycle_store(store)

@@ -879,9 +879,7 @@ pub(crate) fn controller_upgrade_admission_for_records(
             .and_then(|handoff| handoff.attempt_run_id.as_deref())
         {
             let linked_attempt = records.iter().find(|candidate| candidate.run_id == attempt);
-            let belongs_to_parent = linked_attempt
-                .and_then(|candidate| candidate.metadata.get("cook_id"))
-                .and_then(serde_json::Value::as_str)
+            let belongs_to_parent = linked_attempt.and_then(|candidate| candidate.cook_id())
                 == Some(record.run_id.as_str());
             let indexed = agent_task_lifecycle::cook_index(&record.run_id)
                 .ok()
@@ -1063,10 +1061,7 @@ impl ControllerUpgradeAdmissionProvider for AgentTaskControllerUpgradeAdmissionP
             .iter()
             .flat_map(|record| {
                 [
-                    record
-                        .metadata
-                        .get("cook_id")
-                        .and_then(serde_json::Value::as_str),
+                    record.cook_id(),
                     record
                         .detached_handoff()
                         .and_then(|handoff| handoff.attempt_run_id.as_deref()),
@@ -1272,9 +1267,7 @@ fn owns_terminal_cook_parent(
     terminal_run_ids: &BTreeSet<&str>,
 ) -> bool {
     record
-        .metadata
-        .get("cook_id")
-        .and_then(serde_json::Value::as_str)
+        .cook_id()
         .is_some_and(|cook_id| cook_id != record.run_id && terminal_run_ids.contains(cook_id))
 }
 
@@ -1385,7 +1378,7 @@ mod tests {
             "submitted_at": "2026-01-01T00:00:00Z",
             "updated_at": "2026-01-01T00:00:00Z",
             "plan_path": "plan.json",
-            "metadata": {"cook_id": "cook"},
+            "cook_membership": {"cook_id": "cook"},
         }))
         .expect("queued record");
         if let Some(intent) = current_intent_id {
@@ -1527,7 +1520,7 @@ mod tests {
                 "submitted_at": "2026-01-01T00:00:00Z",
                 "updated_at": "2026-01-01T00:00:00Z",
                 "plan_path": "plan.json",
-                "metadata": { "cook_id": "cook" },
+                "cook_membership": { "cook_id": "cook" },
                 "execution_custody": {
                     "supervisor": agent_task_lifecycle::ExecutionSupervisor::supervising(
                         job_id.to_string(), &format!("cook-{index}")

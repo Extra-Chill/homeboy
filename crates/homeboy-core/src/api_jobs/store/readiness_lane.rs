@@ -5,7 +5,6 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{JobStore, JobStoreInner, StoredJob};
-use crate::error::Result;
 
 /// The admission class the job was dispatched with, recorded by the daemon
 /// from [`crate::runner_pressure::ADMISSION_CLASS_ENV`].
@@ -36,12 +35,5 @@ impl JobStore {
                     && is_readiness(candidate)
             })
             .count()
-    }
-
-    /// Whether `job_id` runs in the readiness lane, which holds no gate slot.
-    pub(crate) fn is_readiness_job(&self, job_id: Uuid) -> Result<bool> {
-        let inner = self.inner.lock().expect("job store mutex poisoned");
-        let stored = self.read_stored_job(&inner, job_id, false)?;
-        Ok(is_readiness(&stored))
     }
 }

@@ -6352,7 +6352,7 @@ fn admission_refused_lifecycle_retry_dispatches_through_its_cook() {
             .contains("runner_unavailable"));
         let retry = agent_task_lifecycle::retry(first_run_id, None).unwrap();
         assert_ne!(retry.run_id, *first_run_id);
-        assert_eq!(retry.metadata["cook_id"], cook_id);
+        assert_eq!(retry.cook_id(), Some(cook_id));
         assert_eq!(retry.retry_of(), Some(first_run_id.as_str()));
         let intent = current_intent(&test_lifecycle_store(), &retry.run_id);
         assert!(matches!(
@@ -7679,7 +7679,7 @@ fn recover_failed_published_feedback_successor() {
         assert_ne!(replacement, failed);
         let record = store.read_record(replacement).unwrap();
         assert_eq!(record.retry_of(), Some(failed.as_str()));
-        assert_eq!(record.metadata["cook_attempt"], 2);
+        assert_eq!(record.cook_attempt(), Some(2));
         let plan = store.read_controller_plan(replacement).unwrap();
         let task = &plan.tasks[0];
         assert_eq!(task.workspace.task_url.as_deref(), Some(pr));
@@ -7998,7 +7998,10 @@ fn snapshot_divergence_opens_a_per_cook_circuit_until_source_identity_changes() 
             crate::agent_task_service::AgentTaskRetryOptions::default(),
         )
         .expect("changed source identity reopens only this Cook");
-        assert_eq!(replay.record.metadata["cook_id"], options.identity.cook_id);
+        assert_eq!(
+            replay.record.cook_id(),
+            Some(options.identity.cook_id.as_str())
+        );
     });
 }
 
@@ -8067,8 +8070,8 @@ fn repeated_zero_execution_replacements_keep_one_semantic_attempt_and_unique_lin
         .expect("second zero-execution replacement");
 
         assert_ne!(first.record.run_id, second.record.run_id);
-        assert_eq!(first.record.metadata["cook_attempt"], 1);
-        assert_eq!(second.record.metadata["cook_attempt"], 1);
+        assert_eq!(first.record.cook_attempt(), Some(1));
+        assert_eq!(second.record.cook_attempt(), Some(1));
         assert_eq!(second.record.retry_of(), Some(first.record.run_id.as_str()));
         let recipe =
             super::super::load_recipe(&options.identity.cook_id).expect("replacement lineage");
@@ -8219,8 +8222,11 @@ fn zero_execution_pre_execution_failure_recovers_by_retrying_its_recipe() {
                 crate::agent_task_service::AgentTaskRetryOptions::default(),
             )
             .expect("retry replays the durable recipe attempt");
-            assert_eq!(retry.record.metadata["cook_id"], options.identity.cook_id);
-            assert_eq!(retry.record.metadata["cook_attempt"], 1);
+            assert_eq!(
+                retry.record.cook_id(),
+                Some(options.identity.cook_id.as_str())
+            );
+            assert_eq!(retry.record.cook_attempt(), Some(1));
             assert_eq!(
                 retry.record.retry_of(),
                 Some(options.identity.initial_run_id.as_str()),
@@ -8474,7 +8480,7 @@ fn retryable_pre_provider_retry_materializes_orphaned_recipe_attempt() {
 
             assert_eq!(recovered.record.run_id, orphaned_run_id, "{kind:?}");
             assert!(recovered.run, "{kind:?}");
-            assert_eq!(recovered.record.metadata["cook_attempt"], 2, "{kind:?}");
+            assert_eq!(recovered.record.cook_attempt(), Some(2), "{kind:?}");
             assert_eq!(
                 recovered
                     .record
@@ -8716,8 +8722,8 @@ fn recipe_recovery_rejects_foreign_lifecycle_record_before_indexing() {
     assert_eq!(
         agent_task_lifecycle::exact_record_in_store(&lifecycle_store, run_id)
             .expect("foreign record remains")
-            .metadata["cook_id"],
-        "other-cook"
+            .cook_id(),
+        Some("other-cook")
     );
 }
 
@@ -11709,8 +11715,8 @@ fn cook_observation_agrees_across_real_stores_without_mutation() {
             proof["deterministic_gates"][0]["exit_code"] =
                 serde_json::json!(if gate_status == "failed" { 1 } else { 0 });
             store
-                .mutate_record(run_id, |record| {
-                    record.metadata["cook_id"] = serde_json::json!(options.identity.cook_id);
+                .rewrite_record_for_test(run_id, |record| {
+                    record.set_cook_id_for_test(&options.identity.cook_id);
                     // Readers see the outcome already persisted by the writer (#19398).
                     record.set_state_for_test(if success {
                         RunExecutionState::Succeeded
@@ -13330,8 +13336,8 @@ fn operator_attempt_cancel_preserves_earlier_candidate_for_recovery() {
         )
         .unwrap();
         store
-            .mutate_record(&later.run_id, |record| {
-                record.metadata["cook_id"] = serde_json::json!(cook);
+            .rewrite_record_for_test(&later.run_id, |record| {
+                record.set_cook_id_for_test(cook);
                 true
             })
             .unwrap();
@@ -20273,8 +20279,11 @@ fn workspace_snapshot_fence_invalidation_is_retryable_without_provider_execution
             crate::agent_task_service::AgentTaskRetryOptions::default(),
         )
         .unwrap();
-        assert_eq!(retry.record.metadata["cook_id"], options.identity.cook_id);
-        assert_eq!(retry.record.metadata["cook_attempt"], 1);
+        assert_eq!(
+            retry.record.cook_id(),
+            Some(options.identity.cook_id.as_str())
+        );
+        assert_eq!(retry.record.cook_attempt(), Some(1));
     });
 }
 

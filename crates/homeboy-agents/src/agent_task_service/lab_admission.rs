@@ -492,7 +492,7 @@ pub(crate) fn queued_admission_in_store(
     {
         return None;
     }
-    let cook_id = record.metadata.get("cook_id").and_then(Value::as_str);
+    let cook_id = record.cook_id();
     let live_driver = cook_id.is_some_and(|id| {
         CookRecipeStore::for_lifecycle_store(store)
             .foreign_cook_driver(id)

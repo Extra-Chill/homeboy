@@ -106,7 +106,7 @@ locally. Fix the routing, then re-run the canonical `homeboy review` command:
   configured executable is behind merged fixes, upgrade it first:
 
   ```bash
-  homeboy runner disconnect <runner> && homeboy runner connect <runner>
+  homeboy runner refresh-homeboy <runner>
   homeboy upgrade --force --upgrade-runner <runner>
   ```
 

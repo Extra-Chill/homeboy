@@ -194,23 +194,12 @@ pub fn run(args: RunnerArgs) -> CmdResult<RunnerCommandOutput> {
             )?)),
             0,
         )),
-        RunnerCommand::Connect {
-            id,
-            adopt_live_lease,
-            expected_live_pid,
-            reason,
-        } => {
+        RunnerCommand::Connect { id, reason } => {
             let id = super::selection::resolve(id)?;
             let before = runner::persisted_statuses()?
                 .into_iter()
                 .find(|session| session.runner_id == id);
-            let result = connect(
-                &id,
-                registry::RunnerConnectInput {
-                    adopt_live_lease,
-                    expected_live_pid,
-                },
-            )?;
+            let result = connect(&id)?;
             if result.1 == 0 && !before.as_ref().is_some_and(|session| session.connected) {
                 record_runner_intervention(&id, "runner connect", reason.as_deref())?;
             }
@@ -218,21 +207,12 @@ pub fn run(args: RunnerArgs) -> CmdResult<RunnerCommandOutput> {
         }
         RunnerCommand::Restart { id, reason } => {
             let id = super::selection::resolve(id)?;
-            let disconnected = registry::disconnect(&id, false)?;
+            let disconnected = registry::disconnect(&id)?;
             let mutated = matches!(&disconnected.0.extra.connection, Some(super::types::RunnerConnectionOutput::Disconnect(report)) if report.disconnected);
             if mutated {
                 record_runner_intervention(&id, "runner restart", reason.as_deref())?;
             }
-            if disconnected.1 != 0 {
-                return map_registry(Ok(disconnected));
-            }
-            let result = connect(
-                &id,
-                registry::RunnerConnectInput {
-                    adopt_live_lease: None,
-                    expected_live_pid: None,
-                },
-            )?;
+            let result = connect(&id)?;
             if !mutated && result.1 == 0 {
                 record_runner_intervention(&id, "runner restart", reason.as_deref())?;
             }
@@ -270,13 +250,9 @@ pub fn run(args: RunnerArgs) -> CmdResult<RunnerCommandOutput> {
         RunnerCommand::Reconcile { id, attest_absent } => {
             map_registry(status_mod::reconcile(&id, attest_absent))
         }
-        RunnerCommand::Disconnect {
-            id,
-            local_recovery,
-            reason,
-        } => {
+        RunnerCommand::Disconnect { id, reason } => {
             let id = super::selection::resolve(id)?;
-            let result = registry::disconnect(&id, local_recovery)?;
+            let result = registry::disconnect(&id)?;
             if matches!(&result.0.extra.connection, Some(super::types::RunnerConnectionOutput::Disconnect(report)) if report.disconnected)
             {
                 record_runner_intervention(&id, "runner disconnect", reason.as_deref())?;

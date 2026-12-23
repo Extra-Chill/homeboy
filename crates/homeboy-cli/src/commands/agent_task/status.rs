@@ -223,7 +223,7 @@ fn status_once(args: StatusArgs) -> CmdResult<Value> {
     super::cook_summary::ensure(&mut value);
     let cook_id = bounded_exact_record(&args.run_id)
         .ok()
-        .and_then(|record| record.metadata["cook_id"].as_str().map(str::to_string))
+        .and_then(|record| record.cook_id().map(str::to_string))
         .unwrap_or_else(|| args.run_id.clone());
     let store = homeboy::agents::agent_task_feedback::CookFeedbackStore::from_current_data_root()?;
     value["cook_feedback"] = store.status_value(&cook_id)?;
@@ -375,7 +375,7 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
         let outcome = outcome.as_ref().unwrap_or(&record);
         summary = Some(homeboy::agents::agent_task_service::cook_summary(outcome));
         if !args.exact {
-            value["cook_id"] = record.metadata["cook_id"].clone();
+            value["cook_id"] = json!(record.cook_id());
         }
         value["elapsed_seconds"] = json!(agent_task_service::cook_elapsed_seconds(
             &record,
@@ -461,7 +461,7 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
             value["blocker_summary"] = json!(diagnostic.message);
             value["next_action"] = json!({
                 "description": "Repair or recreate the malformed private Lab staging recipe, then retry the run.",
-                "command": format!("homeboy agent-task retry {}", posix_quote_arg(record.metadata["cook_id"].as_str().unwrap_or(&record.run_id))),
+                "command": format!("homeboy agent-task retry {}", posix_quote_arg(record.cook_id().unwrap_or(&record.run_id))),
             });
             value["lab_staging_diagnostic"] = collected_diagnostic_value(diagnostic);
         }
@@ -533,9 +533,7 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
 /// says why.
 fn attach_admission_replay(value: &mut Value, record: &AgentTaskRunRecord) {
     let cook = record
-        .metadata
-        .get("cook_id")
-        .and_then(Value::as_str)
+        .cook_id()
         .filter(|cook_id| *cook_id != record.run_id)
         .and_then(|cook_id| bounded_exact_record(cook_id).ok());
     match agent_task_lifecycle::cook_admission_replay_argv(cook.as_ref().unwrap_or(record)) {
@@ -684,13 +682,7 @@ fn attach_promotion_replay(value: &mut Value, run_id: &str, requested_id: &str) 
         || CookDelivery::from_run_metadata(&record.metadata).is_some_and(|delivery| {
             delivery.blocker_code() == Some(CookDeliveryBlockerCode::Gate(GateVerdict::GateFailed))
         });
-    if !recoverable
-        || record
-            .metadata
-            .get("cook_id")
-            .and_then(Value::as_str)
-            .is_none()
-    {
+    if !recoverable || record.cook_id().is_none() {
         return;
     }
     let guidance = agent_task_service::promotion_replay_guidance(requested_id);
@@ -1249,7 +1241,7 @@ fn lab_snapshot_recovery_projection(
         .reason
         .as_deref()
         .or_else(|| recovery.get("reason").and_then(Value::as_str));
-    let owner = if let Some(cook_id) = record.metadata["cook_id"].as_str() {
+    let owner = if let Some(cook_id) = record.cook_id() {
         json!({
             "lifecycle": "cook",
             "cook_id": cook_id,

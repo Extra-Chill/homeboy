@@ -4,7 +4,7 @@
 //! daemon on its own state directory instead of starting a replacement daemon.
 //! These tests drive the real `connection::restart_daemon_in_place` against a
 //! localhost SSH runner. A fake `homeboy` handles the lease lifecycle
-//! (`self identity`, `daemon stop`, `daemon ensure-running`, `daemon status`)
+//! (`self identity`, `daemon stop`, `daemon status`)
 //! and a fake `systemctl` handles the service unit. A loopback HTTP server
 //! plays the restarted daemon. The controller then observes the job through
 //! the production polling path, from the stale lease's endpoint onto the
@@ -46,13 +46,7 @@ struct RestartedDaemon {
 }
 
 impl RestartedDaemon {
-    fn serve(
-        job: Job,
-        lease_file: PathBuf,
-        gate_holds_reservation: bool,
-        re_adoptable: bool,
-        new_pid: u32,
-    ) -> Self {
+    fn serve(job: Job, lease_file: PathBuf, re_adoptable: bool, new_pid: u32) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("restarted daemon");
         listener
             .set_nonblocking(true)
@@ -129,7 +123,7 @@ impl RestartedDaemon {
                         "200 OK",
                         serde_json::json!({"success": true, "data": {"body": {"active_runner_jobs": [{"job_id": job.id, "re_adoptable": re_adoptable}], "stale_runner_jobs": []}}}),
                     ),
-                    "/admissions" if gate_holds_reservation && restarted => (
+                    "/admissions" if restarted => (
                         "409 Conflict",
                         serde_json::json!({"success": false, "error": {
                             "code": "runner.capacity_busy", "message": "admission held by the running gate",
@@ -223,8 +217,7 @@ fn request_path(stream: &mut std::net::TcpStream) -> String {
 /// `<HOMEBOY_DAEMON_STATE_DIR>|<argv>` and materializes the state directory it
 /// was pointed at, so the test can prove no second directory appeared. The
 /// lease file is the daemon on that state directory: `lease-old` until it is
-/// stopped, then `stopped`, then `lease-new` once it is started again (by
-/// `ensure-running` or by the unit restart).
+/// stopped, then `stopped`, then `lease-new` once the unit starts it again.
 const FAKE_HOMEBOY: &str = r#"#!/bin/sh
 printf '%s|%s\n' "${HOMEBOY_DAEMON_STATE_DIR:-}" "$*" >> '__LOG__'
 if [ -n "${HOMEBOY_DAEMON_STATE_DIR:-}" ]; then
@@ -244,24 +237,16 @@ case "$1 $2" in
     printf 'stopped' > '__LEASE__'
     printf '%s\n' '{"success":true,"data":{"action":"stop","stopped":true}}'
     ;;
-  "daemon ensure-running")
-    if [ "$lease" != stopped ]; then
-      printf '%s\n' '{"success":false,"error":{"code":"daemon_owner_lock_held"}}'
-      exit 2
-    fi
-    printf '__NEW_LEASE__' > '__LEASE__'
-    printf '%s\n' '{"success":true,"data":{"address":"__ADDRESS__","pid":__PID__,"lease_id":"__NEW_LEASE__"}}'
-    ;;
   "daemon status")
     case "$lease" in
       stopped)
         printf '%s\n' '{"success":true,"data":{"running":false,"reachable":false,"fresh":false}}'
         ;;
       __NEW_LEASE__)
-        printf '%s\n' '{"success":true,"data":{"running":true,"reachable":true,"fresh":true,"active_jobs":1,"state":{"address":"__ADDRESS__","pid":__PID__,"lease_id":"__NEW_LEASE__","active_version":"__VERSION__","active_build":"__IDENTITY__"}}}'
+        printf '%s\n' '{"success":true,"data":{"running":true,"reachable":true,"fresh":true,"active_jobs":1,"state":{"address":"__ADDRESS__","pid":__PID__,"lease_id":"__NEW_LEASE__","service_manager":"systemd","active_version":"__VERSION__","active_build":"__IDENTITY__"}}}'
         ;;
       *)
-        printf '%s\n' '{"success":true,"data":{"running":true,"reachable":true,"fresh":false,"active_jobs":1,"state":{"address":"__ADDRESS__","pid":41,"lease_id":"__OLD_LEASE__","active_version":"0.283.0","active_build":"__OLD_IDENTITY__"}}}'
+        printf '%s\n' '{"success":true,"data":{"running":true,"reachable":true,"fresh":false,"active_jobs":1,"state":{"address":"__ADDRESS__","pid":41,"lease_id":"__OLD_LEASE__","service_manager":"systemd","active_version":"0.283.0","active_build":"__OLD_IDENTITY__"}}}'
         ;;
     esac
     ;;
@@ -326,7 +311,6 @@ fn render(template: &str, replacements: &[(&str, &str)]) -> String {
 /// has stopped it.
 fn connected_runner_with_re_adoptable_job(
     home: &tempfile::TempDir,
-    service_managed: bool,
     re_adoptable: bool,
     new_pid: u32,
 ) -> RestartFixture {
@@ -356,7 +340,6 @@ fn connected_runner_with_re_adoptable_job(
             runner_job_projection: None,
         },
         home.path().join("remote-daemon-lease"),
-        !service_managed,
         re_adoptable,
         new_pid,
     );
@@ -417,7 +400,6 @@ fn connected_runner_with_re_adoptable_job(
             "homeboy_path": homeboy,
             "workspace_root": home.path(),
             "policy": { "allow_raw_exec": true },
-            "service_managed": service_managed,
         })
         .to_string(),
         false,
@@ -464,8 +446,6 @@ fn connected_runner_with_re_adoptable_job(
         serde_json::to_vec(&previous).expect("serialize connected session"),
     )
     .expect("persist connected session");
-    crate::admission_fence::record_admitted_job(RUNNER, &job_id)
-        .expect("the stopped lease admitted the job");
     assert_eq!(
         crate::connection::read_session(RUNNER)
             .expect("route job")
@@ -632,7 +612,7 @@ fn seed_release_upgrade(home: &tempfile::TempDir, fixture: &RestartFixture) -> (
 #[test]
 fn upgrade_under_gate_load_converges_without_cancelling_the_gate() {
     crate::test_support::with_isolated_home(|home| {
-        let fixture = connected_runner_with_re_adoptable_job(home, false, true, NEW_PID);
+        let fixture = connected_runner_with_re_adoptable_job(home, true, NEW_PID);
         let (promoted, promoted_log) = seed_release_upgrade(home, &fixture);
         let (updated, skipped) =
             crate::upgrade_runners::upgrade_configured_runners(Some(NEW_IDENTITY), &[], &[], None)
@@ -650,43 +630,23 @@ fn upgrade_under_gate_load_converges_without_cancelling_the_gate() {
             promoted.to_str()
         );
 
-        // The exact old lease was stopped, then ensure-running started the
-        // daemon again on the same HOMEBOY_DAEMON_STATE_DIR.
+        // The unit was repointed and restarted on the same state directory; the
+        // controller itself neither stopped the daemon nor started one.
         let state_dir = expected_state_dir();
         let invocations = daemon_invocations(&promoted_log);
-        let stop = invocations
-            .iter()
-            .position(|(_, argv)| argv == &format!("daemon stop --lease-id {OLD_LEASE}"))
-            .unwrap_or_else(|| panic!("old lease was not stopped: {invocations:?}"));
-        let ensure = invocations
-            .iter()
-            .position(|(_, argv)| argv.starts_with("daemon ensure-running"))
-            .unwrap_or_else(|| panic!("ensure-running was not called: {invocations:?}"));
-        assert!(stop < ensure, "the old lease stops before the restart");
-        assert_eq!(
+        assert!(
             invocations
                 .iter()
-                .filter(|(_, argv)| argv.starts_with("daemon ensure-running"))
-                .count(),
-            1
-        );
-        assert!(
-            !invocations[ensure].1.contains("--replacement-operation-id"),
-            "an in-place restart is not a daemon replacement: {invocations:?}"
-        );
-        assert!(
-            invocations.iter().all(|(dir, _)| dir == &state_dir),
-            "every daemon command used the one state dir {state_dir}: {invocations:?}"
+                .all(|(dir, argv)| dir == &state_dir && argv.starts_with("daemon status")),
+            "{invocations:?}"
         );
         assert_eq!(
             std::fs::read_to_string(&fixture.lease_file).expect("lease"),
             NEW_LEASE
         );
         assert_single_state_dir();
-        assert!(
-            !fixture.systemctl_log.exists(),
-            "a direct runner never touches a service unit"
-        );
+        let systemctl = std::fs::read_to_string(&fixture.systemctl_log).expect("systemctl log");
+        assert!(systemctl.contains("--user start homeboy-runner.service"));
 
         let session = crate::connection::recorded_session(RUNNER)
             .expect("read session")
@@ -704,7 +664,7 @@ fn upgrade_under_gate_load_converges_without_cancelling_the_gate() {
 #[test]
 fn upgrade_defers_the_restart_while_a_job_would_not_be_re_adopted() {
     crate::test_support::with_isolated_home(|home| {
-        let fixture = connected_runner_with_re_adoptable_job(home, false, false, NEW_PID);
+        let fixture = connected_runner_with_re_adoptable_job(home, false, NEW_PID);
         let (promoted, promoted_log) = seed_release_upgrade(home, &fixture);
         let (updated, skipped) =
             crate::upgrade_runners::upgrade_configured_runners(Some(NEW_IDENTITY), &[], &[], None)
@@ -752,7 +712,7 @@ fn upgrade_defers_the_restart_while_a_job_would_not_be_re_adopted() {
 #[test]
 fn service_refresh_repoints_and_restarts_the_unit_in_place_and_keeps_its_re_adoptable_job() {
     crate::test_support::with_isolated_home(|home| {
-        let fixture = connected_runner_with_re_adoptable_job(home, true, true, NEW_PID);
+        let fixture = connected_runner_with_re_adoptable_job(home, true, NEW_PID);
         let promoted = home.path().join("promoted-homeboy");
         std::fs::copy(&fixture.homeboy, &promoted).expect("promote binary");
 
@@ -827,8 +787,7 @@ fn service_refresh_repoints_and_restarts_the_unit_in_place_and_keeps_its_re_adop
         assert!(
             invocations
                 .iter()
-                .all(|(_, argv)| !argv.starts_with("daemon stop")
-                    && !argv.starts_with("daemon ensure-running")),
+                .all(|(_, argv)| argv.starts_with("daemon status")),
             "the service restart interrupts nothing: {invocations:?}"
         );
         assert!(
@@ -988,8 +947,7 @@ fn assert_service_refresh(case: SharedService) {
             publish("controller-b", &[bytes.as_slice(), b"rebuilt"].concat())
         };
         let process = ServiceProcess::spawn(&running);
-        let fixture =
-            connected_runner_with_re_adoptable_job(home, true, !case.busy, process.0.id());
+        let fixture = connected_runner_with_re_adoptable_job(home, !case.busy, process.0.id());
         // Another controller already moved the service to the new build.
         std::fs::write(&fixture.lease_file, NEW_LEASE).unwrap();
         if case.connected {

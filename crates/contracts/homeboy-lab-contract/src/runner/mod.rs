@@ -187,39 +187,6 @@ pub fn runner_optional_capabilities() -> Vec<LabCapabilityVersion> {
     .collect()
 }
 
-/// Capability id for `daemon ensure-running --replacement-operation-id`.
-pub const DAEMON_ENSURE_RUNNING_OPERATION_ID_CAPABILITY: &str =
-    "daemon-ensure-running-operation-id";
-
-/// The conditionally-needed daemon recovery contracts a runner may advertise.
-///
-/// These are NOT part of [`required_lab_handoff_capabilities`]: they are
-/// recovery contracts negotiated only when a controller must repair a remote
-/// daemon, not admission requirements every ordinary handoff needs. A runner
-/// that omits them can still execute work; controllers that need the recovery
-/// path require the typed capability. Keep these names protocol-focused.
-pub fn daemon_recovery_capabilities() -> Vec<LabCapabilityVersion> {
-    [DAEMON_ENSURE_RUNNING_OPERATION_ID_CAPABILITY]
-        .into_iter()
-        .map(|id| LabCapabilityVersion {
-            id: id.to_string(),
-            version: 1,
-        })
-        .collect()
-}
-
-/// Decide whether a remote daemon advertises a recovery capability.
-pub fn daemon_recovery_capability_advertised(
-    advertised: Option<&[LabCapabilityVersion]>,
-    capability_id: &str,
-) -> bool {
-    advertised.is_some_and(|capabilities| {
-        capabilities
-            .iter()
-            .any(|capability| capability.id == capability_id)
-    })
-}
-
 /// Runtime provenance and wire contract advertised by a Lab participant.
 /// Build provenance is informational unless exact-build policy is requested.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -583,49 +550,5 @@ mod capability_handshake_tests {
                 "{name}"
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod daemon_recovery_capability_tests {
-    use super::*;
-
-    #[test]
-    fn recovery_capabilities_stay_out_of_the_admission_handshake() {
-        let recovery = daemon_recovery_capabilities();
-        let ids: BTreeSet<_> = recovery
-            .iter()
-            .map(|capability| capability.id.as_str())
-            .collect();
-
-        let handoff_capabilities = required_lab_handoff_capabilities();
-        let handoff: BTreeSet<_> = handoff_capabilities
-            .iter()
-            .map(|capability| capability.id.as_str())
-            .collect();
-        assert!(
-            ids.is_disjoint(&handoff),
-            "recovery capabilities must not leak into the admission handshake"
-        );
-    }
-
-    #[test]
-    fn recovery_capability_requires_typed_advertisement() {
-        let advertised: [LabCapabilityVersion; 1] = [LabCapabilityVersion {
-            id: DAEMON_ENSURE_RUNNING_OPERATION_ID_CAPABILITY.to_string(),
-            version: 1,
-        }];
-        assert!(daemon_recovery_capability_advertised(
-            Some(advertised.as_slice()),
-            DAEMON_ENSURE_RUNNING_OPERATION_ID_CAPABILITY,
-        ));
-        assert!(!daemon_recovery_capability_advertised(
-            Some(&[]),
-            DAEMON_ENSURE_RUNNING_OPERATION_ID_CAPABILITY,
-        ));
-        assert!(!daemon_recovery_capability_advertised(
-            None,
-            DAEMON_ENSURE_RUNNING_OPERATION_ID_CAPABILITY,
-        ));
     }
 }

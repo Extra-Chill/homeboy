@@ -495,7 +495,7 @@ fn diagnose_reads_a_finished_workflow_cook_item_as_its_cook() {
         let run_id = "wf-import-findings-loop-264a174f0248-cook-i1-n3-a1";
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("submit plan");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_id"] = json!(run_id);
+            record.set_cook_id_for_test(run_id);
             record.runner_phase_for_test().pre_execution_failure = Some(json!({
                 "phase": "worktree_provider_lookup",
                 "error_code": "validation.invalid_argument",
@@ -646,7 +646,7 @@ fn continuation_lost_to_runner_build_skew_diagnoses_as_version_skew() {
         let run_id = "run-cli-continuation-build-skew";
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("submit plan");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_id"] = json!("cook-build-skew");
+            record.set_cook_id_for_test("cook-build-skew");
             record.runner_phase_for_test().pre_execution_failure = Some(json!({
                 "phase": "pre_provider",
                 "error_code": "internal.unexpected",
@@ -749,7 +749,7 @@ fn continuation_policy_failure_diagnoses_declared_cause_and_dead_end() {
             "deepest_cause": homeboy::agents::agent_task_service::terminal_continuation_declared_cause(&error),
         });
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_id"] = json!("cook-policy-failure");
+            record.set_cook_id_for_test("cook-policy-failure");
             record.metadata["cook_controller_failure"] = diagnostic.clone();
         })
         .expect("record continuation failure");
@@ -853,7 +853,7 @@ fn historical_cook_snapshot_failure_projects_lifecycle_admission() {
         )
         .expect("record snapshot failure");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_id"] = serde_json::json!("cook-snapshot-parent");
+            record.set_cook_id_for_test("cook-snapshot-parent");
             record
                 .runner_phase_for_test()
                 .pre_execution_failure
@@ -2999,7 +2999,7 @@ fn diagnose_names_an_over_budget_gate_hold_as_the_root_cause() {
             .unwrap();
         let now = chrono::Utc::now();
         agent_task_lifecycle::rewrite_record_for_test(run, |record| {
-            record.metadata["cook_id"] = json!(cook);
+            record.set_cook_id_for_test(cook);
             record.set_state_for_test(RunExecutionState::CandidateRecoverable);
             record.set_cook_continuation_for_test(Some(
                 agent_task_lifecycle::CookContinuation::claimed_by_this_process_for_test(cook),
@@ -4169,7 +4169,7 @@ fn admission_failure_driver_exit_leaves_no_running_row() {
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("attempt");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.set_state_for_test(RunExecutionState::Failed);
-            record.metadata["cook_id"] = json!(cook_id);
+            record.set_cook_id_for_test(cook_id);
         })
         .expect("admission failure");
 
@@ -5497,7 +5497,7 @@ fn queued_diagnosis_and_recovery_agree_on_driver_ownership() {
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 record.updated_at = Some("2020-01-01T00:00:00Z".into());
                 record.submitted_at = "2020-01-01T00:00:00Z".into();
-                record.metadata["cook_id"] = json!(cook_id);
+                record.set_cook_id_for_test(cook_id);
                 if lab {
                     record.set_runner_binding_for_test(Some("homeboy-lab"), None);
                     record.set_runner_execution_for_test(
@@ -5590,7 +5590,7 @@ fn running_cook_status_shows_execution_step_runner_wait() {
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).unwrap();
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.set_state_for_test(RunExecutionState::Running);
-            record.metadata["cook_id"] = json!(cook_id);
+            record.set_cook_id_for_test(cook_id);
             record.set_runner_binding_for_test(Some("homeboy-lab"), None);
             record.set_current_execution_intent_for_test(&intent_id);
         })
@@ -8199,7 +8199,7 @@ fn competing_retry_run_consumers_dispatch_a_queued_cook_replacement_exactly_once
         let record = agent_task_lifecycle::reconcile_status(&replacement.record.run_id)
             .expect("read replacement record");
         assert_eq!(record.retry_of(), Some(source_run_id));
-        assert_eq!(record.metadata["cook_id"], cook_id);
+        assert_eq!(record.cook_id(), Some(cook_id));
         assert_eq!(
             Some(record.execution_step_process().unwrap().intent_id.as_str()),
             replacement.record.current_execution_intent_id()
@@ -9698,7 +9698,7 @@ fn recover_stale_undeclared_attempt_performs_its_missions_next_step() {
         let dead_pid = owner.id();
         owner.wait().expect("reap owner");
         agent_task_lifecycle::rewrite_record_for_test(stale, |record| {
-            record.metadata["cook_id"] = json!(cook_id);
+            record.set_cook_id_for_test(cook_id);
             record.set_runner_pid_for_test(dead_pid);
         })
         .expect("stale attempt fixture");

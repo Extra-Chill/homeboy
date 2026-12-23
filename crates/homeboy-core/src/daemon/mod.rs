@@ -85,8 +85,8 @@ mod workflow_notify;
 pub use artifact_download::ArtifactDownload;
 pub use control::{
     artifact_content_url, attest_absent, ensure_running, ensure_running_current_build,
-    ensure_running_with_replacement_operation, fetch_artifact_to_path, restart_service_managed,
-    ArtifactFetchOutcome, DaemonAttestAbsentResult,
+    fetch_artifact_to_path, restart_service_managed, ArtifactFetchOutcome,
+    DaemonAttestAbsentResult,
 };
 use daemon_lease::{
     daemon_state_identity, freshness_report_from_validation, validate_lease_file,

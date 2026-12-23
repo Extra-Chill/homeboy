@@ -478,37 +478,6 @@ fn restart_in_place(lease_id: &str) -> Result<()> {
     }
 }
 
-/// The optional controller operation id is intentionally additive. Existing
-/// callers retain the historical ensure-running behavior; controller retries
-/// reuse the durable startup token so a lost response cannot create C.
-pub fn ensure_running_with_replacement_operation(
-    addr: &str,
-    replacement_operation_id: Option<&str>,
-) -> Result<DaemonStartResult> {
-    let Some(operation_id) = replacement_operation_id.filter(|id| !id.trim().is_empty()) else {
-        return ensure_running(addr);
-    };
-    parse_bind_addr(addr)?;
-    let _lock = acquire_daemon_operation_lock()?;
-    let status = read_status()?;
-    if let Some(state) = status
-        .state
-        .filter(|state| state.startup_token == operation_id)
-    {
-        if process_is_running(state.pid) {
-            return Ok(DaemonStartResult {
-                pid: state.pid,
-                address: state.address,
-                state_path: state.state_path,
-                lease_id: state.lease_id,
-            });
-        }
-    }
-    // The startup token is persisted in the daemon lease before the response is
-    // emitted, making response-loss replay converge on the same live daemon.
-    start_or_return_live_unlocked_with_startup_token(addr, operation_id)
-}
-
 /// What `daemon recover --attest-absent` terminalized, and why it was allowed.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DaemonAttestAbsentResult {
@@ -633,13 +602,7 @@ where
 /// does not take that lock: it uses the owner lock, allowing this parent to wait
 /// for lease publication without a parent/child startup deadlock.
 fn start_or_return_live_unlocked(addr: &str) -> Result<DaemonStartResult> {
-    start_or_return_live_unlocked_with_startup_token(addr, &uuid::Uuid::new_v4().to_string())
-}
-
-fn start_or_return_live_unlocked_with_startup_token(
-    addr: &str,
-    startup_token: &str,
-) -> Result<DaemonStartResult> {
+    let startup_token = uuid::Uuid::new_v4().to_string();
     super::service_manager::refuse_managed_spawn()?;
     let idle_timeout =
         super::lifetime::launch_idle_timeout(super::lifetime::DEFAULT_IDLE_TIMEOUT_SECS)?;
@@ -647,7 +610,7 @@ fn start_or_return_live_unlocked_with_startup_token(
         read_status,
         try_acquire_daemon_owner_lock,
         stop_stale_daemon_for_start,
-        || spawn_and_wait_for_lease_attempt(addr, startup_token, idle_timeout, true, Vec::new()),
+        || spawn_and_wait_for_lease_attempt(addr, &startup_token, idle_timeout, true, Vec::new()),
         || thread::sleep(SERVICE_MANAGED_RESTART_POLL),
         SERVICE_MANAGED_RESTART_POLLS,
     )
