@@ -4,6 +4,15 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.13] - 2026-12-23
+
+### Changed
+- repository, controller and fanout identity as typed fields
+- start the next ordered child as soon as a merge is confirmed
+
+### Fixed
+- stop a finished preview phase waiting for its heartbeat
+
 ## [0.565.12] - 2026-12-23
 
 ### Fixed
