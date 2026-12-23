@@ -35,12 +35,18 @@ fn is_transient_github_failure(stderr: &str) -> bool {
         "HTTP 502",
         "HTTP 503",
         "HTTP 504",
+        // What `gh` prints in place of a DNS failure.
+        "error connecting to ",
         // Go net/http faults `gh` reports when GitHub is unreachable.
         "TLS handshake timeout",
         "i/o timeout",
         "Client.Timeout exceeded",
         "connection reset by peer",
         "connection refused",
+        "connection timed out",
+        "operation timed out",
+        "network is unreachable",
+        "no route to host",
         "unexpected EOF",
     ]
     .iter()
@@ -413,16 +419,24 @@ impl GhClient {
         command
     }
 
+    /// The one place a failed `gh` becomes an error. A transient GitHub failure
+    /// is marked retryable, so callers never match message text.
     fn command_failed(&self, action: &str, output: Output) -> Error {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let transient = is_transient_github_failure(&stderr);
         let mut combined = if stderr.is_empty() { stdout } else { stderr };
         for (key, value) in &self.env {
             if key.ends_with("TOKEN") && !value.is_empty() {
                 combined = combined.replace(value, "[REDACTED]");
             }
         }
-        Error::git_command_failed(format!("{action} failed: {combined}"))
+        let error = Error::git_command_failed(format!("{action} failed: {combined}"));
+        if transient {
+            error.with_retryable(true)
+        } else {
+            error
+        }
     }
 }
 
@@ -899,7 +913,8 @@ mod tests {
         assert!(evidence.contains("[REDACTED]"));
     }
 
-    /// A GitHub server or network fault is retried; a client error fails at once.
+    /// A GitHub server or network fault is retried, and stays marked retryable
+    /// once the retries run out; a client error fails at once.
     #[test]
     fn transient_github_failures_retry_and_client_errors_do_not() {
         let fixture = tempfile::tempdir().unwrap();
@@ -907,7 +922,7 @@ mod tests {
         homeboy_test_support::write_executable(
             &fixture.path().join("gh"),
             format!(
-                "#!/bin/sh\necho x >> {calls}\nn=0\nwhile read -r _; do n=$((n+1)); done < {calls}\ncase \"$1:$n\" in\n  flaky:1) echo 'GraphQL: Something went wrong while executing your query on 2026-11-20T23:58:21Z.' >&2; exit 1;;\n  flaky:2) echo 'HTTP 502: Bad Gateway' >&2; exit 1;;\n  flaky:3) echo 'Post \"https://api.github.com/graphql\": net/http: TLS handshake timeout' >&2; exit 1;;\n  flaky:*) echo https://github.com/o/r/pull/7;;\n  *) echo 'GraphQL: Could not resolve to a Repository' >&2; exit 1;;\nesac\n",
+                "#!/bin/sh\necho x >> {calls}\nn=0\nwhile read -r _; do n=$((n+1)); done < {calls}\ncase \"$1:$n\" in\n  flaky:1) echo 'GraphQL: Something went wrong while executing your query on 2026-11-20T23:58:21Z.' >&2; exit 1;;\n  flaky:2) echo 'HTTP 502: Bad Gateway' >&2; exit 1;;\n  flaky:3) echo 'Post \"https://api.github.com/graphql\": net/http: TLS handshake timeout' >&2; exit 1;;\n  flaky:*) echo https://github.com/o/r/pull/7;;\n  offline:*) printf 'error connecting to api.github.com\\ncheck your internet connection or https://githubstatus.com\\n' >&2; exit 1;;\n  *) echo 'GraphQL: Could not resolve to a Repository' >&2; exit 1;;\nesac\n",
                 calls = homeboy_engine_primitives::shell::quote_path(&calls.to_string_lossy()),
             ),
             0o755,
@@ -924,7 +939,12 @@ mod tests {
         std::fs::remove_file(&calls).unwrap();
         let error = client.run(&["missing".into()]).unwrap_err();
         assert!(error.message.contains("Could not resolve"), "{error:?}");
+        assert_eq!(error.retryable, None);
         assert_eq!(count(), 1);
+        std::fs::remove_file(&calls).unwrap();
+        let error = client.run(&["offline".into()]).unwrap_err();
+        assert_eq!(error.retryable, Some(true), "{error:?}");
+        assert_eq!(count(), 4);
     }
 
     #[cfg(target_os = "linux")]
