@@ -4,6 +4,15 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.26] - 2026-12-23
+
+### Changed
+- terminal failure and stale-run evidence as typed fields
+
+### Fixed
+- tell agents how to wait for background work
+- report a detached Cook as launched when its step starts first
+
 ## [0.565.25] - 2026-12-23
 
 ### Fixed
