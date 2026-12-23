@@ -1,7 +1,7 @@
 //! Runner unit health: one read-only probe of the runner's systemd unit, the
 //! incident it implies, and one notification per incident (#18538).
 //!
-//! The controller daemon observes every service-managed runner once per
+//! The controller daemon observes every SSH runner once per
 //! orchestration tick. A unit that failed, keeps restarting, or a runner that
 //! stays unreachable past [`UNREACHABLE_BOUND`] opens an incident, announced
 //! once through the operations default transport; a running unit closes it
@@ -238,11 +238,11 @@ fn persist(runner_id: &str, health: &RunnerUnitHealth) -> Result<()> {
     std::fs::rename(&staged, &path).map_err(io)
 }
 
-/// Observe every service-managed SSH runner and announce its transitions.
+/// Observe every SSH runner's unit and announce its transitions.
 pub fn observe_service_runner_health(now_ms: u64) -> Result<()> {
     for runner in list()?
         .into_iter()
-        .filter(|runner| runner.settings.service_managed)
+        .filter(|runner| runner.kind == RunnerKind::Ssh)
     {
         let probe = match resolve_ssh_runner(&runner) {
             Ok(Some((_, _, client))) => probe_unit_state(&client),
@@ -271,7 +271,7 @@ impl homeboy_core::daemon::runner_health::RunnerHealthProvider for ServiceRunner
     }
 }
 
-/// Let the daemon's orchestration tick observe service-managed runners.
+/// Let the daemon's orchestration tick observe SSH runners.
 pub fn register_runner_health_provider() {
     homeboy_core::daemon::runner_health::register_runner_health_provider(Box::new(
         ServiceRunnerHealth,

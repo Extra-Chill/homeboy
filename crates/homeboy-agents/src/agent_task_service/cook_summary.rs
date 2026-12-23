@@ -69,13 +69,11 @@ pub(crate) fn cook_summary_with_attempts(
 ) -> CookSummary {
     let mut summary = project_summary(record);
     summary.attempts = if attempts.is_empty() {
-        let attempt = record
-            .metadata
-            .get("cook_attempt")
-            .and_then(Value::as_u64)
-            .and_then(|attempt| u32::try_from(attempt).ok())
-            .unwrap_or(1);
-        vec![attempt_line(attempt, record, true)]
+        vec![attempt_line(
+            record.cook_attempt().unwrap_or(1),
+            record,
+            true,
+        )]
     } else {
         attempts
             .iter()
@@ -94,7 +92,7 @@ fn cook_attempt_records(
     store: &AgentTaskLifecycleStore,
     record: &AgentTaskRunRecord,
 ) -> Vec<(u32, AgentTaskRunRecord)> {
-    let Some(cook_id) = record.metadata.get("cook_id").and_then(Value::as_str) else {
+    let Some(cook_id) = record.cook_id() else {
         return Vec::new();
     };
     let Ok(index) = crate::agent_task_lifecycle::cook_index_in_store(store, cook_id) else {
@@ -318,7 +316,7 @@ fn notification_line(
     store: &AgentTaskLifecycleStore,
     record: &AgentTaskRunRecord,
 ) -> Option<String> {
-    let cook_id = record.metadata.get("cook_id").and_then(Value::as_str)?;
+    let cook_id = record.cook_id()?;
     let outcome = store
         .read_cook_notification_outcome(cook_id)
         .ok()

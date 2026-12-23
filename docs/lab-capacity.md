@@ -128,8 +128,7 @@ shared with other jobs, not attributed to this job alone.
 
 ## Weighted gate admission
 
-Without a reserved gate lane, a Lab gate reserves CPU weight on its runner, not
-just one child slot. The controller declares the gate's weight in
+A Lab gate reserves CPU weight on its runner, not just one child slot. The controller declares the gate's weight in
 `HOMEBOY_LAB_GATE_CPU_WEIGHT` on each submission, with its source in
 `HOMEBOY_LAB_GATE_WEIGHT_SOURCE` and, for light gates, `HOMEBOY_LAB_GATE_LIGHT=1`.
 The weight comes from one model that local admission also uses:
@@ -176,8 +175,7 @@ admission records `cpu_weight` and `weight_source` in its gate's
 Preflight-only gate jobs (Cook toolchain and gate-environment readiness probes)
 never run the gate command. The controller submits them with
 `HOMEBOY_RUNNER_ADMISSION_CLASS=readiness` and no CPU weight. The daemon admits
-them outside full gate admission: they ignore gate slots, the runner
-concurrency limit, gate CPU weight, and bulk CPU/IO pressure, and they do not
+them outside full gate admission: they ignore the runner concurrency limit, gate CPU weight, and bulk CPU/IO pressure, and they do not
 count against any of these. They keep the memory pressure check. At most two
 readiness jobs hold a child at once; others wait with
 `pending_admission_reason: readiness_slot`.
@@ -187,28 +185,6 @@ requirements, package artifacts, and gate environment (including the
 environment features it requires) is reused for 30 minutes across admission
 retries and attempts. No new Lab job is submitted. Each reuse is recorded on
 the Cook's run as an `agent_task_gate_preflight_reuse` artifact (Refs #20123).
-
-## Reserved gate lane
-
-Set `HOMEBOY_LAB_GATE_RESERVE=<n>` in the executing daemon environment to reserve
-the last `n` CPU ids in its allowed affinity mask. The count is clamped to leave
-at least one CPU for steps. Unset, invalid, or zero values preserve legacy behavior.
-Step slices exclude the reserve even without a configured step concurrency limit.
-
-Direct jobs already recorded with kind `runner.exec` use this lane (including
-Cook promotion gates); workflow steps remain on step permits. Direct children
-are pinned to disjoint shares of the reserved mask. Set
-`HOMEBOY_LAB_GATE_SLOTS=<k>` to bound concurrent gates independently of CPU count
-and the ordinary runner concurrency limit. It defaults to 1 and is clamped to
-1 through the reserve size. Each admitted gate takes the lowest free slot index;
-its durable child reservation records that index atomically with admission.
-Reservations count before spawn and survive daemon restart. Finishing a gate
-frees its slot for reuse. Gates retain the
-memory pressure check but ignore host CPU PSI, load, and IO pressure. A full lane
-reports `pending_resource_admission` with `pending_admission_reason: gate_slot`.
-The daemon `/capacity` response includes `gate_reserve.reserved_cpus`,
-`slots`, `active` (entries with `slot`, `cpus`, and `job_id`), and `queued_slots`
-(accepted gates not yet holding a child reservation).
 
 ## Controller execution steps
 
@@ -234,7 +210,7 @@ about once a minute, or opts in at submission with the envelope metadata flag
 `queued_owner_heartbeat: true`. If an opted-in job is still queued after
 `queued_owner_deadline_ms` (30 minutes) without a heartbeat, the client is gone.
 The daemon cancels the job with reason `queued_owner_abandoned`, which frees its
-queue position and `queued_slots` entry. `/capacity` reports each opted-in
+queue position and `queued_work` entry. `/capacity` reports each opted-in
 job's silence in `queued_owner_heartbeat_age_ms`. Detached handoffs and older
 clients never opt in, and their queued jobs keep the no-deadline policy.
 

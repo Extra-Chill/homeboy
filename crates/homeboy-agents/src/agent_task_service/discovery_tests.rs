@@ -103,14 +103,14 @@ fn terminal_transition_settles_cook_observations_and_span() {
             std::fs::create_dir_all(store.cook_dir(&cook)).unwrap();
             std::fs::write(store.cook_dir(&cook).join("recipe.json"), "{}").unwrap();
             for id in [&cook, &attempt] {
-                store
-                    .write_record(&record(
-                        id,
-                        lifecycle,
-                        "2026-01-01T00:00:00Z",
-                        json!({"cook_id":cook, "cook_progress":{"phase":"terminal"}}),
-                    ))
-                    .unwrap();
+                let mut record = record(
+                    id,
+                    lifecycle,
+                    "2026-01-01T00:00:00Z",
+                    json!({"cook_progress":{"phase":"terminal"}}),
+                );
+                record.set_cook_id_for_test(&cook);
+                store.write_record(&record).unwrap();
             }
             store.record_cook_attempt(&cook, 1, &attempt).unwrap();
             if status == "published" {
@@ -208,16 +208,14 @@ fn admission_loads_terminal_cook_parent_outside_active_set() {
                 json!({}),
             ))
             .unwrap();
-        store
-            .write_record(&record(
-                "attempt",
-                "running",
-                "2000-01-01T00:00:00Z",
-                json!({
-                    "cook_id": "parent", "runner_id": "lab", "runner_job_id": "old-job"
-                }),
-            ))
-            .unwrap();
+        let mut attempt = record(
+            "attempt",
+            "running",
+            "2000-01-01T00:00:00Z",
+            json!({ "runner_id": "lab", "runner_job_id": "old-job" }),
+        );
+        attempt.set_cook_id_for_test("parent");
+        store.write_record(&attempt).unwrap();
         let (active, _) = store.read_active_records().unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].run_id, "attempt");

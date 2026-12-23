@@ -266,7 +266,7 @@ fn open_transport(
         version: Some(owner.homeboy_version.clone()),
         build_identity: owner.homeboy_build_identity.clone(),
         inspected_freshness: None,
-        adopted_replaced_lease: None,
+        service_managed: true,
     };
     let session_path = session_path(runner_id)?;
     let connection_daemon::RemoteDaemonConnection {
@@ -279,13 +279,11 @@ fn open_transport(
     } = connect_remote_daemon(connection_daemon::RemoteDaemonConnectRequest {
         owner_bound,
         server: &server,
-        homeboy: "",
         daemon,
         expected_version: &owner.homeboy_version,
         expected_identity: owner.homeboy_build_identity.as_deref().unwrap_or(""),
         runner_id,
         session_path: &session_path,
-        unresponsive_recovery: None,
     })
     .map_err(|report| report_error(runner_id, report.0))?;
     Ok(RunnerSession {
@@ -392,7 +390,7 @@ mod tests {
     ) -> RunnerConnectReport {
         let (mut report, _) = failed_connect(
             "runner-a",
-            PathBuf::from("/tmp/session.json"),
+            std::path::PathBuf::from("/tmp/session.json"),
             kind,
             message.to_string(),
         );

@@ -286,12 +286,6 @@ pub(super) fn exec_via_daemon(
         },
         job,
         |job| {
-            if accepted_session.is_some() {
-                crate::admission_fence::record_admitted_job(&runner.id, &job.id.to_string())?;
-            }
-            Ok(())
-        },
-        |job| {
             if let Some(run_id) = run_id.as_deref() {
                 let token = uuid::Uuid::new_v4().to_string();
                 let store = lease_store

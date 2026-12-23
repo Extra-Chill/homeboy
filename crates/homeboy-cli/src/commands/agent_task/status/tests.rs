@@ -165,7 +165,7 @@ fn cook_owned_generic_lab_replay_status_has_no_lab_action() {
         agent_task_lifecycle::submit_plan(&plan, Some("cook-owned-generic-lab-replay"))
             .expect("persist generic replay");
         agent_task_lifecycle::rewrite_record_for_test("cook-owned-generic-lab-replay", |record| {
-            record.metadata["cook_id"] = json!("cook-owned-generic-lab-replay");
+            record.set_cook_id_for_test("cook-owned-generic-lab-replay");
         })
         .expect("mark replay Cook-owned");
         agent_task_lifecycle::record_pre_execution_failure(

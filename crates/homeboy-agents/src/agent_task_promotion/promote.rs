@@ -2618,7 +2618,7 @@ fn run_promotion_gates_inner(
                     root.to_path_buf(),
                 )
                 .read_record_bounded(run_id)
-                .is_ok_and(|record| record.metadata["cook_id"].is_string())
+                .is_ok_and(|record| record.cook_id().is_some())
             })
         })
     });

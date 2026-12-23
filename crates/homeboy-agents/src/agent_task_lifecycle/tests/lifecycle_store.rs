@@ -887,7 +887,7 @@ fn cook_index_lives_only_in_the_store_and_survives_reopen() {
 
     for run_id in [first_run, latest_run] {
         let mut run = record(&store, run_id, "projection-reopen");
-        run.metadata["cook_id"] = json!(cook_id);
+        run.set_cook_id_for_test(cook_id);
         store.write_record(&run).unwrap();
     }
     store.record_cook_attempt(cook_id, 1, first_run).unwrap();

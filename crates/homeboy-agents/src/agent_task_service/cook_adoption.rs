@@ -1160,12 +1160,7 @@ pub(super) fn resolve_adoption_target_with_attempt_in_stores(
 
     if lifecycle_store.record_exists(cook_or_run_id)? {
         let record = lifecycle_store.read_record(cook_or_run_id)?;
-        let cook_id = record
-            .metadata
-            .get("cook_id")
-            .and_then(Value::as_str)
-            .unwrap_or(cook_or_run_id)
-            .to_string();
+        let cook_id = record.cook_id().unwrap_or(cook_or_run_id).to_string();
         return Ok((record, recipe_store.load_recipe(&cook_id)?));
     }
 

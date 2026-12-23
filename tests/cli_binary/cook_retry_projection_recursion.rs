@@ -67,10 +67,9 @@ fn missing_transport_child_projection_resolves_without_recursion_or_provider_dis
             .submit_plan_with_runtime_admission(&plan, run_id, |_| Ok(serde_json::json!({})))
             .expect("persist lifecycle attempt");
         store
-            .mutate_record(run_id, |record| {
+            .rewrite_record_for_test(run_id, |record| {
                 record.set_state_for_test(RunExecutionState::Failed);
-                record.metadata["cook_id"] = serde_json::json!(cook_id);
-                record.metadata["cook_attempt"] = serde_json::json!(1);
+                record.set_cook_membership_for_test(cook_id, 1);
                 record.metadata["provider_executions"] =
                     serde_json::json!([{ "state": "succeeded" }]);
                 true
@@ -304,9 +303,8 @@ fn exercise_historical_runtime_retry(compatible_binary: &str, expected_identity_
         .metadata[homeboy::core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]
         .clone();
     store
-        .mutate_record(&run_id, |record| {
-            record.metadata["cook_id"] = serde_json::json!(cook_id);
-            record.metadata["cook_attempt"] = serde_json::json!(1);
+        .rewrite_record_for_test(&run_id, |record| {
+            record.set_cook_membership_for_test(cook_id, 1);
             true
         })
         .expect("bind source lifecycle record to Cook");

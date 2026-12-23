@@ -2490,10 +2490,8 @@ where
                 existing,
             );
         controller_pre_execution_recovery = execution_runner_id.is_none() && pre_execution_recovery;
-        for key in ["cook_id", "cook_attempt", "cook_progress"] {
-            if let Some(value) = existing.metadata.get(key) {
-                record.metadata[key] = value.clone();
-            }
+        if let Some(progress) = existing.metadata.get("cook_progress") {
+            record.metadata["cook_progress"] = progress.clone();
         }
         record.set_cook_declaration(existing.cook_declaration());
         if !replaces_control_plane_submission {
@@ -2563,6 +2561,16 @@ where
         }
         if let Some(retry) = &retry {
             record.set_retry_lineage(write, Some(retry.lineage.clone()));
+            // The attempt number follows when the Cook registers the run.
+            if let Some(preparation) = &retry.preparation {
+                record.set_cook_membership(
+                    write,
+                    Some(super::CookMembership {
+                        cook_id: preparation.cook_id.clone(),
+                        attempt: None,
+                    }),
+                );
+            }
         }
         if let Some(existing) = &existing {
             // A runner re-submitting a retry must not erase its lineage. It is
@@ -3647,10 +3655,7 @@ pub fn record_cook_terminal_result_with_reason_in_store(
         let mut outcome = RunExecutionState::Unknown;
         let mut cook_id = run_id.clone();
         let committed = lifecycle_store.mutate_record(&run_id, |record| {
-            cook_id = record.metadata["cook_id"]
-                .as_str()
-                .unwrap_or(&run_id)
-                .to_owned();
+            cook_id = record.cook_id().unwrap_or(&run_id).to_owned();
             outcome = super::cook_run_state::admitted_state(
                 record,
                 cook_terminal_state(record, status, exit_code),
@@ -3686,7 +3691,7 @@ pub fn record_cook_terminal_result_with_reason_in_store(
         record_cook_outcome_span(lifecycle_store, &cook_id, outcome)?;
         Ok::<_, Error>(record)
     })?;
-    let cook_id = record.metadata["cook_id"].as_str().unwrap_or(&run_id);
+    let cook_id = record.cook_id().unwrap_or(&run_id);
     super::cook_baselines::release_terminal_baselines(lifecycle_store, cook_id, &run_id);
     lifecycle_store.project_terminal_record_after_unlock(&run_id)?;
     Ok(record)
@@ -4125,16 +4130,11 @@ pub fn record_detached_cook_supervisor_in_store(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn rewrite_record_for_test<F>(run_id: &str, mut rewrite: F) -> Result<AgentTaskRunRecord>
+pub fn rewrite_record_for_test<F>(run_id: &str, rewrite: F) -> Result<AgentTaskRunRecord>
 where
     F: FnMut(&mut AgentTaskRunRecord),
 {
-    let lifecycle_store = AgentTaskLifecycleStore::from_environment()?;
-    let mut record = lifecycle_store.read_record(&sanitize_run_id(run_id))?;
-    rewrite(&mut record);
-    lifecycle_store.write_record(&record)?;
-    record.revision = lifecycle_store.read_record(&record.run_id)?.revision;
-    Ok(record)
+    AgentTaskLifecycleStore::from_environment()?.rewrite_record_for_test(run_id, rewrite)
 }
 
 /// Inject raw observation metadata for a corruption-recovery fixture.
@@ -4895,9 +4895,7 @@ pub(crate) fn reconcile_terminal_cook_provider_result_in_store(
     let recipe_store =
         crate::agent_task_service::CookRecipeStore::for_lifecycle_store(lifecycle_store);
     let recipe = match record
-        .metadata
-        .get("cook_id")
-        .and_then(Value::as_str)
+        .cook_id()
         .map(|cook_id| recipe_store.load_recipe(cook_id))
         .transpose()?
     {
@@ -5034,12 +5032,10 @@ fn project_cook_alias_view_in_store(
         return;
     };
     project_cook_alias_adoption_in_store(lifecycle_store, record, &index);
-    let metadata = record.ensure_metadata_object();
-    metadata.insert("cook_alias".to_string(), json!(requested_run_id));
-    metadata.insert(
-        "cook_index".to_string(),
-        serde_json::to_value(index).unwrap_or(Value::Null),
-    );
+    record
+        .ensure_metadata_object()
+        .insert("cook_alias".to_string(), json!(requested_run_id));
+    record.cook_index = Some(Box::new(index));
 }
 
 fn converge_resolved_run_in_store(
@@ -5218,9 +5214,7 @@ fn signal_cook_continuation_in_store(
     let state = CookRunState::of(&record);
     if state.recoverable || state.phase == CookRunPhase::Succeeded {
         let recipe_by_cook_id = record
-            .metadata
-            .get("cook_id")
-            .and_then(Value::as_str)
+            .cook_id()
             .map(|cook_id| recipe_store.load_recipe(cook_id))
             .transpose();
         let recipe = match recipe_by_cook_id {
@@ -5490,7 +5484,7 @@ pub fn retry(run_id: &str, requested_run_id: Option<&str>) -> Result<AgentTaskRu
         ));
     }
     let source = lifecycle_store.read_record(&source_run_id)?;
-    if let Some(cook_id) = source.metadata["cook_id"].as_str() {
+    if let Some(cook_id) = source.cook_id() {
         if crate::agent_task_service::CookRecipeStore::for_lifecycle_store(&lifecycle_store)
             .recipe_exists(cook_id)
         {
@@ -5787,11 +5781,9 @@ struct RetrySubmission {
     preparation: Option<crate::agent_task_service::RetryPreparation>,
 }
 
-/// A recipe-owned retry's reservation: the successor's submission metadata, the
-/// recipe dispatch it inherits, and the preparation frozen against its source
-/// attempt.
+/// A recipe-owned retry's reservation: the recipe dispatch the successor
+/// inherits, and the preparation frozen against its source attempt.
 pub(crate) struct RetryReservation {
-    pub metadata: serde_json::Map<String, Value>,
     pub cook_placement: Option<Value>,
     pub preparation: crate::agent_task_service::RetryPreparation,
 }
@@ -5914,7 +5906,7 @@ where
     F: FnOnce(&str) -> Result<Value>,
 {
     let source = lifecycle_store.read_record(&resolve_run_id_in_store(lifecycle_store, run_id)?)?;
-    if let Some(cook_id) = source.metadata["cook_id"].as_str() {
+    if let Some(cook_id) = source.cook_id() {
         let recipes =
             crate::agent_task_service::CookRecipeStore::for_lifecycle_store(lifecycle_store);
         if recipes.recipe_exists(cook_id) && reservation.is_none() {
@@ -6079,13 +6071,12 @@ where
     };
     metadata.insert("retry_requested_at".to_string(), json!(now_timestamp()));
     let preparation = reservation.map(|reservation| {
-        metadata.extend(reservation.metadata);
         lineage.cook_placement = reservation.cook_placement;
         reservation.preparation
     });
     // A Cook retry inherits its mission's routed decision (#19181).
-    let mission_placement = source.metadata["cook_id"]
-        .as_str()
+    let mission_placement = source
+        .cook_id()
         .and_then(|cook_id| {
             crate::agent_task_service::CookRecipeStore::for_lifecycle_store(lifecycle_store)
                 .load_recipe(cook_id)
@@ -6257,7 +6248,7 @@ fn retry_chain_in_store(
 fn successor_requires_force(record: &AgentTaskRunRecord) -> bool {
     if !record.state().is_terminal()
         || record.state() == RunExecutionState::Succeeded
-        || record.metadata["cook_id"].as_str().is_none()
+        || record.cook_id().is_none()
     {
         return true;
     }
@@ -6643,10 +6634,9 @@ pub(crate) fn record_cook_attempt_locked_in_store(
     // Validate both durable ownership projections before changing either one.
     lifecycle_store.validate_cook_index_attempt(&cook_id, attempt, &run_id)?;
     let mut record = lifecycle_store.read_record(&run_id)?;
-    let recorded_cook_id = record.metadata.get("cook_id").and_then(Value::as_str);
-    let recorded_attempt = record.metadata.get("cook_attempt").and_then(Value::as_u64);
+    let recorded_cook_id = record.cook_id();
     if recorded_cook_id.is_some_and(|value| value != cook_id)
-        || recorded_attempt.is_some_and(|value| value != u64::from(attempt))
+        || record.cook_attempt().is_some_and(|value| value != attempt)
     {
         return Err(Error::validation_invalid_argument(
             "run_id",
@@ -6676,10 +6666,16 @@ pub(crate) fn record_cook_attempt_locked_in_store(
     let declaration =
         crate::agent_task_service::cook_declaration_in_store(lifecycle_store, &cook_id)
             .or_else(|| record.cook_declaration());
-    let annotate = |record: &mut AgentTaskRunRecord| {
-        let metadata = record.ensure_metadata_object();
-        metadata.insert("cook_id".to_string(), json!(&cook_id));
-        metadata.insert("cook_attempt".to_string(), json!(attempt));
+    let membership = super::CookMembership {
+        cook_id: cook_id.clone(),
+        attempt: Some(attempt),
+    };
+    let register = |record: &mut AgentTaskRunRecord, write: &SealedWrite| {
+        if record.cook_membership() == Some(&membership) && record.cook_declaration() == declaration
+        {
+            return false;
+        }
+        record.set_cook_membership(write, Some(membership.clone()));
         record.set_cook_declaration(declaration);
         true
     };
@@ -6692,18 +6688,18 @@ pub(crate) fn record_cook_attempt_locked_in_store(
         None
     };
     if let Some(job_id) = inherited_job {
-        annotate(&mut record);
         lifecycle_store.advance_record(
             &mut record,
             AgentTaskAdvance::InheritExecutionSupervisor,
             |record, write| {
+                register(record, write);
                 record.execution_custody_mut(write).supervisor =
                     Some(ExecutionSupervisor::Inherited { job_id });
                 Ok(())
             },
         )?;
     } else {
-        lifecycle_store.mutate_record(&run_id, annotate)?;
+        lifecycle_store.advance_when(&run_id, AgentTaskAdvance::CookMembership, register)?;
     }
     // Completion can precede Cook registration during handoff recovery. Re-read
     // its persisted aggregate after the Cook identity is durable, then commit the
@@ -6902,14 +6898,14 @@ pub(crate) fn update_cook_candidate_after_completion_in_store(
     aggregate: &AgentTaskAggregate,
     promotion: Option<Value>,
 ) -> Result<()> {
-    let Some(cook_id) = record.metadata.get("cook_id").and_then(Value::as_str) else {
+    let Some(cook_id) = record.cook_id() else {
         return Ok(());
     };
-    let Some(attempt) = record.metadata.get("cook_attempt").and_then(Value::as_u64) else {
+    let Some(attempt) = record.cook_attempt() else {
         return Ok(());
     };
     let Some(candidate) =
-        substantive_candidate_from_aggregate(&record.run_id, attempt as u32, aggregate, promotion)
+        substantive_candidate_from_aggregate(&record.run_id, attempt, aggregate, promotion)
     else {
         return Ok(());
     };
@@ -7059,7 +7055,7 @@ pub fn reconcile_scope_run_ids_in_store(
                 return Ok(run_ids);
             }
             let attempt = lifecycle_store.read_record(&attempt_run_id)?;
-            let attempt_cook_id = attempt.metadata.get("cook_id").and_then(Value::as_str);
+            let attempt_cook_id = attempt.cook_id();
             if attempt_cook_id != Some(requested.as_str()) {
                 return Err(Error::validation_invalid_argument(
                     "detached_handoff.attempt_run_id",
@@ -7456,7 +7452,7 @@ pub fn record_promotion_in_store(
 ) -> Result<AgentTaskRunRecord> {
     let run_id = sanitize_run_id(run_id);
     let owner = lifecycle_store.read_record(&run_id)?;
-    if let Some(cook_id) = owner.metadata.get("cook_id").and_then(Value::as_str) {
+    if let Some(cook_id) = owner.cook_id() {
         let title =
             crate::agent_task_service::candidate_publication_title(lifecycle_store, &run_id).ok();
         crate::agent_task_promotion::pin_applied_candidate(
@@ -7795,7 +7791,7 @@ pub fn record_cook_finalization_in_store(
     // delivers it.
     let published = crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
         .is_some_and(|delivery| delivery.published());
-    if let Some(cook_id) = record.metadata["cook_id"].as_str().filter(|_| published) {
+    if let Some(cook_id) = record.cook_id().filter(|_| published) {
         crate::agent_task_feedback::CookFeedbackStore::new(lifecycle_store.data_root())
             .acknowledge_carried(cook_id, run_id)?;
     }

@@ -25,9 +25,9 @@ execution metadata such as `workspace_root`, `concurrency_limit`, `env`, and
 
 ## Connection Shape
 
-The remote daemon is started with `homeboy daemon ensure-running --addr 127.0.0.1:0` and
-the reported address is rejected unless it is loopback. The local client reaches
-the daemon through an SSH `-L 127.0.0.1:<local>:127.0.0.1:<remote>` tunnel.
+The remote daemon is a systemd user unit on the runner host (see
+[Runner Service](#runner-service)). Its reported address is rejected unless it
+is loopback. The local client reaches the daemon through an SSH `-L 127.0.0.1:<local>:127.0.0.1:<remote>` tunnel.
 
 Session metadata is stored at `~/.config/homeboy/runner-sessions/<id>.json` so
 `status` and `disconnect` can inspect or close the local tunnel later.
@@ -43,9 +43,8 @@ health probes and failed durability observations, not successful observations.
 ## Binary Convergence
 
 A plain `homeboy runner connect <runner-id>` first brings the runner's
-configured Homeboy binary to the controller's release, then attaches
-on the direct or service-managed path. `--adopt-live-lease` skips
-convergence, as do placement reconnects.
+configured Homeboy binary to the controller's release, then attaches. Placement
+reconnects skip convergence.
 
 Convergence compares the configured binary's `self identity` version with the
 controller's build:
@@ -107,7 +106,7 @@ convergence `failed`.
 
 Each runner host has exactly one daemon state directory per runner, shared by
 every controller: `~/.config/homeboy/runner-daemons/host`.
-Direct SSH launches, every remote `daemon` command, and the service unit's
+Every remote `daemon` command and the service unit's
 `HOMEBOY_DAEMON_STATE_DIR` derive it from one function, so a restarted daemon
 reopens the job store its predecessor wrote, whichever controller restarted it.
 
@@ -115,31 +114,28 @@ reopens the job store its predecessor wrote, whichever controller restarted it.
 
 A controller tracks exactly one current session per runner. Jobs, runs, logs,
 cancellation, and artifacts route through that session's daemon; there is no
-ledger of earlier daemons. Replacing the daemon publishes the new session under
-the runner state lock only while the recorded lease is still the one being
-replaced, and an in-place restart rebinds the same session to the restarted
-lease. A stop that cannot prove the remote daemon stopped keeps the session; a
-session whose daemon is proven dead is cleared.
+ledger of earlier daemons. An in-place restart rebinds the same session to the
+restarted lease, and `disconnect` removes it.
 
-## Runner-Owned Service
+## Runner Service
 
-A runner can own its daemon as a systemd user unit. The
-controller then never starts, replaces, rotates, or retires the remote daemon.
+Every SSH runner's daemon is a systemd user unit on the runner host. The
+controller only tunnels and attaches; it never starts a daemon itself. A host
+without systemd user services cannot be an SSH runner: `connect` fails and says
+so.
 
 `homeboy runner service install <runner-id>` requires an idle runner. It:
 
-1. Stops the idle controller-started daemon so the unit can take the daemon owner lock.
+1. Stops the idle daemon so the unit can take the daemon owner lock.
 2. Writes and starts `~/.config/systemd/user/homeboy-runner.service`. The unit
    runs `homeboy daemon serve --addr 127.0.0.1:0` from the stable link
    `~/.local/share/homeboy/runner-service/host/homeboy`, in
    `runner-daemons/host`.
-3. Waits for the unit's lease, then marks the runner `service_managed`.
+3. Waits for the unit's lease.
 
 One host unit serves every controller. Controllers are clients: each keeps its
 own session and tunnel, and all of them share one daemon, one job store, one
 concurrency limit, and one reservation.
-
-For a service-managed runner:
 
 - **Connect** starts the host unit, installing it from the runner's configured
   homeboy only when the host has none yet, waits for its fresh lease, opens the
@@ -147,6 +143,9 @@ For a service-managed runner:
   controller configured: Lab contract compatibility admits it, and the
   session records the build that actually runs. Connect takes no runtime
   promotion lease, so attaching never waits behind a running Cook's runtime pin.
+  A host may still run a daemon that an older controller started outside the
+  unit. Connect stops it when it is idle and hands its state directory to the
+  unit; when it has active jobs, connect refuses and reports how many.
 - **Disconnect** closes the tunnel and removes the session. The daemon and its
   jobs keep running.
 - **Refresh** never rotates daemons. It builds the new binary, drains

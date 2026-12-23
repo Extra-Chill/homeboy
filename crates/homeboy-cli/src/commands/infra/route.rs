@@ -2813,7 +2813,7 @@ impl crate::agents::agent_task_service::ExecutionStepTransport for CliExecutionS
     ) -> homeboy::core::Result<()> {
         validate_generic_lab_command_replay_workspace(plan)?;
         if intent.runner.is_some() {
-            if !record.metadata["cook_id"].is_string() {
+            if !record.cook_id().is_some() {
                 retry_plan_primary_workspace(plan)?;
             }
             let (cli, argv) = execution_step_run_arguments(record, intent)?;
@@ -5298,7 +5298,7 @@ pub(crate) fn controller_owns_agent_task_lifecycle_command(
                 false,
             )?
             .record;
-            return Ok(record.metadata["cook_id"].is_string()
+            return Ok(record.cook_id().is_some()
                 || (record.state().is_terminal()
                     && agent_task_lifecycle::is_unmaterialized_cook_admission(&record)));
         }

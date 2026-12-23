@@ -21,8 +21,7 @@ fn publish(cook: &str, number: usize) {
     lifecycle::submit_plan(&plan, Some(cook)).unwrap();
     lifecycle::record_cook_attempt_in_store(&store, cook, 1, cook).unwrap();
     lifecycle::rewrite_record_for_test(cook, |record| {
-        record.metadata["cook_id"] = json!(cook);
-        record.metadata["cook_attempt"] = json!(1);
+        record.set_cook_membership_for_test(cook, 1);
         homeboy_agents::agent_task_service::set_cook_delivery_artifact_for_test(
             &mut record.metadata,
             "/finalization",

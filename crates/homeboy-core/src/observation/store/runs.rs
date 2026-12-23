@@ -41,7 +41,7 @@ const ACTIVE_TASK_SCOPE_QUERY: &str = r#"
       AND (json_type(metadata_json, '$.agent_task_run.cook_workspace_binding.caller_workspace') = 'object'
            OR json_extract(metadata_json, '$.agent_task_run.cook_workspace_binding.caller_checkout_pending') = 1
            OR json_type(metadata_json, '$.agent_task_run.detached_handoff') = 'object'
-           OR json_type(metadata_json, '$.agent_task_run.metadata.cook_id') = 'text')
+           OR json_type(metadata_json, '$.agent_task_run.cook_membership.cook_id') = 'text')
     LIMIT 33
 "#;
 
