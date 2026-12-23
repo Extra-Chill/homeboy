@@ -3336,11 +3336,8 @@ fn plan_recovery_step(
     if !preflight {
         if let Ok(run_id) = super::resolve_cook_continuation_run_id(id) {
             if let Ok(record) = agent_task_lifecycle::exact_record(&run_id) {
-                if agent_task_lifecycle::reject_retired_run_workspace_evidence(
-                    &record.metadata,
-                    &run_id,
-                )
-                .is_ok()
+                if agent_task_lifecycle::reject_retired_run_workspace_evidence(&record, &run_id)
+                    .is_ok()
                     && (agent_task_lifecycle::recorded_store_contention(&record)
                         || (record.state()
                             == homeboy_lifecycle_contract::RunExecutionState::Running

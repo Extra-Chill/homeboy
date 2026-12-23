@@ -2,11 +2,11 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub(crate) fn reject_retired_run_workspace_evidence(
-    annotations: &serde_json::Value,
+    record: &super::AgentTaskRunRecord,
     run_id: &str,
 ) -> homeboy_core::Result<()> {
     reject_retired_workspace_evidence(
-        annotations,
+        &record.metadata,
         run_id,
         &[
             "cook_workspace_identity",
@@ -22,12 +22,35 @@ pub(crate) fn reject_retired_run_workspace_evidence(
             "superseded_candidate",
             "cook_repro_base",
             "cook_prior_attempt_candidate_preservation",
-            // Submission facts, now `RunSubmission`.
-            "cook_repository_identity",
-            "fanout",
-            "control_plane_submission",
         ],
-    )
+    )?;
+    // Opening the store moves submission facts into `RunSubmission`, leaving
+    // the old keys on runs an older process may still use. A key without its
+    // typed value is one the store could not read.
+    let submission = record.submission();
+    // Admission wrote a null component for a repository that has none.
+    let names_no_component = record
+        .metadata
+        .pointer("/cook_repository_identity/component_id")
+        .is_some_and(serde_json::Value::is_null);
+    let unread = [
+        (
+            "cook_repository_identity",
+            names_no_component || submission.is_some_and(|bound| bound.repository.is_some()),
+        ),
+        (
+            "fanout",
+            submission.is_some_and(|bound| bound.fanout.is_some()),
+        ),
+        (
+            "control_plane_submission",
+            submission.is_some_and(|bound| bound.control_plane.is_some()),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(key, bound)| (!bound).then_some(key))
+    .collect::<Vec<_>>();
+    reject_retired_workspace_evidence(&record.metadata, run_id, &unread)
 }
 
 pub(crate) fn reject_retired_plan_workspace_evidence(
@@ -58,7 +81,7 @@ pub(crate) fn reject_retired_attempt_evidence(
 ) -> homeboy_core::Result<()> {
     let checked = record
         .map_or(Ok(()), |record| {
-            reject_retired_run_workspace_evidence(&record.metadata, run_id)
+            reject_retired_run_workspace_evidence(record, run_id)
         })
         .and_then(|()| {
             plan.map_or(Ok(()), |plan| {
