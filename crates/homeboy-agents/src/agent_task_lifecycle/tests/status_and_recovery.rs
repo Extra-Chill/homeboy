@@ -542,17 +542,16 @@ fn interrupted_candidate_adoption_can_be_explicitly_replaced_with_audit_history(
     )
     .expect("explicitly replace interrupted adoption");
 
-    let current = replaced.candidate_adoption.expect("replacement adoption");
+    let replacements = &replaced.candidate_acceptance().adoption_replacements;
+    let current = replaced
+        .candidate_adoption
+        .as_ref()
+        .expect("replacement adoption");
     assert_eq!(current.candidate_sha, replacement);
     assert_eq!(current.ai_model, "openai/gpt-5.6-sol");
-    assert_eq!(
-        replaced.metadata["candidate_adoption_replacements"][0]["candidate_sha"],
-        original
-    );
-    assert_eq!(
-        replaced.metadata["candidate_adoption_replacements"][0]["state"],
-        "interrupted"
-    );
+    assert_eq!(replacements.len(), 1);
+    assert_eq!(replacements[0].candidate_sha, original);
+    assert_eq!(replacements[0].state, "interrupted");
 }
 
 #[test]
@@ -883,11 +882,9 @@ fn candidate_adoption_cancellation_persists_request_before_group_termination() {
 
     let cancelled = cancel_run_in_store(&lifecycle_store, &record.run_id, Some("operator cancel"))
         .expect("cancelled");
-    assert!(cancelled.metadata["candidate_adoption_cancel_requested_at"].is_string());
-    assert_eq!(
-        cancelled.candidate_adoption.expect("adoption").state,
-        "cancelled"
-    );
+    let adoption = cancelled.candidate_adoption.expect("adoption");
+    assert!(adoption.cancel_requested_at.is_some());
+    assert_eq!(adoption.state, "cancelled");
     reaper
         .join()
         .expect("join gate reaper")

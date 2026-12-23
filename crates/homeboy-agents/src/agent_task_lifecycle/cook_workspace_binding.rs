@@ -53,19 +53,31 @@ pub(crate) fn reject_retired_run_workspace_evidence(
     reject_retired_workspace_evidence(&record.metadata, run_id, &unread)?;
     // Delivery converts as a whole, so a run without the typed field still
     // holding one of these has a value the store could not read.
-    if record.has_cook_delivery() {
-        return Ok(());
+    if !record.has_cook_delivery() {
+        reject_retired_workspace_evidence(
+            &record.metadata,
+            run_id,
+            &[
+                "cook_delivery",
+                "partial_delivery",
+                "publication_identity",
+                "recovery_review_form",
+            ],
+        )?;
     }
-    reject_retired_workspace_evidence(
-        &record.metadata,
-        run_id,
-        &[
-            "cook_delivery",
-            "partial_delivery",
-            "publication_identity",
-            "recovery_review_form",
-        ],
-    )
+    // So does candidate acceptance.
+    if !record.has_candidate_acceptance() {
+        reject_retired_workspace_evidence(
+            &record.metadata,
+            run_id,
+            &[
+                "candidate_adoption_replacements",
+                "candidate_preserved",
+                "cook_dispatch_acceptance_receipts",
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn reject_retired_plan_workspace_evidence(

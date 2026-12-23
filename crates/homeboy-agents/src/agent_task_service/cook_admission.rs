@@ -29,7 +29,7 @@ pub(super) fn await_dispatch_acceptance_receipt(
     run_id: &str,
     operation_key: &str,
     timeout: std::time::Duration,
-) -> Result<Option<Value>> {
+) -> Result<Option<agent_task_lifecycle::DispatchAcceptanceReceipt>> {
     let _wait = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
         .into_guard("stage.lab.wait_for_acceptance");
     let deadline = std::time::Instant::now() + timeout;

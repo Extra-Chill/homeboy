@@ -1527,29 +1527,27 @@ impl AgentTaskLifecycleStore {
 
     /// Record the operator's acceptance of an incomplete candidate, unless the
     /// run already holds a different one or a partial delivery.
-    pub(crate) fn record_operator_acceptance(&self, run_id: &str, value: &Value) -> Result<()> {
-        let run_id = sanitize_run_id(run_id);
+    pub(crate) fn record_operator_acceptance(
+        &self,
+        run_id: &str,
+        receipt: &super::OperatorAcceptance,
+    ) -> Result<()> {
         let mut conflict = None;
-        self.mutate_record(&run_id, |record| {
-            if record.cook_delivery().partial_delivery.is_some() {
-                conflict = Some("the run already records a partial delivery");
-                return false;
-            }
-            let metadata = record.ensure_metadata_object();
-            match metadata.get("operator_acceptance") {
-                Some(existing) if existing == value => false,
-                Some(_) => {
-                    conflict = Some(RECEIPT_CONFLICT);
-                    false
-                }
-                None => {
-                    metadata.insert("operator_acceptance".to_string(), value.clone());
-                    record.updated_at = Some(super::now_timestamp());
-                    true
-                }
-            }
+        self.advance_when(run_id, AgentTaskAdvance::CookDelivery, |record, write| {
+            conflict = record
+                .cook_delivery()
+                .partial_delivery
+                .as_ref()
+                .map(|_| "the run already records a partial delivery");
+            conflict.is_none()
+                && record_once(
+                    record,
+                    |record| &mut record.candidate_acceptance_mut(write).operator_acceptance,
+                    receipt,
+                    &mut conflict,
+                )
         })?;
-        refuse_receipt_conflict("operator_acceptance", &run_id, conflict)
+        refuse_receipt_conflict("operator_acceptance", run_id, conflict)
     }
 
     /// Record the operator's partial publication, unless the run already holds
@@ -1562,14 +1560,14 @@ impl AgentTaskLifecycleStore {
         let mut conflict = None;
         self.advance_when(run_id, AgentTaskAdvance::CookDelivery, |record, write| {
             conflict = record
-                .metadata
-                .get("operator_acceptance")
+                .candidate_acceptance()
+                .operator_acceptance
+                .as_ref()
                 .map(|_| "the run already records an operator acceptance");
             conflict.is_none()
                 && record_once(
                     record,
-                    write,
-                    |delivery| &mut delivery.partial_delivery,
+                    |record| &mut record.cook_delivery_mut(write).partial_delivery,
                     receipt,
                     &mut conflict,
                 )
@@ -1590,8 +1588,7 @@ impl AgentTaskLifecycleStore {
             conflict = None;
             record_once(
                 record,
-                write,
-                |delivery| &mut delivery.recovery_review_form,
+                |record| &mut record.cook_delivery_mut(write).recovery_review_form,
                 form,
                 &mut conflict,
             )
@@ -1750,6 +1747,7 @@ impl AgentTaskLifecycleStore {
             // Remote execution identity is not custody on this controller.
             record.keep_sealed_state_from(&SealedWrite(()), stored.as_ref());
             record.keep_cook_delivery_from(&SealedWrite(()), stored.as_ref());
+            record.keep_candidate_acceptance_from(&SealedWrite(()), stored.as_ref());
             let committed = write_record_fenced(
                 self,
                 record,
@@ -1945,34 +1943,28 @@ impl AgentTaskLifecycleStore {
             let cancellation = record.cancellation().cloned();
             let runner_phase = record.runner_phase().clone();
             let delivery = record.cook_delivery().clone();
+            let acceptance = record.candidate_acceptance().clone();
             let mutation = mutate(&mut record).into();
-            if !matches!(mutation, RecordMutation::Skip)
-                && record.cancellation() != cancellation.as_ref()
-            {
+            let changed = if matches!(mutation, RecordMutation::Skip) {
+                None
+            } else if record.cancellation() != cancellation.as_ref() {
+                Some("only a typed transition can change cancellation")
+            } else if *record.runner_phase() != runner_phase {
+                Some("only a typed transition can change the runner phase")
+            } else if *record.cook_delivery() != delivery {
+                Some("only a typed transition can change the Cook delivery")
+            } else if *record.candidate_acceptance() != acceptance {
+                Some("only a typed transition can change the candidate acceptance")
+            } else {
+                None
+            };
+            if let Some(reason) = changed {
                 return Err(super::terminal_transition::illegal_state_transition(
                     run_id,
                     guard.from,
                     record.state(),
                     "annotate",
-                    "only a typed transition can change cancellation",
-                ));
-            }
-            if !matches!(mutation, RecordMutation::Skip) && *record.runner_phase() != runner_phase {
-                return Err(super::terminal_transition::illegal_state_transition(
-                    run_id,
-                    guard.from,
-                    record.state(),
-                    "annotate",
-                    "only a typed transition can change the runner phase",
-                ));
-            }
-            if !matches!(mutation, RecordMutation::Skip) && *record.cook_delivery() != delivery {
-                return Err(super::terminal_transition::illegal_state_transition(
-                    run_id,
-                    guard.from,
-                    record.state(),
-                    "annotate",
-                    "only a typed transition can change the Cook delivery",
+                    reason,
                 ));
             }
             match mutation {
@@ -2463,12 +2455,11 @@ const RECEIPT_CONFLICT: &str = "the run already records a different value";
 /// different recorded value is a conflict.
 fn record_once<T: Clone + PartialEq>(
     record: &mut AgentTaskRunRecord,
-    write: &SealedWrite,
-    slot: impl FnOnce(&mut crate::agent_task_service::CookDeliveryRecord) -> &mut Option<T>,
+    slot: impl FnOnce(&mut AgentTaskRunRecord) -> &mut Option<T>,
     receipt: &T,
     conflict: &mut Option<&'static str>,
 ) -> bool {
-    let slot = slot(record.cook_delivery_mut(write));
+    let slot = slot(record);
     if let Some(recorded) = slot {
         *conflict = (recorded != receipt).then_some(RECEIPT_CONFLICT);
         return false;

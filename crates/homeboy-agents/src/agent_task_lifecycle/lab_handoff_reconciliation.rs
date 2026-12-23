@@ -120,11 +120,7 @@ pub fn run_owes_candidate_follow_up_in_store(
 ) -> Result<bool> {
     match lifecycle_store.read_record(&sanitize_run_id(run_id)) {
         Ok(record) => Ok(record.runner_phase().transport_follow_up_failure.is_some()
-            || record
-                .metadata
-                .get("candidate_preserved")
-                .and_then(Value::as_bool)
-                == Some(true)
+            || record.candidate_acceptance().candidate_preserved
             || record
                 .metadata
                 .pointer("/artifact_projection/status")

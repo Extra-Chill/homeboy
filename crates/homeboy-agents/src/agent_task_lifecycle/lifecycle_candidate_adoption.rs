@@ -171,13 +171,10 @@ pub fn start_candidate_adoption_with_policy_in_store(
             }
         }
         if let Some(replacement) = replacement {
-            let metadata = record.ensure_metadata_object();
-            let replacements = metadata
-                .entry("candidate_adoption_replacements".to_string())
-                .or_insert_with(|| serde_json::json!([]));
-            if let Some(replacements) = replacements.as_array_mut() {
-                replacements.push(serde_json::to_value(replacement).expect("adoption serializes"));
-            }
+            record
+                .candidate_acceptance_mut(write)
+                .adoption_replacements
+                .push(replacement);
         }
         record.candidate_adoption = Some(AgentTaskCandidateAdoptionAttempt {
             candidate_sha: candidate_sha.clone(),
@@ -197,6 +194,7 @@ pub fn start_candidate_adoption_with_policy_in_store(
             resume_count: 0,
             terminal_error: None,
             completed_at: None,
+            cancel_requested_at: None,
             result: None,
             remediation_run_id: None,
             remediation_status_command: None,

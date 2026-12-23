@@ -869,9 +869,7 @@ fn record_transport_follow_up_failure_in_store(
         runner_phase.retryable = Some(true);
         // Preserve the candidate/workspace: a run with recorded provider progress
         // must not be reaped as a clean success when its follow-up failed.
-        record
-            .ensure_metadata_object()
-            .insert("candidate_preserved".to_string(), json!(true));
+        record.candidate_acceptance_mut(write).candidate_preserved = true;
         true
     };
     if record.state() == RunExecutionState::Failed && record.has_harvested_candidate() {

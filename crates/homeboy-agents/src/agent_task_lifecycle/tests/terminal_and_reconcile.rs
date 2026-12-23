@@ -989,7 +989,6 @@ fn long_pre_submission_setup_survives_reconciliation_and_terminal_phase_writes_a
     // A setup phase may run longer than the handoff lease because no complete
     // request has crossed the durable submission boundary yet.
     assert!(materializing.lab_handoff().is_none());
-    assert!(materializing.metadata.get("handoff_acceptance").is_none());
     let hydrating = record_lab_offload_phase_with_submission_in_store(
         &lifecycle_store,
         LabOffloadPhaseRecord {
@@ -1029,10 +1028,6 @@ fn long_pre_submission_setup_survives_reconciliation_and_terminal_phase_writes_a
     .expect("terminal phase write is a no-op");
     assert_eq!(after_terminal_phase, cancelled);
     assert!(after_terminal_phase.lab_handoff().is_none());
-    assert!(after_terminal_phase
-        .metadata
-        .get("handoff_acceptance")
-        .is_none());
 }
 
 #[test]
@@ -2191,7 +2186,7 @@ fn typed_runner_failure_preserves_existing_provider_progress() {
         record.provider_handles[0].provider_run_id,
         "provider-already-started"
     );
-    assert_eq!(record.metadata["candidate_preserved"], true);
+    assert!(record.candidate_acceptance().candidate_preserved);
     assert!(matches!(
         record.runner_synchronization(),
         Some(RunnerSynchronization::CandidatePreserved { .. })
@@ -2209,7 +2204,7 @@ fn typed_runner_failure_preserves_existing_provider_progress() {
         record.provider_handles[0].provider_run_id,
         "provider-already-started"
     );
-    assert_eq!(record.metadata["candidate_preserved"], true);
+    assert!(record.candidate_acceptance().candidate_preserved);
     assert_eq!(
         record.runner_synchronization(),
         Some(RunnerSynchronization::CandidatePreserved { error_sequence: 7 })
@@ -3746,7 +3741,12 @@ fn rejection_allows_one_repair_and_restart_revalidates_before_finalization() {
         "Handle the reviewer concern."
     );
     assert_eq!(
-        rejected.metadata["acceptance_repair"]["feedback"], "Handle the reviewer concern.",
+        rejected
+            .acceptance
+            .as_ref()
+            .expect("acceptance")
+            .rejection_feedback(),
+        Some("Handle the reviewer concern."),
         "reviewer feedback remains durable for the Cook repair planner"
     );
     let error = retry_with_runtime_admission_in_store(
@@ -5557,7 +5557,7 @@ fn post_provider_transport_failure_preserves_the_succeeded_candidate() {
         assert_eq!(marker["phase"], "detached_lab_handoff_preacceptance");
         assert_eq!(marker["candidate_preserved"], true);
         assert_eq!(marker["retryable"], true);
-        assert_eq!(preserved.metadata["candidate_preserved"], true);
+        assert!(preserved.candidate_acceptance().candidate_preserved);
 
         // The durable record on disk agrees — recovery can adopt this candidate
         // without rerunning the provider.

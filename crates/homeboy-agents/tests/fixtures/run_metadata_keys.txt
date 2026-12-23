@@ -102,17 +102,10 @@ annotation stream_uri
 annotation terminal_json_result
 annotation unavailable_reason
 annotation visibility
-decisional acceptance_repair
-decisional acceptance_requirement
 decisional active_provider
 decisional artifact_projection
 decisional cancelled_stale_running
-decisional candidate
-decisional candidate_adoption_cancel_requested_at
-decisional candidate_adoption_replacements
-decisional candidate_preserved
 decisional control_plane
-decisional cook_dispatch_acceptance_receipts
 decisional cook_operation_claims
 decisional cook_progress
 decisional current_phase
@@ -121,7 +114,6 @@ decisional exit_code
 decisional explicit_cwd_cleanliness_admission
 decisional fresh_attempt_workspace_reset
 decisional gate_guided_attempt_workspace
-decisional handoff_acceptance
 decisional interrupted_owner
 decisional lab_pre_execution_circuit
 decisional local_command
@@ -131,7 +123,6 @@ decisional managed_service_supervisor
 decisional materialization_execution_ids
 decisional materialization_owner
 decisional materialization_resume
-decisional operator_acceptance
 decisional pre_execution_recovery
 decisional provider_rotation
 decisional provider_run_ids
@@ -154,6 +145,7 @@ other acceptance AgentTaskPlan
 other agent_task_terminal_state observation::RunRecord
 other artifact AgentTaskArtifact
 other attempt_dispatch AgentTaskPlan
+other candidate observation::ArtifactRecord
 other candidate_adoption AgentTaskOutcome
 other candidate_adoption_recovery AgentTaskOutcome
 other candidate_selection AgentTaskOutcome
