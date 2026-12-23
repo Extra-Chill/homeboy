@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::api_jobs::JobStore;
-use crate::test_support::with_isolated_home;
+use crate::test_support::{with_isolated_home, EnvVarGuard};
 
 #[path = "workflow_notify_queue_tests.rs"]
 mod notification_queue_tests;
@@ -759,10 +759,12 @@ fn an_output_over_the_limit_fails_its_step() {
 
 /// An output gate on an upstream step decides whether the next step runs:
 /// `evaluate` reports findings, `fix` runs because of it, and a step whose
-/// gate is false is skipped. Every step job runs exactly once.
+/// gate is false is skipped. Every step job runs exactly once. The driver's
+/// next poll is an hour away, so only the end of a step can launch the next.
 #[test]
 fn when_gates_launch_the_next_step_and_skip_the_rest() {
     with_isolated_home(|home| {
+        let _poll = EnvVarGuard::set("HOMEBOY_TEST_WORKFLOW_POLL_MS", "3600000");
         let runs = home.path().join("runs.log");
         let definition = json!({
             "schema": "homeboy/workflow/v1",
