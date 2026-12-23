@@ -29,11 +29,10 @@ pub struct TestScopeOutput {
     pub selected_count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub selected_files: Vec<String>,
-    /// Changed files that are production or test source (per the component's
-    /// drift source/test patterns) yet selected zero tests, plus changed
-    /// test-harness and build files whatever was selected. A non-empty list
-    /// triggers a full-suite fallback. Documentation/config-only changes that
-    /// do not affect the test harness or the build leave this empty.
+    /// Changed files that no selected test is known to cover: source, when the
+    /// whole change selected zero tests, and any file that is neither source nor
+    /// documentation, whatever was selected. A non-empty list triggers a
+    /// full-suite fallback. Documentation-only changes leave this empty.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub source_changes_without_tests: Vec<String>,
     /// Scope mode the run was originally planned with before Homeboy widened
@@ -41,11 +40,10 @@ pub struct TestScopeOutput {
     /// `mode: "full"`). `None` when the planned scope ran as-is.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub widened_from: Option<String>,
-    /// Typed reason the scope was widened (e.g. `"harness_changed"`).
+    /// Typed reason the scope was widened (e.g. `"unmapped_source"`).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub widening_reason: Option<String>,
-    /// Changed files that triggered the widening (e.g. the test-harness
-    /// config or build files whose change only a full-suite run can evidence).
+    /// Changed files that triggered the widening.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub widening_files: Vec<String>,
 }
@@ -54,19 +52,18 @@ pub struct TestScopeOutput {
 pub const TEST_SCOPE_MODE_FULL: &str = "full";
 /// Scope mode for a changed-since run.
 pub const TEST_SCOPE_MODE_CHANGED: &str = "changed";
-/// Widening reason: a test-harness file, build manifest, or lockfile changed,
-/// so only the full suite can evidence the change, whatever tests the changed scope selected.
-pub const TEST_SCOPE_WIDENING_HARNESS_CHANGED: &str = "harness_changed";
-/// Widening reason: changed source did not map to any tests.
+/// Widening reason: a changed file did not map to any selected test, so only
+/// the full suite can evidence the change.
 pub const TEST_SCOPE_WIDENING_UNMAPPED_SOURCE: &str = "unmapped_source";
 
 impl TestScopeOutput {
-    /// Re-plan this changed scope as a full-suite scope, recording why.
+    /// Re-plan this changed scope as a full-suite scope, recording the files that
+    /// no selected test covers as the reason.
     ///
     /// The returned receipt keeps `changed_since` and the original
     /// `source_changes_without_tests` so the evidence remains auditable, while
     /// `mode` becomes `"full"` and the widening fields name the trigger.
-    pub fn widened_to_full(&self, reason: &str, files: Vec<String>) -> Self {
+    pub fn widened_to_full(&self) -> Self {
         Self {
             mode: TEST_SCOPE_MODE_FULL.to_string(),
             changed_since: self.changed_since.clone(),
@@ -74,8 +71,8 @@ impl TestScopeOutput {
             selected_files: Vec::new(),
             source_changes_without_tests: self.source_changes_without_tests.clone(),
             widened_from: Some(self.mode.clone()),
-            widening_reason: Some(reason.to_string()),
-            widening_files: files,
+            widening_reason: Some(TEST_SCOPE_WIDENING_UNMAPPED_SOURCE.to_string()),
+            widening_files: self.source_changes_without_tests.clone(),
         }
     }
 }

@@ -464,7 +464,6 @@
       }
     ],
     "extension_script": "scripts/test/test-runner.sh",
-    "build_manifests": ["composer.json", "package.json"],
     "runtime_helpers": [
       { "id": "runtime-settings" }
     ]

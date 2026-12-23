@@ -60,7 +60,6 @@
   },
   "test": {
     "extension_script": "scripts/test-runner.sh",
-    "build_manifests": ["go.mod", "go.work"],
     "drift": {
       "source_dirs": ["."],
       "test_dirs": ["."],

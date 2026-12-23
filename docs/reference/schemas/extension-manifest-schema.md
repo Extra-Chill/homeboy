@@ -599,7 +599,7 @@ and are exact-value redacted from output and evidence.
 
 ### Build Files
 
-- **`test.build_manifests`** (array): Build manifests that can change any test, such as `Cargo.toml` or `package.json`. A `review test --changed-since` run that touches one runs the full suite. The same applies to every path in `build.lockfile_paths`. Each entry matches at the component root and in every nested package.
+- **`test.build_manifests`** (array): Build manifests written in the language itself, such as `Package.swift`, that `test.drift` patterns would otherwise treat as ordinary source. A `review test --changed-since` run that touches one runs the full suite. Other manifests and lockfiles do so without being declared. Each entry matches at the component root and in every nested package.
 
 ## Executable Runtime Configuration
 
