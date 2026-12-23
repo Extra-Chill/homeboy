@@ -201,6 +201,7 @@ pub fn record_detached_cook_handoff_parent_in_store(
         None,
         None,
         None,
+        None,
         Some(handoff),
         None,
     )?;
@@ -456,6 +457,7 @@ fn submit_unmaterialized_cook_root(
         Some(cook_id),
         execution_runner_id(),
         Some(metadata),
+        None,
         None,
         Some(|_: &str| Ok(homeboy_core::controller_runtime::current())),
         Some(handoff),
@@ -2135,7 +2137,7 @@ pub(crate) fn submit_plan_with_runtime_admission_in_store<F>(
     plan: &AgentTaskPlan,
     requested_run_id: Option<&str>,
     execution_runner_id: Option<String>,
-    submission_metadata: Option<serde_json::Map<String, Value>>,
+    control_plane: Option<super::ControlPlaneSubmission>,
     admit_runtime: F,
 ) -> Result<AgentTaskRunRecord>
 where
@@ -2146,7 +2148,8 @@ where
         plan,
         requested_run_id,
         execution_runner_id,
-        submission_metadata,
+        None,
+        control_plane,
         None,
         Some(admit_runtime),
         None,
@@ -2175,6 +2178,7 @@ where
         Some(run_id),
         execution_runner_id,
         Some(submission_metadata),
+        None,
         mission_placement,
         Some(admit_runtime),
         None,
@@ -2216,6 +2220,7 @@ fn submit_plan_with_runtime_admission_in_store_without_runtime(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -2226,6 +2231,7 @@ fn submit_plan_with_runtime_admission_in_store_optional<F>(
     requested_run_id: Option<&str>,
     execution_runner_id: Option<String>,
     submission_metadata: Option<serde_json::Map<String, Value>>,
+    control_plane: Option<super::ControlPlaneSubmission>,
     mission_placement: Option<&homeboy_lab_contract::ExecutionPlacementDecision>,
     admit_runtime: Option<F>,
     detached_handoff: Option<DetachedHandoff>,
@@ -2307,7 +2313,6 @@ where
         "task_count": plan.tasks.len(),
         "max_concurrency": plan.options.max_concurrency,
         "provider_run_ids": [],
-        "controller_identity": homeboy_core::build_identity::current().display,
         "lifecycle_schema": RUN_LIFECYCLE_RECORD_SCHEMA,
         "note": "submitted tasks are durable; provider run ids are recorded after an executor returns them as generic artifacts or evidence refs"
     });
@@ -2320,9 +2325,6 @@ where
             }
         }
         metadata["client_context"] = Value::Object(projection);
-    }
-    if let Some(identity) = plan.metadata.get("cook_repository_identity") {
-        metadata["cook_repository_identity"] = identity.clone();
     }
     let activity_contexts = plan
         .tasks
@@ -2395,10 +2397,15 @@ where
                 )
             })
         });
-    if let Some(fanout) = plan.metadata.get("fanout") {
-        canonical_fanout_mission(&plan.metadata)?;
-        metadata["fanout"] = fanout.clone();
-    }
+    let mut submission = super::RunSubmission {
+        controller_identity: homeboy_core::build_identity::current().display,
+        repository: plan
+            .metadata
+            .get("cook_repository_identity")
+            .and_then(super::CookRepositoryComponent::from_admission),
+        fanout: canonical_fanout_mission(plan)?,
+        control_plane,
+    };
     // Surface controller-owned worktree convergence in the run record as well
     // as the immutable plan, so status and resumed execution retain the same
     // reviewer-facing evidence.
@@ -2415,9 +2422,6 @@ where
     if let Some(resolution) = homeboy_core::notification_route::current_resolution() {
         resolution.insert_into_metadata(&mut metadata);
     }
-    let replaces_control_plane_submission = submission_metadata
-        .as_ref()
-        .is_some_and(|metadata| metadata.contains_key("control_plane_submission"));
     if let Some(submission_metadata) = submission_metadata {
         metadata
             .as_object_mut()
@@ -2433,11 +2437,31 @@ where
         Some(existing) => existing.detached_handoff().cloned(),
         None => detached_handoff,
     };
+    // A resubmission also keeps the fanout mission and control-plane request
+    // the run is bound to, unless it names its own.
+    if let Some(bound) = existing.as_ref().and_then(AgentTaskRunRecord::submission) {
+        if bound.fanout.is_some()
+            && submission.fanout.is_some()
+            && bound.fanout != submission.fanout
+        {
+            return Err(Error::validation_invalid_argument(
+                "fanout.id",
+                "an existing run cannot be rebound to a different fanout mission",
+                Some(run_id.clone()),
+                None,
+            ));
+        }
+        submission.fanout = submission.fanout.or_else(|| bound.fanout.clone());
+        submission.control_plane = submission
+            .control_plane
+            .or_else(|| bound.control_plane.clone());
+    }
     let mut record = AgentTaskRunRecord::new_submission(
         run_id.clone(),
         plan.plan_id.clone(),
         plan_path.display().to_string(),
         now_timestamp(),
+        submission,
         detached_handoff,
     );
     record.tasks = plan.tasks.iter().map(queued_task).collect();
@@ -2467,24 +2491,6 @@ where
         if existing.state() == RunExecutionState::Running && !existing.owner_process_is_running() {
             set_run_state(&mut record, existing.state());
         }
-        let existing_fanout = canonical_fanout_mission(&existing.metadata)?;
-        let submitted_fanout = canonical_fanout_mission(&record.metadata)?;
-        if existing_fanout.is_some()
-            && submitted_fanout.is_some()
-            && existing_fanout != submitted_fanout
-        {
-            return Err(Error::validation_invalid_argument(
-                "fanout.id",
-                "an existing run cannot be rebound to a different fanout mission",
-                Some(run_id.clone()),
-                None,
-            ));
-        }
-        if submitted_fanout.is_none() {
-            if let Some(fanout) = existing.metadata.get("fanout") {
-                record.metadata["fanout"] = fanout.clone();
-            }
-        }
         pre_execution_recovery =
             crate::agent_task_service::cook_pre_execution::retryable_pre_execution_failure(
                 existing,
@@ -2494,11 +2500,6 @@ where
             record.metadata["cook_progress"] = progress.clone();
         }
         record.set_cook_declaration(existing.cook_declaration());
-        if !replaces_control_plane_submission {
-            if let Some(value) = existing.metadata.get("control_plane_submission") {
-                record.metadata["control_plane_submission"] = value.clone();
-            }
-        }
         keep_placement = KeptPlacementEvidence {
             // Local dispatch re-submits the plan, but cannot undo the Cook's
             // durable placement outcome selected before provisioning.
@@ -6090,6 +6091,7 @@ where
         requested_run_id,
         execution_runner_id(),
         Some(metadata),
+        None,
         mission_placement.as_ref(),
         Some(admit_runtime),
         None,

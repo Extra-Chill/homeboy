@@ -388,7 +388,7 @@ fn sealed_cook_fields_change_only_through_their_own_transition() {
         }),
     };
     type Change = Box<dyn Fn(&mut AgentTaskRunRecord)>;
-    let cases: [(&str, Change, AgentTaskAdvance, AgentTaskAdvance); 4] = [
+    let cases: [(&str, Change, AgentTaskAdvance, AgentTaskAdvance); 5] = [
         (
             "detached admission",
             Box::new(|record| {
@@ -419,6 +419,14 @@ fn sealed_cook_fields_change_only_through_their_own_transition() {
             AgentTaskAdvance::RetryLineage,
             AgentTaskAdvance::CookBaseline,
         ),
+        (
+            "the submission",
+            Box::new(|record| {
+                record.submission_for_test().controller_identity = "another build".into()
+            }),
+            AgentTaskAdvance::BindSubmission,
+            AgentTaskAdvance::CookMembership,
+        ),
     ];
     for (field, change, owner, other) in cases {
         let mut prepared = store.read_record(RUN_ID).expect("stored");
@@ -442,6 +450,7 @@ fn sealed_cook_fields_change_only_through_their_own_transition() {
         );
         assert_eq!(stored.cook_baseline(), prepared.cook_baseline(), "{field}");
         assert_eq!(stored.retry_lineage(), prepared.retry_lineage(), "{field}");
+        assert_eq!(stored.submission(), prepared.submission(), "{field}");
     }
 }
 

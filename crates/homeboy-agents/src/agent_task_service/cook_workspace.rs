@@ -1487,15 +1487,9 @@ pub fn cook_repository_identity_component_id(plan: &AgentTaskPlan) -> Option<Str
 /// The explicitly registered component identity recorded at Cook admission. Callers that
 /// already have this identity must not re-resolve it from a worktree path.
 pub fn admitted_component_id(identity: Option<&Value>) -> Option<String> {
-    let identity = identity?;
-    let component_id = identity.get("component_id").and_then(Value::as_str)?;
-    let component_registered = identity
-        .get("component_registered")
-        .and_then(Value::as_bool)?;
-    if !component_registered || component_id.is_empty() {
-        return None;
-    }
-    Some(component_id.to_string())
+    crate::agent_task_lifecycle::CookRepositoryComponent::from_admission(identity?)?
+        .admitted_id()
+        .map(str::to_string)
 }
 
 /// Cook selects repository-owned registration before project attachments.

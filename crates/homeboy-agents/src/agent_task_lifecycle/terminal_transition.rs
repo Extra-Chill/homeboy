@@ -119,6 +119,9 @@ pub enum AgentTaskAdvance {
     CookBaseline,
     /// Bind a run to its Cook without changing execution state or custody.
     CookMembership,
+    /// Rebind a claimed run to the control-plane request that executes it,
+    /// without changing execution state or custody.
+    BindSubmission,
     /// Record retry successors or recovery without changing execution state or
     /// custody.
     RetryLineage,
@@ -167,6 +170,7 @@ impl AgentTaskAdvance {
             Self::CookWorkspace => "cook_workspace",
             Self::CookBaseline => "cook_baseline",
             Self::CookMembership => "cook_membership",
+            Self::BindSubmission => "bind_submission",
             Self::RetryLineage => "retry_lineage",
             Self::ExecutionPlacement => "execution_placement",
             Self::PromotionProgress => "promotion_progress",
@@ -282,6 +286,11 @@ impl AgentTaskAdvance {
         {
             return Some("this transition cannot change the Cook membership");
         }
+        if prepared.submission() != stored.submission()
+            && !matches!(self, Self::Submit | Self::BindSubmission)
+        {
+            return Some("this transition cannot change the submission");
+        }
         if prepared.retry_lineage() != stored.retry_lineage()
             && !matches!(self, Self::Submit | Self::RetryLineage)
         {
@@ -359,6 +368,7 @@ impl AgentTaskAdvance {
             | Self::CookWorkspace
             | Self::CookBaseline
             | Self::CookMembership
+            | Self::BindSubmission
             | Self::RetryLineage
             | Self::ExecutionPlacement
             | Self::PromotionProgress

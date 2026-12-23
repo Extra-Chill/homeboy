@@ -5,11 +5,9 @@
 # scanner cannot see types, so each entry was reviewed by reading its accesses.
 # A key also used on a run record stays annotation or decisional.
 annotation acceptance_repair_lineage
-annotation accepted_at
 annotation actionable
 annotation activity_context
 annotation activity_contexts
-annotation actor
 annotation agent_no_change_reason
 annotation agent_task
 annotation agent_task_aggregate
@@ -74,7 +72,6 @@ annotation normalized_from
 annotation original_manifest_id
 annotation payload
 annotation payload_schema
-annotation plan_sha256
 annotation prompt_source
 annotation provider_error
 annotation provider_executions
@@ -115,18 +112,14 @@ decisional candidate_adoption_cancel_requested_at
 decisional candidate_adoption_replacements
 decisional candidate_preserved
 decisional control_plane
-decisional control_plane_submission
-decisional controller_identity
 decisional cook_delivery
 decisional cook_dispatch_acceptance_receipts
 decisional cook_operation_claims
 decisional cook_progress
-decisional cook_repository_identity
 decisional current_phase
 decisional detached_cook_handoff_cancellation
 decisional exit_code
 decisional explicit_cwd_cleanliness_admission
-decisional fanout
 decisional fresh_attempt_workspace_reset
 decisional gate_guided_attempt_workspace
 decisional handoff_acceptance
@@ -150,7 +143,6 @@ decisional reclaimed_stale_running
 decisional recovered_controller_disconnect
 decisional recovery_review_form
 decisional remote_plan_path
-decisional repo
 decisional runner_availability
 decisional runner_execution_context
 decisional runner_execution_runtime
@@ -177,19 +169,20 @@ other component AgentTaskRequest, AgentTaskPlan
 other cook_admission_key AgentTaskPlan
 other cook_loop AgentTaskRequest
 other cook_provider_route_overrides AgentTaskPlan
+other cook_repository_identity AgentTaskPlan, AgentTaskRequest
 other cook_retry_policy AgentTaskPlan
 other cook_timeout_overrides AgentTaskPlan
 other execution_provider observation::RunRecord
 other executor AgentTaskOutcome
 other executor_artifact_finalized AgentTaskArtifact
 other expected_artifacts AgentTaskOutcome
+other fanout AgentTaskPlan
 other gate_contract_validation AgentTaskPlan
 other gate_workspace AgentTaskPlan
 other generic_lab_command_replay AgentTaskPlan
 other homeboy_empty_attempt_verified AgentTaskOutcome
 other homeboy_ownership_handoff observation::RunRecord
 other homeboy_prompt_base_instructions AgentTaskRequest
-other idempotency_key control_plane_submission binding
 other intentional_no_change AgentTaskCookLoopOptions
 other intentional_no_change_verified AgentTaskOutcome
 other lab observation::RunRecord
@@ -202,7 +195,6 @@ other no_change_relative_to_candidate AgentTaskCookLoopReport
 other optional_failure AgentTaskOutcome
 other parent_run_id observation::RunRecord
 other pending_operator_feedback AgentTaskCookLoopOptions
-other plan_id control_plane_submission binding
 other prompt_input_v1 AgentTaskPlan
 other provider AgentTaskOutcome
 other provider_budget_consumed AgentTaskOutcome
@@ -210,15 +202,14 @@ other provider_handle AgentTaskOutcome
 other provider_handles AgentTaskOutcome
 other provider_run_id AgentTaskOutcome
 other publication AgentTaskRequest, AgentTaskOutcome
-other queue_only control_plane_submission binding
+other repo AgentTaskPlan
 other route ProviderRuntimeLifecycle
-other run_id AgentTaskOutcome, control_plane_submission binding
+other run_id AgentTaskOutcome
 other runner_exec_artifact_declarations observation::RunRecord
 other runner_exec_declaration_promotions observation::RunRecord
 other runner_exec_directory_promotions observation::RunRecord
 other runner_exec_phase observation::RunRecord
 other source_provenance AgentTaskOutcome, AgentTaskArtifact, Lab offload context
-other task_ids control_plane_submission binding
 other timeout_recovery AgentTaskOutcome
 other workspace AgentTaskRequest
 other workspace_root AgentTaskArtifact
