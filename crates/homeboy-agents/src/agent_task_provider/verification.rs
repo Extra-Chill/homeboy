@@ -73,6 +73,7 @@ pub(super) fn gates(request: &Value) -> Vec<&str> {
 
 fn describe(request: &mut AgentTaskRequest, unavailable: &[String]) {
     request.instructions.push_str("\n\nSearch and read only the workspace, its declared inputs and installed toolchains: the host's disk is terabytes shared with other work, and a recursive search of `/` or the home directory uses up the time budget.");
+    request.instructions.push_str("\n\nWhen you wait for background work, keep its process id and wait with `wait \"$pid\"` in the shell that started it or by checking `kill -0 \"$pid\"`, always with an upper limit. Do not poll `pgrep -f`: it matches the waiting shell itself, so the wait never ends.");
     let value = serde_json::to_value(&*request).expect("serializable request");
     if value.pointer("/inputs/homeboy/gates").is_none() {
         return;
@@ -179,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn every_attempt_is_told_once_to_search_only_its_workspace() {
+    fn every_attempt_is_told_the_execution_rules_once() {
         for (case, instructions, inputs) in [
             ("no gates", "Implement it.", serde_json::json!({})),
             (
@@ -203,14 +204,18 @@ mod tests {
             .unwrap();
             describe(&mut request, &[]);
             assert!(request.instructions.starts_with(instructions), "{case}");
-            assert_eq!(
-                request
-                    .instructions
-                    .matches("Search and read only the workspace")
-                    .count(),
-                1,
-                "{case}"
-            );
+            for rule in [
+                "Search and read only the workspace",
+                "`wait \"$pid\"`",
+                "`kill -0 \"$pid\"`, always with an upper limit",
+                "Do not poll `pgrep -f`",
+            ] {
+                assert_eq!(
+                    request.instructions.matches(rule).count(),
+                    1,
+                    "{case}: {rule}"
+                );
+            }
         }
     }
 }
