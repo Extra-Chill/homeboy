@@ -1007,7 +1007,7 @@ mod tests {
         );
     }
 
-    /// An unseen gate reserves the default weight: an 18-CPU host runs two at
+    /// An unseen gate reserves the default weight: an 18-CPU host runs six at
     /// once, and a lone gate is always admitted however hot the host.
     #[test]
     fn local_dispatch_gate_weight_unseen_gates_reserve_the_default_weight() {
@@ -1020,15 +1020,22 @@ mod tests {
         assert_eq!(unseen().source, GateWeightSource::Default);
         let first = reg().enqueue(weighted("a", unseen())).unwrap();
         assert!(first.try_admit(Some(80.0)).unwrap().is_ok());
-        let second = reg().enqueue(weighted("b", unseen())).unwrap();
-        assert!(second.try_admit(None).unwrap().is_ok());
-        let third = reg().enqueue(weighted("c", unseen())).unwrap();
-        assert_eq!(third.try_admit(None).unwrap(), Err("cpu_weight"));
+        let _running = (1..6)
+            .map(|index| {
+                let permit = reg()
+                    .enqueue(weighted(&format!("b-{index}"), unseen()))
+                    .unwrap();
+                assert!(permit.try_admit(None).unwrap().is_ok());
+                permit
+            })
+            .collect::<Vec<_>>();
+        let seventh = reg().enqueue(weighted("c", unseen())).unwrap();
+        assert_eq!(seventh.try_admit(None).unwrap(), Err("cpu_weight"));
         let hold = &snapshot_for(&reg(), None)["hold"];
         assert_eq!(hold["constraint"], "cpu_weight");
         assert_eq!(
             hold["detail"],
-            format!("16 CPUs reserved + {} requested > 18 CPUs", unseen().cpus)
+            format!("18 CPUs reserved + {} requested > 18 CPUs", unseen().cpus)
         );
     }
 
