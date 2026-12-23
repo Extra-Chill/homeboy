@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::env_materialization_plan::{EnvMaterializationPlan, EnvSecretRef, EnvSourceEnvBinding};
+use crate::env_materialization_plan::EnvMaterializationPlan;
 use homeboy_redaction::RedactionPolicy;
 
 pub const SECRET_ENV_PLAN_SCHEMA: &str = "homeboy/secret-env-plan/v1";
@@ -270,71 +270,6 @@ impl<'a> SecretEnvResolver<'a> {
             })
         }
     }
-
-    pub fn resolve_plan(
-        mut self,
-        plan: &SecretEnvPlan,
-        missing_message_prefix: &str,
-    ) -> Result<SecretEnvResolution, SecretEnvResolutionError> {
-        let mut env = Vec::new();
-        let mut status = Vec::new();
-        let mut missing = Vec::new();
-
-        for requirement in plan.secret_env_requirements() {
-            let source_env_names = requirement.source_env_candidates();
-            let mut resolved = None;
-            let mut missing_source_env_names = Vec::new();
-
-            for source_env_name in &source_env_names {
-                let mut source_resolved = None;
-                for provider in self.providers.iter_mut() {
-                    if let Some(value) = (provider.resolve)(source_env_name) {
-                        source_resolved = Some((provider.source.clone(), value));
-                        break;
-                    }
-                }
-
-                if let Some((source, value)) = source_resolved {
-                    resolved = Some((source_env_name.clone(), source, value));
-                    break;
-                }
-
-                missing_source_env_names.push(source_env_name.clone());
-            }
-
-            if let Some((source_env_name, source, value)) = resolved {
-                env.push((requirement.name.clone(), value));
-                status.push(secret_env_status_with_sources(
-                    requirement.name,
-                    true,
-                    source,
-                    Some(source_env_name),
-                    missing_source_env_names,
-                ));
-            } else {
-                status.push(secret_env_status_with_sources(
-                    requirement.name.clone(),
-                    false,
-                    "missing",
-                    None,
-                    missing_source_env_names,
-                ));
-                if requirement.required {
-                    missing.push(requirement.name);
-                }
-            }
-        }
-
-        if missing.is_empty() {
-            Ok(SecretEnvResolution { env, status })
-        } else {
-            Err(SecretEnvResolutionError {
-                message: format!("{missing_message_prefix}: {}", missing.join(", ")),
-                missing_secret_env: missing,
-                status,
-            })
-        }
-    }
 }
 
 impl Default for SecretEnvPlan {
@@ -354,42 +289,6 @@ impl Default for SecretEnvPlan {
 }
 
 impl SecretEnvPlan {
-    /// Project this secret-env plan into a public `EnvMaterializationPlan`.
-    ///
-    /// Lives here (rather than as `EnvMaterializationPlan::from_secret_env_plan`)
-    /// so `env_materialization_plan` carries no dependency on `secret_env_plan` —
-    /// the dependency flows one way, `secret_env_plan -> env_materialization_plan`.
-    pub fn to_env_materialization_plan(&self) -> EnvMaterializationPlan {
-        let mut env_plan = EnvMaterializationPlan {
-            public_env: self.public_env.clone(),
-            secret_refs: normalize_names(self.secret_env_names())
-                .into_iter()
-                .map(|name| EnvSecretRef { name, owner: None })
-                .collect(),
-            source_env_bindings: self
-                .secret_env_requirements()
-                .into_iter()
-                .filter_map(|requirement| {
-                    let source_env_refs = normalize_names(requirement.source_env_candidates());
-                    if source_env_refs.is_empty() {
-                        None
-                    } else {
-                        Some(EnvSourceEnvBinding {
-                            name: requirement.name,
-                            source_env_refs,
-                        })
-                    }
-                })
-                .collect(),
-            inherited_allowed_env_names: normalize_names(
-                self.inheritance.allowed_env_names.clone(),
-            ),
-            ..EnvMaterializationPlan::default()
-        };
-        env_plan.normalize();
-        env_plan
-    }
-
     pub fn materialize_request(
         request: SecretEnvPlanMaterializeRequest,
     ) -> Result<SecretEnvPlanMaterialization, SecretEnvPlanDiagnosticError> {
@@ -465,17 +364,6 @@ impl SecretEnvPlan {
             secret_env_names: normalize_names(names),
             ..Self::default()
         }
-    }
-
-    pub fn from_requirements(requirements: impl IntoIterator<Item = SecretEnvRequirement>) -> Self {
-        let mut plan = Self::default();
-        plan.requirements = normalize_requirements(requirements);
-        plan.secret_env_names = plan
-            .requirements
-            .iter()
-            .map(|requirement| requirement.name.clone())
-            .collect();
-        plan
     }
 
     pub fn merge_from(&mut self, plan: SecretEnvPlan) {
@@ -662,27 +550,6 @@ impl SecretEnvPlan {
         }
     }
 
-    pub fn remove_undeclared_inherited_secret_env(
-        &self,
-        env: &mut HashMap<String, String>,
-    ) -> Vec<String> {
-        let declared = self.declared_inherited_env_names();
-        let policy = self.redaction.to_policy();
-        let mut removed = env
-            .keys()
-            .filter(|name| policy.is_sensitive_key(name) && !declared.contains(*name))
-            .cloned()
-            .collect::<Vec<_>>();
-        removed.sort();
-        removed.dedup();
-
-        for name in &removed {
-            env.remove(name);
-        }
-
-        removed
-    }
-
     pub fn secret_env_requirements(&self) -> Vec<SecretEnvRequirement> {
         let mut requirements = self
             .requirements
@@ -760,19 +627,6 @@ impl SecretEnvPlan {
         env
     }
 
-    pub fn redacted_env(&self) -> BTreeMap<String, String> {
-        let policy = self.redaction.to_policy();
-        let mut env = self
-            .public_env
-            .iter()
-            .map(|(name, value)| (name.clone(), policy.redact_env_value(value)))
-            .collect::<BTreeMap<_, _>>();
-        for name in self.secret_env_names() {
-            env.insert(name, self.redaction.replacement.clone());
-        }
-        env
-    }
-
     pub fn redacted(&self) -> Self {
         let policy = self.redaction.to_policy();
         let mut redacted = self.clone();
@@ -782,13 +636,6 @@ impl SecretEnvPlan {
             .map(|(name, value)| (name.clone(), policy.redact_env_value(value)))
             .collect();
         redacted
-    }
-
-    pub fn materialized_handoff(
-        &self,
-        status: impl IntoIterator<Item = SecretEnvStatus>,
-    ) -> SecretEnvMaterializedHandoff {
-        SecretEnvMaterializedHandoff::from_status(self, status)
     }
 
     fn declared_inherited_env_names(&self) -> BTreeSet<String> {
@@ -803,14 +650,6 @@ impl SecretEnvPlan {
 impl SecretEnvMaterializedHandoff {
     pub fn materialize_request(request: SecretEnvMaterializedHandoffRequest) -> Self {
         Self::from_status(&request.plan, request.status)
-    }
-
-    pub fn from_resolution(plan: &SecretEnvPlan, resolution: &SecretEnvResolution) -> Self {
-        Self::from_status(plan, resolution.status.clone())
-    }
-
-    pub fn from_error(plan: &SecretEnvPlan, error: &SecretEnvResolutionError) -> Self {
-        Self::from_status(plan, error.status.clone())
     }
 
     pub fn from_status(
@@ -904,26 +743,6 @@ impl SecretEnvInheritancePolicy {
     fn is_default_policy(&self) -> bool {
         self == &Self::default()
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SecretEnvCredentialSource {
-    #[serde(default = "default_secret_env_source")]
-    pub source: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env_var: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub field: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fallback_fields: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fallback_value: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1039,10 +858,6 @@ fn secret_env_materialized_handoff_schema() -> String {
     SECRET_ENV_MATERIALIZED_HANDOFF_SCHEMA.to_string()
 }
 
-fn default_secret_env_source() -> String {
-    "env".to_string()
-}
-
 fn default_replacement() -> String {
     "[REDACTED]".to_string()
 }
@@ -1085,16 +900,12 @@ mod tests {
         };
 
         let serialized = serde_json::to_string(&plan).expect("plan json");
-        let redacted = plan.redacted_env();
+        let redacted = plan.redacted();
 
         assert!(!serialized.contains("secret-value"));
         assert_eq!(
-            redacted.get("PUBLIC_ENDPOINT"),
+            redacted.public_env.get("PUBLIC_ENDPOINT"),
             Some(&"https://example.test/?token=[REDACTED]&ok=1".to_string())
-        );
-        assert_eq!(
-            redacted.get("EXAMPLE_PROVIDER_REFRESH_TOKEN"),
-            Some(&"[REDACTED]".to_string())
         );
     }
 
@@ -1247,29 +1058,28 @@ mod tests {
 
     #[test]
     fn materialized_handoff_projects_env_keys_sources_and_redacted_diagnostics_only() {
-        let plan = SecretEnvPlan::from_requirements([SecretEnvRequirement {
-            name: "API_TOKEN".to_string(),
-            required: true,
-            source_env_names: vec![
-                "PRIMARY_API_TOKEN".to_string(),
-                "FALLBACK_API_TOKEN".to_string(),
-            ],
-            refresh: None,
-        }]);
-        let resolver =
-            SecretEnvResolver::new(vec![SecretEnvValueProvider::new("test-env", |name| {
-                (name == "FALLBACK_API_TOKEN").then(|| "secret-value".to_string())
-            })]);
-
-        let resolved = resolver
-            .resolve_plan(&plan, "missing required secret env")
-            .expect("fallback source resolves");
-        assert_eq!(
-            resolved.env,
-            vec![("API_TOKEN".to_string(), "secret-value".to_string())]
+        let plan = SecretEnvPlan {
+            requirements: vec![SecretEnvRequirement {
+                name: "API_TOKEN".to_string(),
+                required: true,
+                source_env_names: vec![
+                    "PRIMARY_API_TOKEN".to_string(),
+                    "FALLBACK_API_TOKEN".to_string(),
+                ],
+                refresh: None,
+            }],
+            ..SecretEnvPlan::default()
+        };
+        let handoff = SecretEnvMaterializedHandoff::from_status(
+            &plan,
+            [secret_env_status_with_sources(
+                "API_TOKEN".to_string(),
+                true,
+                "test-env",
+                Some("FALLBACK_API_TOKEN".to_string()),
+                vec!["PRIMARY_API_TOKEN".to_string()],
+            )],
         );
-        let handoff = SecretEnvMaterializedHandoff::from_resolution(&plan, &resolved);
-        let serialized = serde_json::to_string(&handoff).expect("handoff json");
 
         assert_eq!(
             handoff.env,
@@ -1291,52 +1101,30 @@ mod tests {
             serde_json::json!([{"name": "API_TOKEN", "source": "test-env",
             "source_env_name": "FALLBACK_API_TOKEN"}])
         );
-        assert!(!serialized.contains("secret-value"));
-
-        let mut env_plan = plan.to_env_materialization_plan();
-        env_plan.secret_refs[0].owner = Some("runner".to_string());
-        env_plan.materialized_handoff = Some(
-            crate::env_materialization_plan::EnvMaterializedHandoffMetadata {
-                handoff_ref: "runner-artifact://run/env-handoff.json".to_string(),
-                artifact_ref: Some("artifact://env-handoff".to_string()),
-                env_names: vec!["API_TOKEN".to_string()],
-            },
-        );
-        let wire = serde_json::to_value(&env_plan).expect("public materialization metadata");
-        assert_eq!(
-            wire,
-            serde_json::json!({
-                "schema": "homeboy/env-materialization-plan/v1",
-            "secret_refs": [{"name": "API_TOKEN", "owner": "runner"}, {"name": "FALLBACK_API_TOKEN"}, {"name": "PRIMARY_API_TOKEN"}],
-                "source_env_bindings": [{"name": "API_TOKEN", "source_env_refs": ["FALLBACK_API_TOKEN", "PRIMARY_API_TOKEN"]}],
-                "materialized_handoff": {"handoff_ref": "runner-artifact://run/env-handoff.json",
-                    "artifact_ref": "artifact://env-handoff", "env_names": ["API_TOKEN"]}
-            })
-        );
-        assert!(!wire.to_string().contains("secret-value"));
     }
 
     #[test]
     fn materialized_handoff_reports_missing_names_without_values() {
-        let plan = SecretEnvPlan::from_requirements([SecretEnvRequirement {
-            name: "API_TOKEN".to_string(),
-            required: true,
-            source_env_names: vec!["SOURCE_API_TOKEN".to_string()],
-            refresh: None,
-        }]);
-        let resolver =
-            SecretEnvResolver::new(vec![SecretEnvValueProvider::new("test-env", |_| {
-                None::<String>
-            })]);
+        let plan = SecretEnvPlan {
+            requirements: vec![SecretEnvRequirement {
+                name: "API_TOKEN".to_string(),
+                required: true,
+                source_env_names: vec!["SOURCE_API_TOKEN".to_string()],
+                refresh: None,
+            }],
+            ..SecretEnvPlan::default()
+        };
+        let handoff = SecretEnvMaterializedHandoff::from_status(
+            &plan,
+            [secret_env_status_with_sources(
+                "API_TOKEN".to_string(),
+                false,
+                "missing",
+                None,
+                vec!["SOURCE_API_TOKEN".to_string()],
+            )],
+        );
 
-        let error = resolver
-            .resolve_plan(&plan, "missing required secret env")
-            .expect_err("secret is missing");
-        let handoff = plan.materialized_handoff(error.status.clone());
-        let from_error = SecretEnvMaterializedHandoff::from_error(&plan, &error);
-        let serialized = serde_json::to_string(&handoff).expect("handoff json");
-
-        assert_eq!(handoff, from_error);
         assert!(handoff.env.is_empty());
         assert_eq!(
             handoff.missing_secret_env_names,
@@ -1346,11 +1134,14 @@ mod tests {
             handoff.diagnostics.status[0].missing_source_env_names,
             vec!["SOURCE_API_TOKEN".to_string()]
         );
-        let wire: serde_json::Value =
-            serde_json::from_str(&serialized).expect("handoff wire metadata");
+        let wire = serde_json::to_value(&handoff).expect("handoff wire metadata");
         assert_eq!(
             wire["missing_secret_env_names"],
             serde_json::json!(["API_TOKEN"])
+        );
+        assert_eq!(
+            wire["diagnostics"]["status"][0]["source_env_names"],
+            serde_json::json!(["SOURCE_API_TOKEN"])
         );
         assert_eq!(
             wire["diagnostics"]["status"][0]["missing_source_env_names"],
@@ -1359,56 +1150,16 @@ mod tests {
     }
 
     #[test]
-    fn plan_resolver_reports_missing_source_env_names_without_values() {
-        let plan = SecretEnvPlan::from_requirements([SecretEnvRequirement {
-            name: "API_TOKEN".to_string(),
-            required: true,
-            source_env_names: vec![
-                "PRIMARY_API_TOKEN".to_string(),
-                "FALLBACK_API_TOKEN".to_string(),
-            ],
-            refresh: None,
-        }]);
-        let resolver =
-            SecretEnvResolver::new(vec![SecretEnvValueProvider::new("test-env", |_| {
-                None::<String>
-            })]);
-
-        let error = resolver
-            .resolve_plan(&plan, "missing required secret env")
-            .expect_err("all source env fallbacks are missing");
-
-        assert_eq!(error.missing_secret_env, vec!["API_TOKEN".to_string()]);
-        assert_eq!(
-            error.status[0].missing_source_env_names,
-            vec![
-                "PRIMARY_API_TOKEN".to_string(),
-                "FALLBACK_API_TOKEN".to_string(),
-            ]
-        );
-        let diagnostics = plan
-            .diagnose(error.status.clone())
-            .expect_err("required mapped secret is missing")
-            .diagnostics;
-        let wire = serde_json::to_value(&diagnostics).expect("diagnostic wire metadata");
-        assert_eq!(
-            wire["status"][0]["source_env_names"],
-            serde_json::json!(["PRIMARY_API_TOKEN", "FALLBACK_API_TOKEN"])
-        );
-        assert_eq!(
-            wire["status"][0]["missing_source_env_names"],
-            serde_json::json!(["PRIMARY_API_TOKEN", "FALLBACK_API_TOKEN"])
-        );
-    }
-
-    #[test]
     fn diagnostics_fail_only_for_missing_required_secret_env() {
-        let plan = SecretEnvPlan::from_requirements([SecretEnvRequirement {
-            name: "PROVIDER_TOKEN".to_string(),
-            required: true,
-            source_env_names: Vec::new(),
-            refresh: None,
-        }]);
+        let plan = SecretEnvPlan {
+            requirements: vec![SecretEnvRequirement {
+                name: "PROVIDER_TOKEN".to_string(),
+                required: true,
+                source_env_names: Vec::new(),
+                refresh: None,
+            }],
+            ..SecretEnvPlan::default()
+        };
 
         let error = plan
             .diagnose([secret_env_status(
@@ -1427,12 +1178,15 @@ mod tests {
             vec!["PROVIDER_TOKEN".to_string()]
         );
 
-        let optional = SecretEnvPlan::from_requirements([SecretEnvRequirement {
-            name: "OPTIONAL_PROVIDER_TOKEN".to_string(),
-            required: false,
-            source_env_names: Vec::new(),
-            refresh: None,
-        }]);
+        let optional = SecretEnvPlan {
+            requirements: vec![SecretEnvRequirement {
+                name: "OPTIONAL_PROVIDER_TOKEN".to_string(),
+                required: false,
+                source_env_names: Vec::new(),
+                refresh: None,
+            }],
+            ..SecretEnvPlan::default()
+        };
         let diagnostics = optional
             .diagnose([])
             .expect("optional secret env can be absent");
@@ -1523,12 +1277,15 @@ mod tests {
                 ),
             ]),
         };
-        let plan = SecretEnvPlan::from_requirements([SecretEnvRequirement {
-            name: "FIXTURE_PROVIDER_ACCESS_TOKEN".to_string(),
-            required: true,
-            source_env_names: Vec::new(),
-            refresh: Some(refresh.clone()),
-        }]);
+        let plan = SecretEnvPlan {
+            requirements: vec![SecretEnvRequirement {
+                name: "FIXTURE_PROVIDER_ACCESS_TOKEN".to_string(),
+                required: true,
+                source_env_names: Vec::new(),
+                refresh: Some(refresh.clone()),
+            }],
+            ..SecretEnvPlan::default()
+        };
 
         let diagnostics = plan
             .diagnose([secret_env_status(

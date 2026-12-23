@@ -306,12 +306,6 @@ pub struct LabSelectedRunnerOutput {
     pub kind: String,
     pub configured_executable: String,
     pub runner_homeboy: LabRunnerHomeboyOutput,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub executable_requirements: Vec<RunnerExecutableRequirementDiagnostics>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub runtime_diagnostics: Vec<RunnerRuntimeDiagnostics>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub selected_runtime: Option<SelectedRuntimeOutput>,
     pub daemon_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_root: Option<String>,
@@ -391,100 +385,6 @@ pub struct RunnerToolDiagnostics {
     pub managed_cache_binary: String,
     pub effective_binary_rule: String,
     pub diagnostic_command: String,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct RunnerExecutableRequirementDiagnostics {
-    pub runtime: String,
-    pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub env: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub candidates: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub version_command: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub install_hint: Option<String>,
-    pub diagnostic_state: &'static str,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct SelectedRuntimeOutput {
-    pub tool: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub configured_binary: Option<String>,
-    pub configured_binary_source: String,
-    pub managed_cache_source: String,
-    pub managed_cache_binary: String,
-    pub effective_binary_rule: String,
-    pub primary_package: RuntimePackageOutput,
-    pub secondary_package: RuntimePackageOutput,
-    pub source_git_sha: RuntimeProbeValue,
-    pub dist_build_freshness: RuntimeProbeValue,
-    pub runtime_probe_command: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub diagnostics: Vec<RuntimeDiagnostic>,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct RunnerRuntimeDiagnostics {
-    pub runtime: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub configured_binary: Option<String>,
-    pub configured_binary_source: String,
-    pub managed_cache_source: String,
-    pub managed_cache_binary: String,
-    pub effective_binary_rule: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub packages: Vec<RunnerRuntimePackageDiagnostics>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub probes: BTreeMap<String, RuntimeProbeValue>,
-    pub runtime_probe_command: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub diagnostics: Vec<RuntimeDiagnostic>,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct RunnerRuntimePackageDiagnostics {
-    pub field: String,
-    pub package: String,
-    pub expected_path: String,
-    pub default_path: String,
-    pub selection_source: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub env_override: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remediation_command: Option<String>,
-    pub resolution: RuntimeProbeValue,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct RuntimePackageOutput {
-    pub package: String,
-    pub expected_path: String,
-    pub default_path: String,
-    pub selection_source: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub env_override: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remediation_command: Option<String>,
-    pub resolution: RuntimeProbeValue,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct RuntimeProbeValue {
-    pub value: Option<String>,
-    pub source: String,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct RuntimeDiagnostic {
-    pub id: String,
-    pub severity: String,
-    pub message: String,
-    pub remediation: String,
 }
 
 #[derive(Debug, Serialize)]

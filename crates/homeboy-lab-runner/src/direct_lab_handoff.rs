@@ -14,7 +14,6 @@ use crate::lab_staging_controller::LabStagingRecipe;
 
 pub const DIRECT_LAB_HANDOFF_SCHEMA: &str = "homeboy/direct-lab-handoff/v2";
 pub const DIRECT_LAB_HANDOFF_RECEIPT_SCHEMA: &str = "homeboy/direct-lab-handoff-receipt/v1";
-pub const DIRECT_LAB_HANDOFF_CAPABILITY: &str = "direct-lab-handoff/v2";
 
 /// Complete runner admission input. It has no controller-local attachment or
 /// filesystem references, so the runner can persist it before acknowledging.
@@ -128,69 +127,11 @@ impl DirectLabHandoffReceipt {
     }
 }
 
-/// A runner-side durable store. Implementations must atomically persist a new
-/// envelope and receipt, or replay the original receipt for the same key.
-pub trait DirectLabHandoffReceiver {
-    fn supports_capability(&self, capability: &str) -> bool;
-    fn accept_durable(
-        &mut self,
-        envelope: &DirectLabHandoffEnvelope,
-    ) -> Result<DirectLabHandoffReceipt>;
-}
-
-/// Fail closed before calling the receiver's mutation boundary. A caller uses
-/// this after its normal mutation-free runner capability and connectivity
-/// preflight, and before any provider budget can be consumed.
-pub fn submit_direct_lab_handoff(
-    receiver: &mut impl DirectLabHandoffReceiver,
-    envelope: &DirectLabHandoffEnvelope,
-) -> Result<DirectLabHandoffReceipt> {
-    envelope.validate()?;
-    if !receiver.supports_capability(DIRECT_LAB_HANDOFF_CAPABILITY) {
-        return Err(Error::validation_invalid_argument(
-            "runner_capabilities",
-            format!(
-                "runner `{}` does not support {DIRECT_LAB_HANDOFF_CAPABILITY}",
-                envelope.runner_id
-            ),
-            Some(envelope.runner_id.clone()),
-            None,
-        ));
-    }
-    let receipt = receiver.accept_durable(envelope)?;
-    receipt.validate_for(envelope)?;
-    Ok(receipt)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use homeboy_core::lab_contract::LabCommandContract;
     use std::collections::HashMap;
-
-    struct Receiver {
-        compatible: bool,
-        calls: usize,
-        receipts: HashMap<String, DirectLabHandoffReceipt>,
-    }
-
-    impl DirectLabHandoffReceiver for Receiver {
-        fn supports_capability(&self, capability: &str) -> bool {
-            self.compatible && capability == DIRECT_LAB_HANDOFF_CAPABILITY
-        }
-
-        fn accept_durable(
-            &mut self,
-            envelope: &DirectLabHandoffEnvelope,
-        ) -> Result<DirectLabHandoffReceipt> {
-            self.calls += 1;
-            Ok(self
-                .receipts
-                .entry(envelope.idempotency_key.clone())
-                .or_insert_with(|| DirectLabHandoffReceipt::accepted(envelope, "runner-job-1"))
-                .clone())
-        }
-    }
 
     fn envelope() -> DirectLabHandoffEnvelope {
         let args = vec![
@@ -232,37 +173,23 @@ mod tests {
     }
 
     #[test]
-    fn compatible_runner_returns_deferred_receipt_and_replays_idempotently() {
-        let envelope = envelope();
-        let mut receiver = Receiver {
-            compatible: true,
-            calls: 0,
-            receipts: HashMap::new(),
-        };
-        let first = submit_direct_lab_handoff(&mut receiver, &envelope).expect("accept");
-        let repeated = submit_direct_lab_handoff(&mut receiver, &envelope).expect("replay");
-        assert_eq!(first, repeated);
-        assert_eq!(receiver.receipts.len(), 1);
-        assert_eq!(first.controller_projection, "deferred");
-        assert_eq!(first.status_command, "homeboy agent-task status run-1");
-        assert_eq!(first.cancel_command, "homeboy agent-task cancel run-1");
-        assert_eq!(first.evidence_command, "homeboy runs evidence run-1 --full");
-    }
+    fn accepted_receipt_defers_projection_and_proves_only_its_own_envelope() {
+        let mut envelope = envelope();
+        let receipt = DirectLabHandoffReceipt::accepted(&envelope, "runner-job-1");
 
-    #[test]
-    fn incompatible_runner_is_refused_before_durable_submission() {
-        let envelope = envelope();
-        let mut receiver = Receiver {
-            compatible: false,
-            calls: 0,
-            receipts: HashMap::new(),
-        };
-        let error = submit_direct_lab_handoff(&mut receiver, &envelope).expect_err("refuse");
+        receipt.validate_for(&envelope).expect("own envelope");
+        assert_eq!(receipt.controller_projection, "deferred");
+        assert_eq!(receipt.status_command, "homeboy agent-task status run-1");
+        assert_eq!(receipt.cancel_command, "homeboy agent-task cancel run-1");
         assert_eq!(
-            error.code,
+            receipt.evidence_command,
+            "homeboy runs evidence run-1 --full"
+        );
+
+        envelope.controller_identity = "another-controller".to_string();
+        assert_eq!(
+            receipt.validate_for(&envelope).expect_err("refuse").code,
             homeboy_core::ErrorCode::ValidationInvalidArgument
         );
-        assert_eq!(receiver.calls, 0);
-        assert!(receiver.receipts.is_empty());
     }
 }

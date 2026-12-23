@@ -914,9 +914,6 @@ fn selected_lab_runner_status(
         kind: format!("{:?}", runner_config.kind).to_ascii_lowercase(),
         configured_executable: configured_executable.clone(),
         runner_homeboy: lab_runner_homeboy_output(runner_id, &configured_executable, &status),
-        executable_requirements: Vec::new(),
-        selected_runtime: None,
-        runtime_diagnostics: Vec::new(),
         daemon_enabled: runner_config.settings.daemon,
         workspace_root: runner_config.workspace_root.clone(),
         readiness_state: format!("{:?}", status.state).to_ascii_lowercase(),
@@ -2094,7 +2091,6 @@ mod tests {
             active_job_state: RunnerActiveJobState::Available,
             active_job_source: None,
             active_job_error: None,
-            active_job_recovery_evidence: None,
             recent_observation_failure: None,
             session_path: "/tmp/homeboy-lab.json".to_string(),
         }

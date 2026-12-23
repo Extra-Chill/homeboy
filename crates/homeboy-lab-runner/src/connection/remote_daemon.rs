@@ -707,7 +707,6 @@ pub(super) struct RemoteDaemon {
     pub(super) lease_id: Option<String>,
     pub(super) version: Option<String>,
     pub(super) build_identity: Option<String>,
-    pub(super) inspected_freshness: Option<DaemonFreshnessReport>,
     /// The daemon's lease records a service manager as its owner. A daemon that
     /// a controller started directly records none.
     pub(super) service_managed: bool,
@@ -1426,7 +1425,6 @@ fn remote_daemon_from_status(state: &Value) -> RemoteDaemon {
                     .and_then(Value::as_str)
             })
             .map(str::to_string),
-        inspected_freshness: None,
         service_managed: state
             .get("service_manager")
             .is_some_and(|manager| !manager.is_null()),

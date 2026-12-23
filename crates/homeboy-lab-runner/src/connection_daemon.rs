@@ -150,9 +150,8 @@ fn attach_remote_daemon(
                     tunnel_pid,
                     tunnel_process_start_identity,
                     format!(
-                        "remote daemon health identity changed or is unavailable (expected lease {:?}, PID {:?}; got lease {:?}, PID {:?}); refusing to write session{}",
+                        "remote daemon health identity changed or is unavailable (expected lease {:?}, PID {:?}; got lease {:?}, PID {:?}); refusing to write session",
                         daemon.lease_id, daemon.pid, report.freshness.lease_id, report.pid,
-                        active_job_recovery_guidance(daemon),
                     ),
                     durability_stage,
                     Vec::new(),
@@ -360,18 +359,6 @@ fn tunnel_process_identity_matches(
         (None, None) => true,
         _ => false,
     }
-}
-
-fn active_job_recovery_guidance(daemon: &RemoteDaemon) -> String {
-    daemon
-        .inspected_freshness
-        .as_ref()
-        .filter(|report| report.active_jobs > 0)
-        .map(|report| format!(
-            "; {} active job(s) were not replaced. Inspect `homeboy daemon status` and use explicit active-job recovery guidance before retrying",
-            report.active_jobs
-        ))
-        .unwrap_or_default()
 }
 
 fn health_identity_matches(report: &DaemonHealthReport, daemon: &RemoteDaemon) -> bool {
@@ -875,7 +862,6 @@ mod tests {
             lease_id: Some("lease-live".to_string()),
             version: None,
             build_identity: None,
-            inspected_freshness: None,
             service_managed: true,
         }
     }
@@ -1058,7 +1044,6 @@ mod tests {
             lease_id: Some("lease-live".to_string()),
             version: None,
             build_identity: None,
-            inspected_freshness: None,
             service_managed: true,
         };
         let started = std::time::Instant::now();
@@ -1086,7 +1071,6 @@ mod tests {
             lease_id: Some("lease-live".to_string()),
             version: None,
             build_identity: None,
-            inspected_freshness: None,
             service_managed: true,
         };
 
@@ -1136,7 +1120,6 @@ mod tests {
             lease_id: Some("lease-live".to_string()),
             version: None,
             build_identity: None,
-            inspected_freshness: None,
             service_managed: true,
         };
         let started = std::time::Instant::now();
@@ -1194,7 +1177,6 @@ mod tests {
             lease_id: Some("lease-live".to_string()),
             version: None,
             build_identity: None,
-            inspected_freshness: None,
             service_managed: true,
         };
         let url = format!("http://{address}");
@@ -1248,7 +1230,6 @@ mod tests {
             lease_id: Some("lease-live".to_string()),
             version: None,
             build_identity: None,
-            inspected_freshness: None,
             service_managed: true,
         };
 
@@ -1350,7 +1331,6 @@ mod tests {
             lease_id: Some("lease-live".to_string()),
             version: None,
             build_identity: None,
-            inspected_freshness: None,
             service_managed: true,
         };
 

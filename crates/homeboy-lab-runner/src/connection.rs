@@ -667,7 +667,6 @@ fn status_until_with_controller_scope(
         active_job_state,
         active_job_source,
         active_job_error,
-        active_job_recovery_evidence: None,
         recent_observation_failure: crate::observation_health::recent_observation_failure(
             runner_id,
         ),
@@ -764,7 +763,6 @@ pub fn persisted_status_until(
         active_job_state: RunnerActiveJobState::NotQueried,
         active_job_source: None,
         active_job_error: None,
-        active_job_recovery_evidence: None,
         recent_observation_failure: None,
         session_path: session_path.display().to_string(),
     })
