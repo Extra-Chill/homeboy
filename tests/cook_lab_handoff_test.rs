@@ -1235,7 +1235,7 @@ fn foreground_local_cook_survives_client_termination_with_artifacts() {
             std::fs::read_to_string(&client_stdout).unwrap_or_default(),
             std::fs::read_to_string(&client_stderr).unwrap_or_default(),
         );
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(50));
     }
 
     client.kill().expect("terminate observing client");
@@ -1267,7 +1267,7 @@ fn foreground_local_cook_survives_client_termination_with_artifacts() {
             Instant::now() < deadline,
             "Cook did not terminalize after client termination: {completed}"
         );
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(50));
     };
     let terminal_provider_success = completed_json
         .pointer("/data/state")

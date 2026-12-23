@@ -19,6 +19,30 @@ fn run(context: &HermeticTestContext, policy: Option<&std::path::Path>, args: &[
     bounded_output(command)
 }
 
+/// Configures a Lab whose SSH server refuses this controller's key. The answer
+/// is local and permanent, so no command waits out connection retries.
+/// Returns the `PATH` that resolves `ssh` to that refusal.
+fn configure_refusing_lab(context: &HermeticTestContext) -> std::ffi::OsString {
+    let servers = context.config_dir().join("servers");
+    std::fs::create_dir_all(&servers).expect("servers directory");
+    std::fs::write(
+        servers.join("lab.json"),
+        r#"{"host":"fixture.invalid","user":"fixture","runner":{"workspace_root":"/fixture","homeboy_path":"/fixture/homeboy"}}"#,
+    )
+    .expect("write configured runner");
+    let bin = context.root().join("bin");
+    std::fs::create_dir_all(&bin).expect("ssh fixture directory");
+    homeboy_test_support::write_executable(
+        &bin.join("ssh"),
+        "#!/bin/sh\necho 'fixture@fixture.invalid: Permission denied (publickey).' >&2\nexit 255\n",
+        0o755,
+    )
+    .expect("write ssh fixture");
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited)))
+        .expect("fixture PATH")
+}
+
 fn envelope(output: &Output) -> serde_json::Value {
     let stdout = String::from_utf8_lossy(&output.stdout);
     serde_json::from_str(stdout.trim()).unwrap_or_else(|error| {
@@ -230,17 +254,17 @@ fn recover_on_a_denying_host_reaches_the_recovery_handler() {
         "the Cook did not finish: {cook}"
     );
     std::fs::write(&policy, r#"{"placement":{"local":"denied"}}"#).expect("deny local placement");
-    let servers = context.config_dir().join("servers");
-    std::fs::create_dir_all(&servers).expect("servers directory");
-    std::fs::write(
-        servers.join("lab.json"),
-        r#"{"host":"fixture.invalid","user":"fixture","runner":{"workspace_root":"/fixture","homeboy_path":"/fixture/homeboy"}}"#,
-    )
-    .expect("write configured runner");
+    let path = configure_refusing_lab(&context);
     let recover = |flags: &[&str]| {
         let mut args = vec!["agent-task", "recover", COOK_ID];
         args.extend(flags);
-        run(&context, Some(&policy), &args)
+        let mut command = context.command(TestBinary::HomeboyFixture);
+        command
+            .env("GITHUB_ACTIONS", "true")
+            .env(HOST_POLICY_PATH_ENV, &policy)
+            .env("PATH", &path)
+            .args(args);
+        bounded_output(command)
     };
 
     // Each form is answered by the recovery handler, whatever it decides.
@@ -339,13 +363,7 @@ fn worktree_cleanup_runs_on_the_host_whose_worktrees_it_cleans() {
     git(&unpushed, &["add", "work.txt"]);
     git(&unpushed, &["commit", "-q", "-m", "unpushed work"]);
 
-    let servers = context.config_dir().join("servers");
-    std::fs::create_dir_all(&servers).expect("servers directory");
-    std::fs::write(
-        servers.join("lab.json"),
-        r#"{"host":"fixture.invalid","user":"fixture","runner":{"workspace_root":"/fixture","homeboy_path":"/fixture/homeboy"}}"#,
-    )
-    .expect("write configured runner");
+    let path = configure_refusing_lab(&context);
 
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);
     let warm = format!("{cpus},{cpus},{cpus}");
@@ -356,6 +374,7 @@ fn worktree_cleanup_runs_on_the_host_whose_worktrees_it_cleans() {
         command
             .env_remove("GITHUB_ACTIONS")
             .env(HOST_POLICY_PATH_ENV, &policy)
+            .env("PATH", &path)
             .env("HOMEBOY_TEST_LOAD_AVERAGES", load)
             .args(args);
         bounded_output(command)
@@ -387,7 +406,7 @@ fn worktree_cleanup_runs_on_the_host_whose_worktrees_it_cleans() {
         }
     }
 
-    // A runner's worktrees are not this host's: the unreachable Lab answers.
+    // A runner's worktrees are not this host's: the refusing Lab answers.
     for target in [&["--runner", "lab"][..], &["--placement", "lab"]] {
         let args = [target, &["worktree", "cleanup", "--apply"]].concat();
         let output = run_loaded("0,0,0", &args);
