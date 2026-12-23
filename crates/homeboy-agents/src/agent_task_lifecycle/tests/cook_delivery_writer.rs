@@ -541,6 +541,7 @@ fn runs_recorded_before_typed_delivery_keep_it() {
     let runs = [
         ("published", RunExecutionState::Succeeded),
         ("running", RunExecutionState::Running),
+        ("inherited-failure", RunExecutionState::Succeeded),
         ("unknown-schema", RunExecutionState::Succeeded),
         ("unreadable-receipt", RunExecutionState::Succeeded),
         ("plain", RunExecutionState::Succeeded),
@@ -606,7 +607,7 @@ fn runs_recorded_before_typed_delivery_keep_it() {
     assert!(before.delivery().expect("delivery").published());
 
     // Rewrite each run the way builds before the typed field stored it.
-    for (id, _) in &runs[..4] {
+    for (id, _) in &runs[..5] {
         let mut document = raw(id);
         let run = &mut document["agent_task_run"];
         let mut delivery = run
@@ -620,6 +621,9 @@ fn runs_recorded_before_typed_delivery_keep_it() {
         }
         delivery["schema"] = json!("homeboy/cook-delivery/v2");
         match *id {
+            "inherited-failure" => {
+                delivery["delivery"]["gates"][0]["state"] = json!("accepted_inherited_failure")
+            }
             "unknown-schema" => delivery["schema"] = json!("homeboy/cook-delivery/v1"),
             "unreadable-receipt" => run["metadata"]["partial_delivery"]["source"] = json!(7),
             _ => {}
@@ -633,6 +637,13 @@ fn runs_recorded_before_typed_delivery_keep_it() {
         .expect("data version");
 
     assert_eq!(delivered("published"), before);
+    // A retired status reads as the failure it was.
+    let inherited = delivered("inherited-failure").delivery().expect("delivery");
+    assert!(inherited.published());
+    assert_eq!(
+        inherited.gates[0].state,
+        crate::agent_task_gate::AgentTaskGateStatus::Failed
+    );
     let running = delivered("running");
     assert_eq!(running.partial_delivery.as_ref(), Some(&partial));
     assert!(running.delivery().expect("delivery").published());

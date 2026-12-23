@@ -499,10 +499,15 @@ fn cook_delivery_sql(new: &str, old: &str) -> String {
         let current = json(new, &old_key);
         let kept = json(old, &format!("{RUN}.cook_delivery.{field}"));
         let readable = readable(key);
-        let value = if key == "cook_delivery" {
-            json(new, &format!("{old_key}.{field}"))
-        } else {
-            current.clone()
+        let value = match field {
+            // A gate that failed as its base did had a status of its own until
+            // #20917. The report in the artifacts still says it was accepted.
+            "delivery" => format!(
+                "replace({}, '\"state\":\"accepted_inherited_failure\"', '\"state\":\"failed\"')",
+                json(new, &format!("{old_key}.{field}"))
+            ),
+            "artifacts" | "outcome" => json(new, &format!("{old_key}.{field}")),
+            _ => current.clone(),
         };
         fields.push(format!(
             "SELECT '{field}' AS field, CASE
