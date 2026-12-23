@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -81,6 +81,9 @@ pub struct JobStore {
     /// Health evidence refreshed outside request workers.
     pub(crate) daemon_freshness_snapshot: Arc<Mutex<Option<crate::daemon::DaemonFreshnessReport>>>,
     pub(crate) health_revision: Arc<AtomicU64>,
+    /// How many controller jobs ended through this store, and the wake-up for
+    /// each end; see [`JobStore::wait_for_ended_controller_job`].
+    ended_controller_jobs: Arc<(Mutex<u64>, Condvar)>,
     /// The daemon scope this store acts for; see [`JobStore::owns`].
     pub(super) daemon_scope: Option<DaemonScope>,
     /// Jobs whose capacity-queued local child worker thread is alive in this
@@ -1178,6 +1181,7 @@ impl JobStore {
             durable_write_failures: Arc::new(AtomicU64::new(0)),
             daemon_freshness_snapshot: Arc::default(),
             health_revision: Arc::default(),
+            ended_controller_jobs: Arc::default(),
         };
 
         let mut store = store;
@@ -1284,6 +1288,7 @@ impl JobStore {
             durable_write_failures: Arc::new(AtomicU64::new(0)),
             daemon_freshness_snapshot: Arc::default(),
             health_revision: Arc::default(),
+            ended_controller_jobs: Arc::default(),
         };
         let mut store = store;
         Arc::get_mut(store.persistence.as_mut().expect("persistent store"))

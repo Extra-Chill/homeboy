@@ -45,7 +45,19 @@ pub const WORKFLOW_INSTANCE_ENV: &str = "HOMEBOY_WORKFLOW_INSTANCE";
 const OUTPUT_FILE: &str = "output.json";
 /// Outputs larger than this are not carried into the instance state.
 pub const MAX_OUTPUT_BYTES: u64 = 256 * 1024;
+/// How often a pass runs when no controller job of this daemon ends first.
 const POLL: Duration = Duration::from_millis(500);
+
+fn poll() -> Duration {
+    #[cfg(test)]
+    if let Some(poll) = std::env::var("HOMEBOY_TEST_WORKFLOW_POLL_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        return Duration::from_millis(poll);
+    }
+    POLL
+}
 
 #[path = "workflow_stall_watchdog.rs"]
 mod stall_watchdog;
@@ -530,6 +542,9 @@ fn run_instance(
         }
         super::workflow_notify::awaiting_approvals(&request, &state);
         super::workflow_notify::step_notifications(&request, &state);
+        // Read before the steps are observed, so a step that ends during this
+        // pass still wakes the wait at its end.
+        let ended_jobs = store.ended_controller_jobs();
         let now_ms = now_ms();
         for event in observe(&request, &state, job_id, store) {
             if super::replacement_stop::supervising_daemon_stopping(job.job()) {
@@ -570,7 +585,7 @@ fn run_instance(
             }
         }
         if !state.status.is_terminal() {
-            std::thread::sleep(POLL);
+            store.wait_for_ended_controller_job(ended_jobs, poll());
         }
     }
 }

@@ -114,15 +114,17 @@ run_separate_session_fixture() {
     timeout_seconds="$2"
     HOMEBOY_TEST_TIMEOUT_SECONDS="$timeout_seconds" perl -e 'alarm shift @ARGV; exec @ARGV or die "exec: $!\n"' 8 "$runner" sh -c '
         printf "%s" "$TMPDIR" > "$1"
-        perl -MPOSIX=setsid -e "setsid() or die qq(setsid: \$!\\n); \$SIG{TERM} = q(IGNORE); \$SIG{INT} = q(IGNORE); open my \$pid, q(>), \$ARGV[0] or die qq(pid: \$!\\n); print \$pid qq(\$\$\\t), qx(/bin/ps -p \$\$ -o lstart=); close \$pid; while (1) { sleep 1 }" "$2" &
+        perl -MPOSIX=setsid -e "setsid() or die qq(setsid: \$!\\n); \$SIG{TERM} = q(IGNORE); \$SIG{INT} = q(IGNORE); open my \$pid, q(>), \$ARGV[0] or die qq(pid: \$!\\n); print \$pid qq(\$\$\\t), qx(/bin/ps -p \$\$ -o lstart=); close \$pid; syswrite STDOUT, qq(ready\\n); while (1) { sleep 1 }" "$2" &
         while :; do sleep 1; done
     ' sh "$scratch/$output_prefix-tmp" "$scratch/$output_prefix-descendant-pid" >"$scratch/$output_prefix.stdout" 2>"$scratch/$output_prefix.stderr" &
     runner_pid=$!
     deadline=$(( $(date +%s) + 5 ))
-    while [ ! -f "$scratch/$output_prefix-descendant-pid" ] && [ "$(date +%s)" -lt "$deadline" ]; do
-        sleep 1
+    # The fixture writes its line after publishing its PID, and the runner
+    # forwards it only once its signal handlers are installed.
+    while [ ! -s "$scratch/$output_prefix.stdout" ] && [ "$(date +%s)" -lt "$deadline" ]; do
+        sleep 0.05
     done
-    if [ ! -f "$scratch/$output_prefix-descendant-pid" ]; then
+    if [ ! -s "$scratch/$output_prefix.stdout" ]; then
         kill -KILL "$runner_pid" 2>/dev/null || true
         wait "$runner_pid" 2>/dev/null || true
         echo "separate-session fixture did not publish its PID" >&2
@@ -148,7 +150,6 @@ assert_separate_session_reaped() {
 }
 
 run_separate_session_fixture timeout 1
-sleep 2
 assert_separate_session_reaped timeout 124
 if ! perl -0777 -ne 'exit(/test binary .* exceeded suite deadline 1s/ ? 0 : 1)' "$scratch/timeout.stderr"; then
     echo "timeout cleanup diagnostic did not name the binary and deadline" >&2
@@ -174,7 +175,8 @@ fi
 # Stall versus slow (#19693): a binary that keeps printing but completes no
 # test is stopped at the stall bound, well inside the backstop; a suite that
 # runs past the stall bound while still completing tests, in libtest's pretty,
-# quiet (`-q`) or JSON format, finishes and keeps its forwarded output. Each
+# quiet (`-q`) or JSON format, finishes and keeps its forwarded output. The
+# three formats run side by side, since each has to outlast the bound. Each
 # case runs in a subshell: a POSIX shell keeps an assignment prefixed to a
 # function call after the call returns.
 set +e
@@ -188,11 +190,17 @@ if ! perl -0777 -ne 'exit(/test binary .* completed no test for 1s/ ? 0 : 1)' "$
     echo "stall diagnostic did not name the binary and stall bound" >&2
     exit 1
 fi
-(HOMEBOY_TEST_STALL_SECONDS=2 HOMEBOY_TEST_TIMEOUT_SECONDS=30 run_bounded sh -c 'for case in 1 2 3 4 5; do sleep 1; echo "test case_$case ... ok"; done') >"$scratch/slow.stdout"
+(HOMEBOY_TEST_STALL_SECONDS=2 HOMEBOY_TEST_TIMEOUT_SECONDS=30 run_bounded sh -c 'for case in 1 2 3 4 5; do sleep 1; echo "test case_$case ... ok"; done') >"$scratch/slow.stdout" &
+slow_pid=$!
+(HOMEBOY_TEST_STALL_SECONDS=2 HOMEBOY_TEST_TIMEOUT_SECONDS=30 run_bounded sh -c 'echo "running 5 tests"; for mark in . . i F .; do sleep 1; printf "%s" "$mark"; done; echo " 5/5"') >"$scratch/quiet.stdout" &
+quiet_pid=$!
+(HOMEBOY_TEST_STALL_SECONDS=2 HOMEBOY_TEST_TIMEOUT_SECONDS=30 run_bounded sh -c 'for case in 1 2 3 4 5; do sleep 1; echo "{ \"type\": \"test\", \"name\": \"case_$case\", \"event\": \"ok\" }"; done') >"$scratch/json.stdout" &
+json_pid=$!
+wait "$slow_pid"
+wait "$quiet_pid"
+wait "$json_pid"
 [ "$(grep -c ' \.\.\. ok$' "$scratch/slow.stdout")" -eq 5 ]
-(HOMEBOY_TEST_STALL_SECONDS=2 HOMEBOY_TEST_TIMEOUT_SECONDS=30 run_bounded sh -c 'echo "running 5 tests"; for mark in . . i F .; do sleep 1; printf "%s" "$mark"; done; echo " 5/5"') >"$scratch/quiet.stdout"
 [ "$(tail -n 1 "$scratch/quiet.stdout")" = "..iF. 5/5" ]
-(HOMEBOY_TEST_STALL_SECONDS=2 HOMEBOY_TEST_TIMEOUT_SECONDS=30 run_bounded sh -c 'for case in 1 2 3 4 5; do sleep 1; echo "{ \"type\": \"test\", \"name\": \"case_$case\", \"event\": \"ok\" }"; done') >"$scratch/json.stdout"
 [ "$(grep -c '"event": "ok"' "$scratch/json.stdout")" -eq 5 ]
 set +e
 (HOMEBOY_TEST_STALL_SECONDS=0 HOMEBOY_TEST_TIMEOUT_SECONDS=30 run_bounded sh -c 'exit 0') 2>"$scratch/zero-stall.stderr"
