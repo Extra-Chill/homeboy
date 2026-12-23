@@ -5,17 +5,15 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
-use homeboy_core::test_support::{HermeticTestContext, TestBinary};
-
-/// Generous for a loaded CI host, far below a service manager's stop timeout.
-const STARTUP_BUDGET: Duration = Duration::from_secs(60);
+use homeboy_core::test_support::{wait_until_daemon_serves, HermeticTestContext, TestBinary};
 
 struct ServeProcess {
     child: Child,
+    log: PathBuf,
 }
 
 impl Drop for ServeProcess {
@@ -25,39 +23,26 @@ impl Drop for ServeProcess {
     }
 }
 
-fn spawn_serve(context: &HermeticTestContext, envs: &[(&str, String)]) -> ServeProcess {
+/// Start `daemon serve` and wait until it is serving, so SIGTERM reaches the
+/// running serve loop rather than process startup.
+fn start_serving(context: &HermeticTestContext, envs: &[(&str, String)]) -> ServeProcess {
+    let log = context.root().join("serve.log");
+    let output = fs::File::create(&log).expect("create serve log");
     let mut command = context.command(TestBinary::HomeboyFixture);
     command
         .args(["daemon", "serve"])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(output.try_clone().expect("share serve log"))
+        .stderr(output);
     for (key, value) in envs {
         command.env(key, value);
     }
-    ServeProcess {
+    let mut serve = ServeProcess {
         child: command.spawn().expect("spawn daemon serve"),
-    }
-}
-
-/// Wait until the serving process published its lease, so SIGTERM reaches the
-/// running serve loop rather than process startup.
-fn wait_for_lease(context: &HermeticTestContext, serve: &mut ServeProcess) {
-    let state_path = context.daemon_dir().join("state.json");
-    let deadline = Instant::now() + STARTUP_BUDGET;
-    loop {
-        if let Some(status) = serve.child.try_wait().expect("poll daemon serve") {
-            panic!("daemon serve exited before publishing its lease: {status}");
-        }
-        if lease_pid(&state_path) == Some(serve.child.id()) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "daemon serve did not publish its lease within {STARTUP_BUDGET:?}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+        log,
+    };
+    wait_until_daemon_serves(&mut serve.child, &context.daemon_dir(), &serve.log);
+    serve
 }
 
 fn lease_pid(state_path: &Path) -> Option<u32> {
@@ -91,8 +76,7 @@ fn wait_for_exit(serve: &mut ServeProcess, budget: Duration) -> Option<Duration>
 #[test]
 fn served_daemon_exits_on_sigterm_within_the_grace_period() {
     let context = HermeticTestContext::new();
-    let mut serve = spawn_serve(&context, &[]);
-    wait_for_lease(&context, &mut serve);
+    let mut serve = start_serving(&context, &[]);
 
     sigterm(&serve);
     let elapsed = wait_for_exit(&mut serve, homeboy_core::daemon::SHUTDOWN_GRACE)
@@ -114,7 +98,7 @@ fn served_daemon_whose_drain_wedges_still_exits_at_the_shutdown_deadline() {
     let context = HermeticTestContext::new();
     let gate = context.root().join("shutdown-drain.gate");
     let grace = Duration::from_millis(1500);
-    let mut serve = spawn_serve(
+    let mut serve = start_serving(
         &context,
         &[
             (
@@ -127,7 +111,6 @@ fn served_daemon_whose_drain_wedges_still_exits_at_the_shutdown_deadline() {
             ),
         ],
     );
-    wait_for_lease(&context, &mut serve);
     let pid = serve.child.id();
 
     sigterm(&serve);
@@ -135,6 +118,15 @@ fn served_daemon_whose_drain_wedges_still_exits_at_the_shutdown_deadline() {
     // the gate's full 45s timeout.
     let reached = Instant::now() + Duration::from_secs(10);
     while !gate.exists() {
+        if let Some(status) = serve.child.try_wait().expect("poll daemon serve") {
+            // The gate may have appeared, and the deadline passed, since the check above.
+            assert!(
+                gate.exists(),
+                "daemon serve exited before the wedged drain ({status}): {}",
+                fs::read_to_string(&serve.log).unwrap_or_default()
+            );
+            break;
+        }
         assert!(
             Instant::now() < reached,
             "serve never reached the wedged drain"
