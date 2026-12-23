@@ -27,10 +27,11 @@ if IFS= read -r unexpected; then exit 94; fi
             ),
             "printf 'test model\n'",
         );
+        // Only a lost steer waits for this timeout, which fails the test.
         let plan = AgentTaskPlan::new(
             "steer-fixture-plan",
             vec![serde_json::from_value(json!({
-            "task_id": "provider", "instructions": "Original task", "limits": {"timeout_ms": 10000},
+            "task_id": "provider", "instructions": "Original task", "limits": {"timeout_ms": 60000, "max_timeout_ms": 60000},
             "executor": {"backend": "pi", "model": "test/model", "config": fake.config()}
         })).unwrap()],
         );
@@ -56,6 +57,12 @@ if IFS= read -r unexpected; then exit 94; fi
         let after = store.read_record(run).unwrap();
         assert_eq!(before.submitted_at, after.submitted_at);
         assert_eq!(before.state(), after.state());
+        let finish = |worker: std::thread::JoinHandle<
+            homeboy::core::Result<service::AgentTaskRunResult<_>>,
+        >| {
+            let result = worker.join().unwrap().unwrap();
+            assert_eq!(result.exit_code, 0, "{:?}", result.value);
+        };
         let launch = |run: &'static str, task: &str| {
             let _ = std::fs::remove_file(&initial);
             let worker = std::thread::spawn(move || {
@@ -64,17 +71,19 @@ if IFS= read -r unexpected; then exit 94; fi
                     std::sync::Arc::new(ExtensionProviderAgentTaskExecutor::discover()),
                 )
             });
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+            // The worker always finishes: the plan's timeout bounds a stuck
+            // provider. Slow startup alone must not fail the test.
             let prompt: Value = loop {
+                let finished = worker.is_finished();
                 if let Ok(bytes) = std::fs::read(&initial) {
                     if let Ok(prompt) = serde_json::from_slice(&bytes) {
                         break prompt;
                     }
                 }
-                if worker.is_finished() || std::time::Instant::now() >= deadline {
+                if finished {
                     panic!(
-                        "fake Pi never received prompt: {:?}",
-                        worker.join().unwrap().err()
+                        "worker finished before fake Pi received its prompt: {:?}",
+                        worker.join().unwrap().map(|result| result.value)
                     );
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -92,7 +101,7 @@ if IFS= read -r unexpected; then exit 94; fi
         );
         let live = steer("Live requirements");
         assert_eq!(live["delivery_mode"], "live_session");
-        worker.join().unwrap().unwrap();
+        finish(worker);
         let rpc: Value = serde_json::from_slice(&std::fs::read(&next).unwrap()).unwrap();
         assert_eq!(rpc["type"], "steer");
         assert_eq!(rpc["message"], "Live requirements");
@@ -124,7 +133,7 @@ if IFS= read -r unexpected; then exit 94; fi
             "Original task\n\nOperator feedback to address:\n\nContinuation requirements\n\nOperator amendment:\nLater amendment",
         );
         steer("Finish");
-        worker.join().unwrap().unwrap();
+        finish(worker);
         println!("{run}: queued prompt amended; Pi received steer RPC; finished attempt queued Cook feedback");
     });
 }
