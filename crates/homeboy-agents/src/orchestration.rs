@@ -1892,7 +1892,13 @@ impl OrchestrationService<LifecycleStoreLookup> {
                 "agent_task_run",
                 &idempotency_digest,
                 |projection, run| {
-                    agent_task_admission_fence(projection, run, request.action, fenced)
+                    agent_task_admission_fence(
+                        &self.lookup.store,
+                        projection,
+                        run,
+                        request.action,
+                        fenced,
+                    )
                 },
             )
             .map_err(map_lifecycle_error)?;
@@ -2812,17 +2818,14 @@ fn retry_action_run_id(
 }
 
 fn agent_task_admission_fence(
+    store: &AgentTaskLifecycleStore,
     projection: &homeboy_core::observation::ControlPlaneResourceProjection,
     run: Option<&homeboy_core::observation::RunRecord>,
     action: ControlPlaneAction,
     fenced: bool,
 ) -> homeboy_core::Result<ControlPlaneActionFence> {
     let reason = match run {
-        Some(run) => action_unavailability(
-            &crate::agent_task_lifecycle::snapshot_from_run(run)?,
-            action,
-            fenced,
-        ),
+        Some(run) => action_unavailability(&store.decode_run(run)?, action, fenced),
         None => Some("canonical control-plane resource not found".to_string()),
     };
     Ok(ControlPlaneActionFence {
@@ -7329,7 +7332,13 @@ mod tests {
                     request.idempotency_key.as_bytes(),
                 ),
                 |projection, run| {
-                    super::agent_task_admission_fence(projection, run, request.action, false)
+                    super::agent_task_admission_fence(
+                        &service.lookup.store,
+                        projection,
+                        run,
+                        request.action,
+                        false,
+                    )
                 },
             )
             .expect("enqueue action effect");

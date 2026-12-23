@@ -1000,7 +1000,9 @@ impl AgentTaskLifecycleStore {
     /// so a scan that resolved it ambiently would inspect one queue while the
     /// claim it produced mutated another (#7505).
     pub fn read_records(&self) -> Result<Vec<AgentTaskRunRecord>> {
-        Ok(records_with_health(observation_runs_bounded_in_store(self, 1000)?)?.0)
+        let store = self.open_observation_readonly()?;
+        let runs = store.list_runs(bounded_agent_task_filter(1000))?;
+        Ok(records_with_health(&store, runs)?.0)
     }
 
     /// Read every retry successor of `source_run_id` whose run id starts with
@@ -1023,7 +1025,10 @@ impl AgentTaskLifecycleStore {
                  refusing to answer from a truncated lineage"
             )));
         }
-        page.runs.iter().map(snapshot_from_run).collect()
+        page.runs
+            .into_iter()
+            .map(|run| stored_snapshot(&observation, run))
+            .collect()
     }
 
     pub(crate) fn record_run_aggregate(
@@ -1078,8 +1083,9 @@ impl AgentTaskLifecycleStore {
         &self,
         limit: usize,
     ) -> Result<(Vec<AgentTaskRunRecord>, super::AgentTaskRecordHealthSummary)> {
-        let (mut records, health) =
-            records_with_health(observation_runs_bounded_in_store(self, limit)?)?;
+        let store = self.open_observation_readonly()?;
+        let runs = store.list_runs(bounded_agent_task_filter(limit))?;
+        let (mut records, health) = records_with_health(&store, runs)?;
         super::lifecycle_ops::sort_records_newest_first(&mut records);
         Ok((records, health))
     }
@@ -1089,10 +1095,11 @@ impl AgentTaskLifecycleStore {
         &self,
     ) -> Result<(Vec<AgentTaskRunRecord>, super::AgentTaskRecordHealthSummary)> {
         let store = self.open_observation_readonly()?;
-        records_with_health(store.list_runs_all(RunListFilter {
+        let runs = store.list_runs_all(RunListFilter {
             kind: Some("agent-task".to_string()),
             ..Default::default()
-        })?)
+        })?;
+        records_with_health(&store, runs)
     }
 
     /// Non-terminal agent-task records. Queued and running states persist as
@@ -1107,7 +1114,7 @@ impl AgentTaskLifecycleStore {
             .into_iter()
             .filter(|run| run.kind == "agent-task")
             .collect();
-        let (mut records, health) = records_with_health(active)?;
+        let (mut records, health) = records_with_health(&store, active)?;
         records.retain(|record| !record.state().is_terminal());
         Ok((records, health))
     }
@@ -1138,10 +1145,9 @@ impl AgentTaskLifecycleStore {
         &self,
         select: &AgentTaskOrchestrationCandidates<'_>,
     ) -> Result<Vec<AgentTaskRunRecord>> {
-        let runs = self
-            .open_observation_readonly()?
-            .list_agent_task_orchestration_candidates(select, 1000)?;
-        Ok(records_with_health(runs)?.0)
+        let store = self.open_observation_readonly()?;
+        let runs = store.list_agent_task_orchestration_candidates(select, 1000)?;
+        Ok(records_with_health(&store, runs)?.0)
     }
 
     /// Read one immutable-keyset page of typed agent-task records without
@@ -1186,17 +1192,16 @@ impl AgentTaskLifecycleStore {
         bool,
         Option<ObservationRunCursor>,
     )> {
-        let page = self
-            .open_observation_readonly()?
-            .list_runs_page(RunListFilter {
-                kind: Some("agent-task".to_string()),
-                status: active.then(|| "running".to_string()),
-                limit: Some(i64::try_from(limit.clamp(1, 101)).expect("bounded page limit")),
-                after,
-                ..Default::default()
-            })?;
+        let store = self.open_observation_readonly()?;
+        let page = store.list_runs_page(RunListFilter {
+            kind: Some("agent-task".to_string()),
+            status: active.then(|| "running".to_string()),
+            limit: Some(i64::try_from(limit.clamp(1, 101)).expect("bounded page limit")),
+            after,
+            ..Default::default()
+        })?;
         let physical_count = page.runs.len();
-        let records = page_records(page.runs)?;
+        let records = page_records(&store, page.runs)?;
         Ok((records, physical_count, page.truncated, page.next_cursor))
     }
 
@@ -1210,8 +1215,8 @@ impl AgentTaskLifecycleStore {
         let page = observation.list_mission_runs_page(mission_id, after.as_ref(), limit)?;
         let records = page
             .runs
-            .iter()
-            .map(snapshot_from_run)
+            .into_iter()
+            .map(|run| stored_snapshot(&observation, run))
             .collect::<Result<Vec<_>>>()?;
         Ok((records, page.truncated, page.next_cursor))
     }
@@ -1600,7 +1605,13 @@ impl AgentTaskLifecycleStore {
                     None,
                 )
             })?;
-        snapshot_from_run(&run)
+        stored_snapshot(&store, run)
+    }
+
+    /// Decode a row of this store that a caller already holds.
+    pub(crate) fn decode_run(&self, run: &RunRecord) -> Result<AgentTaskRunRecord> {
+        snapshot_from_run(run)
+            .or_else(|_| stored_snapshot(&self.open_observation_readonly()?, run.clone()))
     }
 
     /// Read only a run's execution state.
@@ -3145,11 +3156,7 @@ pub(crate) fn run_state_from_observations(
         }
     }
     let run = store.get_run(run_id)?.ok_or_else(not_found)?;
-    let record = match snapshot_from_run(&run) {
-        Ok(record) => record,
-        Err(_) => snapshot_from_run(&resolve_run_payloads(store, run)?)?,
-    };
-    Ok((record.state(), row.has_aggregate))
+    Ok((stored_snapshot(store, run)?.state(), row.has_aggregate))
 }
 
 /// Claim within one explicitly rooted store. `cook_dir` as a free
@@ -3296,6 +3303,7 @@ pub(super) fn read_retry_successors(
 }
 
 fn records_with_health(
+    store: &ObservationStore,
     observation_runs: Vec<RunRecord>,
 ) -> Result<(Vec<AgentTaskRunRecord>, super::AgentTaskRecordHealthSummary)> {
     let mut health = super::AgentTaskRecordHealthSummary::healthy();
@@ -3303,7 +3311,15 @@ fn records_with_health(
     #[cfg(test)]
     RECORDS_DECODED.with(|decoded| decoded.set(decoded.get() + observation_runs.len()));
     for run in observation_runs {
-        match super::health::diagnose_run(&run) {
+        let diagnosed = match super::health::diagnose_run(&run) {
+            Err(item) if item.reason == super::AgentTaskRecordHealthReason::MalformedMetadata => {
+                // A payload that cannot be read leaves the row malformed.
+                resolve_run_payloads(store, run)
+                    .map_or(Err(item), |run| super::health::diagnose_run(&run))
+            }
+            diagnosed => diagnosed,
+        };
+        match diagnosed {
             Ok(record) => {
                 health.healthy += 1;
                 records.push(record);
@@ -3315,30 +3331,18 @@ fn records_with_health(
 }
 
 /// Preserve readable rows and their exact observation ordering keys.
-fn page_records(observation_runs: Vec<RunRecord>) -> Result<Vec<AgentTaskRecordPageRecord>> {
+fn page_records(
+    store: &ObservationStore,
+    observation_runs: Vec<RunRecord>,
+) -> Result<Vec<AgentTaskRecordPageRecord>> {
     let mut records = Vec::new();
     for run in observation_runs {
-        if let Ok(record) = snapshot_from_run(&run) {
-            records.push(AgentTaskRecordPageRecord {
-                record,
-                cursor: ObservationRunCursor::from_run(&run),
-            });
+        let cursor = ObservationRunCursor::from_run(&run);
+        if let Ok(record) = stored_snapshot(store, run) {
+            records.push(AgentTaskRecordPageRecord { record, cursor });
         }
     }
     Ok(records)
-}
-
-/// Raw durable rows are read only through a resolved store now. The last
-/// ambient caller was record-health reconciliation, whose scan decides which
-/// rows to migrate or quarantine and must therefore read the same observation
-/// database those writes land in (#7505).
-fn observation_runs_bounded_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    limit: usize,
-) -> Result<Vec<RunRecord>> {
-    lifecycle_store
-        .open_observation_readonly()?
-        .list_runs(bounded_agent_task_filter(limit))
 }
 
 fn bounded_agent_task_filter(limit: usize) -> RunListFilter {
@@ -3474,6 +3478,16 @@ fn resolve_run_payloads(store: &ObservationStore, mut run: RunRecord) -> Result<
             &store.artifact_root()?,
         )?;
     Ok(run)
+}
+
+/// Decode a stored row as is, and follow its payload references only when that
+/// fails: a row over the metadata cap can keep any large value, including one
+/// inside a typed field, as a reference.
+fn stored_snapshot(store: &ObservationStore, run: RunRecord) -> Result<AgentTaskRunRecord> {
+    match snapshot_from_run(&run) {
+        Ok(record) => Ok(record),
+        Err(_) => snapshot_from_run(&resolve_run_payloads(store, run)?),
+    }
 }
 
 /// Aggregate-only readers consume just `agent_task_aggregate`; resolving the
