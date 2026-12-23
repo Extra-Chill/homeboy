@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.20] - 2026-12-23
+
+### Fixed
+- keep waiting through a GitHub connection failure
+- keep submission identity on runs recorded before it became typed
+
 ## [0.565.19] - 2026-12-23
 
 ### Changed
