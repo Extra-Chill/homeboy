@@ -350,8 +350,11 @@ local component.
   instead. A changed test-harness file always runs the full suite, whatever else
   changed: CI workflows, `homeboy.json`, PHPUnit/Jest/Vitest/Playwright configs,
   `.config/nextest.toml`, `.cargo/config.toml`, and the `target.*.runner` program
-  that Cargo config declares. Changes that don't affect source, tests, or the
-  test harness can still skip test execution.
+  that Cargo config declares. So does a build manifest or lockfile that the
+  component's extension declares in `test.build_manifests` or
+  `build.lockfile_paths`, such as `Cargo.toml` and `Cargo.lock` for Rust. The
+  receipt lists the files in `widening_files`. Changes that don't affect source,
+  tests, the test harness, or the build can still skip test execution.
 - `--changed-only`: Run against files modified in the working tree (staged,
   unstaged, untracked). **Only the lint stage scopes natively** — test
   does not currently accept working-tree-only scoping, so they run against the

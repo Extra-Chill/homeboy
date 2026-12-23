@@ -9,7 +9,6 @@ use crate::workflow::definition::StepKind;
 use crate::workflow::template::{references, Reference};
 use crate::workflow::{InstanceState, StepPhase};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 fn cook_failures(run: &crate::observation::RunRecord) -> impl Iterator<Item = &serde_json::Value> {
@@ -33,84 +32,47 @@ pub(super) fn has_cook_attention(run: &crate::observation::RunRecord) -> bool {
     cook_failures(run).next().is_some()
 }
 
-/// The pass is the debounce window, including settlements observed on
-/// different polls or on opposite sides of a daemon restart.
-fn cook_attention_groups(
+/// The one alert a pass sends for its members that need attention. The pass is
+/// the debounce window, including settlements observed on different polls or on
+/// opposite sides of a daemon restart. Each member keeps its own cause and
+/// recovery, so distinct causes do not split the alert (#20363).
+fn cook_attention(
     run: &crate::observation::RunRecord,
     route: Option<&crate::notification_route::NotificationRoute>,
-) -> Vec<(NotifyEvent, NotifyOnceMarker)> {
-    use super::workflow_job::{WORKFLOW_MEMBERS_METADATA_KEY, WORKFLOW_STOP_METADATA_KEY};
-
-    let normalize = |text: &str| {
-        text.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase()
-    };
-    let mut groups = BTreeMap::<_, Vec<_>>::new();
-    for member in cook_failures(run) {
-        let outcome = member["outcome"].as_str().unwrap_or_default();
-        let code = member["blocker_code"]
-            .as_str()
-            .map(normalize)
-            .filter(|s| !s.is_empty());
-        let cause = match code {
-            Some(code) => ("blocker", code),
-            None => {
-                let error = member["error"].as_str().unwrap_or_default();
-                let cook_id = member["run_id"].as_str().unwrap_or_default();
-                let prefix = format!("Cook `{cook_id}` ended `{outcome}`");
-                let diagnostic = error.strip_prefix(&prefix).unwrap_or(error);
-                (outcome, normalize(diagnostic.trim_start_matches(':')))
-            }
-        };
-        groups.entry(cause).or_default().push(member.clone());
+) -> Option<(NotifyEvent, NotifyOnceMarker)> {
+    let members: Vec<_> = cook_failures(run).cloned().collect();
+    let count = members.len();
+    if count == 0 {
+        return None;
     }
-    groups
-        .into_iter()
-        .map(|((class, cause), members)| {
-            let key = format!(
-                "{:x}",
-                Sha256::digest(format!("{class}\0{cause}").as_bytes())
-            );
-            let subject_id = format!("{}/cook-attention/{key}", run.id);
-            let count = members.len();
-            let mut group = run.clone();
-            group.metadata_json[WORKFLOW_MEMBERS_METADATA_KEY] = serde_json::Value::Array(members);
-            // The pass's first failed step might belong to another group. Keep its
-            // overall disposition but do not present that step's error as this cause.
-            if let Some(stop) = group.metadata_json[WORKFLOW_STOP_METADATA_KEY].as_object_mut() {
-                for field in ["step", "attempts", "error"] {
-                    stop.remove(field);
-                }
-            }
-            let mut payload = crate::notify::run_completed_payload(&group)
-                .with_optional_fact("Blocker", (class == "blocker").then_some(cause));
-            payload.kind = NotifyEventKind::NeedsAttention;
-            let description = if count == 1 {
-                "Cook needs"
-            } else {
-                "Cooks need"
-            };
-            let title = format!("{count} {description} attention — {}", run.id);
-            payload.title = Some(title.clone());
-            let event = NotifyEvent::lifecycle(payload.kind, &subject_id, &group.status)
-                .with_title(title)
-                .with_route(route)
-                .with_payload(payload);
-            (
-                event,
-                NotifyOnceMarker::new("workflow_cook_group", &subject_id, "controller"),
-            )
-        })
-        .collect()
+    let subject_id = format!("{}/cook-attention", run.id);
+    let mut attention = run.clone();
+    attention.metadata_json[super::workflow_job::WORKFLOW_MEMBERS_METADATA_KEY] =
+        serde_json::Value::Array(members);
+    let mut payload = crate::notify::run_completed_payload(&attention);
+    payload.kind = NotifyEventKind::NeedsAttention;
+    let description = if count == 1 {
+        "Cook needs"
+    } else {
+        "Cooks need"
+    };
+    let title = format!("{count} {description} attention — {}", run.id);
+    payload.title = Some(title.clone());
+    let event = NotifyEvent::lifecycle(payload.kind, &subject_id, &run.status)
+        .with_title(title)
+        .with_route(route)
+        .with_payload(payload);
+    Some((
+        event,
+        NotifyOnceMarker::new("workflow_cook_attention", &subject_id, "controller"),
+    ))
 }
 
 /// Flush from the terminal checkpoint, even for fast passes the polling
 /// completion tracker never observed in flight.
 pub(super) fn announce_cook_attention(run: &crate::observation::RunRecord) {
     let route = crate::notification_route::NotificationRoute::from_metadata(&run.metadata_json);
-    for (event, marker) in cook_attention_groups(run, route.as_ref()) {
+    if let Some((event, marker)) = cook_attention(run, route.as_ref()) {
         deliver_once(marker, &event);
     }
 }

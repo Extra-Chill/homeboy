@@ -9531,6 +9531,13 @@ fn cook_stops_when_task_pr_is_terminal_at_admission_or_dispatch() {
             );
             let record = lifecycle.read_record(&run_id).unwrap();
             assert_eq!(record.runner_phase().failure()["error_code"], code);
+            assert_eq!(result.value.status, CookStatus::Superseded, "{id}");
+            assert_eq!(result.exit_code, 0, "{id}");
+            let settled = crate::agent_task_service::cook_step::workflow_cook_outcome(id);
+            assert!(
+                matches!(&settled, homeboy_core::daemon::workflow_job::WorkflowRunOutcome::Settled { outcome, .. } if outcome == "succeeded"),
+                "{id}: {settled:?}"
+            );
             assert_eq!(dispatcher.dispatches.load(Ordering::SeqCst), 0);
             assert_eq!(record.provider_executions_consumed(), 0);
             assert!(record.runner_job_id().is_none());

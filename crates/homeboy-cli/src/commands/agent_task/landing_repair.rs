@@ -46,8 +46,14 @@ impl Repair {
     }
 
     /// A failed check, with the evidence the Cook needs to start from: the
-    /// check name, its run URL and a bounded excerpt of its failing log.
-    pub(super) fn check(repo: &str, check: &Value, run: Option<&Value>, lead: &str) -> Self {
+    /// check name, its run URL and a bounded excerpt of its failing log. Fails
+    /// only when GitHub is unreachable, so an outage never costs the evidence.
+    pub(super) fn check(
+        repo: &str,
+        check: &Value,
+        run: Option<&Value>,
+        lead: &str,
+    ) -> Result<Self> {
         let name = super::check_name(check);
         let url = run
             .and_then(|run| run["details_url"].as_str().or(run["html_url"].as_str()))
@@ -60,7 +66,7 @@ impl Repair {
             url.unwrap_or("(no run URL recorded)")
         ));
         let excerpt = match run {
-            Some(run) => failing_log_excerpt(repo, run),
+            Some(run) => failing_log_excerpt(repo, run)?,
             None => check["description"]
                 .as_str()
                 .filter(|text| !text.trim().is_empty())
@@ -76,22 +82,22 @@ impl Repair {
             }
         }
         feedback.push_str("\nRepair this same PR.");
-        Self {
+        Ok(Self {
             key: format!("check:{name}"),
             feedback,
-        }
+        })
     }
 }
 
 /// The failing steps of an Actions job, else the check run's own output.
-fn failing_log_excerpt(repo: &str, run: &Value) -> std::result::Result<String, String> {
+fn failing_log_excerpt(repo: &str, run: &Value) -> Result<std::result::Result<String, String>> {
     let actions_job = run["id"].as_u64().filter(|_| {
         run["details_url"]
             .as_str()
             .is_some_and(|url| url.contains("/actions/runs/"))
     });
     let log = match actions_job {
-        Some(job) => gh(&[
+        Some(job) => match gh(&[
             "run",
             "view",
             "--job",
@@ -99,8 +105,10 @@ fn failing_log_excerpt(repo: &str, run: &Value) -> std::result::Result<String, S
             "--log-failed",
             "--repo",
             repo,
-        ])
-        .map_err(|error| error.message.trim().to_string()),
+        ]) {
+            Err(error) if super::is_transient(&error) => return Err(error),
+            log => log.map_err(|error| error.message.trim().to_string()),
+        },
         None => Err("the check is not a GitHub Actions job".into()),
     };
     let log = log.and_then(|log| {
@@ -112,11 +120,11 @@ fn failing_log_excerpt(repo: &str, run: &Value) -> std::result::Result<String, S
         .into_iter()
         .find_map(|field| run["output"][field].as_str())
         .filter(|text| !text.trim().is_empty());
-    match (log, output) {
+    Ok(match (log, output) {
         (Ok(log), _) => Ok(bounded_tail(&log)),
         (Err(_), Some(output)) => Ok(bounded_tail(output)),
         (Err(reason), None) => Err(reason),
-    }
+    })
 }
 
 fn bounded_tail(text: &str) -> String {

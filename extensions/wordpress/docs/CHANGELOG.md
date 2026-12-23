@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.3.11] - 2026-12-23
+
+### Fixed
+- run the full suite when a build manifest changes
+
 ## [4.3.10] - 2026-12-22
 
 ### Fixed

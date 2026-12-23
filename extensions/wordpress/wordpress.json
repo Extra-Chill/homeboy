@@ -1,6 +1,6 @@
 {
   "name": "WordPress",
-  "version": "4.3.10",
+  "version": "4.3.11",
   "source_url": "https://github.com/Extra-Chill/homeboy",
   "icon": "w.circle.fill",
   "description": "WordPress project type with WP-CLI integration",
@@ -464,6 +464,7 @@
       }
     ],
     "extension_script": "scripts/test/test-runner.sh",
+    "build_manifests": ["composer.json", "package.json"],
     "runtime_helpers": [
       { "id": "runtime-settings" }
     ]

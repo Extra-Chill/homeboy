@@ -65,7 +65,8 @@ mod cook_budget;
 mod cook_delivery;
 /// The named readers of the artifacts the `cook_delivery` record holds.
 mod cook_delivery_artifacts;
-mod cook_external_resolution;
+pub(crate) mod cook_external_resolution;
+pub use cook_external_resolution::supersede_refused_cook;
 mod cook_summary;
 pub(crate) use cook_summary::cook_summary_in_store;
 pub use cook_summary::{
@@ -194,8 +195,8 @@ pub use cook_recovery::{
 #[cfg(test)]
 pub(crate) use cook_recovery::{cook_recovery_step, CookRecoveryInputs};
 pub(crate) use cook_recovery::{
-    incomplete_review_recovery_command, record_base_conflict, recorded_delivery_blocker,
-    regate_recovery_command,
+    incomplete_review_recovery_command, published_cook_pull_request, record_base_conflict,
+    recorded_delivery_blocker, regate_recovery_command,
 };
 pub use cook_task_pr::COOK_TASK_PR_FIELDS;
 
@@ -263,6 +264,28 @@ fn start_scheduling_daemon() -> homeboy_core::Result<()> {
         return start();
     }
     homeboy_core::daemon::ensure_running(homeboy_core::daemon::DEFAULT_ADDR).map(drop)
+}
+
+/// Start the scheduling daemon without waiting for it. Its startup or
+/// replacement may wait for unrelated work, so it runs in a detached process
+/// that does not inherit this caller's pipes.
+pub fn wake_scheduling_daemon() -> homeboy_core::Result<()> {
+    use std::process::{Command, Stdio};
+
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(start) = SCHEDULING_DAEMON_START.with(std::cell::Cell::get) {
+        return start();
+    }
+    let program = homeboy_core::daemon::step_job::durable_step_program()?;
+    homeboy_core::process::spawn_detached(
+        Command::new(program)
+            .args(["daemon", "ensure-running"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .map(drop)
+    .map_err(|error| homeboy_core::Error::internal_io(error.to_string(), None))
 }
 
 #[cfg(any(test, feature = "test-support"))]

@@ -296,6 +296,39 @@ fn finalization_on_a_target_containing_the_candidate_supersedes_without_an_alert
     });
 }
 
+/// #20363: a workflow member refused at admission, before any attempt exists,
+/// settles superseded for each refusal; any other refusal records nothing.
+#[test]
+fn a_cook_refused_for_an_ended_pull_request_settles_superseded() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let url = "https://github.com/example/fixture/pull/42";
+        for (cook_id, state) in [
+            ("cook-refused-merged", "MERGED"),
+            ("cook-refused-closed", "CLOSED"),
+        ] {
+            let refusal =
+                crate::agent_task_service::closed_cook_pull_request(url, state, None).unwrap();
+            crate::agent_task_service::supersede_refused_cook(cook_id, &refusal).unwrap();
+            let record = test_lifecycle_store().read_record(cook_id).unwrap();
+            let status = agent_task_lifecycle::CookRunState::of(&record).status;
+            assert_eq!(status.as_str(), "superseded", "{state}");
+            let outcome = serde_json::to_value(record.terminal_outcome()).unwrap();
+            assert_eq!(outcome["kind"], "resolved_externally", "{outcome}");
+            assert_eq!(outcome["reason"], refusal.message, "{outcome}");
+            let settled = crate::agent_task_service::cook_step::workflow_cook_outcome(cook_id);
+            assert!(
+                matches!(&settled, homeboy_core::daemon::workflow_job::WorkflowRunOutcome::Settled { outcome, .. } if outcome == "succeeded"),
+                "{state}: {settled:?}"
+            );
+        }
+        let other = Error::validation_invalid_argument("base", "unresolvable", None, None);
+        crate::agent_task_service::supersede_refused_cook("cook-refused-other", &other).unwrap();
+        assert!(!test_lifecycle_store()
+            .record_exists("cook-refused-other")
+            .unwrap());
+    });
+}
+
 /// #20239: how a terminal continuation resumes the Cook.
 #[derive(Debug, Clone, Copy)]
 enum ContinuationEntry {

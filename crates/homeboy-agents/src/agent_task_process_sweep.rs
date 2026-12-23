@@ -110,8 +110,13 @@ impl DescendantSweep {
         }
     }
 
-    /// Terminate every remaining candidate and report each one.
+    /// Terminate every remaining candidate and report each one. Candidates
+    /// come only from recorded ancestry or a workspace cwd, so without either
+    /// the process table is not read.
     pub(crate) fn sweep(&mut self) -> Vec<SweptProcess> {
+        if self.observed.is_empty() && self.workspace.is_none() {
+            return Vec::new();
+        }
         let table = snapshot(self.workspace.is_some());
         let candidates = self.candidates(&table);
         if candidates.is_empty() {

@@ -2,6 +2,11 @@
 
 All notable changes to the **swift** extension will be documented in this file.
 
+## [2.8.8] - 2026-12-23
+
+### Fixed
+- run the full suite when a build manifest changes
+
 ## [2.8.7] - 2026-11-29
 
 ### Fixed

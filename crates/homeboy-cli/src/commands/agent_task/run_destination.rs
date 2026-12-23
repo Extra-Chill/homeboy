@@ -881,7 +881,18 @@ pub(super) fn resolve_cook_pull_request(args: &mut AgentTaskCookArgs) -> homeboy
         base,
         head,
         head_sha,
-    } = cook_pull_request_refs(url, args.preview)?;
+    } = cook_pull_request_refs(url, args.preview).map_err(|error| {
+        // Only a daemon step names its Cook this way. Its workflow reads the
+        // Cook's record, not this refusal (#20363).
+        if let Some(cook_id) = args.cook_id.as_deref() {
+            if let Err(failure) =
+                homeboy::agents::agent_task_service::supersede_refused_cook(cook_id, &error)
+            {
+                eprintln!("cook: could not record {cook_id} as superseded: {failure}");
+            }
+        }
+        error
+    })?;
     // A pull request given directly with a --head other than its own head is
     // context for a fresh branch, not the branch this Cook reworks (#20442).
     let routed_fresh = args

@@ -597,6 +597,10 @@ and are exact-value redacted from output and evidence.
 - **`file_extensions`** (array): File extensions to include when building source/test glob patterns
 - **`inline_tests`** (boolean): Whether the language supports inline tests
 
+### Build Files
+
+- **`test.build_manifests`** (array): Build manifests that can change any test, such as `Cargo.toml` or `package.json`. A `review test --changed-since` run that touches one runs the full suite. The same applies to every path in `build.lockfile_paths`. Each entry matches at the component root and in every nested package.
+
 ## Executable Runtime Configuration
 
 Executable runtime configuration defines how executable extensions are executed by the CLI.

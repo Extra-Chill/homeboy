@@ -4,6 +4,26 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.22] - 2026-12-23
+
+### Changed
+- optimize SQLite, clap and serde_json in dev builds
+
+### Fixed
+- run the full suite when a build manifest changes
+
+## [0.565.21] - 2026-12-23
+
+### Fixed
+- skip a needless process scan and make the steer test wait for its provider
+- settle a Cook whose pull request already merged or closed without an alert
+
+## [0.565.20] - 2026-12-23
+
+### Fixed
+- keep waiting through a GitHub connection failure
+- keep submission identity on runs recorded before it became typed
+
 ## [0.565.19] - 2026-12-23
 
 ### Changed

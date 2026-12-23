@@ -140,7 +140,7 @@ fn run_ordered_ship(closed: bool, skip_blocked: bool) -> (Value, i32, Vec<String
 
 /// Run Ship against a fake forge. `files` toggle forge behavior, `merged_before`
 /// advances the base tip before Ship starts, and `children` are PRs 1..=n.
-/// Returned actions hold each update and merge, and `wait` where Ship sat out a
+/// Returned actions hold each update, ready and merge, and `wait` where Ship sat out a
 /// poll interval; the interval itself does not pass, since only Ship's own
 /// reads and actions change the fake forge.
 #[cfg(unix)]
@@ -159,6 +159,16 @@ fn run_ship(
     const FORGE: &str = r#"#!/bin/sh
 set -eu
 cd "${SHIP_FORGE_DIR:?}"
+# With a `cut-NAME` file, the first $2 calls that reach this point lose GitHub.
+cut() {
+  [ -f "cut-$1" ] || return 0
+  echo x >> "cut-$1"
+  [ "$(wc -l < "cut-$1")" -le "$2" ] || return 0
+  printf 'error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n' >&2
+  exit 1
+}
+# The client makes 4 calls per poll: 16 calls are 4 polls.
+cut all 16
 base=$(wc -l < merges | tr -d ' ')
 case "$1 $2" in
   'pr view')
@@ -184,6 +194,8 @@ case "$1 $2" in
       touch seen-1
       check=PENDING
     fi
+    draft=false
+    if [ -f draft ]; then draft=true; fi
     if [ -f staged ] && [ "$state" = OPEN ]; then
       # The test job is listed only after the job it needs has finished.
       echo look >> "looks-$head"
@@ -194,19 +206,32 @@ case "$1 $2" in
     fi
     printf '%s %s' "$name" "$check" > "listed-$head"
     # No strict branch protection: both cached baseRefOid and CLEAN can lag.
-    printf '{"state":"%s","baseRefName":"main","baseRefOid":"base-0","headRefOid":"%s","mergeStateStatus":"%s","statusCheckRollup":[{"name":"%s","detailsUrl":"https://github.com/o/r/actions/runs/5/job/7","state":"%s"}]}' "$state" "$head" "$status" "$name" "$check"
+    printf '{"state":"%s","isDraft":%s,"baseRefName":"main","baseRefOid":"base-0","headRefOid":"%s","mergeStateStatus":"%s","statusCheckRollup":[{"name":"%s","detailsUrl":"https://github.com/o/r/actions/runs/5/job/7","state":"%s"}]}' "$state" "$draft" "$head" "$status" "$name" "$check"
     ;;
   'pr update-branch')
     n=${3##*/}
-    printf 'update %s base-%s\n' "$n" "$base" >> actions
-    printf 'update-%s-%s\n' "$n" "$base" > "head-$n"
+    cut update 4
+    if ! grep -qx "update-$n-$base" "head-$n" 2>/dev/null; then
+      printf 'update %s base-%s\n' "$n" "$base" >> actions
+      printf 'update-%s-%s\n' "$n" "$base" > "head-$n"
+    fi
+    cut update-reply 4
+    ;;
+  'pr ready')
+    cut ready 4
+    if [ -f draft ]; then rm draft; echo "ready ${3##*/}" >> actions; fi
+    cut ready-reply 4
     ;;
   'pr diff') echo src/lib.rs ;;
   'run view') [ "$4" = 7 ] && echo 'assertion failed in the branch' ;;
   'pr merge')
     n=${3##*/}
-    printf 'merge %s\n' "$n" >> actions
-    printf '%s\n' "$n" >> merges
+    cut merge 4
+    if ! grep -qx "$n" merges; then
+      printf 'merge %s\n' "$n" >> actions
+      printf '%s\n' "$n" >> merges
+    fi
+    cut merge-reply 4
     ;;
   'api repos/o/r/'*)
     case "$2" in
@@ -370,7 +395,7 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
         "merge 1",
         "wait",
     ];
-    let rows: [(&str, &[&str], &[&str], usize, &[&str], &str); 8] = [
+    let rows: [(&str, &[&str], &[&str], usize, &[&str], &str); 9] = [
         (
             "pending while the base moves",
             &[],
@@ -429,6 +454,14 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
             &["red", "red-again"],
             1,
             // Repaired, not updated a second time.
+            &["update 1 base-1", "wait"],
+            failed,
+        ),
+        (
+            "failed again after an update whose reply was lost",
+            &["--max-updates", "2"],
+            &["red", "red-again", "cut-update-reply"],
+            1,
             &["update 1 base-1", "wait"],
             failed,
         ),
@@ -513,6 +546,71 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
         .as_str()
         .unwrap()
         .contains("stale_base"));
+}
+
+/// Losing GitHub is a wait, whether it lasts for many polls or cuts a write
+/// off before or after it landed: each write takes effect once and stays
+/// within the default budget of one update. A closed PR blocks at once.
+#[cfg(unix)]
+#[test]
+fn ship_waits_out_a_github_outage_and_still_blocks_on_a_closed_pr() {
+    let writes = ["update 1 base-1", "ready 1", "merge 1"];
+    let cut_off = ["update", "ready", "merge"];
+    let closed = Some("PR is closed without merging");
+    // Rows are (forge files, forge writes, writes cut off, blocked reason).
+    let rows: [(&[&str], &[&str], &[&str], Option<&str>); 5] = [
+        (&["draft", "cut-all"], &writes, &[], None),
+        (
+            &["draft", "cut-update", "cut-ready", "cut-merge"],
+            &writes,
+            &cut_off,
+            None,
+        ),
+        (
+            &[
+                "draft",
+                "cut-update-reply",
+                "cut-ready-reply",
+                "cut-merge-reply",
+            ],
+            &writes,
+            &cut_off,
+            None,
+        ),
+        (&["closed"], &[], &[], closed),
+        (&["closed", "cut-all"], &[], &[], closed),
+    ];
+    for (files, expected, cut_off, blocked) in rows {
+        let (result, code, mut actions) = run_ship(&[], files, 1, 1);
+        let child = &result["children"][0];
+        assert_eq!(code, i32::from(blocked.is_some()), "{files:?}: {result}");
+        // How often Ship waited is not the contract; what it wrote is.
+        actions.retain(|action| action != "wait");
+        assert_eq!(actions, expected, "{files:?}: {child}");
+        assert_eq!(child["operator_reason"].as_str(), blocked, "{files:?}");
+        let events = child["events"].as_array().unwrap();
+        let unconfirmed = events
+            .iter()
+            .filter(|event| event["action"] == "unconfirmed")
+            .map(|event| event["detail"]["action"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(unconfirmed, cut_off, "{files:?}: {child}");
+        let lost = |event: &Value| {
+            event["action"] == "waiting"
+                && event["detail"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("error connecting to api.github.com")
+        };
+        let outage = files.iter().any(|file| file.starts_with("cut-"));
+        assert_eq!(events.iter().any(lost), outage, "{files:?}: {child}");
+        if blocked.is_some() {
+            // Only the outage delays the block.
+            let (last, before) = events.split_last().unwrap();
+            assert_eq!(last["action"], "blocked", "{files:?}: {child}");
+            assert!(before.iter().all(lost), "{files:?}: {child}");
+        }
+    }
 }
 
 /// A red child's repair retry that ends without publishing never sends ship to
@@ -669,7 +767,9 @@ case "$1 $2" in
   'pr view') cat pr.json ;;
   'pr merge') ;;
   'pr diff') echo src/lib.php ;;
-  'run view') echo "log of job $4" ;;
+  'run view')
+    if grep -q Offline pr.json; then echo 'error connecting to api.github.com' >&2; exit 1; fi
+    echo "log of job $4" ;;
   'api -X') ;;
   'api repos/o/r/compare/main...pub-'*) printf '{"base_commit":{"sha":"base"},"behind_by":0}' ;;
   'api repos/o/r/actions/runs?head_sha=pub-'*) cat workflow-runs.json ;;
@@ -687,7 +787,7 @@ esac
         &'static str,
         &'static str,
     );
-    let rows: [Row; 7] = [
+    let rows: [Row; 8] = [
         (
             "cancelled then passed",
             &[("CI", "CANCELLED"), ("CI", "SUCCESS")],
@@ -724,6 +824,12 @@ esac
             &[("CI", "FAILURE"), ("Nightly", "SUCCESS")],
             "repair",
             "/job/1",
+        ),
+        (
+            "failed, but GitHub is lost before its log is read",
+            &[("Offline", "FAILURE")],
+            "waiting",
+            "error connecting to api.github.com",
         ),
     ];
     crate::test_support::with_isolated_home(|home| {
