@@ -1,6 +1,6 @@
 //! v32 data repairs: rewrite legacy attempt payloads (4), then drop dead
 //! runner execution event arrays (5), then move Cook identity into the typed
-//! `cook_membership` field (6).
+//! `cook_membership` field (6) and submission identity into `submission` (7).
 
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -15,9 +15,18 @@ const OPERATION: &str = "rewrite legacy run payloads";
 const BATCH_SIZE: usize = 32;
 const ATTEMPT_PAYLOAD_VERSION: i64 = 4;
 const RUNNER_EVENTS_VERSION: i64 = 5;
-pub(super) const REPAIRED_VERSION: i64 = 6;
+const COOK_MEMBERSHIP_VERSION: i64 = 6;
+pub(super) const REPAIRED_VERSION: i64 = 7;
 const LEGACY_EVENTS: &str = "runner_job_events";
 const TERMINAL: &str = "runner_job_terminal";
+const RUN: &str = "$.agent_task_run";
+/// Run metadata keys and the `submission` field that replaced each.
+const SUBMISSION_KEYS: [(&str, &str); 4] = [
+    ("controller_identity", "controller_identity"),
+    ("cook_repository_identity", "repository"),
+    ("fanout", "fanout"),
+    ("control_plane_submission", "control_plane"),
+];
 
 impl ObservationStore {
     pub(super) fn migrate_run_payloads(&self) -> Result<()> {
@@ -35,11 +44,14 @@ impl ObservationStore {
         if data_version(&self.connection).map_err(sqlite_error(OPERATION))? < REPAIRED_VERSION {
             // Before the first batch, so no older writer can slip in behind it.
             self.connection
-                .execute_batch(&membership_triggers())
+                .execute_batch(&typed_field_triggers())
                 .map_err(sqlite_error(OPERATION))?;
         }
-        self.migrate_run_payload_batches(REPAIRED_VERSION, "agent-task", |document| {
+        self.migrate_run_payload_batches(COOK_MEMBERSHIP_VERSION, "agent-task", |document| {
             self.move_cook_membership(document)
+        })?;
+        self.migrate_run_payload_batches(REPAIRED_VERSION, "agent-task", |document| {
+            self.move_submission(document)
         })
     }
 
@@ -177,6 +189,51 @@ impl ObservationStore {
         }
         Ok(changed)
     }
+
+    fn move_submission(&self, document: &mut Value) -> Result<bool> {
+        inline_reference(self, document)?;
+        let Some(record) = document.get_mut("agent_task_run") else {
+            return Ok(false);
+        };
+        inline_reference(self, record)?;
+        let in_use = may_have_older_process(record);
+        let Some(metadata) = record.get_mut("metadata") else {
+            return Ok(false);
+        };
+        inline_reference(self, metadata)?;
+        // The triggers' own expression reads the old keys, so both accept the
+        // same values. The run stands in for the row it replaces: what a newer
+        // writer already bound wins over the old keys.
+        let run = json!({ "agent_task_run": {
+            "metadata": &record["metadata"],
+            "submission": record.get("submission"),
+        }});
+        let submission: Option<String> = self
+            .connection
+            .query_row(
+                &format!("SELECT {}", submission_sql("?1", "?1")),
+                [run.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_error(OPERATION))?;
+        let Some(submission) = submission else {
+            return Ok(false);
+        };
+        let submission: Value = serde_json::from_str(&submission)
+            .map_err(|e| Error::internal_json(e.to_string(), None))?;
+        let mut changed = record.get("submission") != Some(&submission);
+        if !in_use {
+            if let Some(metadata) = record["metadata"].as_object_mut() {
+                for (key, field) in SUBMISSION_KEYS {
+                    // A value that did not parse stays, and is still refused.
+                    let moved = submission.get(field).is_some_and(|value| value != "");
+                    changed |= moved && metadata.remove(key).is_some();
+                }
+            }
+        }
+        record["submission"] = submission;
+        Ok(changed)
+    }
 }
 
 fn is_pending(record: &Value) -> bool {
@@ -190,8 +247,8 @@ fn is_pending(record: &Value) -> bool {
 }
 
 /// Whether a process started before the upgrade may still be working on this
-/// run. It finds the Cook only through the old keys, so they stay beside the
-/// typed field. A Cook keeps running gates and publishing after its attempt
+/// run. It reads identity only from the old keys, so they stay beside the
+/// typed fields. A Cook keeps running gates and publishing after its attempt
 /// ends, so a run written in the last day counts too.
 fn may_have_older_process(record: &Value) -> bool {
     is_pending(record)
@@ -201,37 +258,116 @@ fn may_have_older_process(record: &Value) -> bool {
             .is_some_and(|at| chrono::Utc::now().signed_duration_since(at).num_days() < 1)
 }
 
-/// An older process drops `cook_membership`, a field it does not know, from
-/// every record it writes. SQLite restores it inside that same write, from the
-/// old keys or else from the row being replaced, so no reader needs a fallback.
-/// Only repaired stores carry these triggers; the next data repair drops them.
-fn membership_triggers() -> String {
-    const RUN: &str = "$.agent_task_run";
-    [
-        ("insert", "INSERT", "NULL"),
-        ("update", "UPDATE OF metadata_json", "OLD.metadata_json"),
-    ]
-    .map(|(name, event, replaced)| {
+/// An older process drops the typed fields it does not know from every record
+/// it writes. SQLite restores them inside that same write, from the old keys or
+/// else from the row being replaced, so no reader needs a fallback. Only
+/// repaired stores carry these triggers. They can go once no process that old
+/// can still be writing.
+fn typed_field_triggers() -> String {
+    type Restore = fn(&str, &str) -> String;
+    let fields: [(&str, Restore); 2] = [
+        ("cook_membership", cook_membership_sql),
+        ("submission", submission_sql),
+    ];
+    let mut triggers = String::new();
+    for (field, restore) in fields {
+        for (name, event, replaced) in [
+            ("insert", "INSERT", "NULL"),
+            ("update", "UPDATE OF metadata_json", "OLD.metadata_json"),
+        ] {
+            let restored = restore("NEW.metadata_json", replaced);
+            triggers.push_str(&format!(
+                "CREATE TRIGGER IF NOT EXISTS runs_keep_{field}_on_{name}
+                 AFTER {event} ON runs
+                 WHEN NEW.kind = 'agent-task'
+                   AND json_type(NEW.metadata_json, '{RUN}.run_id') = 'text'
+                   AND json_type(NEW.metadata_json, '{RUN}.{field}') IS NULL
+                   AND {restored} IS NOT NULL
+                 BEGIN
+                   UPDATE runs
+                   SET metadata_json = json_set(metadata_json, '{RUN}.{field}', json({restored}))
+                   WHERE id = NEW.id;
+                 END;"
+            ));
+        }
+    }
+    triggers
+}
+
+/// SQL for the `cook_membership` of the run document `new`, which replaces `old`.
+fn cook_membership_sql(new: &str, old: &str) -> String {
+    format!(
+        "(CASE WHEN json_type({new}, '{RUN}.metadata.cook_id') = 'text'
+          THEN json_object(
+            'cook_id', json_extract({new}, '{RUN}.metadata.cook_id'),
+            'attempt', json_extract({new}, '{RUN}.metadata.cook_attempt'))
+          ELSE json_extract({old}, '{RUN}.cook_membership') END)"
+    )
+}
+
+/// SQL for the `submission` of the run document `new`, which replaces `old`, or
+/// NULL when neither names one. A key `new` leaves as it was says nothing new,
+/// so the typed value in `old` wins over it; a changed key is an older
+/// process's own rebinding. Only values the typed field can hold are read.
+fn submission_sql(new: &str, old: &str) -> String {
+    let value = |path: &str| format!("json_extract({new}, '{RUN}.metadata.{path}')");
+    let kind = |path: &str| format!("json_type({new}, '{RUN}.metadata.{path}')");
+    let text = |path: &str| format!("{} = 'text'", kind(path));
+    // `json_type` names a JSON boolean by its own literal.
+    let registered = format!(
+        "COALESCE({}, 'false')",
+        kind("cook_repository_identity.component_registered")
+    );
+    let request = |field: &str| format!("control_plane_submission.{field}");
+    let texts = ["idempotency_key", "actor", "accepted_at", "plan_sha256"];
+    let queue_only = kind(&request("queue_only"));
+    let parsed = [
         format!(
-            "CREATE TRIGGER IF NOT EXISTS runs_keep_cook_membership_on_{name}
-             AFTER {event} ON runs
-             WHEN NEW.kind = 'agent-task'
-               AND json_type(NEW.metadata_json, '{RUN}.run_id') = 'text'
-               AND json_type(NEW.metadata_json, '{RUN}.cook_membership') IS NULL
-               AND (json_type(NEW.metadata_json, '{RUN}.metadata.cook_id') = 'text'
-                    OR json_type({replaced}, '{RUN}.cook_membership') = 'object')
-             BEGIN
-               UPDATE runs SET metadata_json = json_set(metadata_json, '{RUN}.cook_membership', json(
-                 CASE WHEN json_type(NEW.metadata_json, '{RUN}.metadata.cook_id') = 'text'
-                 THEN json_object(
-                   'cook_id', json_extract(NEW.metadata_json, '{RUN}.metadata.cook_id'),
-                   'attempt', json_extract(NEW.metadata_json, '{RUN}.metadata.cook_attempt'))
-                 ELSE json_extract({replaced}, '{RUN}.cook_membership') END))
-               WHERE id = NEW.id;
-             END;"
-        )
-    })
-    .concat()
+            "CASE WHEN {} THEN {} END",
+            text("controller_identity"),
+            value("controller_identity")
+        ),
+        format!(
+            "CASE WHEN {} AND {registered} IN ('true', 'false') THEN json_object(
+               'component_id', {}, 'component_registered', json({registered})) END",
+            text("cook_repository_identity.component_id"),
+            value("cook_repository_identity.component_id")
+        ),
+        format!(
+            "CASE WHEN {} THEN NULLIF({}, '') END",
+            text("fanout.id"),
+            value("fanout.id")
+        ),
+        format!(
+            "CASE WHEN {} AND {queue_only} IN ('true', 'false') THEN json_object(
+               {}, 'queue_only', json({queue_only})) END",
+            texts.map(|field| text(&request(field))).join(" AND "),
+            texts
+                .map(|field| format!("'{field}', {}", value(&request(field))))
+                .join(", ")
+        ),
+    ];
+    let mut columns = Vec::new();
+    for ((key, field), parsed) in SUBMISSION_KEYS.into_iter().zip(parsed) {
+        let typed = format!("NULLIF(json_extract({old}, '{RUN}.submission.{field}'), '')");
+        columns.push(format!(
+            "COALESCE(
+               CASE WHEN {} IS json_extract({old}, '{RUN}.metadata.{key}') THEN {typed} END,
+               {parsed}, {typed}) AS {field}",
+            value(key)
+        ));
+    }
+    // Patching an empty object leaves out the fields that are NULL.
+    format!(
+        "(SELECT json_patch('{{}}', json_object(
+            'controller_identity', COALESCE(controller_identity, ''),
+            'repository', json(repository),
+            'fanout', fanout,
+            'control_plane', json(control_plane)))
+          FROM (SELECT {})
+          WHERE COALESCE(controller_identity, repository, fanout, control_plane) IS NOT NULL)",
+        columns.join(", ")
+    )
 }
 
 fn take_terminal(

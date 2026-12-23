@@ -166,7 +166,7 @@ fn poll(checkpoint: Value) -> Result<WorkJobStep> {
                     event["pr"] == child.url
                         && matches!(
                             event["action"].as_str(),
-                            Some("repair" | "update" | "rerun" | "retry_failed")
+                            Some("repair" | "update" | "rerun" | "retry_failed" | "unconfirmed")
                         )
                 }),
         );
