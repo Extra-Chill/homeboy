@@ -164,8 +164,8 @@ pub(crate) use promotion_state::{
     ReplacementGateJob, ReplacementGateJobAdoption,
 };
 pub use provider_execution::{
-    ActiveProvider, LocalProviderOwnership, LocalProviderOwnershipState, ProviderExecution,
-    ProviderState, RunnerQueue, RunnerQueueState,
+    LocalProviderOwnership, LocalProviderOwnershipState, ProviderExecution, ProviderState,
+    RunnerQueue, RunnerQueueState,
 };
 pub use records::*;
 pub use retry_lineage::RetryLineage;

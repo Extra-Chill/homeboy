@@ -9,6 +9,7 @@
 
 use super::terminal_transition::TerminalRecordCommit;
 use super::*;
+use homeboy_core::runner_job_execution_context::RunnerJobExecutionContext;
 
 /// Whether a verified runner execution context was dispatched for `run_id`.
 ///
@@ -68,11 +69,10 @@ pub(crate) fn project_terminal_runner_record(
     let (Some(runner_id), Some(job_id)) = (record.runner_id(), record.runner_job_id()) else {
         return Ok(false);
     };
-    let context = homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::from_evidence_record(
-        remote.provider_execution().execution_context.as_ref().ok_or_else(|| {
-            Error::internal_unexpected("terminal runner record has no durable execution context")
-        })?,
-    )?.assertion();
+    let evidence = RunnerJobExecutionContext::served_evidence(value).ok_or_else(|| {
+        Error::internal_unexpected("terminal runner record has no durable execution context")
+    })?;
+    let context = RunnerJobExecutionContext::from_evidence_record(evidence)?.assertion();
     let identity_matches = source.id == record.run_id
         && remote.run_id == record.run_id
         && remote.plan_id == record.plan_id
@@ -156,7 +156,7 @@ pub(crate) fn project_terminal_runner_record(
     let aggregate = projected_runner_aggregate(record, &aggregate);
     record.verify_lab_placement_outcome()?;
     let recovery = json!({"source": "durable_runner_run_record", "run_id": source.id, "runner_job_id": job_id, "state": remote.state(),
-        "source_finished_at": source.finished_at, "execution_context": remote.provider_execution().execution_context});
+        "source_finished_at": source.finished_at, "execution_context": evidence});
     lifecycle_store.prepare_transition(record, |record, write| {
         record.runner_phase_mut(write).terminal_transport_recovery = Some(recovery);
     });

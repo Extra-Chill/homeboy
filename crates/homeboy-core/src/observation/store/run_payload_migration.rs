@@ -74,16 +74,16 @@ const INTERRUPTED_OWNER_COPIES: [(&str, &str); 3] = [
 ];
 const PROVIDER_EXECUTION: &str = "runner_observation.provider_execution";
 /// Run metadata keys and the `PROVIDER_EXECUTION` field that replaced each. The
-/// last two have none: the run's plan holds its provider rotation, and its
-/// provider handles hold their run ids.
+/// last three have none: the run's plan holds the route of its first provider,
+/// which the rotation repeated, and its provider handles hold their run ids.
 const EXECUTION_KEYS: [(&str, &str); 9] = [
     ("provider_state", "state"),
     ("runner_queue", "runner_queue"),
-    ("active_provider", "active_provider"),
     ("runner_job_last_seen_at", "runner_job_last_seen_at"),
     ("local_provider_ownership", "local_ownership"),
     ("runner_execution_context", "execution_context"),
     ("runner_execution_runtime", "execution_runtime"),
+    ("active_provider", "active_provider"),
     ("provider_rotation", "provider_rotation"),
     ("provider_run_ids", "provider_run_ids"),
 ];
@@ -810,9 +810,7 @@ fn provider_execution_sql(new: &str, old: &str) -> String {
         value: match key {
             // The ordering and eligibility recorded beside it never varied.
             "runner_queue" => object(key, &["state", "owner_runner_id"]),
-            // The plan holds the rest of the route.
-            "active_provider" => object(key, &["backend", "selector", "model"]),
-            "provider_rotation" | "provider_run_ids" => "NULL".to_string(),
+            "active_provider" | "provider_rotation" | "provider_run_ids" => "NULL".to_string(),
             _ => json_text(new, &format!("{RUN}.metadata.{key}")),
         },
         readable: match key {
@@ -828,13 +826,6 @@ fn provider_execution_sql(new: &str, old: &str) -> String {
                 optional_text("runner_queue.owner_runner_id"),
                 value("runner_queue.ordering"),
                 value("runner_queue.dispatch_eligibility"),
-            ),
-            "active_provider" => format!(
-                "{} = 'object' AND {}",
-                kind(key),
-                ["backend", "selector", "model"]
-                    .map(|field| optional_text(&format!("active_provider.{field}")))
-                    .join(" AND ")
             ),
             "runner_job_last_seen_at" => format!("{} = 'text'", kind(key)),
             "local_provider_ownership" => format!(

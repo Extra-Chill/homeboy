@@ -14,9 +14,6 @@ pub struct ProviderExecution {
     /// The runner's queue entry for the job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_queue: Option<RunnerQueue>,
-    /// The first route of the submitted plan's provider rotation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_provider: Option<ActiveProvider>,
     /// When a snapshot last showed the runner job queued or running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_job_last_seen_at: Option<String>,
@@ -66,16 +63,6 @@ pub struct RunnerQueue {
 pub enum RunnerQueueState {
     WaitingForCapacity,
     Claimed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActiveProvider {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backend: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selector: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

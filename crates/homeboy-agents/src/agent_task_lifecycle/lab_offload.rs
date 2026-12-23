@@ -744,19 +744,16 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
             None,
         ));
     }
-    let plan = match lifecycle_store.read_controller_plan(&run_id) {
-        Ok(plan) => plan,
-        Err(error) => {
-            fail_missing_lab_attempt_plan_in_store(lifecycle_store, &mut record, &error)?;
-            return Err(Error::internal_io(
-                format!(
-                    "cannot bind Lab runner job because durable attempt plan is unavailable: {}",
-                    error.message
-                ),
-                Some(run_id),
-            ));
-        }
-    };
+    if let Err(error) = lifecycle_store.read_controller_plan(&run_id) {
+        fail_missing_lab_attempt_plan_in_store(lifecycle_store, &mut record, &error)?;
+        return Err(Error::internal_io(
+            format!(
+                "cannot bind Lab runner job because durable attempt plan is unavailable: {}",
+                error.message
+            ),
+            Some(run_id),
+        ));
+    }
     record.updated_at = Some(now_timestamp());
     start_run(&mut record);
     let accepted_at = record.updated_at.clone();
@@ -780,18 +777,7 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
         AgentTaskAdvance::BindLabHandoff,
         |record, write| {
             record.set_lab_handoff(write, Some(accepted));
-            let execution = record.provider_execution_mut(write);
-            execution.state = Some(ProviderState::Active);
-            execution.active_provider = plan
-                .options
-                .rotation
-                .as_ref()
-                .and_then(|rotation| rotation.entries.first())
-                .map(|route| ActiveProvider {
-                    backend: route.backend.clone(),
-                    selector: route.selector.clone(),
-                    model: route.model.clone(),
-                });
+            record.provider_execution_mut(write).state = Some(ProviderState::Active);
             record_dispatch_acceptance_receipt(
                 record.candidate_acceptance_mut(write),
                 &run_id,

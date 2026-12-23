@@ -125,7 +125,7 @@ fn runs_recorded_before_typed_provider_execution_keep_it() {
     };
 
     let converted = json!({
-        "state": "active", QUEUE: { "state": "claimed" }, PROVIDER: route, SEEN: seen,
+        "state": "active", QUEUE: { "state": "claimed" }, SEEN: seen,
     });
     for (id, expected) in [
         ("active", converted.clone()),

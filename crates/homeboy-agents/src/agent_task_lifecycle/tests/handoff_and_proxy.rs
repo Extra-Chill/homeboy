@@ -455,6 +455,37 @@ fn durable_terminal_run_rejects_unbound_or_tampered_evidence_without_mutating_st
     });
 }
 
+/// A runner older than the typed provider execution serves its execution context
+/// in run metadata. The controller still settles the run.
+#[test]
+fn a_run_served_by_an_older_runner_settles() {
+    with_isolated_home(|_| {
+        let mut record = accepted_detached_handoff("older-runner");
+        let store = test_lifecycle_store();
+        let mut source = retained_terminal_run(&record);
+        let run = &mut source.metadata_json["agent_task_run"];
+        let evidence = run["runner_observation"]["provider_execution"]["execution_context"].take();
+        assert!(evidence.is_object());
+        run["runner_observation"]
+            .as_object_mut()
+            .unwrap()
+            .remove("provider_execution");
+        run["metadata"]["runner_execution_context"] = evidence;
+        assert!(
+            super::super::lifecycle_runner_projection::project_terminal_runner_record_in_store(
+                &store,
+                &mut record,
+                &source
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            store.read_record(&record.run_id).unwrap().state(),
+            RunExecutionState::Failed
+        );
+    });
+}
+
 /// The runner-exec producer dispatches a record as its own controller run and
 /// mints a per-dispatch `{run_id}:{uuid}` attempt (#15914). That shape must
 /// recover terminal custody; an attempt minted for another run must not.
