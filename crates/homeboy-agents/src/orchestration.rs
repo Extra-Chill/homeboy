@@ -7844,65 +7844,6 @@ mod tests {
     }
 
     #[test]
-    fn silent_provider_becomes_silent_after_its_liveness_window() {
-        let mut record = record(AGENT_TASK_RUN);
-        record.set_state_for_test(RunExecutionState::Running);
-        record.metadata["provider_executions"] = json!([{
-            "task_id": "review",
-            "state": "running",
-            "started_at": "2020-01-01T00:00:00Z",
-        }]);
-
-        let liveness = live_provider_liveness(
-            &record,
-            None,
-            chrono::DateTime::parse_from_rfc3339("2020-01-02T00:00:00Z")
-                .expect("timestamp")
-                .with_timezone(&chrono::Utc),
-        )
-        .expect("running provider liveness");
-
-        assert_eq!(liveness.state, "silent");
-        assert_eq!(liveness.source, None);
-        assert_eq!(
-            liveness.last_observed_progress_at.as_deref(),
-            Some("2020-01-01T00:00:00+00:00")
-        );
-        assert!(liveness.age_seconds > liveness.window_seconds);
-    }
-
-    #[test]
-    fn aggregate_absence_keeps_active_provider_execution_phase() {
-        let mut record: AgentTaskRunRecord = serde_json::from_value(json!({
-            "schema": "homeboy/agent-task-run/v1",
-            "run_id": "aggregate-absent-provider",
-            "plan_id": "plan",
-            "state": "running",
-            "submitted_at": "2026-01-01T00:00:00Z",
-            "plan_path": "/plan",
-            "metadata": {
-                "provider_executions": [{
-                    "state": "running",
-                    "task_id": "provider"
-                }],
-                "cook_progress": {
-                    "phase": "provider_execution",
-                    "updated_at": "2026-01-01T00:00:05Z"
-                }
-            },
-            "run_owners": [{ "role": "provider", "pid": std::process::id() }]
-        }))
-        .expect("record");
-        record.metadata["aggregate_absent"] = json!(true);
-        assert_eq!(
-            project_record(&record, None, None)
-                .expect("projected status")
-                .phase,
-            Some("provider_execution".to_string())
-        );
-    }
-
-    #[test]
     fn source_materialization_projects_controller_ownership_before_runner_acceptance() {
         let record: AgentTaskRunRecord = serde_json::from_value(json!({
             "schema": "homeboy/agent-task-run/v1",
@@ -7930,47 +7871,67 @@ mod tests {
     }
 
     #[test]
-    fn live_provider_liveness_uses_durable_workspace_activity() {
-        let mut record = record(AGENT_TASK_RUN);
-        record.set_state_for_test(RunExecutionState::Running);
-        record.metadata["provider_executions"] = json!([{
-            "task_id": "review",
-            "state": "running",
-            "started_at": "2020-01-01T00:00:00Z",
-            "workspace_activity_observed_at": "2020-01-01T00:00:05Z",
-        }]);
-
-        let liveness = live_provider_liveness(
-            &record,
-            None,
-            chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:10Z")
-                .expect("timestamp")
-                .with_timezone(&chrono::Utc),
-        )
-        .expect("running provider liveness");
-
-        assert_eq!(liveness.state, "active");
-        assert_eq!(liveness.source.as_deref(), Some("workspace_activity"));
-        assert_eq!(
-            liveness.last_observed_progress_at.as_deref(),
-            Some("2020-01-01T00:00:05+00:00")
-        );
-        record.metadata["provider_executions"][0]["heartbeat_at"] = json!("2020-01-01T00:00:08Z");
-        record.metadata["provider_executions"][0]["heartbeat_source"] =
-            json!("descendant_activity");
-        let liveness = live_provider_liveness(
-            &record,
-            None,
-            chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:10Z")
+    fn live_provider_liveness_uses_the_newest_durable_evidence() {
+        let workspace_activity =
+            json!({ "workspace_activity_observed_at": "2020-01-01T00:00:05Z" });
+        let mut heartbeat = workspace_activity.clone();
+        heartbeat["heartbeat_at"] = json!("2020-01-01T00:00:08Z");
+        heartbeat["heartbeat_source"] = json!("descendant_activity");
+        for (evidence, now, state, source, last_observed) in [
+            (
+                json!({}),
+                "2020-01-02T00:00:00Z",
+                "silent",
+                None,
+                "2020-01-01T00:00:00+00:00",
+            ),
+            (
+                workspace_activity,
+                "2020-01-01T00:00:10Z",
+                "active",
+                Some("workspace_activity"),
+                "2020-01-01T00:00:05+00:00",
+            ),
+            (
+                heartbeat,
+                "2020-01-01T00:00:10Z",
+                "active",
+                Some("descendant_activity"),
+                "2020-01-01T00:00:08+00:00",
+            ),
+        ] {
+            let mut execution = json!({
+                "task_id": "review",
+                "state": "running",
+                "started_at": "2020-01-01T00:00:00Z",
+            });
+            execution
+                .as_object_mut()
                 .unwrap()
-                .with_timezone(&chrono::Utc),
-        )
-        .unwrap();
-        assert_eq!(liveness.source.as_deref(), Some("descendant_activity"));
-        assert_eq!(
-            liveness.last_observed_progress_at.as_deref(),
-            Some("2020-01-01T00:00:08+00:00")
-        );
+                .extend(evidence.as_object().unwrap().clone());
+            let mut record = record(AGENT_TASK_RUN);
+            record.set_state_for_test(RunExecutionState::Running);
+            record.metadata["provider_executions"] = json!([execution]);
+            let now = chrono::DateTime::parse_from_rfc3339(now)
+                .expect("timestamp")
+                .with_timezone(&chrono::Utc);
+
+            let liveness =
+                live_provider_liveness(&record, None, now).expect("running provider liveness");
+
+            assert_eq!(liveness.state, state, "{evidence}");
+            assert_eq!(liveness.source.as_deref(), source, "{evidence}");
+            assert_eq!(
+                liveness.last_observed_progress_at.as_deref(),
+                Some(last_observed),
+                "{evidence}"
+            );
+            assert_eq!(
+                liveness.age_seconds > liveness.window_seconds,
+                state == "silent",
+                "{evidence}"
+            );
+        }
     }
 
     #[test]
@@ -8883,46 +8844,6 @@ mod tests {
     }
 
     #[test]
-    fn review_preserves_authoritative_aggregate_absence() {
-        with_isolated_home(|_| {
-            let store = AgentTaskLifecycleStore::from_environment().expect("store");
-            let mut persisted = record(AGENT_TASK_RUN);
-            persisted.set_cook_id_for_test("unverified-cook");
-            // The stored outcome is authoritative even without an aggregate (#19398).
-            persisted.set_state_for_test(RunExecutionState::CandidateRecoverable);
-            store.write_record(&persisted).expect("record");
-            let service = OrchestrationService::new(LifecycleStoreLookup::new(store));
-
-            let review = service
-                .review(
-                    &RunId::new(AGENT_TASK_RUN).expect("run"),
-                    &ControlPlaneRunReviewRequest::default(),
-                )
-                .expect("review");
-
-            let detail = service
-                .run(&RunId::new(AGENT_TASK_RUN).expect("run"))
-                .expect("canonical detail");
-            assert_eq!(review.resource, detail);
-            assert_eq!(
-                review.resource.state,
-                ControlPlaneState::CandidateRecoverable
-            );
-            assert_eq!(review.evidence["record"]["state"], "candidate_recoverable");
-
-            assert!(review.evidence["aggregate"].is_null());
-            assert_eq!(
-                review.evidence["read"]["unavailable_sources"][0]["source"],
-                "aggregate"
-            );
-            assert_eq!(
-                review.evidence["read"]["unavailable_sources"][0]["reason_code"],
-                "durable_read.authoritative_aggregate_absent"
-            );
-        });
-    }
-
-    #[test]
     fn review_pr_receipts_share_completion_identity_without_mutating_records() {
         with_isolated_home(|_| {
             let store = AgentTaskLifecycleStore::from_environment().expect("store");
@@ -9159,7 +9080,19 @@ mod tests {
             assert!(review.evidence["candidate_selection"]["skipped_newer_run_ids"].is_null());
             assert_eq!(review.evidence["contributing_attempt"]["run_id"], latest_id);
             assert_eq!(review.evidence["canonical_candidate"]["finalized"], false);
+            // The stored outcome is authoritative without an aggregate (#19398).
+            assert_eq!(review.evidence["record"]["state"], "candidate_recoverable");
             assert!(review.evidence["aggregate"].is_null());
+            let unavailable = &review.evidence["read"]["unavailable_sources"][0];
+            assert_eq!(unavailable["source"], "aggregate");
+            assert_eq!(
+                unavailable["reason_code"],
+                "durable_read.authoritative_aggregate_absent"
+            );
+            let detail = service
+                .run(&RunId::new(candidate_id).expect("candidate"))
+                .expect("canonical detail");
+            assert_eq!(review.resource, detail);
             assert_eq!(
                 store.read_record_page(None, 20).expect("rows after"),
                 rows_before
@@ -9273,7 +9206,7 @@ mod tests {
         with_isolated_home(|_| {
             let store = AgentTaskLifecycleStore::from_environment().expect("store");
             store.write_record(&record(AGENT_TASK_RUN)).expect("record");
-            let service = OrchestrationService::new(LifecycleStoreLookup::new(store));
+            let service = OrchestrationService::new(LifecycleStoreLookup::new(store.clone()));
             let run = RunId::new(AGENT_TASK_RUN).expect("run");
             let request = ControlPlaneActionRequest {
                 schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.to_string(),
@@ -9288,6 +9221,13 @@ mod tests {
                 },
                 confirmed: true,
             };
+            assert_eq!(
+                service
+                    .effect_status(&run, &request.effect_id)
+                    .expect("status before the action")
+                    .state,
+                ControlPlaneEffectExecutionState::NotStarted
+            );
             let first = service
                 .execute_action(&run, &request)
                 .expect("first action");
@@ -9300,6 +9240,14 @@ mod tests {
                 ControlPlaneCancelDisposition::TerminalWithoutCancellation
             );
             assert!(result.terminal);
+            // A restarted controller reads the same effect and replays it.
+            drop(service);
+            let service = OrchestrationService::new(LifecycleStoreLookup::new(store));
+            let status = service
+                .effect_status(&run, &request.effect_id)
+                .expect("status after restart");
+            assert_eq!(status.state, ControlPlaneEffectExecutionState::Succeeded);
+            assert_eq!(status.acknowledgement, Some(first.clone()));
             assert_eq!(
                 service.execute_action(&run, &request).expect("replay"),
                 first
@@ -9405,182 +9353,99 @@ mod tests {
         });
     }
 
+    /// A cancel admitted for a queued run reports what the run did next, and a
+    /// run that finished meanwhile does not hide an unrelated failure.
     #[test]
-    fn effect_status_survives_restart_and_preserves_the_immutable_request() {
-        with_isolated_home(|_| {
-            let store = AgentTaskLifecycleStore::from_environment().expect("store");
-            store.write_record(&record(AGENT_TASK_RUN)).expect("record");
-            let run = RunId::new(AGENT_TASK_RUN).expect("run");
-            let request = ControlPlaneActionRequest {
-                schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.to_string(),
-                effect_id: EffectId("test:status-succeeded".to_string()),
-                action: ControlPlaneAction::Cancel,
-                idempotency_key: "status-succeeded".to_string(),
-                actor: "test".to_string(),
-                expected_updated_at: None,
-                parameters: ControlPlaneActionPayload {
-                    schema: CONTROL_PLANE_CANCEL_PARAMETERS_SCHEMA.to_string(),
-                    data: json!({ "reason": "stop" }),
-                },
-                confirmed: true,
-            };
-            let service = OrchestrationService::new(LifecycleStoreLookup::new(store.clone()));
-            assert_eq!(
-                service
-                    .effect_status(&run, &request.effect_id)
-                    .expect("not started")
-                    .state,
-                ControlPlaneEffectExecutionState::NotStarted
-            );
-            let first = service
-                .execute_action(&run, &request)
-                .expect("first action");
-            drop(service);
+    fn cancel_outcome_follows_the_run_after_admission() {
+        for (case, finishes, fails, outcome, state) in [
+            (
+                "still-queued",
+                false,
+                false,
+                ControlPlaneActionOutcome::Succeeded,
+                Some(ControlPlaneState::Cancelled),
+            ),
+            (
+                "finishes",
+                true,
+                false,
+                ControlPlaneActionOutcome::AlreadySatisfied,
+                Some(ControlPlaneState::Succeeded),
+            ),
+            (
+                "finishes-and-persistence-fails",
+                true,
+                true,
+                ControlPlaneActionOutcome::Failed,
+                None,
+            ),
+        ] {
+            with_isolated_home(|_| {
+                let store = AgentTaskLifecycleStore::from_environment().expect("store");
+                crate::agent_task_lifecycle::submit_plan_in_store(
+                    &store,
+                    &AgentTaskPlan::new(case, Vec::new()),
+                    Some(AGENT_TASK_RUN),
+                )
+                .expect("queued record");
+                if finishes {
+                    crate::agent_task_lifecycle::install_before_resolved_cancellation_for_test(
+                        || {
+                            crate::agent_task_lifecycle::rewrite_record_for_test(
+                                AGENT_TASK_RUN,
+                                |record| record.set_state_for_test(RunExecutionState::Succeeded),
+                            )
+                            .expect("finish after admission");
+                        },
+                    );
+                }
+                if fails {
+                    crate::agent_task_lifecycle::install_resolved_cancel_error_for_test(
+                        homeboy_core::Error::internal_unexpected("injected persistence failure"),
+                    );
+                }
+                let service = OrchestrationService::new(LifecycleStoreLookup::new(store));
+                let run = RunId::new(AGENT_TASK_RUN).expect("run");
+                let request = ControlPlaneActionRequest {
+                    schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.to_string(),
+                    effect_id: EffectId(format!("test:cancel-{case}")),
+                    action: ControlPlaneAction::Cancel,
+                    idempotency_key: format!("cancel-{case}"),
+                    actor: "test".to_string(),
+                    expected_updated_at: None,
+                    parameters: ControlPlaneActionPayload {
+                        schema: CONTROL_PLANE_CANCEL_PARAMETERS_SCHEMA.to_string(),
+                        data: json!({ "reason": "stop" }),
+                    },
+                    confirmed: true,
+                };
 
-            let restarted = OrchestrationService::new(LifecycleStoreLookup::new(store.clone()));
-            let status = restarted
-                .effect_status(&run, &request.effect_id)
-                .expect("restarted status");
-            assert_eq!(status.state, ControlPlaneEffectExecutionState::Succeeded);
-            assert_eq!(status.acknowledgement, Some(first.clone()));
-            assert_eq!(
-                restarted
-                    .execute_action(&run, &request)
-                    .expect("duplicate replay"),
-                first
-            );
-        });
-    }
-
-    #[test]
-    fn accepted_cancel_returns_the_converged_resource_and_replays_without_waiting_again() {
-        with_isolated_home(|_| {
-            let store = AgentTaskLifecycleStore::from_environment().expect("store");
-            crate::agent_task_lifecycle::submit_plan_in_store(
-                &store,
-                &AgentTaskPlan::new("cancel-converges", Vec::new()),
-                Some(AGENT_TASK_RUN),
-            )
-            .expect("queued record");
-            let service = OrchestrationService::new(LifecycleStoreLookup::new(store));
-            let run = RunId::new(AGENT_TASK_RUN).expect("run");
-            let request = ControlPlaneActionRequest {
-                schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.to_string(),
-                effect_id: EffectId("test:cancel-converges-1".to_string()),
-                action: ControlPlaneAction::Cancel,
-                idempotency_key: "cancel-converges-1".to_string(),
-                actor: "test".to_string(),
-                expected_updated_at: None,
-                parameters: ControlPlaneActionPayload {
-                    schema: CONTROL_PLANE_CANCEL_PARAMETERS_SCHEMA.to_string(),
-                    data: json!({ "reason": "not selected" }),
-                },
-                confirmed: true,
-            };
-
-            let first = service.execute_action(&run, &request).expect("cancel");
-            let result: ControlPlaneCancelResult =
-                serde_json::from_value(first.result.data.clone())
-                    .expect("typed cancellation result");
-            assert_eq!(first.outcome, ControlPlaneActionOutcome::Succeeded);
-            assert_eq!(first.resource.state, ControlPlaneState::Cancelled);
-            assert_eq!(result.disposition, ControlPlaneCancelDisposition::Cancelled);
-            assert!(result.terminal);
-            assert_eq!(result.poll_count, 0);
-            assert_eq!(
-                service.execute_action(&run, &request).expect("replay"),
-                first
-            );
-        });
-    }
-
-    #[test]
-    fn cancel_action_is_already_satisfied_when_the_run_finishes_after_admission() {
-        with_isolated_home(|_| {
-            let store = AgentTaskLifecycleStore::from_environment().expect("store");
-            crate::agent_task_lifecycle::submit_plan_in_store(
-                &store,
-                &AgentTaskPlan::new("cancel-finishes-after-admit", Vec::new()),
-                Some(AGENT_TASK_RUN),
-            )
-            .expect("queued record");
-            crate::agent_task_lifecycle::install_before_resolved_cancellation_for_test(|| {
-                crate::agent_task_lifecycle::rewrite_record_for_test(AGENT_TASK_RUN, |record| {
-                    record.set_state_for_test(RunExecutionState::Succeeded);
-                })
-                .expect("finish after admission");
+                let first = service.execute_action(&run, &request).expect(case);
+                assert_eq!(first.outcome, outcome, "{case}: {first:?}");
+                if let Some(state) = state {
+                    assert_eq!(first.resource.state, state, "{case}");
+                }
+                if fails {
+                    let message = first.message.as_deref().unwrap_or_default();
+                    assert!(
+                        message.contains("injected persistence failure"),
+                        "{case}: {message}"
+                    );
+                }
+                if !finishes {
+                    let result: ControlPlaneCancelResult =
+                        serde_json::from_value(first.result.data.clone())
+                            .expect("typed cancellation result");
+                    assert_eq!(result.disposition, ControlPlaneCancelDisposition::Cancelled);
+                    assert!(result.terminal);
+                    assert_eq!(result.poll_count, 0);
+                    assert_eq!(
+                        service.execute_action(&run, &request).expect("replay"),
+                        first
+                    );
+                }
             });
-            let service = OrchestrationService::new(LifecycleStoreLookup::new(store));
-            let run = RunId::new(AGENT_TASK_RUN).expect("run");
-            let request = ControlPlaneActionRequest {
-                schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.to_string(),
-                effect_id: EffectId("test:cancel-finishes-after-admit".to_string()),
-                action: ControlPlaneAction::Cancel,
-                idempotency_key: "cancel-finishes-after-admit".to_string(),
-                actor: "test".to_string(),
-                expected_updated_at: None,
-                parameters: ControlPlaneActionPayload {
-                    schema: CONTROL_PLANE_CANCEL_PARAMETERS_SCHEMA.to_string(),
-                    data: json!({ "reason": "stop" }),
-                },
-                confirmed: true,
-            };
-
-            let acknowledgement = service
-                .execute_action(&run, &request)
-                .expect("terminal race is already satisfied");
-            assert_eq!(
-                acknowledgement.outcome,
-                ControlPlaneActionOutcome::AlreadySatisfied
-            );
-            assert_eq!(acknowledgement.resource.state, ControlPlaneState::Succeeded);
-        });
-    }
-
-    #[test]
-    fn cancel_action_preserves_unrelated_errors_when_the_run_is_terminal() {
-        with_isolated_home(|_| {
-            let store = AgentTaskLifecycleStore::from_environment().expect("store");
-            crate::agent_task_lifecycle::submit_plan_in_store(
-                &store,
-                &AgentTaskPlan::new("cancel-preserve-error", Vec::new()),
-                Some(AGENT_TASK_RUN),
-            )
-            .expect("queued record");
-            crate::agent_task_lifecycle::install_before_resolved_cancellation_for_test(|| {
-                crate::agent_task_lifecycle::rewrite_record_for_test(AGENT_TASK_RUN, |record| {
-                    record.set_state_for_test(RunExecutionState::Succeeded);
-                })
-                .expect("finish after admission");
-            });
-            crate::agent_task_lifecycle::install_resolved_cancel_error_for_test(
-                homeboy_core::Error::internal_unexpected("injected persistence failure"),
-            );
-            let service = OrchestrationService::new(LifecycleStoreLookup::new(store));
-            let run = RunId::new(AGENT_TASK_RUN).expect("run");
-            let request = ControlPlaneActionRequest {
-                schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.to_string(),
-                effect_id: EffectId("test:cancel-preserve-error".to_string()),
-                action: ControlPlaneAction::Cancel,
-                idempotency_key: "cancel-preserve-error".to_string(),
-                actor: "test".to_string(),
-                expected_updated_at: None,
-                parameters: ControlPlaneActionPayload {
-                    schema: CONTROL_PLANE_CANCEL_PARAMETERS_SCHEMA.to_string(),
-                    data: json!({ "reason": "stop" }),
-                },
-                confirmed: true,
-            };
-
-            let acknowledgement = service
-                .execute_action(&run, &request)
-                .expect("failed acknowledgement");
-            assert_eq!(acknowledgement.outcome, ControlPlaneActionOutcome::Failed);
-            assert!(acknowledgement
-                .message
-                .as_deref()
-                .is_some_and(|message| message.contains("injected persistence failure")));
-        });
+        }
     }
 
     #[test]
@@ -10887,7 +10752,14 @@ mod tests {
             record.cook_delivery_for_test(),
             "/promotion/deterministic_gates",
             json!([
-                { "id": "test", "status": "failed" }
+                {
+                    "id": "test",
+                    "status": "failed",
+                    "command": ["sh", "-c", "cargo test -p demo"],
+                    "exit_code": 101,
+                    "cwd": {"requested": "/work", "effective": "/work"},
+                    "stdout": "test parser::rejects_empty ... FAILED\ntest result: FAILED. 1 passed; 1 failed",
+                }
             ]),
         );
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
@@ -10911,6 +10783,11 @@ mod tests {
         let blocker = resource.blocker.expect("delivery blocker");
         assert_eq!(blocker.code.as_deref(), Some("gate_failed"));
         assert_eq!(blocker.message, "deterministic gate `test` failed");
+        let output = blocker.output.expect("gate failure output");
+        assert!(output.contains("exit code: 101"), "{output}");
+        assert!(output.contains("command: sh -c cargo test -p demo"));
+        assert!(output.contains("cwd: /work"));
+        assert!(output.contains("test parser::rejects_empty ... FAILED"));
     }
 
     #[test]
@@ -10942,47 +10819,6 @@ mod tests {
             .reason
             .unwrap()
             .starts_with("homeboy runner connect homeboy-lab"));
-    }
-
-    #[test]
-    fn gate_failure_excerpt_projects_into_gate_failed_status_blocker() {
-        let mut record = record(AGENT_TASK_RUN);
-        record.set_state_for_test(
-            homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
-        );
-        record.lifecycle.execution.state =
-            homeboy_core::run_lifecycle_record::RunExecutionState::CandidateRecoverable;
-        crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            record.cook_delivery_for_test(),
-            "/promotion/status",
-            json!("gate_failed"),
-        );
-        crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            record.cook_delivery_for_test(),
-            "/promotion/deterministic_gates",
-            json!([{
-                "id": "test",
-                "status": "failed",
-                "command": ["sh", "-c", "cargo test -p demo"],
-                "exit_code": 101,
-                "cwd": {"requested": "/work", "effective": "/work"},
-                "stdout": "test parser::rejects_empty ... FAILED\ntest result: FAILED. 1 passed; 1 failed",
-            }]),
-        );
-        crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            record.cook_delivery_for_test(),
-            "/finalization",
-            serde_json::Value::Null,
-        );
-
-        let resource = project_record(&record, None, None).expect("project gate failure");
-        let blocker = resource.blocker.expect("delivery blocker");
-        assert_eq!(blocker.code.as_deref(), Some("gate_failed"));
-        let output = blocker.output.expect("gate failure output");
-        assert!(output.contains("exit code: 101"), "{output}");
-        assert!(output.contains("command: sh -c cargo test -p demo"));
-        assert!(output.contains("cwd: /work"));
-        assert!(output.contains("test parser::rejects_empty ... FAILED"));
     }
 
     #[test]
@@ -11125,6 +10961,20 @@ mod tests {
         let running = project_record(&record, None, None).expect("project running step");
         assert_eq!(running.phase.as_deref(), Some("promotion_gates"));
         assert!(running.blocker.is_none(), "{:?}", running.blocker);
+
+        // A running step parked on admission is not running its gates either.
+        record
+            .execution_step_for_test()
+            .scheduling
+            .as_mut()
+            .expect("fixture scheduling")
+            .admission_wait = Some(
+            homeboy_core::pending_admission::PendingAdmission::held(Some("pressure"))
+                .record(json!({})),
+        );
+        let parked = project_record(&record, None, None).expect("project parked step");
+        assert_eq!(parked.state, ControlPlaneState::Running);
+        assert_eq!(parked.phase.as_deref(), Some("admission"));
     }
 
     #[test]
@@ -11441,32 +11291,6 @@ mod tests {
         assert_eq!(resource.state, ControlPlaneState::CandidateRecoverable);
         assert_eq!(resource.phase.as_deref(), Some("promotion_gates"));
         assert_eq!(resource.finished_at, record.updated_at);
-    }
-
-    #[test]
-    fn admission_pending_execution_step_projects_admission_not_promotion_gates() {
-        let mut queued = record(AGENT_TASK_RUN);
-        queued.set_state_for_test(RunExecutionState::Queued);
-        crate::agent_task_lifecycle::record_execution_step_fixture(&mut queued, "cook");
-        let resource = project_record(&queued, None, None).expect("project queued step");
-        assert_ne!(resource.state, ControlPlaneState::Succeeded);
-        assert_eq!(resource.phase.as_deref(), Some("admission"));
-
-        let mut parked = record(AGENT_TASK_RUN);
-        parked.set_state_for_test(RunExecutionState::Running);
-        crate::agent_task_lifecycle::record_execution_step_fixture(&mut parked, "cook");
-        parked
-            .execution_step_for_test()
-            .scheduling
-            .as_mut()
-            .expect("fixture scheduling")
-            .admission_wait = Some(
-            homeboy_core::pending_admission::PendingAdmission::held(Some("pressure"))
-                .record(json!({})),
-        );
-        let resource = project_record(&parked, None, None).expect("project parked step");
-        assert_ne!(resource.state, ControlPlaneState::Succeeded);
-        assert_eq!(resource.phase.as_deref(), Some("admission"));
     }
 
     #[test]
