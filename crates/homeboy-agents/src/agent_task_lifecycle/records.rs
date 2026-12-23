@@ -1702,10 +1702,6 @@ impl AgentTaskRunRecord {
         &mut self.replacement_gate_execution
     }
 
-    pub(crate) fn execution_custody(&self) -> Option<&ExecutionCustody> {
-        self.execution_custody.as_ref()
-    }
-
     /// The execution step's scheduling intents and receipts.
     pub fn execution_step(&self) -> &super::ExecutionStepState {
         static EMPTY: std::sync::OnceLock<super::ExecutionStepState> = std::sync::OnceLock::new();

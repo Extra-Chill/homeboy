@@ -347,7 +347,18 @@ mod tests {
     }
 
     fn retention_pass() -> RuntimeTempCleanupOutput {
-        cleanup_runtime_tmp(true, 365, None, 100).expect("runtime tmp cleanup")
+        cleanup_runtime_tmp_bounded(RuntimeTempCleanupOptions {
+            apply: true,
+            older_than_days: 365,
+            managed_older_than_days: None,
+            prefix: None,
+            limit: 100,
+            run_max_bytes: u64::MAX,
+            run_max_count: usize::MAX,
+            cursor: None,
+            deadline: None,
+        })
+        .expect("runtime tmp cleanup")
     }
 
     #[test]

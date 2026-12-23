@@ -300,7 +300,8 @@ Three rules constrain every removal:
 
 1. **The newest release is never pruned.** Rank 0 for a repository always
    carries a retention reason, whatever the budgets say. A bound cannot empty a
-   repository's directory — not even `--release-max-count 0`.
+   repository's directory — not even a `retention.release_artifact_max_count`
+   of `0`.
 2. **A release published within the last hour is never pruned.** The fixed floor
    covers an in-flight publication. Rank alone does not cover this: two releases
    cut back to back put the second at rank 1, past a tight count budget, while
