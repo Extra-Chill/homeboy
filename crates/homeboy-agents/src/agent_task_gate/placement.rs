@@ -1877,7 +1877,9 @@ pub(super) fn preflight(
 ) -> Result<()> {
     let required_environment_features = required_environment_features(environment)?;
     preflight_environment_features(runner_id, &required_environment_features)?;
-    let candidate = candidate_fingerprint(&cwd.display().to_string())?;
+    // Readiness judges the runner, not the operator's uncommitted work, which may
+    // hold entries no candidate can (#20969).
+    let candidate = crate::agent_task_promotion::committed_candidate(&cwd.display().to_string())?;
     // A non-Git workspace can never be materialized: refuse it at admission,
     // naming the workspace, before any transport round trip (#20440).
     if !matches!(candidate, AgentTaskPromotionCandidate::Git { .. }) {
@@ -3188,6 +3190,67 @@ mod tests {
             );
             gates.preflight(checkout.path()).unwrap();
             assert_eq!(ready_jobs.load(SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn declared_base_cook_ignores_untracked_entries_in_the_primary_checkout() {
+        // #20969: the readiness preflight fingerprinted the operator's checkout,
+        // so its nested worktrees refused every Cook of that repository.
+        struct PinnedRunner(Arc<dyn LabGateTransport>);
+        impl LabGateTransport for PinnedRunner {
+            fn execute(
+                &self,
+                cwd: &Path,
+                request: &LabGateRequest,
+                supervision: Option<&GateSupervision>,
+            ) -> Result<LabGateReceipt> {
+                if request.runner_id != "declared-base-runner" {
+                    return self.0.execute(cwd, request, supervision);
+                }
+                let checkout = request.pinned_candidate_checkout(cwd)?;
+                assert!(checkout.root().join("candidate.txt").is_file());
+                assert!(!checkout.root().join("scratch.txt").exists());
+                assert!(!checkout.root().join("_wt").exists());
+                execute_with_context(
+                    request.clone(),
+                    checkout.root(),
+                    &runner_context(&request.runner_id),
+                )
+            }
+        }
+        homeboy_core::test_support::with_isolated_home(|_| {
+            register_lab_gate_transport(Arc::new(PinnedRunner(active_transport())));
+            let primary = tempfile::tempdir().unwrap();
+            repository(primary.path());
+            homeboy_test_support::git::run(
+                primary.path(),
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "other-task",
+                    "_wt/other-task",
+                ],
+            );
+            fs::write(primary.path().join("scratch.txt"), "operator notes").unwrap();
+
+            VerifyGateOptions {
+                gate_toolchains: vec![AgentTaskGateToolchainRequirement {
+                    command: "git".to_string(),
+                    resolve_only: false,
+                    probe_arguments: vec!["--version".to_string()],
+                }],
+                gate_environment: AgentTaskGateEnvironmentPolicy {
+                    lab_runner: Some("declared-base-runner".to_string()),
+                    hydrate_rust_cache: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .preflight(primary.path())
+            .expect("the primary checkout's untracked entries cannot refuse admission");
         });
     }
 

@@ -168,7 +168,7 @@ pub(crate) fn render_show(view: &Value) -> Option<String> {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let elapsed = step_elapsed(step, items, now)
+        let elapsed = step_elapsed(step, now)
             .map(|ms| format!("{:.1}s", Duration::from_millis(ms).as_secs_f64()))
             .unwrap_or_else(|| "—".to_string());
         let _ = write!(text, "\n  {id}  {status}  {elapsed}");
@@ -206,31 +206,20 @@ pub(crate) fn render_show(view: &Value) -> Option<String> {
     Some(text)
 }
 
-fn step_elapsed(step: &Value, items: &[Value], now: u64) -> Option<u64> {
+fn step_elapsed(step: &Value, now: u64) -> Option<u64> {
     if let Some(ms) = step["elapsed_ms"].as_u64() {
         return Some(ms);
     }
-    let start = timing_ms(step, "started_at")
-        .or_else(|| step["started_at_ms"].as_u64())
-        .or_else(|| {
-            items
-                .iter()
-                .filter_map(|item| item["started_at_ms"].as_u64())
-                .min()
-        })?;
-    if step["status"] == "running" {
-        return Some(now.saturating_sub(start));
+    if step["status"] != "running" {
+        return None;
     }
-    let end = items
-        .iter()
-        .filter_map(|item| timing_ms(item, "finished_at"))
-        .max()?;
-    Some(end.saturating_sub(start))
-}
-
-fn timing_ms(entry: &Value, field: &str) -> Option<u64> {
-    let time = chrono::DateTime::parse_from_rfc3339(entry[field].as_str()?).ok()?;
-    u64::try_from(time.timestamp_millis()).ok()
+    let started = step["started_at"]
+        .as_str()
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .and_then(|at| u64::try_from(at.timestamp_millis()).ok())
+        // Still queued: count from its launch.
+        .or_else(|| step["started_at_ms"].as_u64())?;
+    Some(now.saturating_sub(started))
 }
 
 /// Shared by `runs watch` and `workflow run --wait`. A chain shares one

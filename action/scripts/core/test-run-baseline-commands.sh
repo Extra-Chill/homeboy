@@ -66,8 +66,8 @@ run_baseline() {
   BASELINE_COMMANDS='auto' \
   CANDIDATE_RESULTS="${CANDIDATE_RESULTS_FIXTURE:-}" \
   HOMEBOY_DIFFERENTIAL_GATING=true \
-  SCOPE_CONTEXT=pr \
-  SCOPE_BASE_REF=main \
+  SCOPE_CONTEXT="${SCOPE_CONTEXT_FIXTURE:-pr}" \
+  SCOPE_BASE_REF="${SCOPE_BASE_REF_FIXTURE-main}" \
   HOMEBOY_ACTION_EXECUTION_TIMEOUT_SECONDS=1 \
   HOMEBOY_ACTION_CLEANUP_TIMEOUT_SECONDS=1 \
   RUN_GROUP_PREFIX='baseline test' \
@@ -185,6 +185,34 @@ run_expecting_baseline candidate-timeout '{"review test":"timeout"}'
 run_expecting_baseline candidate-other-command '{"review lint":"pass"}'
 run_expecting_baseline candidate-absent ''
 printf 'PASS: failing, timed-out, unrecorded and absent candidate results all run their baseline\n'
+
+# A push compares against the commit before it under the same rules.
+SCOPE_CONTEXT_FIXTURE=push run_expecting_baseline push-fail '{"review test":"fail"}'
+expect_no_push_baseline() {
+  local label="$1" results="$2" base_ref="$3" message="$4"
+  local log="${TMP_DIR}/${label}.log"
+  : > "${TMP_DIR}/github-env-${label}"
+  SCOPE_CONTEXT_FIXTURE=push SCOPE_BASE_REF_FIXTURE="${base_ref}" CANDIDATE_RESULTS_FIXTURE="${results}" \
+    run_baseline success "${log}" "${label}" >/dev/null
+  if grep -q 'Running baseline' "${log}" || ! grep -q "${message}" "${log}"; then
+    printf 'FAIL: %s did not skip its baseline\n' "${label}"
+    cat "${log}"
+    exit 1
+  fi
+}
+expect_no_push_baseline push-pass '{"review test":"pass"}' main 'Every requested command passed on the candidate'
+expect_no_push_baseline push-without-base '{"review test":"fail"}' '' 'requires PR or push context with a resolved base ref'
+# The runner is only reachable on push when the composite action wires it up.
+python3 - "${ROOT_DIR}/action.yml" <<'PY'
+import sys, yaml
+steps = {s.get('id'): s for s in yaml.safe_load(open(sys.argv[1]))['runs']['steps']}
+assert "github.event_name == 'push'" in steps['run-baseline-commands']['if']
+env = steps['resolve-scope']['env']
+assert env['PUSH_BEFORE_SHA'] == "${{ github.event_name == 'push' && github.event.before || '' }}"
+assert env['HOMEBOY_DIFFERENTIAL_GATING'] == '${{ inputs.differential-gating }}'
+assert 'event.before' not in env['BASE_SHA']
+PY
+printf 'PASS: a push runs its baseline only for a failed command with a base ref\n'
 
 # Extra-Chill/homeboy-action#507: when the candidate escalated a command to
 # the full suite because Homeboy reported

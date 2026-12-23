@@ -92,6 +92,12 @@ with tempfile.TemporaryDirectory() as tmp:
     commit(repo, "refactor(cli)!: consolidate Homeboy commands under their owners")
     expect("absorbed CLI break releases as minor", bump(repo), "bump=minor")
 
+    # The release commit's own push reruns the workflow; it must not bump again.
+    write(repo, "VERSION", "2.29.0")
+    commit(repo, "release(homeboy-action): v2.29.0")
+    run(repo, "git", "tag", "homeboy-action-v2.29.0")
+    expect("release commit at HEAD does not bump again", bump(repo), "bump=")
+
     # Adding an optional input keeps the contract.
     write(repo, "action.yml", ACTION.replace("outputs:", "  extra:\n    required: false\noutputs:"))
     commit(repo, "feat!: add optional input")

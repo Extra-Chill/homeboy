@@ -79,12 +79,10 @@ fn probes(
             .pointer("/source_checkout/local_path")
             .and_then(Value::as_str),
     );
-    let component_id = record
-        .metadata
-        .pointer("/cook_repository_identity/component_id")
-        .and_then(Value::as_str)
-        .or_else(|| record.metadata["repo"].as_str());
-    if let Some(component) = component_id.and_then(|id| homeboy::core::component::load(id).ok()) {
+    if let Some(component) = record
+        .repository_component()
+        .and_then(|bound| homeboy::core::component::load(&bound.component_id).ok())
+    {
         probes.push(CandidateRepoProbe {
             source: "registered_component",
             path: PathBuf::from(component.local_path),

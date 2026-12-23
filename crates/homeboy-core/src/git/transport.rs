@@ -168,7 +168,6 @@ fn command_remote_host(root: &Path, args: &[&str]) -> Option<String> {
         }
     };
     let config = |key: &str| output_optional(root, &["config", "--get", key]);
-    let remotes = output_optional(root, &["remote"]).unwrap_or_default();
     let resolve = |name: &str, push: bool| -> Vec<String> {
         let mut query = vec!["remote", "get-url", "--all"];
         if push {
@@ -184,7 +183,10 @@ fn command_remote_host(root: &Path, args: &[&str]) -> Option<String> {
         if !args.any(|arg| arg == "add") {
             return None;
         }
-        for remote in remotes.lines() {
+        for remote in output_optional(root, &["remote"])
+            .unwrap_or_default()
+            .lines()
+        {
             if config(&format!("remote.{remote}.promisor")).as_deref() == Some("true") {
                 urls.extend(resolve(remote, false));
             }
@@ -251,30 +253,24 @@ fn command_remote_host(root: &Path, args: &[&str]) -> Option<String> {
                 }
             }
         }
-        let branch = output_optional(root, &["symbolic-ref", "--short", "HEAD"]);
         let push = operation == "push";
-        let default = branch
-            .as_ref()
-            .and_then(|branch| {
-                if push {
-                    config(&format!("branch.{branch}.pushRemote"))
-                        .or_else(|| config("remote.pushDefault"))
-                        .or_else(|| config(&format!("branch.{branch}.remote")))
-                } else {
-                    config(&format!("branch.{branch}.remote"))
-                }
-            })
-            .or_else(|| {
-                if push {
-                    config("remote.pushDefault")
-                } else {
-                    None
-                }
-            });
-        urls.extend(resolve(
-            target.or(default.as_deref()).unwrap_or("origin"),
-            push,
-        ));
+        // Only a command that names no remote needs the configured one.
+        let default = || {
+            let branch = output_optional(root, &["symbolic-ref", "--short", "HEAD"]);
+            let branch_config = |key: &str| config(&format!("branch.{}.{key}", branch.as_deref()?));
+            if push {
+                branch_config("pushRemote")
+                    .or_else(|| config("remote.pushDefault"))
+                    .or_else(|| branch_config("remote"))
+            } else {
+                branch_config("remote")
+            }
+        };
+        let remote = target
+            .map(str::to_string)
+            .or_else(default)
+            .unwrap_or_else(|| "origin".to_string());
+        urls.extend(resolve(&remote, push));
     }
     // Process-wide proxies/helpers cannot safely represent multiple hosts.
     let mut hosts = urls.iter().map(|url| remote_host(url));

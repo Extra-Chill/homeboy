@@ -2,6 +2,11 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.32.0] - 2026-12-23
+
+### Added
+- direct-only PR component selection and push baselines
+
 ## [2.31.1] - 2026-12-22
 
 ### Fixed

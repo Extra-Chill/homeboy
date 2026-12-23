@@ -48,6 +48,9 @@ another recovery path. File feature ideas as issues. Remove this section when #2
   through the public interface. Extend an existing table or test that covers
   the same behavior; add a new test function only when none fits, and say why
   in the PR. Pure refactors show the same test results before and after.
+- When you break code on purpose to see a test fail, do it in a scratch copy,
+  never in the worktree you will deliver. If your time runs out mid-check, that
+  worktree is what gets published.
 - Cover each behavior once. Prefer one end-to-end check over many unit tests
   that restate the implementation. Wait on observed state, not a fixed sleep,
   and do not assert a tight wall-clock limit. When a change removes a behavior,

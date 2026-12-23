@@ -43,13 +43,16 @@ def plan():
         matrix = discover()
     elif mode == 'changed':
         head = os.environ['HEAD_SHA']
-        base = resolve_base(os.environ.get('BASE_SHA', ''), head,
-                            os.environ.get('GITHUB_EVENT_NAME', ''))
+        event = os.environ.get('GITHUB_EVENT_NAME', '')
+        base = resolve_base(os.environ.get('BASE_SHA', ''), head, event)
         command = ['homeboy', 'component', 'changed', '--base', base, '--head', head,
                    '--path', '.', '--format', 'matrix']
         for pattern in os.environ.get('SHARED_PATHS', '').splitlines():
             if pattern.strip():
                 command.extend(['--shared-path', pattern.strip()])
+        if (os.environ.get('PULL_REQUEST_DIRECT_ONLY') == 'true'
+                and event in ('pull_request', 'pull_request_target')):
+            command.append('--direct-only')
         matrix = json.loads(subprocess.check_output(command, text=True))
     else:
         raise ValueError('components must be changed or all')

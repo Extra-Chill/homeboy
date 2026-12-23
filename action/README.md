@@ -130,12 +130,18 @@ jobs:
 Require the stable `homeboy / Components` check in branch protection. Empty
 matrices pass; detection errors or any component failure fail that check.
 `shared-paths` accepts newline-separated globs. Detection uses the PR base/head
-SHAs or push before/SHA (including initial pushes), with Homeboy v0.436.4.
+SHAs or push before/SHA (including initial pushes), with Homeboy v0.565.9.
+Changed mode also selects same-repo dependents. Set
+`pull-request-direct-only: true` (default `false`) to test only directly changed
+components on pull requests; pushes and merge groups still include dependents,
+and a `shared-paths` match still selects every component.
 Use `components: all` for nightly/dispatch runs; it discovers tracked and
 unignored `homeboy.json` files, including the root. Changed mode needs a PR or
 push range. Each selected directory resolves its own component ID, extensions,
 and PHP/Node toolchain and runs the action's candidate/baseline differential
-path. Nested boundaries and scope excludes are honored by Homeboy.
+path. With `differential-gating: 'true'`, pushes use the commit before the push
+as that baseline, so a push to main fails only for failures it introduced.
+Nested boundaries and scope excludes are honored by Homeboy.
 
 Omit `components` to retain the existing root/`component` workflow. Monorepo
 mode runs unsharded per-component CI (`test-shards` is not used); it does not
@@ -649,8 +655,8 @@ Use these outputs to gate downstream jobs:
 | `rig` | No | | Bench rig pair/list passed to `homeboy workload run --kind bench --rig` |
 | `scenario` | No | | Bench workload ID passed to `homeboy workload run --kind bench --workload` |
 | `iterations` | No | | Bench iteration count passed to `homeboy workload run --kind bench --setting iterations=N` |
-| `differential-gating` | No | `false` | On PRs, compare `review test` counts against the base SHA and fail only when the PR is worse. Opt-in; `review lint` still gates on exit code. |
-| `baseline-commands` | No | `auto` | Commands to rerun at the PR base when `differential-gating` is true. `auto` reruns requested `review lint`/`review test` commands; use a comma-separated subset such as `review test` or `none` to skip baseline reruns. |
+| `differential-gating` | No | `false` | Compare `review lint`/`review test` failures against the PR base, or the commit before a push, and fail only when the candidate is worse. Opt-in. |
+| `baseline-commands` | No | `auto` | Commands to rerun at the base commit when `differential-gating` is true. `auto` reruns requested `review lint`/`review test` commands; use a comma-separated subset such as `review test` or `none` to skip baseline reruns. |
 | `retry-introduced-test-failures` | No | `true` | Before blaming the PR for a candidate-only test failure, retry it in isolation on the candidate to rule out flakiness. Requires `differential-gating`. Currently supported for the `cargo-nextest` and `cargo test` runners only. |
 | `retry-introduced-test-attempts` | No | `2` | Retry attempts per candidate-only test identity when `retry-introduced-test-failures` is true. |
 
@@ -1132,7 +1138,7 @@ When a PR changes a test-harness config file (`.github/workflows/**`, `homeboy.j
 
 ### Differential gating
 
-Set `differential-gating: 'true'` to make PR `review test` checks compare against the pull request base SHA instead of failing solely because the current branch has existing debt:
+Set `differential-gating: 'true'` to make `review lint` and `review test` checks compare against a base commit instead of failing solely because the current branch has existing debt:
 
 ```yaml
 - uses: Extra-Chill/homeboy-action@v2
@@ -1142,12 +1148,13 @@ Set `differential-gating: 'true'` to make PR `review test` checks compare agains
     differential-gating: 'true'
 ```
 
-When enabled on pull requests:
+The base is the merge base on pull requests and merge groups, and `github.event.before` on pushes:
 
-1. `review test` runs in full-scope mode on the PR branch.
-2. The action temporarily checks out the base SHA in the same workspace and captures base `review test` JSON.
-3. The final gate passes `review test` failures when the parsed PR count is less than or equal to the parsed base count.
-4. `review lint` is unchanged and still gates on the command exit code.
+1. The requested commands run on the candidate with its normal `scope`; a push stays full scope.
+2. For each `review lint`/`review test` command the candidate failed, the action temporarily checks out the base commit in the same workspace and captures the same command's JSON.
+3. The final gate accepts a failure when the candidate is no worse than the base.
+
+A push runs without a baseline, and its own result stands, when `before` is all zeros (a new branch) or cannot be fetched. Invocations that include `release` or run only operations commands never get a push baseline. The reusable workflow applies push baselines in monorepo (`components`) mode; its single-component jobs compare only on pull requests and merge groups.
 
 If the baseline checkout cannot be run safely or the structured counts cannot be parsed, the original failure is preserved.
 

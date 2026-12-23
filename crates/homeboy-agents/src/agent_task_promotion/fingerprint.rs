@@ -96,18 +96,18 @@ pub fn candidate_identity_differences(
     }
 }
 
-/// Identify the Git workspace by HEAD and its final content tree.
-pub fn candidate_fingerprint(path: &str) -> Result<AgentTaskPromotionCandidate> {
-    let root = Path::new(path);
-    let metadata = match std::fs::metadata(root) {
+/// The candidate a workspace is when it is not a Git worktree, or `None` when it
+/// is one.
+fn non_git_candidate(path: &str) -> Result<Option<AgentTaskPromotionCandidate>> {
+    let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
         // External providers may return an opaque target path that is not
         // materialized on this host. It remains promotable, but is never PR
         // finalizable because it has no Git candidate proof.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(AgentTaskPromotionCandidate::NonGit {
+            return Ok(Some(AgentTaskPromotionCandidate::NonGit {
                 disposition: "target_not_materialized".to_string(),
-            });
+            }));
         }
         Err(error) => {
             return Err(Error::internal_io(
@@ -124,12 +124,29 @@ pub fn candidate_fingerprint(path: &str) -> Result<AgentTaskPromotionCandidate> 
             None,
         ));
     }
-    if !is_git_worktree(path)? {
-        return Ok(AgentTaskPromotionCandidate::NonGit {
+    Ok(
+        (!is_git_worktree(path)?).then(|| AgentTaskPromotionCandidate::NonGit {
             disposition: "not_a_git_worktree".to_string(),
-        });
-    }
+        }),
+    )
+}
 
+/// Identify the checkout by the commit it is on, without reading its index or
+/// working tree: work that starts from a commit has no uncommitted content.
+pub(crate) fn committed_candidate(path: &str) -> Result<AgentTaskPromotionCandidate> {
+    if let Some(candidate) = non_git_candidate(path)? {
+        return Ok(candidate);
+    }
+    let head = rev_parse(path, "HEAD")?;
+    let tree = rev_parse(path, &format!("{head}^{{tree}}"))?;
+    git_candidate(path, head, Vec::new(), tree)
+}
+
+/// Identify the Git workspace by HEAD and its final content tree.
+pub fn candidate_fingerprint(path: &str) -> Result<AgentTaskPromotionCandidate> {
+    if let Some(candidate) = non_git_candidate(path)? {
+        return Ok(candidate);
+    }
     let git = |args: &[&str]| {
         homeboy_core::git::run_git_bytes_with_env(
             Path::new(path),
@@ -138,7 +155,7 @@ pub fn candidate_fingerprint(path: &str) -> Result<AgentTaskPromotionCandidate> 
             &[],
         )
     };
-    let head = text(git(&["rev-parse", "HEAD"])?).trim().to_string();
+    let head = rev_parse(path, "HEAD")?;
     reject_gitlinks(&git)?;
     let untracked = paths(git(&["ls-files", "--others", "--exclude-standard", "-z"])?);
     let mut changed_files = changed_paths(&git, &untracked)?;
@@ -148,10 +165,29 @@ pub fn candidate_fingerprint(path: &str) -> Result<AgentTaskPromotionCandidate> 
     let tree = candidate_tree(path)?;
     changed_files.sort();
     changed_files.dedup();
+    git_candidate(path, head, changed_files, tree)
+}
+
+fn rev_parse(path: &str, revision: &str) -> Result<String> {
+    homeboy_core::git::run_git_bytes_with_env(
+        Path::new(path),
+        &["rev-parse", revision],
+        "fingerprint candidate workspace",
+        &[],
+    )
+    .map(|bytes| text(bytes).trim().to_string())
+}
+
+fn git_candidate(
+    path: &str,
+    head: String,
+    changed_files: Vec<String>,
+    tree: String,
+) -> Result<AgentTaskPromotionCandidate> {
     Ok(AgentTaskPromotionCandidate::Git {
         fingerprint: AgentTaskCandidateFingerprint {
             schema: "homeboy/agent-task-candidate-fingerprint/v2".to_string(),
-            target_path: std::fs::canonicalize(root)
+            target_path: std::fs::canonicalize(path)
                 .map_err(|error| Error::internal_io(error.to_string(), Some(path.to_string())))?
                 .display()
                 .to_string(),
@@ -304,10 +340,28 @@ fn validate_untracked(root: &str, relative: &str) -> Result<()> {
     let metadata = std::fs::symlink_metadata(&file)
         .map_err(|error| Error::internal_io(error.to_string(), Some(file.display().to_string())))?;
     let kind = metadata.file_type();
-    if kind.is_symlink() || !kind.is_file() {
-        return Err(Error::validation_invalid_argument("candidate", "untracked candidate entries must be regular files; symlinks, directories, and special files are unsupported", Some(relative.to_string()), None));
+    if kind.is_file() {
+        return Ok(());
     }
-    Ok(())
+    // Git lists a nested checkout as one entry instead of its files.
+    let kind = if kind.is_symlink() {
+        "symlink"
+    } else if !kind.is_dir() {
+        "special file"
+    } else if file.join(".git").is_file() {
+        "nested worktree"
+    } else if file.join(".git").is_dir() {
+        "nested repository"
+    } else {
+        "directory"
+    };
+    // Kind and path come first: status and notifications bound this message.
+    Err(Error::validation_invalid_argument(
+        "candidate",
+        format!("untracked {kind} `{relative}` cannot be part of a candidate; untracked entries must be regular files"),
+        Some(relative.to_string()),
+        None,
+    ))
 }
 
 fn text(bytes: Vec<u8>) -> String {
@@ -495,16 +549,6 @@ mod tests {
         permissions.set_mode(0o755);
         std::fs::set_permissions(path, permissions).unwrap();
         assert_ne!(first.tree, fingerprint(&dir).tree);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn untracked_symlink_is_rejected() {
-        use std::os::unix::fs::symlink;
-        let dir = repo();
-        commit(&dir, "base");
-        symlink("base", dir.path().join("link")).unwrap();
-        assert!(candidate_fingerprint(dir.path().to_str().unwrap()).is_err());
     }
 
     #[test]

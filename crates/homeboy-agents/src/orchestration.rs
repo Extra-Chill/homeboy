@@ -4607,7 +4607,7 @@ fn project_summary_fields(
     if let Some(identities) = identities {
         resource.mission = Some(identities.mission);
     }
-    if let Some(mission) = fanout_mission(record)? {
+    if let Some(mission) = fanout_mission(record) {
         resource.mission = Some(mission);
     }
     let delivery = CookDelivery::from_run_metadata(&record.metadata);
@@ -5120,9 +5120,8 @@ fn identities_for_record(
         .map_err(|error| ControlPlaneError::invalid_argument(error.attributed_message()))
 }
 
-fn fanout_mission(record: &AgentTaskRunRecord) -> Result<Option<MissionId>, ControlPlaneError> {
-    crate::agent_task_lifecycle::canonical_fanout_mission(&record.metadata)
-        .map_err(|error| ControlPlaneError::invalid_argument(error.attributed_message()))
+fn fanout_mission(record: &AgentTaskRunRecord) -> Option<MissionId> {
+    record.submission()?.fanout.clone()
 }
 
 pub(crate) fn run_state(record: &AgentTaskRunRecord) -> ControlPlaneState {
@@ -8705,15 +8704,13 @@ mod tests {
             ] {
                 let mut record = record(run_id);
                 record.submitted_at = submitted_at.to_string();
-                record.metadata = json!({
-                    "fanout": {
-                        "id": if run_id == "run-oldest" {
-                            "mission-b"
-                        } else {
-                            "mission-a"
-                        }
-                    }
-                });
+                let mission = if run_id == "run-oldest" {
+                    "mission-b"
+                } else {
+                    "mission-a"
+                };
+                record.submission_for_test().fanout =
+                    Some(MissionId::new(mission).expect("mission"));
                 store.write_record(&record).expect("record");
             }
             let service = OrchestrationService::new(LifecycleStoreLookup::new(store));
@@ -8834,15 +8831,15 @@ mod tests {
                 .expect("mission page");
             assert_eq!(missions.missions, vec![mission]);
             assert!(!missions.has_more);
+            let submitted = store.read_record(run_id).expect("record");
+            let submission = submitted.submission().expect("submission");
             assert_eq!(
-                store
-                    .read_record(run_id)
-                    .expect("record")
-                    .metadata
-                    .pointer("/fanout/id")
-                    .and_then(Value::as_str),
+                submission.fanout.as_ref().map(MissionId::as_str),
                 Some("prepared-fanout-mission")
             );
+            let bound = submission.control_plane.as_ref().expect("binding");
+            assert_eq!(bound.idempotency_key, run_id);
+            assert!(bound.queue_only);
 
             for invalid_run in ["prepared/control-plane-run", &"x".repeat(257)] {
                 let invalid = ControlPlaneSubmissionRequest {
@@ -10857,7 +10854,8 @@ mod tests {
         );
 
         let mut durable_record = record;
-        durable_record.metadata["fanout"] = legacy_plan.metadata["fanout"].clone();
+        durable_record.submission_for_test().fanout =
+            Some(MissionId::new("fanout-portfolio-1").expect("mission"));
         let durable = project_record(&durable_record, None, None).expect("durable projection");
         assert_eq!(
             durable.mission.as_ref().map(|mission| mission.as_str()),

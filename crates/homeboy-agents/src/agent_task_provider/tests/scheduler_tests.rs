@@ -722,41 +722,69 @@ fn provider_empty_stdout_records_failed_run_with_executor_evidence() {
         .any(|reference| reference.kind == "executor-result"));
 }
 
+/// #21118: the scheduler's deadline stops an agent whose worktree holds a
+/// deliberate break. The same session gets one turn, with tools, to restore it
+/// and report before the candidate is harvested. An agent that stays silent
+/// leaves a candidate marked incomplete, with no review form.
 #[test]
-fn scheduler_deadline_stops_an_editing_provider_and_harvests_its_candidate() {
+fn scheduler_deadline_lets_a_stopped_agent_settle_its_candidate() {
     let _home = super::common::artifact_home();
-    let temp = tempfile::tempdir().expect("tempdir");
-    let source = linked_cook_source(&temp);
-    // Pi writes into its attempt workspace, then outlives the deadline.
-    let fake = FakePi::new("printf 'partial\\n' > provider-change.txt\nexec sleep 20");
-    let mut request = fake.request("cook-timeout");
-    request.workspace.root = Some(source.display().to_string());
-    request.limits.timeout_ms = Some(3_000);
-    request.limits.max_timeout_ms = Some(3_000);
+    let form = json!({"outputs":{"review_form":{
+        "pr_title": "fix(sync): keep the guard",
+        "summary": "Keeps the guard.",
+        "what_changed": ["Keep the guard."],
+        "completion": "complete"
+    }}});
+    for (settle, expected) in [
+        (
+            format!(
+                "case \"$*\" in *--no-tools*) exit 1;; esac\nprintf 'fixed\\n' > provider-change.txt\n{}",
+                FakePi::answer(&form.to_string())
+            ),
+            "fixed\n",
+        ),
+        ("exit 1".to_string(), "broken\n"),
+    ] {
+        let confirms = expected == "fixed\n";
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = linked_cook_source(&temp);
+        let fake = FakePi::new(&format!(
+            "if [ -e \"$0.stopped\" ]; then\n{settle}\nexit\nfi\n: > \"$0.stopped\"\nprintf 'broken\\n' > provider-change.txt\nexec sleep 20"
+        ));
+        let mut request = fake.request("cook-timeout");
+        request.workspace.root = Some(source.display().to_string());
+        request.limits.timeout_ms = Some(3_000);
+        request.limits.max_timeout_ms = Some(3_000);
+        request.output_declarations = vec![
+            crate::agent_task_review_dossier::review_form_output_declaration(
+                crate::agent_task_review_dossier::PrTitlePolicy::ConventionalCommit,
+            ),
+        ];
 
-    let aggregate = AgentTaskScheduler::new(Arc::new(
-        ExtensionProviderAgentTaskExecutor::with_providers(vec![fake.provider()]),
-    ))
-    .run(AgentTaskPlan::new("timeout-harvest", vec![request]));
+        let aggregate = AgentTaskScheduler::new(Arc::new(
+            ExtensionProviderAgentTaskExecutor::with_providers(vec![fake.provider()]),
+        ))
+        .run(AgentTaskPlan::new("timeout-harvest", vec![request]));
 
-    let outcome = &aggregate.outcomes[0];
-    assert_eq!(
-        outcome.status,
-        AgentTaskOutcomeStatus::CandidateRecoverable,
-        "{outcome:#?}"
-    );
-    // The scheduler's deadline itself stopped the provider; neither the
-    // provider's own timer nor deferred cleanup produced this outcome.
-    assert!(outcome
-        .diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.class == "agent_task.provider_cancelled"));
-    let candidate = outcome.candidate.as_ref().expect("harvested candidate");
-    let change = homeboy_test_support::git::GitFixture::new(&source).execute(&[
-        "show",
-        &format!("{}:provider-change.txt", candidate.candidate_sha),
-    ]);
-    assert_eq!(String::from_utf8_lossy(&change.stdout), "partial\n");
+        let outcome = &aggregate.outcomes[0];
+        assert_eq!(
+            outcome.status,
+            AgentTaskOutcomeStatus::CandidateRecoverable,
+            "{outcome:#?}"
+        );
+        assert_eq!(outcome.metadata["timeout_recovery"]["incomplete"], true);
+        assert_eq!(
+            outcome.outputs["review_form"].is_object(),
+            confirms,
+            "{outcome:#?}"
+        );
+        let candidate = outcome.candidate.as_ref().expect("harvested candidate");
+        let change = homeboy_test_support::git::GitFixture::new(&source).execute(&[
+            "show",
+            &format!("{}:provider-change.txt", candidate.candidate_sha),
+        ]);
+        assert_eq!(String::from_utf8_lossy(&change.stdout), expected);
+    }
 }
 
 /// Replace this thread's provider monitor clock until the guard drops.

@@ -358,6 +358,8 @@ pub struct AgentTaskRunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cook_continuation_deadline_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    submission: Option<Box<super::RunSubmission>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     cook_membership: Option<Box<super::CookMembership>>,
     /// The attempt index of the Cook whose alias resolved to this run. A view
     /// on returned records, never stored; exact run status leaves it unset.
@@ -942,6 +944,7 @@ impl AgentTaskRunRecord {
             cook_baseline: None,
             retry_lineage: None,
             cook_continuation_deadline_seconds: None,
+            submission: None,
             cook_membership: None,
             cook_index: None,
             cook_declaration: None,
@@ -971,16 +974,18 @@ impl AgentTaskRunRecord {
         }
     }
 
-    /// A run submitted with its detached Cook admission, the only way a new
-    /// record starts out holding one.
+    /// A run with what its submission bound and its detached Cook admission,
+    /// the only way a new record starts out holding either.
     pub(crate) fn new_submission(
         run_id: impl Into<String>,
         plan_id: impl Into<String>,
         plan_path: impl Into<String>,
         submitted_at: impl Into<String>,
+        submission: super::RunSubmission,
         detached_handoff: Option<DetachedHandoff>,
     ) -> Self {
         Self {
+            submission: Some(Box::new(submission)),
             detached_handoff,
             ..Self::new_queued(run_id, plan_id, plan_path, submitted_at)
         }
@@ -1761,9 +1766,10 @@ impl AgentTaskRunRecord {
     /// continuation on a record about to replace it. Only a typed transition
     /// changes those, so a replacement that is not one carries them forward.
     pub(crate) fn keep_sealed_state_from(&mut self, write: &SealedWrite, stored: Option<&Self>) {
-        // Membership names the run rather than its custody, so an import that
-        // creates the record keeps the membership it arrived with.
+        // Submission and membership name the run rather than its custody, so
+        // an import that creates the record keeps those it arrived with.
         if let Some(stored) = stored {
+            self.submission = stored.submission.clone();
             self.cook_membership = stored.cook_membership.clone();
         }
         self.runner_binding = stored.and_then(|stored| stored.runner_binding.clone());
@@ -1853,6 +1859,29 @@ impl AgentTaskRunRecord {
     #[cfg(test)]
     pub(crate) fn set_cook_baseline_for_test(&mut self, baseline: Option<super::CookBaseline>) {
         self.cook_baseline = baseline.map(Box::new);
+    }
+
+    /// What the run's submission bound to it.
+    pub fn submission(&self) -> Option<&super::RunSubmission> {
+        self.submission.as_deref()
+    }
+
+    /// The component the run's Cook admission resolved its repository to.
+    pub fn repository_component(&self) -> Option<&super::CookRepositoryComponent> {
+        self.submission()?.repository.as_ref()
+    }
+
+    pub(crate) fn set_submission(
+        &mut self,
+        _: &SealedWrite,
+        submission: Option<super::RunSubmission>,
+    ) {
+        self.submission = submission.map(Box::new);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn submission_for_test(&mut self) -> &mut super::RunSubmission {
+        self.submission.get_or_insert_with(Default::default)
     }
 
     pub fn cook_membership(&self) -> Option<&super::CookMembership> {

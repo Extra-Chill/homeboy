@@ -12,8 +12,8 @@ if [ "${HOMEBOY_DIFFERENTIAL_GATING:-false}" != "true" ]; then
   exit 0
 fi
 
-if [ "${SCOPE_CONTEXT:-}" != "pr" ] || [ -z "${SCOPE_BASE_REF:-}" ]; then
-  echo "Differential gating requires PR scope with a resolved base ref; skipping baseline run"
+if [[ ! "${SCOPE_CONTEXT:-}" =~ ^(pr|push)$ ]] || [ -z "${SCOPE_BASE_REF:-}" ]; then
+  echo "Differential gating requires PR or push context with a resolved base ref; skipping baseline run"
   exit 0
 fi
 

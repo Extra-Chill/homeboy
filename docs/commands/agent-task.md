@@ -1261,7 +1261,8 @@ The same submission also states the resolved wall-clock budget of one provider
 execution, e.g.
 `cook: provider timeout: 1200s per provider execution (override with --timeout-ms)`.
 It defaults to 1200000 ms (20 min) and is overridden per run with `--timeout-ms`.
-A provider still running at its deadline is cancelled. When the Pi session
+A provider still running at its deadline is stopped, then gets one short turn to
+settle its candidate. When the Pi session
 records an outstanding tool call, a timeout without a recoverable candidate
 reports `provider_timeout_tool_call_in_flight` with the command excerpt and
 elapsed time. Long tool calls remain subject to the existing attempt budget;
@@ -1809,9 +1810,16 @@ instead of publishing.
 
 The component's title policy is checked at publication, not before the
 gates. A provider that timed out (for example with a tool call in
-flight) is asked once more, in the same session and without tools, for
-its declared outputs after the process settles. When the review form is
-still unavailable after green gates, the Cook runs one review-only
+flight) gets one more turn of up to five minutes in the same session,
+with tools, after the process settles. It checks its diff, restores
+anything it broke on purpose, and supplies its declared outputs. If it
+supplies no review form, the candidate is unconfirmed: passing gates do
+not publish it. The Cook stops with the `review_missing` delivery
+blocker, which names the unfinished tool call. After reading the diff,
+`recover <ID> --title` publishes it.
+
+When any other session leaves the review form
+unavailable after green gates, the Cook runs one review-only
 continuation: a provider turn on the gated worktree that can read but
 not write. It uses the Cook's remaining provider-rotation budget and
 writes only the review form, including the PR title and summary. If

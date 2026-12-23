@@ -423,6 +423,9 @@ fn cook_workspace_execution_rejects_retired_run_evidence() {
         "cook_workspace_base_snapshot",
         "cook_repro_base",
         "cook_prior_attempt_candidate_preservation",
+        "cook_repository_identity",
+        "fanout",
+        "control_plane_submission",
     ] {
         let mut run = record(&store, key, "old-workspace");
         run.metadata = json!({ key: {"resolved_base": "obsolete"} });
@@ -432,10 +435,7 @@ fn cook_workspace_execution_rejects_retired_run_evidence() {
         assert!(stored.cook_baseline().is_none());
         let error =
             super::super::load_plan_for_execution_in_store(&store, &run.run_id).unwrap_err();
-        assert!(
-            error.message.contains("retired workspace evidence"),
-            "{key}"
-        );
+        assert!(error.message.contains("retired evidence"), "{key}");
     }
 }
 
@@ -504,7 +504,7 @@ fn retired_plan_and_gate_feedback_baselines_fail_closed() {
         reject_retired_gate_feedback_evidence(&json!({"gate_feedback_baseline": {}}), "run"),
     ] {
         let error = error.unwrap_err();
-        assert!(error.message.contains("retired workspace evidence"));
+        assert!(error.message.contains("retired evidence"));
         assert!(format!("{error:?}").contains("homeboy agent-task recover run"));
     }
 }

@@ -81,11 +81,11 @@ inputs:
     required: false
     default: ''
   differential-gating:
-    description: 'On PRs, compare lint/test failure counts against the base SHA and fail only when the PR is worse.'
+    description: 'Compare lint/test failures against the base commit (the PR base, or the commit before a push) and fail only when the candidate is worse.'
     required: false
     default: 'false'
   baseline-commands:
-    description: 'Commands to rerun at the PR base when differential-gating is true. Use auto to rerun requested review lint/test commands, a comma-separated subset such as review lint,review test, or none to skip baseline reruns.'
+    description: 'Commands to rerun at the base commit when differential-gating is true. Use auto to rerun requested review lint/test commands, a comma-separated subset such as review lint,review test, or none to skip baseline reruns.'
     required: false
     default: 'auto'
   observation-window:
@@ -316,6 +316,8 @@ runs:
       shell: bash
       env:
         BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        PUSH_BEFORE_SHA: ${{ github.event_name == 'push' && github.event.before || '' }}
+        HOMEBOY_DIFFERENTIAL_GATING: ${{ inputs.differential-gating }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         SCOPE_INPUT: ${{ inputs.scope }}
@@ -837,7 +839,7 @@ runs:
       continue-on-error: true
       if: |
         steps.check-pr-state.outputs.active != 'false'
-        && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+        && (github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'push')
         && inputs.differential-gating == 'true'
         && steps.resolve-commands.outputs.resolved-commands != ''
       shell: bash

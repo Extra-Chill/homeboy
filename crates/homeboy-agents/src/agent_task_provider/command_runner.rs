@@ -1437,8 +1437,13 @@ pub(super) fn run_materialized_provider_command_once(
         match child.try_wait() {
             Ok(Some(status)) => break (Some(status), false, false, false),
             Ok(None) => {
-                if execution.cancellation.is_cancelled() {
+                if execution.cancellation.is_stopped() {
                     break (None, false, false, true);
+                }
+                // The scheduler watches the same deadline and usually sees it
+                // first; that is a timeout, not a cancellation (#21118).
+                if execution.cancellation.is_cancelled() {
+                    break (None, false, true, false);
                 }
                 let output_progress_ms = last_progress_ms.load(Ordering::SeqCst);
                 let elapsed = started.elapsed();
@@ -1751,14 +1756,15 @@ pub(super) fn run_materialized_provider_command_once(
                 data
             },
         );
-        // The killed process settled its in-flight tool call; ask the same
-        // session once for the outputs its final answer never gave (#20438).
-        super::pi::resume_for_outputs_after_timeout(
+        // The killed process settled its in-flight tool call; the same session
+        // confirms its diff and gives the outputs it never got to (#21118).
+        super::pi::confirm_candidate_after_timeout(
             &mut timeout,
             &serde_json::to_value(&provider_request.request).expect("serializable request"),
             &args,
             &request.artifacts_path,
             resume(),
+            &|| execution.cancellation.is_stopped(),
         );
         return timeout;
     }
@@ -1814,6 +1820,7 @@ pub(super) fn run_materialized_provider_command_once(
         &args,
         &request.artifacts_path,
         &resume,
+        &|| execution.cancellation.is_stopped(),
         &|outputs| {
             declarations
                 .iter()

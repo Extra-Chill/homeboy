@@ -22,6 +22,10 @@ pub(crate) fn reject_retired_run_workspace_evidence(
             "superseded_candidate",
             "cook_repro_base",
             "cook_prior_attempt_candidate_preservation",
+            // Submission facts, now `RunSubmission`.
+            "cook_repository_identity",
+            "fanout",
+            "control_plane_submission",
         ],
     )
 }
@@ -112,14 +116,14 @@ fn reject_retired_workspace_evidence(
     run_id: &str,
     retired: &[&str],
 ) -> homeboy_core::Result<()> {
-    if annotations
+    let found = annotations
         .as_object()
-        .is_some_and(|object| retired.iter().any(|key| object.contains_key(*key)))
-    {
+        .and_then(|object| retired.iter().find(|key| object.contains_key(**key)));
+    if let Some(key) = found {
         let id = homeboy_core::error::posix_quote_arg(run_id);
         return Err(homeboy_core::Error::validation_invalid_argument(
             "cook_workspace_binding",
-            "Cook attempt carries retired workspace evidence; refusing to guess its binding",
+            format!("Run carries retired evidence `{key}`; refusing to guess its binding"),
             Some(run_id.to_owned()),
             Some(vec![format!("homeboy agent-task recover {id}")]),
         ));

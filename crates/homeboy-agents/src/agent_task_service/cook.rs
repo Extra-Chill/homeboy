@@ -800,6 +800,64 @@ pub(crate) fn review_form_from_aggregate(
     crate::agent_task_review_dossier::AiFilledReviewForm::from_outcome_outputs(&outcome.outputs)
 }
 
+/// Why this attempt's candidate may be half-finished: its agent was stopped at
+/// the deadline and never confirmed the diff by supplying its review form.
+/// Passing gates do not settle it, because a deliberate break left behind by a
+/// mutation check can pass them (#21118).
+pub(super) fn unconfirmed_timeout_candidate(
+    aggregate: &crate::agent_task_schedule::AgentTaskAggregate,
+) -> Option<String> {
+    let outcome = aggregate
+        .selected_outcome()
+        .or(match &aggregate.outcomes[..] {
+            [only] => Some(only),
+            _ => None,
+        })?;
+    if outcome.metadata["timeout_recovery"]["incomplete"] != true
+        || !matches!(review_form_from_aggregate(aggregate), Ok(None))
+    {
+        return None;
+    }
+    Some(
+        outcome
+            .diagnostics
+            .iter()
+            .find(|item| item.class == crate::agent_task_provider::TOOL_CALL_IN_FLIGHT)
+            .map_or_else(
+                || "stopped between tool calls".to_string(),
+                |item| item.message.clone(),
+            ),
+    )
+}
+
+/// Refuse to publish a candidate [`unconfirmed_timeout_candidate`] names.
+pub(super) fn refuse_unconfirmed_timeout_candidate(
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+    run_id: &str,
+) -> Result<()> {
+    let Some(stopped) = lifecycle_store
+        .read_aggregate(run_id)
+        .ok()
+        .as_ref()
+        .and_then(unconfirmed_timeout_candidate)
+    else {
+        return Ok(());
+    };
+    let publish =
+        format!("homeboy agent-task recover {cook_id} --title \"<type>(<scope>): <subject>\"");
+    let mut error = Error::validation_invalid_argument(
+        "candidate",
+        format!(
+            "review_missing: the agent ran out of time and never confirmed its diff ({stopped}). The gates passed, but the candidate may hold a deliberate break or a half-applied edit. Read the diff, then publish it with `{publish}`"
+        ),
+        Some(run_id.to_string()),
+        None,
+    );
+    error.details["next_action"] = Value::from(publish);
+    Err(super::cook_delivery::CookDeliveryBlockerCode::ReviewMissing.mark(error))
+}
+
 /// The latest attempt's complete review form exactly as the agent authored
 /// it, read from the persisted outcome: `outputs.review_form`, else the same
 /// field in the outcome's `json` typed artifact (the runtime result). Never

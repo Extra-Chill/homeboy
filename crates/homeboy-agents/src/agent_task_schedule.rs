@@ -772,6 +772,8 @@ mod cancellation {
 
     struct AgentTaskCancellationInner {
         cancelled: AtomicBool,
+        /// Someone asked for the work to stop, rather than its deadline passing.
+        stopped: AtomicBool,
         callbacks: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
     }
 
@@ -780,6 +782,7 @@ mod cancellation {
             Self {
                 inner: Arc::new(AgentTaskCancellationInner {
                     cancelled: AtomicBool::new(false),
+                    stopped: AtomicBool::new(false),
                     callbacks: Mutex::new(Vec::new()),
                 }),
             }
@@ -797,6 +800,23 @@ mod cancellation {
 
     impl AgentTaskCancellationToken {
         pub fn cancel(&self) {
+            self.inner.stopped.store(true, Ordering::SeqCst);
+            self.interrupt();
+        }
+
+        /// The task's own deadline passed. Observers interrupt the work as for
+        /// [`Self::cancel`], but the provider may still settle its candidate.
+        pub(crate) fn expire(&self) {
+            self.interrupt();
+        }
+
+        /// Whether the work was cancelled, not merely interrupted at its
+        /// deadline.
+        pub(crate) fn is_stopped(&self) -> bool {
+            self.inner.stopped.load(Ordering::SeqCst)
+        }
+
+        fn interrupt(&self) {
             if self.inner.cancelled.swap(true, Ordering::SeqCst) {
                 return;
             }

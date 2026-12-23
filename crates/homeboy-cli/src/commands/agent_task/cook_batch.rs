@@ -1352,6 +1352,8 @@ mod tests {
                 run_id: None,
                 failure_fingerprint: None,
                 usage: None,
+                started_at_ms: None,
+                finished_at_ms: None,
             }),
             1,
         );
@@ -1512,6 +1514,8 @@ mod tests {
                     run_id: None,
                     failure_fingerprint: None,
                     usage: None,
+                    started_at_ms: None,
+                    finished_at_ms: None,
                 }),
                 2,
             );
@@ -1699,6 +1703,8 @@ mod tests {
                     run_id: None,
                     failure_fingerprint: None,
                     usage: None,
+                    started_at_ms: None,
+                    finished_at_ms: None,
                 }),
                 2,
             );
@@ -2008,6 +2014,8 @@ mod tests {
                 run_id: None,
                 failure_fingerprint: None,
                 usage: None,
+                started_at_ms: None,
+                finished_at_ms: None,
             }),
             2,
         );
@@ -2129,6 +2137,8 @@ mod tests {
                     run_id: None,
                     failure_fingerprint: None,
                     usage: None,
+                    started_at_ms: None,
+                    finished_at_ms: None,
                 }),
                 1,
             );
@@ -2232,6 +2242,8 @@ mod tests {
                         run_id: Some(cook),
                         failure_fingerprint: None,
                         usage: None,
+                        started_at_ms: None,
+                        finished_at_ms: None,
                     }),
                     1,
                 );

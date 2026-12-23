@@ -27,6 +27,7 @@ use crate::daemon::step_job::{StepJobRequest, StepWait};
 use crate::env_materialization_plan::EnvMaterializationPlan;
 use crate::error::{Error, Result};
 use crate::workflow::definition::StepKind;
+use crate::workflow::timing;
 use crate::workflow::{
     advance, Command, Event, FinishedStatus, InstanceState, InstanceStatus, StepPhase, StepResult,
     StepSubmission, SubmissionKind, WorkflowDefinition,
@@ -462,6 +463,15 @@ fn reuse_steps(
             let mut reused = recorded.clone();
             reused.reused = true;
             target.steps.insert(step.id.clone(), reused);
+            target.timing.completed.spans.extend(
+                source
+                    .timing
+                    .completed
+                    .spans
+                    .iter()
+                    .filter(|span| timing::phase_of_step(&span.id, &step.id))
+                    .cloned(),
+            );
             changed = true;
         }
         if !changed {
@@ -1031,14 +1041,17 @@ fn step_result(
             }
         }
     }
-    let started_ms = store
+    // A compacted job no longer has the event that proves its child started;
+    // its own start is the closest instant still known.
+    let started_at_ms = store
         .step_job_spawned_at_ms(job.id)
-        .or(job.started_at_ms)
-        .unwrap_or(job.created_at_ms);
-    let wall_ms = job
-        .finished_at_ms
-        .unwrap_or(job.updated_at_ms)
-        .saturating_sub(started_ms);
+        .or_else(|| job.started_at_ms.filter(|_| store.get(job.id).is_err()));
+    let finished_at_ms = job.finished_at_ms.unwrap_or(job.updated_at_ms);
+    let wall_ms = finished_at_ms.saturating_sub(
+        started_at_ms
+            .or(job.started_at_ms)
+            .unwrap_or(job.created_at_ms),
+    );
     let failed = outcome
         .as_deref()
         .map_or(status == FinishedStatus::Failed, |value| value == "failed");
@@ -1056,6 +1069,8 @@ fn step_result(
         output,
         run_id,
         usage: crate::daemon::step_job::recorded_step_usage(&job_id, wall_ms),
+        started_at_ms,
+        finished_at_ms: Some(finished_at_ms),
     })
 }
 
@@ -1209,6 +1224,14 @@ impl crate::observation::ObservationStore {
             )?;
         }
         for (index, span) in state.timing.completed.spans.iter().enumerate() {
+            // A reused step's spans belong to the run that did the work.
+            if state
+                .steps
+                .iter()
+                .any(|(id, step)| step.reused && timing::phase_of_step(&span.id, id))
+            {
+                continue;
+            }
             store.record_phase_spans(
                 &state.instance,
                 &format!("workflow-attempt:{index}"),
@@ -1591,19 +1614,19 @@ pub fn projection(state: &InstanceState, store: Option<&JobStore>) -> Value {
                 }))
         })
         .collect::<Vec<_>>();
-    let timings = store
-        .map(|store| store.controller_job_timings(&keys))
+    let jobs = store
+        .map(|store| store.step_job_links(&keys))
         .unwrap_or_default();
-    let job_of =
-        |key: &str| -> Value {
-            timings
-            .get(key)
+    let job_of = |key: &str| -> Value {
+        jobs.get(key)
             .map(|job| {
-                let cpu_grant = job["job_id"].as_str().and_then(super::step_job::step_cpu_grant);
+                let cpu_grant = job["job_id"]
+                    .as_str()
+                    .and_then(super::step_job::step_cpu_grant);
                 json!({"job_id": job["job_id"], "status": job["status"], "cpu_grant": cpu_grant})
             })
             .unwrap_or(Value::Null)
-        };
+    };
     let mut view = json!({
         "instance": state.instance,
         "status": state.status.as_str(),
@@ -1647,43 +1670,87 @@ pub fn projection(state: &InstanceState, store: Option<&JobStore>) -> Value {
             }))
         }).collect::<serde_json::Map<_, _>>(),
     });
-    let enrich = |entry: &mut Value| {
+    // Times come from the checkpoint, which outlives the jobs it describes. A
+    // job adds only what identifies it and the limit that stopped it.
+    let enrich = |entry: &mut Value, phase: String, spawned_at_ms: Option<u64>| {
+        let attempts = state.timing.attempts(&phase, spawned_at_ms);
         let Some(key) = entry["key"].as_str().map(str::to_owned) else {
+            // A skipped step never ran. Any other step without a job of its own
+            // (an approval, a `foreach`) has nothing to queue for.
+            if let Some(last) = attempts.last().filter(|_| entry["outcome"] != "skipped") {
+                set_times(entry, None, Some(last.queued_at_ms), last.finished_at_ms);
+            }
             return;
         };
-        let attempt = entry["attempt"].as_u64().unwrap_or(0) as u32;
-        if let Some(timing) = timings.get(&key).and_then(Value::as_object) {
-            for (field, value) in timing {
-                if !matches!(field.as_str(), "job_id" | "status" | "timeout_error") {
-                    entry[field] = value.clone();
-                }
-            }
+        let set = |entry: &mut Value, timing: &timing::AttemptTiming| {
+            set_times(
+                entry,
+                Some(timing.queued_at_ms),
+                timing.started_at_ms,
+                timing.finished_at_ms,
+            )
+        };
+        if let Some(current) = attempts.last() {
+            set(entry, current);
         }
-        entry["attempts"] = json!(attempt_keys(&key, attempt)
+        entry["attempts"] = attempt_keys(&key, attempts.len() as u32)
             .iter()
+            .zip(&attempts)
             .enumerate()
-            .filter_map(|(index, key)| {
-                let mut timing = timings.get(key)?.clone();
-                if let Some(error) = timing.as_object_mut()?.remove("timeout_error") {
-                    timing["status"] = json!("timed_out");
-                    timing["error"] = error;
+            .map(|(index, (key, timing))| {
+                let status = match (&timing.outcome, timing.started_at_ms) {
+                    (Some(outcome), _) => step_status(StepPhase::Done, Some(outcome)),
+                    (None, Some(_)) => "running",
+                    (None, None) => "queued",
+                };
+                let mut row = json!({"attempt": index + 1, "status": status});
+                set(&mut row, timing);
+                if let Some(job) = jobs.get(key) {
+                    row["job_id"] = job["job_id"].clone();
+                    if let Some(error) = job.get("timeout_error") {
+                        row["error"] = error.clone();
+                    }
                 }
-                timing["attempt"] = json!(index + 1);
-                Some(timing)
+                row
             })
-            .collect::<Vec<_>>());
+            .collect();
     };
-    if let Some(steps) = view["steps"].as_object_mut() {
-        for step in steps.values_mut() {
-            enrich(step);
-            if let Some(items) = step["items"].as_array_mut() {
-                for item in items {
-                    enrich(item);
-                }
-            }
+    for (id, step) in &state.steps {
+        let entry = &mut view["steps"][id];
+        enrich(entry, timing::phase_id(id, None), step.spawned_at_ms);
+        for (index, item) in step.items.iter().enumerate() {
+            enrich(
+                &mut entry["items"][index],
+                timing::phase_id(id, Some(index)),
+                item.spawned_at_ms,
+            );
         }
     }
     view
+}
+
+/// Queue time ends where execution time starts, so neither includes the other.
+fn set_times(entry: &mut Value, queued: Option<u64>, started: Option<u64>, finished: Option<u64>) {
+    let time = |ms: u64| {
+        json!(chrono::DateTime::from_timestamp_millis(ms as i64).map(|time| time.to_rfc3339()))
+    };
+    for (field, at) in [
+        ("queued_at", queued),
+        ("started_at", started),
+        ("finished_at", finished),
+    ] {
+        if let Some(at) = at {
+            entry[field] = time(at);
+        }
+    }
+    for (field, from, to) in [
+        ("queued_ms", queued, started),
+        ("elapsed_ms", started, finished),
+    ] {
+        if let (Some(from), Some(to)) = (from, to) {
+            entry[field] = json!(to.saturating_sub(from));
+        }
+    }
 }
 
 /// The instance job admitted under `instance`, with its state.
