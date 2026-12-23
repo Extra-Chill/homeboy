@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.11] - 2026-12-23
+
+### Changed
+- delete the unused reserved-CPU gate lane
+
 ## [0.565.10] - 2026-12-23
 
 ### Changed
