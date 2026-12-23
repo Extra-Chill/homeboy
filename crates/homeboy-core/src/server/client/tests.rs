@@ -721,6 +721,23 @@ fn delegated_terminal_failure_stops_passthrough_and_captured_wrappers() {
     }
 }
 
+/// The poll interval is a minute, so returning in under half of it proves the
+/// command's exit was noticed without waiting out an interval.
+#[test]
+fn a_finished_command_does_not_wait_out_the_poll_interval() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let status_path = dir.path().join("status.json").to_string_lossy().to_string();
+    let env = [
+        (DELEGATED_RUN_STATUS_FILE_ENV, status_path.as_str()),
+        (DELEGATED_RUN_POLL_MS_ENV, "60000"),
+    ];
+    let started = Instant::now();
+    let output = execute_local_command_in_dir("sleep 0.1", None, Some(&env));
+
+    assert!(output.success, "{}", output.stderr);
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
 #[test]
 fn test_upload_file() {
     let dir = tempfile::tempdir().expect("temp dir");

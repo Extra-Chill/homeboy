@@ -900,6 +900,12 @@ fn wait_for_child_or_delegated_failure(
 ) {
     let monitor = DelegatedRunFailureMonitor::from_env(env);
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    let max_poll_interval = monitor
+        .as_ref()
+        .map_or(Duration::from_millis(50), |monitor| monitor.poll_interval);
+    // Back off from a short first poll, so a command that finishes in a few
+    // milliseconds does not wait out a whole interval to be noticed.
+    let mut poll_interval = Duration::from_millis(1).min(max_poll_interval);
 
     loop {
         if let Some(supervision) = supervision.as_deref_mut() {
@@ -940,11 +946,8 @@ fn wait_for_child_or_delegated_failure(
             return (child.wait(), None, true, None, cleanup_report);
         }
 
-        let poll_interval = monitor
-            .as_ref()
-            .map(|monitor| monitor.poll_interval)
-            .unwrap_or_else(|| Duration::from_millis(50));
         std::thread::sleep(poll_interval);
+        poll_interval = (poll_interval * 2).min(max_poll_interval);
     }
 }
 
