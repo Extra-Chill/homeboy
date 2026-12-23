@@ -6,7 +6,8 @@ template for that attempt's purpose, rendered against structured Cook facts.
 With no template declared for a purpose, the operator's prompt stands on its own
 and the facts stay available as request data.
 
-At launch, Homeboy appends its own execution rules to every attempt: search only
+At launch, Homeboy places operator amendments directly after the task, then
+appends its own execution rules once to every attempt: search only
 the workspace, its declared inputs and installed toolchains, and leave the
 declared gates to Homeboy.
 

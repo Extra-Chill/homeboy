@@ -447,7 +447,8 @@ const rpc = require('readline').createInterface({input: process.stdin});
 rpc.once('line', line => {
   const {type, message: instructions} = JSON.parse(line);
   if (type !== 'prompt') throw Error('expected a prompt RPC command');
-  const inputs = JSON.parse(instructions.trim().split('\n').pop());
+  const lines = instructions.split('\n');
+  const inputs = JSON.parse(lines[lines.findIndex(l => l.startsWith('Declared provider evidence')) + 1]);
   if (inputs.length !== 2 || inputs.some(i => !i.read_only)) throw Error('missing read-only locations');
   if (instructions.includes('DO_NOT_FORWARD')) throw Error('private config leaked into instructions');
   const values = inputs.map(input => {

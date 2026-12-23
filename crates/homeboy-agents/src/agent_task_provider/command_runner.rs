@@ -137,6 +137,8 @@ pub(super) fn run_materialized_provider_command(
     // Instructions are the provider-neutral discovery surface. Runtime adapters
     // forwarding them must not hide approved evidence in opaque config alone.
     let mut delivered = request.clone();
+    // Everything Homeboy adds from here on follows the task and its amendments.
+    let task_len = request.request.instructions.len();
     if let Err(message) = describe_provider_evidence(&mut delivered) {
         return AgentTaskOutcome {
             task_id: request.task_id.clone(),
@@ -160,8 +162,13 @@ pub(super) fn run_materialized_provider_command(
     let mut retry_attempt = 1;
     let mut served_models = Vec::new();
     loop {
-        let mut outcome =
-            run_materialized_provider_command_once(request, provider, execution, credential_env);
+        let mut outcome = run_materialized_provider_command_once(
+            request,
+            task_len,
+            provider,
+            execution,
+            credential_env,
+        );
         if let Some(models) = outcome.metadata["served_models"].as_array() {
             for model in models.iter().filter_map(Value::as_str) {
                 if !served_models.iter().any(|known| known == model) {
@@ -853,6 +860,7 @@ impl ProviderContainmentReport {
 
 pub(super) fn run_materialized_provider_command_once(
     request: &AgentTaskExecutorRequest,
+    task_len: usize,
     provider: &AgentTaskExecutorProvider,
     execution: &AgentTaskExecutionContext,
     credential_env: Option<&[(String, String)]>,
@@ -1241,7 +1249,7 @@ pub(super) fn run_materialized_provider_command_once(
     let mailbox = crate::agent_task_service::execution_mailbox(execution);
     if let Some((root, id)) = &mailbox {
         if let Err(error) = homeboy_core::provider_input::transaction(root, id, |mailbox| {
-            mailbox.start(true, &mut prompt);
+            mailbox.start(true, &mut prompt, task_len);
             Ok(())
         }) {
             return failure_outcome(request, AgentTaskOutcomeStatus::ProviderError,
@@ -2422,7 +2430,8 @@ pub(super) fn run_provider_command_once(
 ) -> AgentTaskOutcome {
     let materialized = test_executor_request(request);
     let context = test_execution_context(None);
-    run_materialized_provider_command_once(&materialized, provider, &context, None)
+    let task_len = request.instructions.len();
+    run_materialized_provider_command_once(&materialized, task_len, provider, &context, None)
 }
 
 #[cfg(test)]

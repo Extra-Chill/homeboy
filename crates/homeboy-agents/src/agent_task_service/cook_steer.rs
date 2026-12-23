@@ -23,7 +23,8 @@ pub(crate) fn amend_non_live_prompt(
 ) -> Result<()> {
     if let Some((root, id)) = execution_mailbox(context) {
         provider_input::transaction(&root, &id, |mailbox| {
-            mailbox.start(false, &mut request.instructions);
+            let task_len = request.instructions.len();
+            mailbox.start(false, &mut request.instructions, task_len);
             Ok(())
         })?;
     }
