@@ -1,8 +1,9 @@
 //! v32 data repairs: rewrite legacy attempt payloads (4), then drop dead
-//! runner execution event arrays (5).
+//! runner execution event arrays (5), then move Cook identity into the typed
+//! `cook_membership` field (6).
 
 use rusqlite::params;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::cook_scheduler_migration::{data_version, inline_reference, mark_version};
 use super::metadata_payloads::resolve_metadata_payload;
@@ -13,7 +14,8 @@ use crate::{Error, Result};
 const OPERATION: &str = "rewrite legacy run payloads";
 const BATCH_SIZE: usize = 32;
 const ATTEMPT_PAYLOAD_VERSION: i64 = 4;
-pub(super) const REPAIRED_VERSION: i64 = 5;
+const RUNNER_EVENTS_VERSION: i64 = 5;
+pub(super) const REPAIRED_VERSION: i64 = 6;
 const LEGACY_EVENTS: &str = "runner_job_events";
 const TERMINAL: &str = "runner_job_terminal";
 
@@ -22,13 +24,22 @@ impl ObservationStore {
         self.migrate_run_payload_batches(ATTEMPT_PAYLOAD_VERSION, "agent-task", |document| {
             self.rewrite_legacy_run_payloads(document)
         })?;
-        self.migrate_run_payload_batches(REPAIRED_VERSION, "runner_execution", |document| {
+        self.migrate_run_payload_batches(RUNNER_EVENTS_VERSION, "runner_execution", |document| {
             // Rendering and recovery use runner_terminal_projection. Never
             // hydrate the events themselves, even when stored as a blob.
             inline_reference(self, document)?;
             Ok(document
                 .as_object_mut()
                 .is_some_and(|object| object.remove(LEGACY_EVENTS).is_some()))
+        })?;
+        if data_version(&self.connection).map_err(sqlite_error(OPERATION))? < REPAIRED_VERSION {
+            // Before the first batch, so no older writer can slip in behind it.
+            self.connection
+                .execute_batch(&membership_triggers())
+                .map_err(sqlite_error(OPERATION))?;
+        }
+        self.migrate_run_payload_batches(REPAIRED_VERSION, "agent-task", |document| {
+            self.move_cook_membership(document)
         })
     }
 
@@ -103,13 +114,7 @@ impl ObservationStore {
             return Ok(changed);
         };
         inline_reference(self, record)?;
-        let pending = matches!(
-            record
-                .pointer("/lifecycle/execution/state")
-                .or_else(|| record.get("state"))
-                .and_then(Value::as_str),
-            Some("queued" | "running")
-        );
+        let pending = is_pending(record);
         let Some(metadata) = record.get_mut("metadata") else {
             return Ok(changed);
         };
@@ -136,6 +141,97 @@ impl ObservationStore {
         }
         Ok(changed)
     }
+
+    fn move_cook_membership(&self, document: &mut Value) -> Result<bool> {
+        inline_reference(self, document)?;
+        let Some(record) = document.get_mut("agent_task_run") else {
+            return Ok(false);
+        };
+        inline_reference(self, record)?;
+        let in_use = may_have_older_process(record);
+        let Some(metadata) = record.get_mut("metadata") else {
+            return Ok(false);
+        };
+        inline_reference(self, metadata)?;
+        let Some(cook_id) = metadata["cook_id"].as_str().map(str::to_string) else {
+            return Ok(false);
+        };
+        let attempt = metadata["cook_attempt"].as_u64();
+        if !in_use {
+            let metadata = metadata.as_object_mut().expect("cook_id is a field");
+            metadata.remove("cook_id");
+            metadata.remove("cook_attempt");
+        }
+        let mut changed = !in_use;
+        // A newer writer may already have named the Cook, without its attempt.
+        let membership = &mut record["cook_membership"];
+        if membership.is_null() {
+            *membership = json!({ "cook_id": cook_id });
+            changed = true;
+        }
+        if let Some(attempt) = attempt {
+            if membership["cook_id"] == cook_id && membership["attempt"].is_null() {
+                membership["attempt"] = json!(attempt);
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+}
+
+fn is_pending(record: &Value) -> bool {
+    matches!(
+        record
+            .pointer("/lifecycle/execution/state")
+            .or_else(|| record.get("state"))
+            .and_then(Value::as_str),
+        Some("queued" | "running")
+    )
+}
+
+/// Whether a process started before the upgrade may still be working on this
+/// run. It finds the Cook only through the old keys, so they stay beside the
+/// typed field. A Cook keeps running gates and publishing after its attempt
+/// ends, so a run written in the last day counts too.
+fn may_have_older_process(record: &Value) -> bool {
+    is_pending(record)
+        || record["updated_at"]
+            .as_str()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .is_some_and(|at| chrono::Utc::now().signed_duration_since(at).num_days() < 1)
+}
+
+/// An older process drops `cook_membership`, a field it does not know, from
+/// every record it writes. SQLite restores it inside that same write, from the
+/// old keys or else from the row being replaced, so no reader needs a fallback.
+/// Only repaired stores carry these triggers; the next data repair drops them.
+fn membership_triggers() -> String {
+    const RUN: &str = "$.agent_task_run";
+    [
+        ("insert", "INSERT", "NULL"),
+        ("update", "UPDATE OF metadata_json", "OLD.metadata_json"),
+    ]
+    .map(|(name, event, replaced)| {
+        format!(
+            "CREATE TRIGGER IF NOT EXISTS runs_keep_cook_membership_on_{name}
+             AFTER {event} ON runs
+             WHEN NEW.kind = 'agent-task'
+               AND json_type(NEW.metadata_json, '{RUN}.run_id') = 'text'
+               AND json_type(NEW.metadata_json, '{RUN}.cook_membership') IS NULL
+               AND (json_type(NEW.metadata_json, '{RUN}.metadata.cook_id') = 'text'
+                    OR json_type({replaced}, '{RUN}.cook_membership') = 'object')
+             BEGIN
+               UPDATE runs SET metadata_json = json_set(metadata_json, '{RUN}.cook_membership', json(
+                 CASE WHEN json_type(NEW.metadata_json, '{RUN}.metadata.cook_id') = 'text'
+                 THEN json_object(
+                   'cook_id', json_extract(NEW.metadata_json, '{RUN}.metadata.cook_id'),
+                   'attempt', json_extract(NEW.metadata_json, '{RUN}.metadata.cook_attempt'))
+                 ELSE json_extract({replaced}, '{RUN}.cook_membership') END))
+               WHERE id = NEW.id;
+             END;"
+        )
+    })
+    .concat()
 }
 
 fn take_terminal(
@@ -192,7 +288,6 @@ fn lenient_event(raw: &Value) -> Option<JobEvent> {
 mod tests {
     use super::*;
     use rusqlite::Connection;
-    use serde_json::json;
 
     #[test]
     fn opening_v4_repairs_only_top_level_runner_execution_events_once() {
@@ -223,7 +318,7 @@ mod tests {
         expected.as_object_mut().unwrap().remove(LEGACY_EVENTS);
         assert_eq!(read_metadata(&store, "execution"), expected);
         assert_eq!(read_metadata(&store, "other"), metadata);
-        assert_eq!(data_version(&db).unwrap(), 5);
+        assert_eq!(data_version(&db).unwrap(), REPAIRED_VERSION);
 
         let change_count = || -> i64 {
             db.pragma_query_value(None, "data_version", |row| row.get(0))

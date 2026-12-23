@@ -815,7 +815,7 @@ impl AgentTaskLifecycleStore {
         }
         Err(Error::validation_invalid_argument(
             "cook_id",
-            "canonical Cook alias projection not found; initialize or repair the lifecycle store before reading it",
+            "canonical Cook alias projection not found; this store records no Cook with that ID; list in-flight Cooks with `homeboy agent-task list --active`",
             Some(cook_id),
             None,
         ))
