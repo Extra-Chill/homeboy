@@ -120,6 +120,35 @@ git clone -q --depth=1 --branch checkout-tip "file://${test_dir}/repo" "${test_d
 env_file="$(run_resolve env GITHUB_EVENT_NAME=push SCOPE_INPUT=changed BASE_SHA="${base_tip}")"
 assert_env_contains "${env_file}" "SCOPE_BASE_REF=${base_tip}" "changed push preserves supplied base"
 
+# A differentially gated push takes the commit it replaced as its baseline and
+# keeps full candidate scope, whatever scope was requested.
+assert_push_baseline() {
+  local label="$1" before="$2" expected="$3" env_file
+  shift 3
+  env_file="$(run_resolve env GITHUB_EVENT_NAME=push HOMEBOY_DIFFERENTIAL_GATING=true PUSH_BEFORE_SHA="${before}" "$@")"
+  assert_env_contains "${env_file}" "SCOPE_BASE_REF=${expected}" "${label}: baseline ref"
+  assert_env_contains "${env_file}" "SCOPE_MODE=full" "${label}: full candidate scope"
+  assert_env_contains "${env_file}" "SCOPE_CONTEXT=push" "${label}: push context"
+}
+for scope in auto changed full; do
+  assert_push_baseline "${scope} push" "${base_sha}" "${base_sha}" SCOPE_INPUT="${scope}"
+done
+# A force push replaces a commit HEAD does not descend from.
+assert_push_baseline "force push" "${base_tip}" "${base_tip}"
+assert_push_baseline "all-zero before" "$(printf '%040d' 0)" ""
+assert_push_baseline "unreachable before" "$(printf '%040d' 1)" ""
+assert_push_baseline "ungated push" "${base_sha}" "" HOMEBOY_DIFFERENTIAL_GATING=false
+for commands in 'deploy extrachill' release 'review test, release' none; do
+  assert_push_baseline "push running '${commands}'" "${base_sha}" "" COMMANDS_INPUT="${commands}"
+done
+git clone -q --depth=1 --branch pr-head "file://${test_dir}/repo" "${test_dir}/shallow-push"
+(
+  cd "${test_dir}/shallow-push"
+  ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null
+  assert_push_baseline "shallow push fetches before" "${base_sha}" "${base_sha}"
+  git cat-file -e "${base_sha}^{commit}"
+)
+
 # Operations-only invocations never read changed-file scope: skip base ancestry.
 for commands in 'deploy extrachill --outdated' 'git subtree php-transformer abc123 --apply' 'deploy extrachill,git status'; do
   log="$(GITHUB_ENV="${test_dir}/ops-env" GITHUB_OUTPUT="${test_dir}/ops-output" GITHUB_EVENT_NAME=pull_request \
