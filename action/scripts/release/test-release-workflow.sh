@@ -92,6 +92,24 @@ if [ -f "${MONOREPO_RELEASE}" ]; then
   assert_contains 'Move the floating major tag' "${MONOREPO_RELEASE}" "the major tag moves only in the publish job"
   assert_contains 'python3 action/scripts/release/contract-bump.py' "${MONOREPO_RELEASE}" "automatic releases take their bump from the action consumer contract"
   assert_not_contains 'post:release' "${HOMEBOY_CONFIG}" "release does not move v2 from a post-release hook"
+  # A release pushes with the credentials checkout persists, so the App token
+  # must exist first; github.token would push as github-actions[bot].
+  for workflow in action-release extensions-release; do
+    python3 - "${ROOT_DIR}/../.github/workflows/${workflow}.yml" <<'PY'
+import sys
+
+import yaml
+
+with open(sys.argv[1]) as handle:
+    steps = yaml.safe_load(handle)["jobs"]["release"]["steps"]
+token = next(i for i, step in enumerate(steps) if step.get("id") == "app-token")
+checkout = next(i for i, step in enumerate(steps) if step.get("uses", "").startswith("actions/checkout@"))
+expected = "${{ steps.app-token.outputs.token || github.token }}"
+if token > checkout or steps[checkout]["with"].get("token") != expected:
+    sys.exit(f"FAIL: {sys.argv[1]}: release checkout must use the App token generated before it")
+PY
+    printf 'PASS: %s pushes releases with the App token\n' "${workflow}"
+  done
 fi
 assert_contains 'bash scripts/run-tests.sh' "${SELF_TEST_WORKFLOW}" "self-test workflow runs every action shell test"
 assert_contains 'pull_request' "${SELF_TEST_WORKFLOW}" "self-test workflow also guards pull requests"

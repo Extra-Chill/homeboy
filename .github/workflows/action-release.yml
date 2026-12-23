@@ -55,10 +55,7 @@ jobs:
       released: ${{ steps.release.outputs.released }}
       version: ${{ steps.release.outputs.release-version }}
     steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
+      # Before checkout: the release push uses the credentials checkout persists.
       - name: Generate app token
         id: app-token
         uses: actions/create-github-app-token@v3
@@ -66,6 +63,11 @@ jobs:
         with:
           client-id: ${{ secrets.HOMEBOY_APP_ID }}
           private-key: ${{ secrets.HOMEBOY_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token || github.token }}
 
       - name: Bump from the action's consumer contract
         id: contract
