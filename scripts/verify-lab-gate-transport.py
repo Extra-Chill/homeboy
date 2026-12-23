@@ -93,6 +93,26 @@ with tempfile.TemporaryDirectory(prefix="homeboy-native-gate-transport-") as dir
     probe.write_text("#!/bin/sh\ntest \"$1\" = --version || exit 3\nprintf 'probed\\n' >> " +
                      shlex.quote(str(probe_marker)) + "\nprintf 'native gate tool 1\\n'\n")
     probe.chmod(0o700)
+    # The receiver has its own HOME, which the machine's systemd user manager does
+    # not read. This stands in for it: it runs the unit connect installed there.
+    systemctl = receiver_bin / "systemctl"
+    systemctl.write_text(r"""#!/bin/sh
+case "$*" in
+  "--user start homeboy-runner.service"|"--user enable --now homeboy-runner.service") ;;
+  *) exit 0 ;;
+esac
+unit="$HOME/.config/systemd/user/homeboy-runner.service"
+pid_file="$HOME/homeboy-runner.pid"
+if [ -f "$pid_file" ] && kill -0 "$(cat "$pid_file")" 2>/dev/null; then exit 0; fi
+sed "s|%h|$HOME|g" "$unit" > "$unit.expanded"
+while IFS= read -r line; do
+  case "$line" in Environment=*) export "${line#Environment=}" ;; esac
+done < "$unit.expanded"
+command=$(sed -n 's/^ExecStart=//p' "$unit.expanded")
+setsid $command </dev/null >"$HOME/homeboy-runner.log" 2>&1 &
+echo $! > "$pid_file"
+""")
+    systemctl.chmod(0o700)
     receiver["PATH"] = str(receiver_bin) + ":" + original_path
     receiver["HOMEBOY_CONTROLLER_ID"] = controller["HOMEBOY_CONTROLLER_ID"]
 
@@ -131,26 +151,7 @@ with tempfile.TemporaryDirectory(prefix="homeboy-native-gate-transport-") as dir
         (evidence / "connect.json").write_text(connection.stdout)
         (evidence / "connect.stderr.txt").write_text(connection.stderr)
         if connection.returncode:
-            failure = json.loads(connection.stdout)["data"]["connection"].get("failure_evidence", {})
-            start = failure.get("remote_start_command")
-            if start:
-                prefix = "export " + " ".join(shlex.quote(name + "=" + value) for name,value in remote_env.items()) + "; "
-                status_command = start.split(" daemon ensure-running", 1)[0] + " daemon status"
-                status_output = subprocess.run([str(client_bin / "ssh"), "native-gate-loopback", prefix + status_command],
-                                              env=controller, capture_output=True, text=True, timeout=90)
-                (evidence / "bootstrap-before-status.stdout.json").write_text(status_output.stdout)
-                (evidence / "bootstrap-before-status.stderr.txt").write_text(status_output.stderr)
-                bootstrap = subprocess.run([str(client_bin / "ssh"), "native-gate-loopback", prefix + start],
-                                           env=controller, capture_output=True, text=True, timeout=90)
-                (evidence / "bootstrap.stdout.json").write_text(bootstrap.stdout)
-                (evidence / "bootstrap.stderr.txt").write_text(bootstrap.stderr)
-                assert bootstrap.returncode == 0, bootstrap.stdout + bootstrap.stderr
-                # The fixture service is now running through its real native
-                # owner. Re-observe admission; do not inject a session or status.
-                connection = subprocess.run([binary, "runner", "connect", "native-gate-lab"], env=controller, capture_output=True, text=True)
-                (evidence / "connect-after-service-start.json").write_text(connection.stdout)
-            if connection.returncode:
-                raise RuntimeError("private native runner connection failed: " + connection.stdout + connection.stderr)
+            raise RuntimeError("private native runner connection failed: " + connection.stdout + connection.stderr)
         connected = True
         (evidence / "connect.json").write_text(connection.stdout)
         controller.update(HOMEBOY_NATIVE_GATE_FIXTURE=str(root), HOMEBOY_NATIVE_GATE_RUST_SOURCE=rust_source,
@@ -172,10 +173,10 @@ with tempfile.TemporaryDirectory(prefix="homeboy-native-gate-transport-") as dir
         if connected:
             subprocess.run([binary, "runner", "disconnect", "native-gate-lab"], env=controller, capture_output=True)
         subprocess.run([binary, "daemon", "stop"], env=receiver, capture_output=True)
-        # The native connector owns controller-scoped daemon state directories.
+        # The receiver runs its unit daemon in the shared host state directory.
         # Stop only leases beneath this fixture, including failed boot attempts.
         for lease in (root / "receiver").rglob("state.json"):
-            if "daemon-generations" not in lease.parts and lease.parent.name != "daemon":
+            if lease.parent.name not in ("daemon", "host"):
                 continue
             scoped = dict(receiver, HOMEBOY_DAEMON_STATE_DIR=str(lease.parent))
             subprocess.run([binary, "daemon", "stop"], env=scoped, capture_output=True)

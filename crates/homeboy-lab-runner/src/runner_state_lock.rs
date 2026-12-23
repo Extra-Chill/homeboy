@@ -1,8 +1,8 @@
 //! Cross-process serialization of one runner's controller-local state.
 //!
 //! Every lifecycle mutation of a runner's controller state (session
-//! publication, admission reservations, replacement journals) runs under one
-//! runner-scoped lock file. The lock and the files it guards are resolved from
+//! publication and ownership) runs under one runner-scoped lock file. The lock
+//! and the files it guards are resolved from
 //! one config root, so a repoint of the environment between taking the lock
 //! and writing cannot split them across installations (#7505).
 
@@ -287,18 +287,6 @@ pub(crate) fn read_durable_json<T: serde::de::DeserializeOwned>(path: &Path) -> 
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|error| Error::config_invalid_json(path.display().to_string(), error))
-}
-
-/// Remove a state file if it exists.
-pub(crate) fn remove_if_exists(path: &Path) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(Error::internal_io(
-            error.to_string(),
-            Some(format!("remove {}", path.display())),
-        )),
-    }
 }
 
 #[cfg(all(test, unix))]

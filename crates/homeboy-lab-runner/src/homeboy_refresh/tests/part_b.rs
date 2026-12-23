@@ -876,8 +876,13 @@ fn refresh_reobserves_a_replaced_binary_inside_staging() {
         let binary = home.path().join("homeboy");
         let write_binary = |commit: &str| {
             homeboy_test_support::write_executable(&binary, format!(
-                "#!/bin/sh\necho '{{\"version\":\"1.2.3\",\"display\":\"homeboy 1.2.3+{commit}\",\"git_commit\":\"{commit}\",\"git_dirty\":false}}'\n"), 0o755).unwrap();
+                "#!/bin/sh\n[ \"$1 $2\" != 'daemon status' ] || {{ echo '{{\"success\":true,\"data\":{{\"running\":false}}}}'; exit; }}\necho '{{\"version\":\"1.2.3\",\"display\":\"homeboy 1.2.3+{commit}\",\"git_commit\":\"{commit}\",\"git_dirty\":false}}'\n"), 0o755).unwrap();
         };
+        // This host cannot run the unit; never reach the machine's systemd.
+        let bin = home.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        homeboy_test_support::write_executable(bin.join("systemctl"), "#!/bin/sh\nexit 1\n", 0o755)
+            .unwrap();
         write_binary("old");
         homeboy_core::server::create(
             r#"{"id":"identity-lab","host":"localhost","user":"test"}"#,
@@ -914,7 +919,7 @@ fn refresh_reobserves_a_replaced_binary_inside_staging() {
             dry_run: false,
         })
         .unwrap();
-        // The fake binary provides identity but cannot serve a daemon. The
+        // The fake binary provides identity but the unit cannot start. The
         // transport can report its own failure code rather than generic 1.
         assert_ne!(code, 0, "{output:?}");
         let reconnect = output

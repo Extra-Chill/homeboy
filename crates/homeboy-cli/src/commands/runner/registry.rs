@@ -474,34 +474,11 @@ pub(super) fn remove(id: &str) -> CmdResult<RunnerOutput> {
     ))
 }
 
-pub(super) struct RunnerConnectInput {
-    pub(super) adopt_live_lease: Option<String>,
-    pub(super) expected_live_pid: Option<u32>,
-}
-
-/// Argument-shape validation for `runner connect`, split out so it can be
-/// exercised without attempting an SSH connection.
-pub(super) fn validate_connect_input(input: &RunnerConnectInput) -> homeboy::core::Result<()> {
-    if input.adopt_live_lease.is_some() != input.expected_live_pid.is_some() {
-        return Err(homeboy::core::Error::validation_invalid_argument(
-            "adopt_live_lease",
-            "--adopt-live-lease requires --expected-live-pid, and vice versa",
-            None,
-            None,
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn connect(id: &str, input: RunnerConnectInput) -> CmdResult<RunnerOutput> {
-    validate_connect_input(&input)?;
-    let (report, exit_code) = match (input.adopt_live_lease.as_deref(), input.expected_live_pid) {
-        (Some(lease_id), Some(pid)) => runner::connect_with_live_lease_adoption(id, lease_id, pid)?,
-        // A plain connect brings the runner binary to the controller's
-        // release first. A dead daemon generation needs no recovery mode: the
-        // daemon this starts recovers its predecessor's jobs (#17429).
-        _ => runner::connect_converging_binary(id)?,
-    };
+pub(super) fn connect(id: &str) -> CmdResult<RunnerOutput> {
+    // Bring the runner binary to the controller's release first. A dead daemon
+    // generation needs no recovery mode: the daemon this starts recovers its
+    // predecessor's jobs (#17429).
+    let (report, exit_code) = runner::connect_converging_binary(id)?;
     Ok((
         RunnerOutput {
             command: "runner.connect".to_string(),
@@ -516,52 +493,28 @@ pub(super) fn connect(id: &str, input: RunnerConnectInput) -> CmdResult<RunnerOu
     ))
 }
 
-pub(super) fn disconnect(id: &str, local_recovery: bool) -> CmdResult<RunnerOutput> {
-    let report = if local_recovery {
-        runner::disconnect_local_recovery(id)?
-    } else {
-        runner::disconnect(id)?
-    };
-    Ok(disconnect_output(id, report, local_recovery))
+pub(super) fn disconnect(id: &str) -> CmdResult<RunnerOutput> {
+    Ok((disconnect_output(id, runner::disconnect(id)?), 0))
 }
 
 fn disconnect_output(
     id: &str,
     report: homeboy::runner::runners::RunnerDisconnectReport,
-    local_recovery: bool,
-) -> (RunnerOutput, i32) {
-    let status = disconnect_status(&report, local_recovery);
-    (
-        RunnerOutput {
-            command: "runner.disconnect".to_string(),
-            id: Some(id.to_string()),
-            extra: RunnerExtra {
-                connection: Some(RunnerConnectionOutput::Disconnect(Box::new(report))),
-                disconnect_status: Some(status),
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        (status == RunnerDisconnectStatus::PartialFailure) as i32,
-    )
-}
-
-fn disconnect_status(
-    report: &homeboy::runner::runners::RunnerDisconnectReport,
-    local_recovery: bool,
-) -> RunnerDisconnectStatus {
-    if local_recovery {
-        if report.disconnected {
-            RunnerDisconnectStatus::LocalRecovery
-        } else {
-            RunnerDisconnectStatus::AlreadyDisconnected
-        }
-    } else if report.partial && !report.disconnected {
-        RunnerDisconnectStatus::PartialFailure
-    } else if report.disconnected {
+) -> RunnerOutput {
+    let status = if report.disconnected {
         RunnerDisconnectStatus::Disconnected
     } else {
         RunnerDisconnectStatus::AlreadyDisconnected
+    };
+    RunnerOutput {
+        command: "runner.disconnect".to_string(),
+        id: Some(id.to_string()),
+        extra: RunnerExtra {
+            connection: Some(RunnerConnectionOutput::Disconnect(Box::new(report))),
+            disconnect_status: Some(status),
+            ..Default::default()
+        },
+        ..Default::default()
     }
 }
 
@@ -591,132 +544,21 @@ mod tests {
     use super::*;
     use homeboy::runner::runners::RunnerDisconnectReport;
 
-    fn disconnect_report(
-        disconnected: bool,
-        partial: bool,
-        local_recovery: bool,
-    ) -> RunnerDisconnectReport {
-        RunnerDisconnectReport {
-            runner_id: "homeboy-lab".to_string(),
-            disconnected,
-            partial,
-            remote_error: partial.then(|| {
-                if local_recovery && !disconnected {
-                    "no controller-local session was present; remote daemon was not contacted"
-                        .to_string()
-                } else {
-                    "SSH timeout".to_string()
-                }
-            }),
-            local_recovery_command: (partial && !disconnected && !local_recovery)
-                .then(|| "homeboy runner disconnect homeboy-lab --local-recovery".to_string()),
-            session: None,
-            session_path: "/tmp/homeboy-lab.json".to_string(),
-        }
-    }
-
     #[test]
-    fn disconnect_outcomes_keep_exit_status_and_typed_state_truthful() {
-        for (name, disconnected, partial, local_recovery, expected_status, expected_exit) in [
-            (
-                "remote timeout",
-                false,
-                true,
-                false,
-                RunnerDisconnectStatus::PartialFailure,
-                1,
-            ),
-            (
-                "local recovery",
-                true,
-                true,
-                true,
-                RunnerDisconnectStatus::LocalRecovery,
-                0,
-            ),
-            (
-                "repeated local recovery",
-                false,
-                true,
-                true,
-                RunnerDisconnectStatus::AlreadyDisconnected,
-                0,
-            ),
-            (
-                "already disconnected",
-                false,
-                false,
-                false,
-                RunnerDisconnectStatus::AlreadyDisconnected,
-                0,
-            ),
-            (
-                "remote disconnect completed",
-                true,
-                false,
-                false,
-                RunnerDisconnectStatus::Disconnected,
-                0,
-            ),
-        ] {
-            let (output, exit_code) = disconnect_output(
+    fn disconnect_reports_whether_a_session_was_closed() {
+        for (disconnected, expected) in [(true, "disconnected"), (false, "already_disconnected")] {
+            let output = disconnect_output(
                 "homeboy-lab",
-                disconnect_report(disconnected, partial, local_recovery),
-                local_recovery,
-            );
-            let serialized = serde_json::to_value(output).expect("serialize disconnect output");
-            let envelope =
-                crate::commands::utils::response::cli_response_for_json_result_for_identity(
-                    &Ok(serialized),
-                    exit_code,
-                    &crate::commands::utils::response::CommandIdentity::with_operation(
-                        "runner",
-                        "disconnect",
-                    ),
-                    None,
-                );
-            let envelope = serde_json::to_value(envelope).expect("serialize command envelope");
-
-            assert_eq!(envelope["success"], expected_exit == 0, "{name}");
-            assert_eq!(envelope["exit_code"], expected_exit, "{name}");
-            assert_eq!(
-                envelope["status"],
-                if expected_exit == 0 {
-                    serde_json::json!("succeeded")
-                } else {
-                    serde_json::to_value(expected_status).expect("serialize expected status")
+                RunnerDisconnectReport {
+                    runner_id: "homeboy-lab".to_string(),
+                    disconnected,
+                    session: None,
+                    session_path: "/tmp/homeboy-lab.json".to_string(),
                 },
-                "{name}"
             );
-            assert_eq!(
-                envelope["data"]["status"],
-                serde_json::to_value(expected_status).expect("serialize expected status"),
-                "{name}"
-            );
-            if name == "remote timeout" {
-                assert_eq!(envelope["data"]["connection"]["action"], "disconnect");
-                assert_eq!(
-                    envelope["data"]["connection"]["local_recovery_command"],
-                    "homeboy runner disconnect homeboy-lab --local-recovery"
-                );
-                assert_eq!(
-                    envelope["diagnostics"]["code"],
-                    "runner.disconnect.partial_failure"
-                );
-                assert_eq!(envelope["summary"], "SSH timeout");
-                assert!(
-                    !envelope["summary"]
-                        .as_str()
-                        .expect("summary")
-                        .contains("without reporting a failure cause"),
-                    "{name}"
-                );
-            } else if name == "repeated local recovery" {
-                assert_eq!(
-                    envelope["data"]["connection"]["local_recovery_command"],
-                    serde_json::Value::Null
-                );
-            }
+            let value = serde_json::to_value(output).expect("serialize disconnect output");
+            assert_eq!(value["status"], expected);
+            assert_eq!(value["connection"]["action"], "disconnect");
         }
     }
 
@@ -1077,32 +919,5 @@ mod tests {
             );
             assert!(value.get("truncation").is_none());
         }
-    }
-
-    // Argument validation is exercised through `validate_connect_input` rather
-    // than `connect` so no test can fall through to a real SSH attempt.
-    use super::{validate_connect_input, RunnerConnectInput};
-
-    #[test]
-    fn live_lease_adoption_requires_its_exact_pid() {
-        for input in [
-            RunnerConnectInput {
-                adopt_live_lease: Some("lease".to_string()),
-                expected_live_pid: None,
-            },
-            RunnerConnectInput {
-                adopt_live_lease: None,
-                expected_live_pid: Some(42),
-            },
-        ] {
-            let error = validate_connect_input(&input)
-                .expect_err("a half-specified live adoption must fail before SSH");
-            assert!(error.message.contains("--expected-live-pid"));
-        }
-        validate_connect_input(&RunnerConnectInput {
-            adopt_live_lease: Some("lease".to_string()),
-            expected_live_pid: Some(42),
-        })
-        .expect("an exact live adoption validates");
     }
 }

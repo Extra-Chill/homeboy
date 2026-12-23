@@ -245,15 +245,9 @@ pub fn runner_job_cancel_for_session(
         &format!("/jobs/{job_id}/cancel"),
         &runner_job_cancel_payload(cause),
     )?;
-    let (job, events) = parse_runner_job_cancel_body(
+    parse_runner_job_cancel_body(
         canonical_daemon_body(&data, "daemon job cancel response")?.clone(),
-    )?;
-    if job.status.is_terminal() {
-        // The cancel response is the daemon's authoritative terminal snapshot,
-        // so the job stops fencing daemon mutation immediately.
-        crate::admission_fence::settle_admitted_job(&session.runner_id, job_id)?;
-    }
-    Ok((job, events))
+    )
 }
 
 /// Cancel a controller-owned daemon job only if its durable projection still

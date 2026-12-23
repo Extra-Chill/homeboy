@@ -207,7 +207,7 @@ Lab offload support is intentionally command-specific:
 
 Local-only resource-pressure commands still get resource-policy warnings, but those warnings explain why Lab offload is unavailable instead of suggesting `--runner`.
 
-### Stale daemon diagnostics and local recovery
+### Stale daemon diagnostics
 
 When a connected SSH runner has a non-fresh daemon admission session, normal
 `runner exec` remains fenced: it does not rotate or submit work through the
@@ -222,16 +222,8 @@ admission is non-fresh. It bypasses daemon job admission, does not materialize
 extensions or rotate the tunnel, and preserves the runner id, command, and an
 optional `--run-id` in the normal runner execution evidence.
 
-If `runner disconnect` reports `endpoint_identity_mismatch`, it retains local
-state and never sends a lifecycle mutation to the foreign endpoint. After the
-read-only SSH status probe proves an authoritative zero active-job count, retire
-only the controller-local state with:
-
-```sh
-homeboy runner disconnect <runner-id> --local-recovery
-```
-
-This operation does not claim the remote daemon was stopped or torn down.
+`runner disconnect` closes this controller's tunnel and removes its session. The
+runner's daemon and jobs keep running.
 
 Configure a preferred runner with:
 
@@ -583,15 +575,15 @@ envelope to this file"); use `--produces` to declare a produced artifact.
 
 ```sh
 homeboy runner connect <runner-id>
-homeboy runner connect <runner-id> --adopt-live-lease <lease-id> --expected-live-pid <pid>
 ```
 
-Starts a loopback-only Homeboy daemon on the runner and opens an SSH tunnel to
-it. Connect dials the configured server host and does not discover a new LAN
+Attaches to the runner host's daemon service through an SSH tunnel, installing
+and starting the systemd user unit when the host has none. The host needs systemd
+user services; without them connect fails and says so. Connect dials the configured server host and does not discover a new LAN
 address. SSH exit 255 with `Host is down` is `transport_unreachable` for that
 recorded host, not a missing Homeboy install.
 
-A plain `runner connect` (no recovery flags) first converges the runner's
+`runner connect` first converges the runner's
 configured Homeboy binary on the controller's release and reports the outcome in
 `binary_convergence` (`converged`, `already_current`,
 `skipped_dev_build`, `skipped_remote_newer`,
@@ -614,33 +606,15 @@ do not already set those values. Session status records the forward PID and URL;
 rotation preserves it and disconnect tears it down. With the variable unset,
 runner connections and job environments are unchanged.
 
-Reconnect distinguishes a healthy endpoint from a lost local tunnel, a live
-exact-owner PID whose recorded listener no longer answers, a dead PID with a
-retained lease, and an endpoint whose lease/PID identity differs from the
-controller record. Only the exact lease, PID, loopback address, configured build,
-and authoritatively zero durable jobs permit automatic unhealthy-listener
-replacement. The lease-bound stop rechecks the startup ownership token and job
-store before every signal. Active work, PID/lease drift, and ambiguous listener
-ownership remain fail-closed.
+A daemon that an older controller started outside the unit is stopped when it is
+idle, and the unit takes over its state directory. When it has active jobs,
+connect refuses and reports how many; retry once they finish.
 
-Explicit live-lease adoption can attach to a stale daemon if it is reachable,
-its endpoint probes succeed, and the lease, PID, and build identity still
-match. If final revalidation fails, connect reports the failed check without
-publishing a new session.
-
-When a remote daemon is dead, or its state record is missing, `runner connect`
-starts its successor. The successor's owner lock refuses a still-live holder,
-and its startup recovery reconciles every job the dead generation left in its
-scope (see `homeboy daemon` [startup recovery](daemon.md#startup-recovers-its-dead-predecessor)),
-so durable work never blocks the start. Jobs that recorded no child identity
-are left for `homeboy runner reconcile <runner-id> --attest-absent`. Live,
-ambiguous, and lease-mismatched daemon records remain protected.
-
-Every daemon returned by a replacement operation is journaled before tunnel
-health and endpoint identity checks. A retry authenticates and publishes those
-exact coordinates. If the recorded PID has died, a newer lease has superseded
-it, or the exact idle replacement listener is unhealthy, the stale journal is
-retired under the runner lock so it cannot pin a dead endpoint.
+When the daemon is dead, or its state record is missing, the unit starts its
+successor, whose startup recovery reconciles every job the dead generation left
+in its scope (see `homeboy daemon` [startup recovery](daemon.md#startup-recovers-its-dead-predecessor)).
+Jobs that recorded no child identity are left for
+`homeboy runner reconcile <runner-id> --attest-absent`.
 
 #### Broker authentication and pairing
 
@@ -690,9 +664,9 @@ homeboy runner restart [runner-id]
 homeboy runner restart [runner-id] --reason <text>
 ```
 
-Disconnects the runner's persisted tunnel session, then reconnects it through the
-same lease-safe lifecycle as a plain `runner connect` (no lease-adoption flags),
-so every `connect` guard above still applies. The runner ID is optional and
+Disconnects the runner's persisted tunnel session, then reconnects it as
+`runner connect` does, so every `connect` guard above still applies. The runner's
+daemon and jobs keep running. The runner ID is optional and
 resolves like the other subcommands (see [Runner ID defaults](#runner-id-defaults)).
 If the disconnect fails, restart stops and returns the disconnect result without
 reconnecting; otherwise the JSON payload is the reconnect's `runner.connect`
@@ -743,8 +717,8 @@ captures start-time fingerprints and compares them with the current on-disk
 paths. `homeboy runner status <runner-id>` surfaces those differences in
 `stale_daemon.stale_runtime_paths`, and surfaces runner config path changes in
 `stale_daemon.changed_runtime_paths`. This is intentionally read-only: refresh a
-development runner with `homeboy runner disconnect <runner-id>` followed by
-`homeboy runner connect <runner-id>` after rebuilding runner-side runtime code.
+development runner with `homeboy runner refresh-homeboy <runner-id>`, which
+restarts its daemon, after rebuilding runner-side runtime code.
 
 ### Daemon compatibility is compared or unverified
 
@@ -810,15 +784,12 @@ homeboy runner service install homeboy-lab
 homeboy runner service status homeboy-lab
 ```
 
-Run the runner daemon as a systemd user unit that the runner owns. `install`
-requires an idle runner. It writes the unit, hands the controller-started
-daemon over to it, stops idle daemons left by earlier rotation, and marks the runner
-`service_managed`. After that, `connect` only attaches, `disconnect` only
-detaches, and `refresh-homeboy` repoints the unit's binary and
-restarts it instead of replacing the daemon, unless the unit already runs the
-selected binary. `status` reports the unit
+Every SSH runner's daemon is a systemd user unit on the runner host. `connect`
+installs it when the host has none. `install` rewrites and restarts it on an
+idle runner. `refresh-homeboy` repoints the unit's binary and restarts it,
+unless the unit already runs the selected binary. `status` reports the unit
 and the daemon lease it holds. See
-[Runner-Owned Service](../architecture/runner-connection.md#runner-owned-service).
+[Runner Service](../architecture/runner-connection.md#runner-service).
 
 ### `job`
 
