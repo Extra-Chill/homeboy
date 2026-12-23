@@ -705,11 +705,8 @@ fn submission_identity(
         .submission()
         .and_then(|submission| submission.control_plane.as_ref())
     else {
-        // A run bound before the binding was typed is not an unbound run.
-        agent_task_lifecycle::reject_retired_run_workspace_evidence(
-            &existing.metadata,
-            &existing.run_id,
-        )?;
+        // A run whose old binding could not be read is not an unbound run.
+        agent_task_lifecycle::reject_retired_run_workspace_evidence(existing, &existing.run_id)?;
         return Ok(SubmissionIdentity {
             idempotency_key: request.idempotency_key.clone(),
             actor: request.actor.clone(),
@@ -1165,6 +1162,196 @@ mod tests {
                 format!("{error:?}").contains(&format!("homeboy agent-task recover {run_id}")),
                 "{error:?}"
             );
+        });
+    }
+
+    /// Runs stored before `RunSubmission` keep what their submission bound.
+    #[test]
+    fn runs_recorded_before_typed_submission_keep_it() {
+        use agent_task_lifecycle::load_plan_for_execution_in_store;
+        use rusqlite::{params, Connection};
+
+        with_isolated_home(|_| {
+            let store = AgentTaskLifecycleStore::from_environment().expect("store");
+            let identity = json!({
+                "slug": "owner/repo", "component_id": "repo", "component_registered": true,
+            });
+            let no_component = json!({"component_id": null, "component_registered": false});
+            let plan = |id: &str| {
+                let mut plan = test_plan(id);
+                match id {
+                    "published" | "running" => {
+                        plan.metadata["cook_repository_identity"] = identity.clone()
+                    }
+                    "no-component" => {
+                        plan.metadata["cook_repository_identity"] = no_component.clone()
+                    }
+                    "fanout" => plan.metadata["fanout"] = json!({"id": "portfolio"}),
+                    _ => {}
+                }
+                plan
+            };
+            let request = |id: &str| {
+                prepared_submission_request(Some(id), true, "queue-actor").expect("request")
+            };
+            let submitted = [
+                ("published", RunExecutionState::Succeeded),
+                ("running", RunExecutionState::Running),
+                ("no-component", RunExecutionState::Running),
+                ("queued", RunExecutionState::Queued),
+                ("fanout", RunExecutionState::Succeeded),
+                ("unreadable", RunExecutionState::Succeeded),
+            ];
+            let old = "2020-01-01T00:00:00Z".to_string();
+            for (id, state) in submitted {
+                queue_prepared_plan(&request(id), PreparedAgentTaskSubmission::new(plan(id)))
+                    .expect("submission");
+                store
+                    .rewrite_record_for_test(id, |record| {
+                        record.set_state_for_test(state);
+                        record.updated_at = Some(old.clone());
+                    })
+                    .expect("state");
+            }
+            for (cook, run) in [("published-cook", "published"), ("running-cook", "running")] {
+                store.record_cook_attempt(cook, 1, run).expect("cook");
+            }
+            let mut plain = AgentTaskRunRecord::new_queued("plain", "plain", "plain", old);
+            plain.set_state_for_test(RunExecutionState::Succeeded);
+            store.write_record(&plain).expect("plain run");
+
+            let db = Connection::open(store.observation_db_path()).expect("database");
+            let raw = |id: &str| -> Value {
+                let sql = "SELECT metadata_json FROM runs WHERE id = ?1";
+                let text: String = db.query_row(sql, [id], |row| row.get(0)).expect("row");
+                serde_json::from_str(&text).expect("json")
+            };
+            let write = |id: &str, document: &Value| {
+                let sql = "UPDATE runs SET metadata_json = ?1 WHERE id = ?2";
+                db.execute(sql, params![document.to_string(), id])
+                    .expect("write");
+            };
+            let bound = |id: &str| store.read_record(id).expect("record").submission().cloned();
+            let before = submitted.map(|(id, _)| (id, bound(id).expect("submission")));
+
+            // Rewrite each run the way builds before the typed field stored it.
+            for (id, submission) in &before {
+                let mut document = raw(id);
+                let run = &mut document["agent_task_run"];
+                run.as_object_mut().expect("run").remove("submission");
+                let plan = plan(id);
+                let metadata = &mut run["metadata"];
+                metadata["controller_identity"] = json!(submission.controller_identity);
+                for key in ["cook_repository_identity", "fanout"] {
+                    if let Some(value) = plan.metadata.get(key) {
+                        metadata[key] = value.clone();
+                    }
+                }
+                let mut binding = json!(submission.control_plane);
+                binding["schema"] = json!("homeboy/control-plane-submission/v1");
+                binding["run_id"] = json!(id);
+                binding["plan_id"] = json!(id);
+                binding["task_ids"] = json!(plan_task_ids(&plan));
+                if *id == "unreadable" {
+                    binding["queue_only"] = json!("yes");
+                }
+                metadata["control_plane_submission"] = binding;
+                write(id, &document);
+            }
+            let running_before = raw("running");
+            let plain_before = raw("plain");
+            db.pragma_update(None, "user_version", 6)
+                .expect("data version");
+
+            for (id, submission) in &before {
+                if *id != "unreadable" {
+                    assert_eq!(bound(id).as_ref(), Some(submission), "{id}");
+                }
+            }
+            assert_eq!(raw("plain"), plain_before);
+            let keys = |id: &str| {
+                let document = raw(id);
+                let metadata = &document["agent_task_run"]["metadata"];
+                [
+                    "controller_identity",
+                    "cook_repository_identity",
+                    "fanout",
+                    "control_plane_submission",
+                ]
+                .into_iter()
+                .filter(|key| metadata.get(key).is_some())
+                .collect::<Vec<_>>()
+            };
+            assert!(keys("published").is_empty());
+            assert!(keys("fanout").is_empty());
+            // A binding that cannot be read stays put and is refused.
+            assert_eq!(keys("unreadable"), ["control_plane_submission"]);
+            assert!(bound("unreadable")
+                .expect("submission")
+                .control_plane
+                .is_none());
+            let error = load_plan_for_execution_in_store(&store, "unreadable").unwrap_err();
+            assert!(error.message.contains("`control_plane_submission`"));
+            // An older process may still read the keys of a run in flight.
+            assert_eq!(keys("running").len(), 3);
+            for id in ["published", "running", "no-component", "fanout"] {
+                load_plan_for_execution_in_store(&store, id).expect("run continues");
+            }
+
+            let writes = || -> i64 {
+                db.pragma_query_value(None, "data_version", |row| row.get(0))
+                    .expect("data version")
+            };
+            let repaired = writes();
+            store.open_observation_initialized().expect("second open");
+            assert_eq!(writes(), repaired, "a second open must not write");
+
+            // An older process commits a run it read before the repair, then
+            // one it read after, without the field it does not know.
+            write("running", &running_before);
+            assert_eq!(bound("running").as_ref(), Some(&before[1].1));
+            let mut published = raw("published");
+            published["agent_task_run"]
+                .as_object_mut()
+                .expect("run")
+                .remove("submission");
+            write("published", &published);
+            assert_eq!(bound("published").as_ref(), Some(&before[0].1));
+
+            // The old keys an older process leaves alone do not undo a newer
+            // binding; the ones it changes are its own.
+            let mut rebound = before[1].1.control_plane.clone().expect("binding");
+            rebound.queue_only = false;
+            store
+                .advance_control_plane_submission("running", &rebound)
+                .expect("rebind");
+            let mut running = raw("running");
+            running["agent_task_run"]
+                .as_object_mut()
+                .expect("run")
+                .remove("submission");
+            write("running", &running);
+            let control_plane = || bound("running").and_then(|bound| bound.control_plane);
+            assert_eq!(control_plane(), Some(rebound.clone()));
+            running["agent_task_run"]["metadata"]["control_plane_submission"]["plan_sha256"] =
+                json!("rebound");
+            write("running", &running);
+            assert_eq!(control_plane().expect("binding").plan_sha256, "rebound");
+
+            let replay = queue_prepared_plan(
+                &request("queued"),
+                PreparedAgentTaskSubmission::new(plan("queued")),
+            )
+            .expect("the same request returns the run");
+            let accepted = before[3].1.control_plane.as_ref().expect("binding");
+            assert_eq!(replay.record.run_id, "queued");
+            assert_eq!(replay.acknowledgement.accepted_at, accepted.accepted_at);
+            let mut other = plan("queued");
+            other.tasks[0].instructions = "different work".into();
+            let error =
+                queue_prepared_plan(&request("queued"), PreparedAgentTaskSubmission::new(other))
+                    .expect_err("a conflicting request is refused");
+            assert!(error.message.contains("differing: plan_sha256"));
         });
     }
 
