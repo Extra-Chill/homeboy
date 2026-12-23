@@ -72,14 +72,6 @@ pub const AGENT_TASK_RECORD_HEALTH_SCHEMA: &str = "homeboy/agent-task-record-hea
 pub const AGENT_TASK_LAB_RUNTIME_RECOVERY_SCHEMA: &str =
     "homeboy/agent-task-lab-runtime-recovery/v1";
 
-// Untyped run-record metadata keys for the controller's staleness projection.
-// Centralized so every read and write goes through one
-// name — a typo in any scattered string literal would otherwise silently break
-// staleness detection. (Step toward migrating these flags onto the typed
-// lifecycle state; for now this removes the string-drift hazard without
-// changing the on-disk format.)
-pub(crate) const METADATA_KEY_RECLAIMED_STALE_RUNNING: &str = "reclaimed_stale_running";
-pub(crate) const METADATA_KEY_CANCELLED_STALE_RUNNING: &str = "cancelled_stale_running";
 #[cfg(test)]
 pub(crate) fn record_execution_step_fixture(record: &mut AgentTaskRunRecord, cook_id: &str) {
     record.set_cook_id_for_test(cook_id);
@@ -461,6 +453,12 @@ pub struct AgentTaskRunRecord {
         deserialize_with = "crate::agent_task_service::inline_only"
     )]
     candidate_acceptance: Option<Box<super::CandidateAcceptance>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent_task_service::inline_only"
+    )]
+    terminal_evidence: Option<Box<super::TerminalEvidence>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_identity: Option<WorkspaceIdentity>,
     #[serde(default)]
@@ -1000,6 +998,7 @@ impl AgentTaskRunRecord {
             adoption_run_id: None,
             acceptance: None,
             candidate_acceptance: None,
+            terminal_evidence: None,
             workspace_identity: None,
             workspace_lifecycle_revision: 0,
             workspace_owner_lease: None,
@@ -1240,15 +1239,7 @@ impl AgentTaskRunRecord {
 
     pub(crate) fn record_runner_metadata(&mut self, write: &SealedWrite, reclaimed_stale: bool) {
         self.hand_run_owner_to_current_process(write, super::RunOwnerRole::Runner);
-        let metadata = self.ensure_metadata_object();
-        if reclaimed_stale {
-            metadata.insert(
-                METADATA_KEY_RECLAIMED_STALE_RUNNING.to_string(),
-                json!(true),
-            );
-        } else {
-            metadata.remove(METADATA_KEY_RECLAIMED_STALE_RUNNING);
-        }
+        self.runner_phase_mut(write).reclaimed_stale_running = reclaimed_stale;
     }
 
     /// A controller cannot infer progress from a runner connection that is no
@@ -1281,6 +1272,12 @@ impl AgentTaskRunRecord {
     pub(crate) fn resource_guard_stop(&self) -> Option<homeboy_runner_contract::ResourceGuardStop> {
         self.runner_phase()
             .resource_guard_stop()
+            .or_else(|| {
+                self.terminal_evidence()
+                    .recovered_controller_disconnect
+                    .as_ref()
+                    .and_then(homeboy_runner_contract::find_resource_guard_stop)
+            })
             .or_else(|| homeboy_runner_contract::find_resource_guard_stop(&self.metadata))
     }
 
@@ -1355,6 +1352,39 @@ impl AgentTaskRunRecord {
 
     pub(crate) fn has_candidate_acceptance(&self) -> bool {
         self.candidate_acceptance.is_some()
+    }
+
+    /// What ending or recovering the run left behind; empty when nothing is
+    /// recorded.
+    pub fn terminal_evidence(&self) -> &super::TerminalEvidence {
+        static EMPTY: std::sync::OnceLock<super::TerminalEvidence> = std::sync::OnceLock::new();
+        self.terminal_evidence
+            .as_deref()
+            .unwrap_or_else(|| EMPTY.get_or_init(Default::default))
+    }
+
+    pub(crate) fn terminal_evidence_mut(
+        &mut self,
+        _: &SealedWrite,
+    ) -> &mut super::TerminalEvidence {
+        self.terminal_evidence.get_or_insert_with(Box::default)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn terminal_evidence_for_test(&mut self) -> &mut super::TerminalEvidence {
+        self.terminal_evidence_mut(&SealedWrite::for_test())
+    }
+
+    /// Replace `stored`'s evidence with this record's own, recording an empty
+    /// one when it has none.
+    pub(crate) fn replace_terminal_evidence_of(&mut self, _: &SealedWrite, stored: Option<&Self>) {
+        if stored.is_some_and(Self::has_terminal_evidence) {
+            self.terminal_evidence.get_or_insert_with(Box::default);
+        }
+    }
+
+    pub(crate) fn has_terminal_evidence(&self) -> bool {
+        self.terminal_evidence.is_some()
     }
 
     pub(crate) fn has_cook_delivery(&self) -> bool {
@@ -1969,6 +1999,7 @@ impl AgentTaskRunRecord {
         if existing.candidate_acceptance.is_some() {
             self.candidate_acceptance = Some(Box::default());
         }
+        self.replace_terminal_evidence_of(write, Some(existing));
     }
 
     pub fn cook_workspace_binding(&self) -> Option<&super::CookWorkspaceBinding> {

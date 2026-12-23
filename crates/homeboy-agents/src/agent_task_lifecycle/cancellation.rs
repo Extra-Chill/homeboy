@@ -848,18 +848,25 @@ fn cancel_resolved_run_in_store(
                     pid,
                     homeboy_core::process::PROCESS_TREE_SIGTERM_GRACE,
                 )?;
-                let evidence = json!({
-                    "child_pid": pid,
-                    "signal": termination.signal,
-                    "signalled_pids": termination.signalled_pids,
-                    "killed_pids": termination.killed_pids,
-                    "surviving_pids": termination.surviving_pids,
-                });
-                record = annotate_stored_record(lifecycle_store, &record.run_id, |stored| {
-                    stored
-                        .ensure_metadata_object()
-                        .insert("detached_cook_handoff_cancellation".to_string(), evidence);
-                })?;
+                let evidence = super::DetachedHandoffCancellation {
+                    child_pid: pid,
+                    signal: termination.signal.to_string(),
+                    signalled_pids: termination.signalled_pids,
+                    killed_pids: termination.killed_pids,
+                    surviving_pids: termination.surviving_pids,
+                };
+                record = lifecycle_store
+                    .advance_when(
+                        &record.run_id,
+                        AgentTaskAdvance::RequestCancellation,
+                        |stored, write| {
+                            stored
+                                .terminal_evidence_mut(write)
+                                .detached_handoff_cancellation = Some(evidence.clone());
+                            true
+                        },
+                    )?
+                    .expect("detached child termination always prepares a transition");
             }
             homeboy_core::process::ProcessIdentityState::Dead => {}
             homeboy_core::process::ProcessIdentityState::IdentityMismatch
@@ -1227,6 +1234,9 @@ fn cancel_resolved_run_in_store(
                 phase.reconciliation.get_or_insert_with(|| json!({}))["reason"] =
                     json!("provider_launch_lost");
             }
+            if was_stale_running {
+                record.terminal_evidence_mut(write).cancelled_stale_running = true;
+            }
             let metadata = record.ensure_metadata_object();
             terminalize_running_provider_executions(metadata, &cancelled_at);
             let mut settled = current.cancellation().cloned().unwrap_or_default();
@@ -1272,12 +1282,6 @@ fn cancel_resolved_run_in_store(
                     settled.live = Some(evidence.clone());
                 }
                 LiveCancellationOutcome::NotRunning => {}
-            }
-            if was_stale_running {
-                metadata.insert(
-                    METADATA_KEY_CANCELLED_STALE_RUNNING.to_string(),
-                    json!(true),
-                );
             }
             Some(AgentTaskTransition::SettleCancellation {
                 prepared,

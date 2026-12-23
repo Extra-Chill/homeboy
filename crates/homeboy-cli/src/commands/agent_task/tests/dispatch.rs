@@ -2709,7 +2709,6 @@ fn fresh_cook_rederives_after_pre_artifact_interruption_in_registered_checkout()
         agent_task_lifecycle::rewrite_record_for_test(prior, |record| {
             record.set_state_for_test(RunExecutionState::Failed);
             record.lifecycle.execution.state = RunExecutionState::Failed.into();
-            record.metadata["terminal_failure_classification"] = json!("pre_artifact_interruption");
         })
         .unwrap();
         // The worktree is gone, but creation would still adopt its local ref.

@@ -1496,7 +1496,7 @@ fn execution_step_materialized_zero_execution_requeues_and_can_be_claimed_again(
         );
         let queued = store.read_record(child).unwrap();
         assert_eq!(queued.state(), RunExecutionState::Queued);
-        assert!(queued.metadata.get("interrupted_owner").is_none());
+        assert!(queued.terminal_evidence().interrupted_owner.is_none());
         assert_eq!(queued.provider_executions_consumed(), 0);
         assert_eq!(
             queued
@@ -1584,7 +1584,7 @@ fn execution_step_materialized_provider_progress_still_interrupts_owner() {
         );
         let record = store.read_record(child).unwrap();
         assert!(record.state().is_terminal());
-        assert!(record.metadata["interrupted_owner"].is_object());
+        assert!(record.terminal_evidence().interrupted_owner.is_some());
         assert!(
             serde_json::to_value(record.execution_scheduling()).unwrap()["runtime_deferred"]
                 .is_null()
@@ -1611,7 +1611,7 @@ fn execution_step_materialized_recovery_exhaustion_retains_interrupted_diagnosti
         consume_execution_terminal_in_store(&store, &delivery).unwrap();
         let record = store.read_record(child).unwrap();
         assert_eq!(record.state(), RunExecutionState::Failed);
-        assert!(record.metadata["interrupted_owner"].is_object());
+        assert!(record.terminal_evidence().interrupted_owner.is_some());
         assert!(
             serde_json::to_value(record.execution_scheduling()).unwrap()["runtime_deferred"]
                 .is_null()

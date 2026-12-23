@@ -182,9 +182,19 @@ fn bridge_reconciliation_recovers_mixed_runner_artifacts_for_local_promotion_ide
         let record =
             crate::agent_task_lifecycle::reconcile_status(run_id).expect("recovered status");
         assert_eq!(record.runner_id(), Some("homeboy-lab"));
-        assert_eq!(record.metadata["artifact_projection"]["status"], "pending");
+        assert!(matches!(
+            record.terminal_evidence().artifact_projection,
+            Some(crate::agent_task_lifecycle::ArtifactProjection::Pending(_))
+        ));
         assert_eq!(
-            record.metadata["artifact_projection"]["recovery_action"]["kind"],
+            record
+                .terminal_evidence()
+                .artifact_projection
+                .as_ref()
+                .and_then(|projection| projection.failure())
+                .expect("recoverable projection")
+                .recovery_action
+                .kind,
             "fetch_and_reconcile"
         );
 

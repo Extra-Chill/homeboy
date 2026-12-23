@@ -3461,8 +3461,11 @@ fn recovery_preserves_terminal_runner_identity_before_projecting_runner_artifact
         record.runner_job_id(),
         Some("00000000-0000-0000-0000-000000000123")
     );
-    assert_eq!(
-        record.metadata["artifact_projection"]["status"], "complete",
+    assert!(
+        matches!(
+            record.terminal_evidence().artifact_projection,
+            Some(crate::agent_task_lifecycle::ArtifactProjection::Complete)
+        ),
         "{:#}",
         record.metadata
     );
@@ -3660,7 +3663,10 @@ fn terminal_reconciliation_reuses_verified_directly_imported_artifact() {
         let record = lifecycle_store
             .read_record(&submitted.run_id)
             .expect("terminal record");
-        assert_eq!(record.metadata["artifact_projection"]["status"], "complete");
+        assert!(matches!(
+            record.terminal_evidence().artifact_projection,
+            Some(crate::agent_task_lifecycle::ArtifactProjection::Complete)
+        ));
         let artifact = homeboy_core::observation::runs_service::resolve_artifact_for_run(
             &store,
             &submitted.run_id,

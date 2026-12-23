@@ -908,14 +908,13 @@ fn project_terminal_runner_lifecycle_event_in_store(
     let projection_plan = aggregate_projection_plan_from_outcomes(&aggregate);
     record.verify_lab_placement_outcome()?;
     if disconnected_runner_recovery_available(record) {
-        let failure = lifecycle_store.prepare_transition(record, |record, write| {
-            record.retire_pre_execution_failure(write)
+        lifecycle_store.prepare_transition(record, |record, write| {
+            if let Some(failure) = record.retire_pre_execution_failure(write) {
+                record
+                    .terminal_evidence_mut(write)
+                    .recovered_controller_disconnect = Some(failure);
+            }
         });
-        if let Some(failure) = failure {
-            record
-                .ensure_metadata_object()
-                .insert("recovered_controller_disconnect".to_string(), failure);
-        }
     }
     // The aggregate is the task result. A successful enclosing daemon job only
     // proves transport completion, not task success.

@@ -150,6 +150,7 @@ mod cook_membership;
 mod cook_workspace_binding;
 mod retry_lineage;
 mod run_submission;
+mod terminal_evidence;
 pub use candidate_acceptance::{
     CandidateAcceptance, DispatchAcceptance, DispatchAcceptanceReceipt,
 };
@@ -176,7 +177,15 @@ pub use runner_continuation::{
 };
 pub use runner_exec::*;
 pub(crate) use runner_job_terminal::RunnerJobTerminal;
+pub(crate) use runner_phase::{
+    LabExecutionIdentity, LabPreExecutionCircuit, LostAcceptedRunnerJob, RemoteDispatchCommand,
+};
 pub use runner_phase::{LabRecordKind, ManagedRecovery, RunnerPhase};
+pub use terminal_evidence::{
+    ArtifactProjection, ArtifactProjectionFailure, ArtifactRecoveryAction,
+    DetachedHandoffCancellation, InterruptedCandidate, InterruptedOwner, PreExecutionRecovery,
+    TerminalEvidence,
+};
 pub(crate) use terminal_transition::{
     project_task_state, reset_for_requeue, set_run_state, settle_run, start_run,
     StateWriteAuthority,

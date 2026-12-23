@@ -43,6 +43,46 @@ pub struct RunnerPhase {
     /// Why reconciliation settled or changed the run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reconciliation: Option<Value>,
+    /// An identical Lab failure must not be replayed until its cause changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) lab_pre_execution_circuit: Option<LabPreExecutionCircuit>,
+    /// The accepted runner job no daemon generation knows any more.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) lost_accepted_runner_job: Option<LostAcceptedRunnerJob>,
+    /// The command whose remote dispatch returned a failed result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) remote_dispatch: Option<RemoteDispatchCommand>,
+    /// The current owner took a running run over from one that was gone.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) reclaimed_stale_running: bool,
+}
+
+/// The failure and execution identity of an open Lab circuit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LabPreExecutionCircuit {
+    pub(crate) fingerprint: String,
+    pub(crate) identity: LabExecutionIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LabExecutionIdentity {
+    pub(crate) runner_id: Option<String>,
+    pub(crate) runner_generation: String,
+    pub(crate) source_identity: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LostAcceptedRunnerJob {
+    pub(crate) runner_id: String,
+    pub(crate) runner_job_id: String,
+    pub(crate) checked_generations: usize,
+    pub(crate) safe_next_action: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RemoteDispatchCommand {
+    pub(crate) local_command: Vec<String>,
+    pub(crate) exit_code: i32,
 }
 
 /// Whether a record has nothing to store for its runner phase.

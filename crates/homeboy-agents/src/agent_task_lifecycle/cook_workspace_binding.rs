@@ -77,6 +77,24 @@ pub(crate) fn reject_retired_run_workspace_evidence(
             ],
         )?;
     }
+    // So does terminal evidence.
+    if !record.has_terminal_evidence() {
+        reject_retired_workspace_evidence(
+            &record.metadata,
+            run_id,
+            &[
+                "interrupted_owner",
+                "terminal_phase",
+                "terminal_failure_classification",
+                "stop_reason",
+                "artifact_projection",
+                "recovered_controller_disconnect",
+                "pre_execution_recovery",
+                "cancelled_stale_running",
+                "detached_cook_handoff_cancellation",
+            ],
+        )?;
+    }
     Ok(())
 }
 

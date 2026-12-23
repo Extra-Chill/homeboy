@@ -31,37 +31,34 @@ fn recovery_step_outcome_survives_compact_status() {
     assert_eq!(compact["blocker"]["message"], "free-space reserve");
 }
 
-/// An interrupted owner without a recorded stop reason still reports
-/// truthfully whether a provider ever started.
+/// An interrupted owner is reported with the stop reason the run recorded.
 #[test]
-fn interrupted_owner_fallback_reports_zero_execution_before_provider_start() {
+fn interrupted_owner_diagnostic_reports_the_recorded_stop_reason() {
     crate::test_support::with_isolated_home(|_| {
         use homeboy::agents::agent_task_lifecycle::{
             exact_record, rewrite_record_for_test, seed_status_purity_fixtures_for_test,
+            InterruptedCandidate, InterruptedOwner,
         };
         seed_status_purity_fixtures_for_test().unwrap();
         let run_id = "purity-queued";
-        for (consumed, expected) in [
-            (
-                0,
-                "local Cook observer was interrupted before the provider started; no work was produced",
-            ),
-            (
-                1,
-                "local Cook observer was interrupted during provider execution",
-            ),
-        ] {
-            rewrite_record_for_test(run_id, |record| {
-                record.metadata["interrupted_owner"] =
-                    json!({ "provider_executions_consumed": consumed });
-            })
-            .unwrap();
-            let diagnostic =
-                super::persisted_cook_failure_diagnostic(&exact_record(run_id).unwrap())
-                    .expect("interrupted owner diagnostic");
-            assert_eq!(diagnostic.class, "interrupted_owner");
-            assert_eq!(diagnostic.message, expected);
-        }
+        let stop_reason = "local Cook observer was interrupted during provider execution";
+        rewrite_record_for_test(run_id, |record| {
+            record.terminal_evidence_for_test().interrupted_owner = Some(InterruptedOwner {
+                schema: "homeboy/agent-task-interrupted-owner/v1".to_string(),
+                cause: "observer_interrupted_during_provider_execution".to_string(),
+                stop_reason: stop_reason.to_string(),
+                provider_executions_consumed: 1,
+                provider_budget_consumed: true,
+                in_flight_work_may_be_duplicated: true,
+                candidate_status: InterruptedCandidate::Unavailable,
+            });
+        })
+        .unwrap();
+        let diagnostic = super::persisted_cook_failure_diagnostic(&exact_record(run_id).unwrap())
+            .expect("interrupted owner diagnostic");
+        assert_eq!(diagnostic.class, "interrupted_owner");
+        assert_eq!(diagnostic.message, stop_reason);
+        assert_eq!(diagnostic.data["provider_executions_consumed"], 1);
     });
 }
 

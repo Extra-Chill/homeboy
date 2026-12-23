@@ -697,23 +697,13 @@ pub(super) fn persisted_cook_failure_diagnostic(
             }),
         });
     }
-    if let Some(failure) = record.metadata.get("interrupted_owner") {
+    if let Some(failure) = &record.terminal_evidence().interrupted_owner {
         return Some(CollectedDiagnostic {
             task_id: "controller".to_string(),
             class: "interrupted_owner".to_string(),
-            message: failure
-                .get("stop_reason")
-                .and_then(Value::as_str)
-                .unwrap_or_else(|| {
-                    agent_task_lifecycle::interrupted_owner_stop_reason(
-                        failure["provider_executions_consumed"]
-                            .as_u64()
-                            .unwrap_or(1),
-                    )
-                })
-                .to_string(),
+            message: failure.stop_reason.clone(),
             source: "interrupted_owner".to_string(),
-            data: failure.clone(),
+            data: json!(failure),
         });
     }
     if let Some(failure) = record.execution_step_failure() {
