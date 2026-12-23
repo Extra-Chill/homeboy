@@ -488,10 +488,8 @@ fn changed_since_file_count(comp: &PositionalComponentArgs, git_ref: &str) -> Op
         homeboy::core::component::TargetSpec::new(comp.component.as_deref(), comp.path.as_deref()),
     )
     .ok()
-    .and_then(|target| {
-        git::get_files_changed_since(&target.source_path.to_string_lossy(), git_ref).ok()
-    })
-    .map(|files| files.len());
+    .and_then(|target| git::get_changes_since(&target.source_path.to_string_lossy(), git_ref).ok())
+    .map(|changes| changes.files().len());
     counts.lock().ok()?.insert(key, count);
     count
 }
@@ -529,12 +527,15 @@ enum ReviewStageRun {
 struct ReviewExecutionContext {
     scope: String,
     changed_file_count: Option<usize>,
-    precomputed_changed_files: Option<Vec<String>>,
+    precomputed_changed_files: Option<git::ChangeSet>,
 }
 
 impl ReviewExecutionContext {
-    fn precomputed_changed_files(&self) -> Option<&[String]> {
-        self.precomputed_changed_files.as_deref()
+    /// The changed files whose new content the release guards can inspect.
+    fn lintable_changed_files(&self) -> Option<Vec<String>> {
+        self.precomputed_changed_files
+            .as_ref()
+            .map(git::ChangeSet::lintable_paths)
     }
 }
 
@@ -1728,10 +1729,10 @@ fn manual_changelog_edit(
     component: &homeboy::core::component::Component,
     review_context: &ReviewExecutionContext,
 ) -> Option<changelog::ChangelogGuardViolation> {
-    let changed_files = review_context.precomputed_changed_files()?;
+    let changed_files = review_context.lintable_changed_files()?;
     changelog::detect_manual_changelog_edit(
         component.changelog_target.as_deref(),
-        changed_files,
+        &changed_files,
         component.release.allow_manual_changelog_edits,
         None,
     )
@@ -1741,11 +1742,12 @@ fn guarded_review_lint_scope(
     component: &homeboy::core::component::Component,
     args: &lint::LintArgs,
     diff_head: Option<&str>,
-) -> homeboy::core::Result<Option<Vec<String>>> {
-    let changed_files = resolve_review_scope(&args.changed, &component.local_path, diff_head)?;
-    let Some(changed_files) = changed_files else {
+) -> homeboy::core::Result<Option<git::ChangeSet>> {
+    let Some(changes) = resolve_review_scope(&args.changed, &component.local_path, diff_head)?
+    else {
         return Ok(None);
     };
+    let changed_files = changes.lintable_paths();
     if let Some(violation) = changelog::detect_manual_changelog_edit(
         component.changelog_target.as_deref(),
         &changed_files,
@@ -1778,7 +1780,7 @@ fn guarded_review_lint_scope(
             None,
         ));
     }
-    Ok(Some(changed_files))
+    Ok(Some(changes))
 }
 
 fn manual_release_owned_mutations(
@@ -1787,14 +1789,14 @@ fn manual_release_owned_mutations(
     args: &ReviewArgs,
     review_context: &ReviewExecutionContext,
 ) -> Vec<version::ReleaseOwnedMutationViolation> {
-    let Some(changed_files) = review_context.precomputed_changed_files() else {
+    let Some(changed_files) = review_context.lintable_changed_files() else {
         return Vec::new();
     };
     release_owned_mutations_for_scope(
         component,
         source_path,
         &args.changed,
-        changed_files,
+        &changed_files,
         Some("HEAD"),
     )
 }
@@ -1870,16 +1872,18 @@ fn resolve_review_scope(
     changed: &ChangedScopeArgs,
     source_path: &str,
     diff_head: Option<&str>,
-) -> homeboy::core::Result<Option<Vec<String>>> {
-    if let Some(files) = changed.resolve()? {
-        return Ok(Some(files));
+) -> homeboy::core::Result<Option<git::ChangeSet>> {
+    if let Some(changes) = changed.resolve()? {
+        return Ok(Some(changes));
     }
     match (changed.changed_since(), diff_head, changed.changed_only) {
         (Some(base), Some(head), _) => {
-            git::get_committed_files_changed_between(source_path, base, head).map(Some)
+            git::get_committed_changes_between(source_path, base, head).map(Some)
         }
-        (Some(base), None, _) => git::get_files_changed_since(source_path, base).map(Some),
-        (None, _, true) => git::get_dirty_files(source_path).map(Some),
+        (Some(base), None, _) => git::get_changes_since(source_path, base).map(Some),
+        // Only lint scopes to the working tree, and it takes every dirty path.
+        (None, _, true) => git::get_dirty_files(source_path)
+            .map(|files| Some(git::ChangeSet::from_edited_paths(files))),
         _ => Ok(None),
     }
 }
@@ -1907,7 +1911,9 @@ fn preflight_review_scope(
         let diff_head = super::utils::args::gate_diff_head();
         let precomputed_changed_files =
             resolve_review_scope(&changed, &source_path, diff_head.as_deref())?;
-        let changed_file_count = precomputed_changed_files.as_ref().map(Vec::len);
+        let changed_file_count = precomputed_changed_files
+            .as_ref()
+            .map(|changes| changes.files().len());
 
         Ok(ReviewExecutionContext {
             scope,
@@ -1972,9 +1978,7 @@ fn build_lint_args(args: &ReviewArgs, review_context: &ReviewExecutionContext) -
             lab: LabChangedScopeArgs {
                 since: ChangedSinceArgs {
                     changed_since: args.changed.changed_since().map(str::to_string),
-                    precomputed_changed_files: review_context
-                        .precomputed_changed_files()
-                        .map(<[String]>::to_vec),
+                    precomputed_changed_files: review_context.precomputed_changed_files.clone(),
                 },
                 lab_changed_files_json: None,
             },
@@ -2008,9 +2012,7 @@ fn build_test_args(args: &ReviewArgs, review_context: &ReviewExecutionContext) -
         changed: LabChangedScopeArgs {
             since: ChangedSinceArgs {
                 changed_since: args.changed.changed_since().map(str::to_string),
-                precomputed_changed_files: review_context
-                    .precomputed_changed_files()
-                    .map(<[String]>::to_vec),
+                precomputed_changed_files: review_context.precomputed_changed_files.clone(),
             },
             lab_changed_files_json: None,
         },
@@ -2695,25 +2697,50 @@ mod tests {
         let review_context = ReviewExecutionContext {
             scope: "changed-since".to_string(),
             changed_file_count: Some(1),
-            precomputed_changed_files: Some(vec!["src/lib.rs".to_string()]),
+            precomputed_changed_files: Some(git::ChangeSet::from_edited_paths([
+                "src/lib.rs".to_string()
+            ])),
         };
 
         let lint_args = build_lint_args(&args, &review_context);
 
         assert_eq!(lint_args.changed.changed_since(), Some("origin/main"));
         assert_eq!(
-            lint_args
-                .changed
-                .lab
-                .since
-                .precomputed_changed_files
-                .as_deref(),
-            Some(&["src/lib.rs".to_string()][..])
+            lint_args.changed.lab.since.precomputed_changed_files,
+            review_context.precomputed_changed_files
         );
         assert!(
             !lint_args.should_use_self_check_dispatch(),
             "review-scoped lint must run the main lint workflow, not full self-check scripts"
         );
+    }
+
+    /// The umbrella review resolves one change set for both stages. Counting only
+    /// lintable files would skip a change that only deletes or renames (#21195).
+    #[test]
+    fn review_scope_hands_deletions_to_the_test_stage() {
+        use homeboy_test_support::git::run as git_run;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        git_run(root, &["init", "-q"]);
+        git_run(root, &["config", "user.email", "test@example.com"]);
+        git_run(root, &["config", "user.name", "Test"]);
+        std::fs::write(dir.path().join("check.sh"), "#!/bin/sh\n").unwrap();
+        git_run(root, &["add", "."]);
+        git_run(root, &["commit", "-qm", "base"]);
+        git_run(root, &["rm", "-q", "check.sh"]);
+        git_run(root, &["commit", "-qm", "delete script"]);
+        let mut args = review_args_fixture();
+        args.changed.lab.since.changed_since = Some("HEAD~1".to_string());
+
+        let context =
+            preflight_review_scope(&args.changed, root, ReviewPreflightDeadline::start()).unwrap();
+
+        assert_eq!(context.changed_file_count, Some(1));
+        let test_changes = build_test_args(&args, &context).changed.resolve().unwrap();
+        assert_eq!(test_changes.unwrap().all_paths(), ["check.sh"]);
+        assert_eq!(context.lintable_changed_files(), Some(Vec::new()));
     }
 
     #[test]
@@ -2802,7 +2829,9 @@ mod tests {
         let review_context = ReviewExecutionContext {
             scope: "changed-since".to_string(),
             changed_file_count: Some(1),
-            precomputed_changed_files: Some(vec!["CHANGELOG.md".to_string()]),
+            precomputed_changed_files: Some(git::ChangeSet::from_edited_paths([
+                "CHANGELOG.md".to_string()
+            ])),
         };
         let mut component = homeboy::core::component::Component {
             changelog_target: Some("CHANGELOG.md".to_string()),
@@ -2823,7 +2852,9 @@ mod tests {
     fn direct_review_lint_rejects_a_manual_changelog_edit_before_ci_execution() {
         let mut args = lint::LintArgs::for_test("fixture", ".");
         args.changed.lab.since.precomputed_changed_files =
-            Some(vec!["docs/changelog.md".to_string()]);
+            Some(git::ChangeSet::from_edited_paths([
+                "docs/changelog.md".to_string()
+            ]));
         let component = homeboy::core::component::Component {
             local_path: ".".to_string(),
             changelog_target: Some("docs/changelog.md".to_string()),

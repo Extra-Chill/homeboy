@@ -50,9 +50,10 @@ mod operation_tests;
 
 pub use baseline_run::{run_against_base, BaselineRunOutput};
 pub use changes::{
-    base_advance_warning, discard_worktree_changes, get_committed_files_changed_between, get_diff,
-    get_dirty_files, get_files_changed_since, get_range_diff, get_uncommitted_changes,
-    resolve_merge_base, UncommittedChanges, CHANGED_SINCE_REF_UNRESOLVED,
+    base_advance_warning, discard_worktree_changes, get_changes_since,
+    get_committed_changes_between, get_diff, get_dirty_files, get_range_diff,
+    get_uncommitted_changes, resolve_merge_base, ChangeSet, ChangedFile, ChangedFileState,
+    UncommittedChanges, CHANGED_SINCE_REF_UNRESOLVED,
 };
 pub use combined_release::{combined_release_message, CombinedRelease};
 pub use commits::{

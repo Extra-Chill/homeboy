@@ -9,6 +9,7 @@ use homeboy_core::engine::run_dir::RunDir;
 use homeboy_core::extension::component_script::{
     run_component_scripts, run_component_scripts_with_env, run_component_scripts_with_run_dir,
 };
+use homeboy_core::git::ChangeSet;
 use homeboy_core::test_support::{with_isolated_home, GitFixture};
 use homeboy_extension_contract::ExtensionCapability;
 
@@ -560,10 +561,10 @@ fn changed_wordpress_php_smoke_test_executes_with_generic_result_adapter() {
 
         let mut args = test_command_args(dir.path());
         args.changed.since.changed_since = Some("HEAD".to_string());
-        args.changed.since.precomputed_changed_files = Some(vec![
+        args.changed.since.precomputed_changed_files = Some(ChangeSet::from_edited_paths([
             "src/patterns.php".to_string(),
             "tests/patterns/patterns-ability-smoke.php".to_string(),
-        ]);
+        ]));
         let (output, exit_code) = run_test(args).expect("extension test should run");
 
         assert_eq!(exit_code, 0);
@@ -633,11 +634,11 @@ fn changed_nested_extension_js_smokes_use_component_relative_exclusive_route() {
 
         let mut args = test_command_args(&extension_root);
         args.changed.since.changed_since = Some("HEAD".to_string());
-        args.changed.since.precomputed_changed_files = Some(vec![
+        args.changed.since.precomputed_changed_files = Some(ChangeSet::from_edited_paths([
             "wordpress/tests/wp-codebox-database-service-smoke.mjs".to_string(),
             "wordpress/tests/wp-codebox-phpunit-aggregate-smoke.mjs".to_string(),
             "wordpress/tests/wp-codebox-phpunit-multisite-smoke.mjs".to_string(),
-        ]);
+        ]));
         let (output, exit_code) = run_test(args).expect("JS smoke route should run");
 
         assert_eq!(exit_code, 0);
@@ -693,8 +694,9 @@ fn successful_selected_test_without_result_evidence_fails_closed() {
 
         let mut args = test_command_args(dir.path());
         args.changed.since.changed_since = Some("origin/main".to_string());
-        args.changed.since.precomputed_changed_files =
-            Some(vec!["tests/generic-smoke.php".to_string()]);
+        args.changed.since.precomputed_changed_files = Some(ChangeSet::from_edited_paths([
+            "tests/generic-smoke.php".to_string(),
+        ]));
         let (output, exit_code) = run_test(args).expect("extension test should run");
 
         assert_eq!(exit_code, 1);

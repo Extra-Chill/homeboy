@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use homeboy_core::error::{Error, Result};
+use homeboy_core::git::{ChangedFile, ChangedFileState};
 use homeboy_engine_primitives::test_path::is_test_path;
 pub use homeboy_extension_contract::test_workflow::{
     ChangeType, DriftReport, DriftedTest, ProductionChange,
@@ -192,7 +193,7 @@ fn get_file_diff(root: &Path, since: &str, file: &str) -> Result<String> {
 ///
 /// `git diff <base> -- <file>` compares the merge base to the working tree,
 /// so drift extraction sees committed, staged, and unstaged edits. This keeps
-/// it aligned with `git::get_files_changed_since`, which already includes
+/// it aligned with `git::get_changes_since`, which already includes
 /// dirty files in changed-since scopes.
 fn merge_base(root: &Path, since: &str) -> Result<String> {
     let output = crate::git::run_git_output(root.as_ref(), &["merge-base", since, "HEAD"], "git")
@@ -581,6 +582,10 @@ impl DriftOptions {
     }
 
     /// The one answer to how a change to `path` can affect tests.
+    ///
+    /// Deleting or renaming a file is a change like any other: a test can depend
+    /// on the old path, and nothing shows that one still covers what moved. So a
+    /// deleted path and both sides of a rename get the answer an edit would.
     pub fn change_effect(&self, path: &str) -> ChangeEffect {
         if is_documentation_path(path) {
             return ChangeEffect::Documentation;
@@ -685,17 +690,23 @@ fn defined_symbol_delta(file: &str, diff: &str) -> FileSymbolDelta {
 /// and remains so after. A pure move need not trigger a full-suite fallback
 /// because there is no new untested surface to cover. (#8927)
 ///
-/// Returns the subset of `source_files` that are coverage-neutral relocations —
+/// Returns the subset of `changed_files` that are coverage-neutral relocations —
 /// every symbol they removed reappears (added) in another changed source file,
 /// and every symbol they added arrived (removed) from another changed source
 /// file, with no net-new or net-deleted defined symbols. Files with any
 /// non-relocation symbol change are excluded (they may need test coverage).
+///
+/// Only a move between files that both remain counts. A deleted or renamed file
+/// takes its path away as well, which includes, module declarations, and
+/// autoloaders may name.
 pub fn relocation_only_source_files(
     opts: &DriftOptions,
-    source_files: &[String],
+    changed_files: &[ChangedFile],
 ) -> BTreeSet<String> {
-    let files: Vec<&String> = source_files
+    let files: Vec<&String> = changed_files
         .iter()
+        .filter(|file| file.state == ChangedFileState::Edited)
+        .map(|file| &file.path)
         .filter(|file| !is_test_path(file) && opts.change_effect(file) == ChangeEffect::Source)
         .collect();
 
@@ -881,14 +892,14 @@ fn find_drift_references(
 
 #[cfg(test)]
 fn detect_drift_since_for_test(component: &str, opts: &DriftOptions) -> Result<DriftReport> {
-    let changed =
-        homeboy_core::git::get_files_changed_since(&opts.root.to_string_lossy(), &opts.since)?;
-    detect_drift_for_changed_files(component, opts, &changed)
+    let changed = homeboy_core::git::get_changes_since(&opts.root.to_string_lossy(), &opts.since)?;
+    detect_drift_for_changed_files(component, opts, &changed.all_paths())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use homeboy_core::git::ChangeSet;
 
     use crate::test_support::run_git_command as run_git;
 
@@ -1045,7 +1056,7 @@ mod tests {
 
         let relocated = relocation_only_source_files(
             &opts,
-            &["src/source.rs".to_string(), "src/dest.rs".to_string()],
+            ChangeSet::from_edited_paths(["src/source.rs".into(), "src/dest.rs".into()]).files(),
         );
 
         assert!(
@@ -1098,7 +1109,7 @@ mod tests {
 
         let relocated = relocation_only_source_files(
             &opts,
-            &["src/source.rs".to_string(), "src/dest.rs".to_string()],
+            ChangeSet::from_edited_paths(["src/source.rs".into(), "src/dest.rs".into()]).files(),
         );
 
         assert!(
