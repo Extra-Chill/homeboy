@@ -16890,6 +16890,8 @@ fn green_cook_with_missing_review_runs_review_continuation_or_stops_review_missi
         ("empty", serde_json::json!({})),
         // #20972: the continuation is a provider session on this host.
         ("denied", test_review_form_outputs()),
+        // #21118: a read-only turn cannot vouch for a stopped agent's diff.
+        ("unconfirmed", test_review_form_outputs()),
     ] {
         homeboy_core::test_support::with_isolated_home(|_| {
             let cook_id = format!("cook-20482-{case}");
@@ -16900,7 +16902,12 @@ fn green_cook_with_missing_review_runs_review_continuation_or_stops_review_missi
             options.identity.initial_run_id = run_id.clone();
             options.identity.initial_plan.tasks[0].executor.model =
                 Some("fixture-model".to_string());
-            options.finalization.title = String::new();
+            // A title chosen before the run does not confirm its candidate.
+            options.finalization.title = if case == "unconfirmed" {
+                "fix(selector): chosen at submission".to_string()
+            } else {
+                String::new()
+            };
             persist_initial_recipe(&options).expect("persist recipe");
             agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(&run_id))
                 .expect("submit run");
@@ -16918,6 +16925,21 @@ fn green_cook_with_missing_review_runs_review_continuation_or_stops_review_missi
                 &target.path().join("candidate.patch"),
                 "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n",
             );
+            if case == "unconfirmed" {
+                let store = test_lifecycle_store();
+                let plan = store.read_controller_plan(&run_id).unwrap();
+                let mut aggregate = store.read_aggregate(&run_id).unwrap();
+                let outcome = &mut aggregate.outcomes[0];
+                outcome.metadata["timeout_recovery"] = serde_json::json!({ "incomplete": true });
+                outcome
+                    .diagnostics
+                    .push(crate::agent_task::AgentTaskDiagnostic {
+                        class: crate::agent_task_provider::TOOL_CALL_IN_FLIGHT.to_string(),
+                        message: "tool call in flight (900 ms): cargo test".to_string(),
+                        data: serde_json::json!({}),
+                    });
+                agent_task_lifecycle::record_run_aggregate(&run_id, &plan, &aggregate).unwrap();
+            }
             let applied = promotion_with_existing_path(&run_id, target.path());
             agent_task_lifecycle::record_promotion(
                 &run_id,
@@ -16947,8 +16969,8 @@ fn green_cook_with_missing_review_runs_review_continuation_or_stops_review_missi
             );
 
             let requests = requests.lock().unwrap();
-            if case == "denied" {
-                assert!(requests.is_empty(), "no provider runs on a denying host");
+            if matches!(case, "denied" | "unconfirmed") {
+                assert!(requests.is_empty(), "{case}: no provider runs");
             } else {
                 assert_eq!(requests.len(), 1, "{case}: one review-only continuation");
                 let review = &requests[0];
@@ -16990,11 +17012,31 @@ fn green_cook_with_missing_review_runs_review_continuation_or_stops_review_missi
                     let message = refusal["message"].as_str().unwrap_or_default();
                     assert!(
                         message.contains("review_missing")
-                            && message.contains("homeboy agent-task recover <ID>")
+                            && message.contains("homeboy agent-task recover ")
                             && !message.contains("needs a conventional commit subject"),
                         "{refusal}"
                     );
                     assert!(!performer.created.get(), "no PR without a review");
+                    if case == "unconfirmed" {
+                        assert!(
+                            message.contains("cargo test") && message.contains("--title"),
+                            "{refusal}"
+                        );
+                        let (report, exit_code) = crate::agent_task_service::recover_cook(
+                            &cook_id,
+                            crate::agent_task_service::CookRecoveryRequest {
+                                publish: crate::agent_task_service::CookPublishRequest {
+                                    title: Some("fix(selector): read by an operator".into()),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                            &performer,
+                        )
+                        .expect("recover --title publishes");
+                        assert_eq!(exit_code, 0, "{:?}", report.failure);
+                        assert!(performer.created.get());
+                    }
                 }
             }
         });

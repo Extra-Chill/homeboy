@@ -408,7 +408,7 @@ impl AgentTaskScheduleSupport {
             if !expired || task.timeout_cancel_requested {
                 continue;
             }
-            task.cancellation.cancel();
+            task.cancellation.expire();
             task.timeout_cancel_requested = true;
             events.push(event(
                 &task.task_id,
