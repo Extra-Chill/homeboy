@@ -7294,7 +7294,10 @@ mod tests {
 
         // The projection owns its status; the continuation names only why
         // scheduling stopped.
-        assert_eq!(record.metadata["artifact_projection"]["status"], "failed");
+        assert!(matches!(
+            record.terminal_evidence().artifact_projection,
+            Some(crate::agent_task_lifecycle::ArtifactProjection::Failed(_))
+        ));
         assert!(matches!(
             record
                 .cook_continuation()

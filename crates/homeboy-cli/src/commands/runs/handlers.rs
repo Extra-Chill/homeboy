@@ -361,7 +361,7 @@ fn run_command_contains(run: &RunRecord, needle: &str) -> bool {
             run,
             &[
                 "/agent_task_run/metadata/remote_command",
-                "/agent_task_run/metadata/local_command",
+                "/agent_task_run/runner_phase/remote_dispatch/local_command",
                 "/agent_task_run/metadata/command",
                 "/remote_command",
             ],

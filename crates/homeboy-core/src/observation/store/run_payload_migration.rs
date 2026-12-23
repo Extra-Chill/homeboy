@@ -1,8 +1,9 @@
 //! v32 data repairs: rewrite legacy attempt payloads (4), then drop dead
 //! runner execution event arrays (5), then move Cook identity into the typed
 //! `cook_membership` field (6), submission identity into `submission` (7),
-//! Cook delivery into `cook_delivery` (8) and the evidence accepting a candidate
-//! depends on into `candidate_acceptance` (9).
+//! Cook delivery into `cook_delivery` (8), the evidence accepting a candidate
+//! depends on into `candidate_acceptance` (9) and what ending or recovering a run
+//! left behind into `terminal_evidence` (10).
 
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -20,7 +21,8 @@ const RUNNER_EVENTS_VERSION: i64 = 5;
 const COOK_MEMBERSHIP_VERSION: i64 = 6;
 const SUBMISSION_VERSION: i64 = 7;
 const DELIVERY_VERSION: i64 = 8;
-pub(super) const REPAIRED_VERSION: i64 = 9;
+const ACCEPTANCE_VERSION: i64 = 9;
+pub(super) const REPAIRED_VERSION: i64 = 10;
 const LEGACY_EVENTS: &str = "runner_job_events";
 const TERMINAL: &str = "runner_job_terminal";
 const RUN: &str = "$.agent_task_run";
@@ -46,6 +48,27 @@ const ACCEPTANCE_KEYS: [(&str, &str); 3] = [
     ("candidate_adoption_replacements", "adoption_replacements"),
     ("candidate_preserved", "candidate_preserved"),
     ("cook_dispatch_acceptance_receipts", "dispatch_receipts"),
+];
+/// Run metadata keys and the `terminal_evidence` field that replaced each. An
+/// interrupted owner was also copied into `INTERRUPTED_OWNER_COPIES`.
+const EVIDENCE_KEYS: [(&str, &str); 6] = [
+    ("interrupted_owner", "interrupted_owner"),
+    ("artifact_projection", "artifact_projection"),
+    (
+        "recovered_controller_disconnect",
+        "recovered_controller_disconnect",
+    ),
+    ("pre_execution_recovery", "pre_execution_recovery"),
+    ("cancelled_stale_running", "cancelled_stale_running"),
+    (
+        "detached_cook_handoff_cancellation",
+        "detached_handoff_cancellation",
+    ),
+];
+const INTERRUPTED_OWNER_COPIES: [(&str, &str); 3] = [
+    ("terminal_phase", "interrupted_owner"),
+    ("terminal_failure_classification", "interrupted_owner"),
+    ("stop_reason", "interrupted_owner"),
 ];
 /// SQL for a typed field of the run document `new`, which replaces `old`.
 type Restore = fn(&str, &str) -> String;
@@ -88,12 +111,21 @@ impl ObservationStore {
         self.migrate_run_payload_batches(DELIVERY_VERSION, "agent-task", |document| {
             self.move_whole(document, "cook_delivery", &DELIVERY_KEYS, cook_delivery_sql)
         })?;
-        self.migrate_run_payload_batches(REPAIRED_VERSION, "agent-task", |document| {
+        self.migrate_run_payload_batches(ACCEPTANCE_VERSION, "agent-task", |document| {
             self.move_whole(
                 document,
                 "candidate_acceptance",
                 &ACCEPTANCE_KEYS,
                 candidate_acceptance_sql,
+            )
+        })?;
+        let evidence = [&EVIDENCE_KEYS[..], &INTERRUPTED_OWNER_COPIES[..]].concat();
+        self.migrate_run_payload_batches(REPAIRED_VERSION, "agent-task", |document| {
+            self.move_whole(
+                document,
+                "terminal_evidence",
+                &evidence,
+                terminal_evidence_sql,
             )
         })
     }
@@ -365,11 +397,12 @@ fn may_have_older_process(record: &Value) -> bool {
 /// repaired stores carry these triggers. They can go once no process that old
 /// can still be writing.
 fn typed_field_triggers() -> String {
-    let fields: [(&str, Restore); 4] = [
+    let fields: [(&str, Restore); 5] = [
         ("cook_membership", cook_membership_sql),
         ("submission", submission_sql),
         ("cook_delivery", cook_delivery_sql),
         ("candidate_acceptance", candidate_acceptance_sql),
+        ("terminal_evidence", terminal_evidence_sql),
     ];
     let mut triggers = String::new();
     for (field, restore) in fields {
@@ -609,6 +642,95 @@ fn candidate_acceptance_sql(new: &str, old: &str) -> String {
         },
     });
     moved_keys_sql(new, old, "candidate_acceptance", &columns)
+}
+
+/// SQL for the `terminal_evidence` of the run document `new`, which replaces
+/// `old`.
+fn terminal_evidence_sql(new: &str, old: &str) -> String {
+    let kind =
+        |path: &str| format!("COALESCE(json_type({new}, '{RUN}.metadata.{path}'), 'absent')");
+    let value = |path: &str| format!("json_extract({new}, '{RUN}.metadata.{path}')");
+    let texts = |key: &str, fields: &[&str]| {
+        let checks: Vec<_> = fields
+            .iter()
+            .map(|field| format!("{} = 'text'", kind(&format!("{key}.{field}"))))
+            .collect();
+        checks.join(" AND ")
+    };
+    let flag = |path: &str| format!("{} IN ('true', 'false')", kind(path));
+    let pids = |path: &str, kinds: &str| {
+        format!(
+            "{} IN ({kinds}) AND NOT EXISTS (
+               SELECT 1 FROM json_each({new}, '{RUN}.metadata.{path}') AS pid
+               WHERE pid.type <> 'integer' OR pid.value NOT BETWEEN 0 AND {})",
+            kind(path),
+            u32::MAX
+        )
+    };
+    let columns = EVIDENCE_KEYS.map(|(key, field)| MovedKey {
+        key,
+        field,
+        value: json_text(new, &format!("{RUN}.metadata.{key}")),
+        readable: match key {
+            "interrupted_owner" => format!(
+                "{} AND {} IN ('harvested', 'unavailable') AND {} AND {}
+                 AND {} = 'integer' AND {} >= 0",
+                texts(key, &["schema", "cause", "stop_reason", "candidate_status"]),
+                value("interrupted_owner.candidate_status"),
+                flag("interrupted_owner.provider_budget_consumed"),
+                flag("interrupted_owner.in_flight_work_may_be_duplicated"),
+                kind("interrupted_owner.provider_executions_consumed"),
+                value("interrupted_owner.provider_executions_consumed"),
+            ),
+            "artifact_projection" => format!(
+                "({status} IS 'complete' OR ({status} IN ('pending', 'failed') AND {}))",
+                texts(
+                    key,
+                    &["error", "recovery_action.kind", "recovery_action.command"]
+                ),
+                status = value("artifact_projection.status"),
+            ),
+            "recovered_controller_disconnect" => format!("{} = 'object'", kind(key)),
+            "pre_execution_recovery" => texts(key, &["schema", "reason", "recovered_at"]),
+            "cancelled_stale_running" => flag(key),
+            _ => format!(
+                "{} AND {} = 'integer' AND {} BETWEEN 0 AND {} AND {} AND {} AND {}",
+                texts(key, &["signal"]),
+                kind("detached_cook_handoff_cancellation.child_pid"),
+                value("detached_cook_handoff_cancellation.child_pid"),
+                u32::MAX,
+                pids(
+                    "detached_cook_handoff_cancellation.signalled_pids",
+                    "'array'"
+                ),
+                pids(
+                    "detached_cook_handoff_cancellation.killed_pids",
+                    "'array', 'absent'"
+                ),
+                pids(
+                    "detached_cook_handoff_cancellation.surviving_pids",
+                    "'array', 'absent'"
+                ),
+            ),
+        },
+    });
+    // A copy that says something else is a fact this cannot place.
+    let copies = INTERRUPTED_OWNER_COPIES.map(|(copy, _)| {
+        let owner = if copy == "stop_reason" {
+            value("interrupted_owner.stop_reason")
+        } else {
+            format!(
+                "CASE WHEN {} = 'object' THEN 'interrupted_owner' END",
+                kind("interrupted_owner")
+            )
+        };
+        format!("({0} IS NULL OR {0} IS {owner})", value(copy))
+    });
+    format!(
+        "(CASE WHEN json_type({old}, '{RUN}.terminal_evidence') IS 'object' OR ({}) THEN {} END)",
+        copies.join(" AND "),
+        moved_keys_sql(new, old, "terminal_evidence", &columns)
+    )
 }
 
 /// One metadata key moving into a field of a typed object: SQL for the value it

@@ -103,32 +103,21 @@ annotation terminal_json_result
 annotation unavailable_reason
 annotation visibility
 decisional active_provider
-decisional artifact_projection
-decisional cancelled_stale_running
 decisional control_plane
 decisional cook_operation_claims
 decisional cook_progress
 decisional current_phase
-decisional detached_cook_handoff_cancellation
-decisional exit_code
 decisional explicit_cwd_cleanliness_admission
 decisional fresh_attempt_workspace_reset
 decisional gate_guided_attempt_workspace
-decisional interrupted_owner
-decisional lab_pre_execution_circuit
-decisional local_command
 decisional local_provider_ownership
-decisional lost_accepted_runner_job
 decisional managed_service_supervisor
 decisional materialization_execution_ids
 decisional materialization_owner
 decisional materialization_resume
-decisional pre_execution_recovery
 decisional provider_rotation
 decisional provider_run_ids
 decisional provider_state
-decisional reclaimed_stale_running
-decisional recovered_controller_disconnect
 decisional remote_plan_path
 decisional runner_availability
 decisional runner_execution_context
@@ -137,9 +126,6 @@ decisional runner_job_last_seen_at
 decisional runner_queue
 decisional source_checkout
 decisional source_snapshot
-decisional stop_reason
-decisional terminal_failure_classification
-decisional terminal_phase
 decisional worktree_provision
 other acceptance AgentTaskPlan
 other agent_task_terminal_state observation::RunRecord
@@ -163,6 +149,7 @@ other cook_timeout_overrides AgentTaskPlan
 other execution_provider observation::RunRecord
 other executor AgentTaskOutcome
 other executor_artifact_finalized AgentTaskArtifact
+other exit_code AgentTaskOutcome
 other expected_artifacts AgentTaskOutcome
 other fanout AgentTaskPlan
 other gate_contract_validation AgentTaskPlan
@@ -198,6 +185,7 @@ other runner_exec_declaration_promotions observation::RunRecord
 other runner_exec_directory_promotions observation::RunRecord
 other runner_exec_phase observation::RunRecord
 other source_provenance AgentTaskOutcome, AgentTaskArtifact, Lab offload context
+other stop_reason AgentTaskOutcome
 other timeout_recovery AgentTaskOutcome
 other workspace AgentTaskRequest
 other workspace_root AgentTaskArtifact

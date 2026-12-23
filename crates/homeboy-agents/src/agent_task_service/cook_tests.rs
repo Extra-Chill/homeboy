@@ -7961,7 +7961,7 @@ fn snapshot_divergence_opens_a_per_cook_circuit_until_source_identity_changes() 
         );
         let source = agent_task_lifecycle::exact_record(&options.identity.initial_run_id)
             .expect("source record");
-        assert!(source.metadata["lab_pre_execution_circuit"].is_object());
+        assert!(source.runner_phase().lab_pre_execution_circuit.is_some());
         agent_task_lifecycle::admit_lab_pre_execution_replay(
             &source,
             &options.identity.initial_plan,
@@ -19919,8 +19919,7 @@ fn launch_exit_after_runtime_admission_deferral_keeps_attempt_queued_until_relea
             serde_json::to_value(queued.execution_scheduling()).unwrap()["runtime_deferred"],
             true
         );
-        assert!(queued.metadata.get("interrupted_owner").is_none());
-        assert!(queued.metadata.get("terminal_phase").is_none());
+        assert!(queued.terminal_evidence().interrupted_owner.is_none());
         assert_eq!(queued.provider_executions_consumed(), 0);
         let parent = lifecycle.read_record(cook_id).expect("handoff parent");
         assert_ne!(parent.state(), RunExecutionState::Failed, "{parent:?}");
@@ -19953,7 +19952,7 @@ fn launch_exit_after_runtime_admission_deferral_keeps_attempt_queued_until_relea
         assert_eq!(dispatcher_calls.load(Ordering::SeqCst), 1);
         let resumed = lifecycle.read_record(&run_id).expect("resumed attempt");
         assert_eq!(resumed.state(), RunExecutionState::Running);
-        assert!(resumed.metadata.get("interrupted_owner").is_none());
+        assert!(resumed.terminal_evidence().interrupted_owner.is_none());
     });
 }
 

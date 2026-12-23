@@ -2211,10 +2211,18 @@ fn terminal_reconciliation_rejects_conflicting_directly_imported_artifact() {
     let record = lifecycle_store
         .read_record(&submitted.run_id)
         .expect("terminal record");
-    assert_eq!(record.metadata["artifact_projection"]["status"], "failed");
-    assert!(record.metadata["artifact_projection"]["error"]
-        .as_str()
-        .is_some_and(|error| error.contains("conflicts with terminal artifact projection")));
+    assert!(matches!(
+        record.terminal_evidence().artifact_projection,
+        Some(crate::agent_task_lifecycle::ArtifactProjection::Failed(_))
+    ));
+    assert!(record
+        .terminal_evidence()
+        .artifact_projection
+        .as_ref()
+        .and_then(|projection| projection.failure())
+        .is_some_and(|failure| failure
+            .error
+            .contains("conflicts with terminal artifact projection")));
 }
 
 #[test]

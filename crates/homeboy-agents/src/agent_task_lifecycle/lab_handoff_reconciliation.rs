@@ -122,10 +122,10 @@ pub fn run_owes_candidate_follow_up_in_store(
         Ok(record) => Ok(record.runner_phase().transport_follow_up_failure.is_some()
             || record.candidate_acceptance().candidate_preserved
             || record
-                .metadata
-                .pointer("/artifact_projection/status")
-                .and_then(Value::as_str)
-                .is_some_and(|status| matches!(status, "pending" | "failed"))),
+                .terminal_evidence()
+                .artifact_projection
+                .as_ref()
+                .is_some_and(|projection| projection.failure().is_some())),
         Err(_) => Ok(false),
     }
 }
@@ -518,19 +518,17 @@ pub(crate) fn terminalize_lost_accepted_lab_job_in_store(
                 "accepted runner job was confirmed absent across authoritative daemon generations",
             );
             phase.retryable = Some(true);
-            let metadata = stored.ensure_metadata_object();
+            phase.lost_accepted_runner_job = Some(LostAcceptedRunnerJob {
+                runner_id,
+                runner_job_id,
+                checked_generations,
+                safe_next_action: format!("homeboy agent-task retry {run_id} --run"),
+            });
             if service_cleanup != serde_json::json!({ "transport": "local", "services": [] }) {
-                metadata.insert("managed_service_cleanup".to_string(), service_cleanup);
+                stored
+                    .ensure_metadata_object()
+                    .insert("managed_service_cleanup".to_string(), service_cleanup);
             }
-            metadata.insert(
-                "lost_accepted_runner_job".to_string(),
-                json!({
-                    "runner_id": runner_id,
-                    "runner_job_id": runner_job_id,
-                    "checked_generations": checked_generations,
-                    "safe_next_action": format!("homeboy agent-task retry {run_id} --run"),
-                }),
-            );
             true
         })?
         .expect("lost runner annotation");

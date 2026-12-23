@@ -312,10 +312,10 @@ fn aggregate_transition_commits_record_aggregate_and_terminal_artifact_projectio
         homeboy_core::run_lifecycle_record::RunExecutionState::Succeeded
     );
     assert_eq!(persisted_aggregate, aggregate);
-    assert_eq!(
-        persisted.metadata["artifact_projection"]["status"],
-        "complete"
-    );
+    assert!(matches!(
+        persisted.terminal_evidence().artifact_projection,
+        Some(crate::agent_task_lifecycle::ArtifactProjection::Complete)
+    ));
 }
 
 #[test]
@@ -3273,10 +3273,8 @@ fn timed_out_recoverable_lab_candidate_hydrates_a_pathless_patch_idempotently() 
         // but without a controller projection or record-level runner identity.
         let mut legacy = store::read_record("detached-run").expect("legacy record");
         legacy.set_runner_binding_for_test(None, None);
-        legacy.ensure_metadata_object().insert(
-            "artifact_projection".to_string(),
-            json!({ "status": "complete" }),
-        );
+        legacy.terminal_evidence_for_test().artifact_projection =
+            Some(ArtifactProjection::Complete);
         test_lifecycle_store()
             .write_record(&legacy)
             .expect("persist legacy record");
@@ -3294,7 +3292,10 @@ fn timed_out_recoverable_lab_candidate_hydrates_a_pathless_patch_idempotently() 
         let record = reconcile_status("detached-run").expect("status");
         assert_eq!(record.state(), RunExecutionState::CandidateRecoverable);
         assert_eq!(record.runner_id().unwrap_or_default(), "local");
-        assert_eq!(record.metadata["artifact_projection"]["status"], "complete");
+        assert!(matches!(
+            record.terminal_evidence().artifact_projection,
+            Some(crate::agent_task_lifecycle::ArtifactProjection::Complete)
+        ));
         assert_eq!(
             terminal_artifact_projection_readiness_in_store(
                 &test_lifecycle_store(),
@@ -4357,7 +4358,7 @@ fn cancel_run_reclaims_stale_running_record() {
 
     assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
     assert_eq!(cancelled.tasks[0].state(), ControlPlaneState::Cancelled);
-    assert_eq!(cancelled.metadata["cancelled_stale_running"], json!(true));
+    assert!(cancelled.terminal_evidence().cancelled_stale_running);
     assert_eq!(
         cancelled.metadata["provider_executions"][0]["state"],
         json!("cancelled")
@@ -4716,16 +4717,30 @@ fn interrupted_owner_without_provider_execution_reports_before_provider_start() 
         assert_eq!(failed.state(), RunExecutionState::Failed);
         assert_eq!(failed.provider_executions_consumed(), json!(0));
         assert_eq!(
-            failed.metadata["stop_reason"],
-            json!("local Cook observer was interrupted before the provider started; no work was produced")
+            failed
+                .terminal_evidence()
+                .interrupted_owner
+                .as_ref()
+                .expect("interrupted owner")
+                .stop_reason,
+            "local Cook observer was interrupted before the provider started; no work was produced"
         );
         assert_eq!(
-            failed.metadata["interrupted_owner"]["cause"],
-            json!("observer_interrupted_before_provider_execution")
+            failed
+                .terminal_evidence()
+                .interrupted_owner
+                .as_ref()
+                .expect("interrupted owner")
+                .cause,
+            "observer_interrupted_before_provider_execution"
         );
-        assert_eq!(
-            failed.metadata["interrupted_owner"]["provider_budget_consumed"],
-            json!(false)
+        assert!(
+            !failed
+                .terminal_evidence()
+                .interrupted_owner
+                .as_ref()
+                .expect("interrupted owner")
+                .provider_budget_consumed
         );
     });
 }
@@ -4778,21 +4793,30 @@ fn dead_local_provider_owner_terminalizes_running_reservation_once() {
             json!("owner_dead")
         );
         assert_eq!(
-            replay.metadata["stop_reason"],
-            json!("local Cook observer was interrupted during provider execution")
-        );
-        assert_eq!(
-            replay.metadata["terminal_failure_classification"],
-            json!("interrupted_owner")
+            replay
+                .terminal_evidence()
+                .interrupted_owner
+                .as_ref()
+                .expect("interrupted owner")
+                .stop_reason,
+            "local Cook observer was interrupted during provider execution"
         );
         assert_eq!(replay.provider_executions_consumed(), json!(1));
-        assert_eq!(
-            replay.metadata["interrupted_owner"]["provider_budget_consumed"],
-            json!(true)
+        assert!(
+            replay
+                .terminal_evidence()
+                .interrupted_owner
+                .as_ref()
+                .expect("interrupted owner")
+                .provider_budget_consumed
         );
-        assert_eq!(
-            replay.metadata["interrupted_owner"]["in_flight_work_may_be_duplicated"],
-            json!(true)
+        assert!(
+            replay
+                .terminal_evidence()
+                .interrupted_owner
+                .as_ref()
+                .expect("interrupted owner")
+                .in_flight_work_may_be_duplicated
         );
         let aggregate = test_lifecycle_store()
             .read_aggregate("owner-dead")
@@ -4860,7 +4884,7 @@ fn observer_interruption_is_retryable_but_operator_cancellation_stays_terminal()
             .expect("observe after cancellation");
         assert_eq!(observed.state(), RunExecutionState::Cancelled);
         assert_eq!(observed.revision, cancelled.revision);
-        assert!(observed.metadata.get("interrupted_owner").is_none());
+        assert!(observed.terminal_evidence().interrupted_owner.is_none());
     });
 }
 
@@ -4941,12 +4965,13 @@ fn dead_owner_does_not_call_late_provider_success_a_candidate_without_artifact()
             json!("succeeded")
         );
         assert_eq!(
-            recovered.metadata["terminal_failure_classification"],
-            json!("interrupted_owner")
-        );
-        assert_eq!(
-            recovered.metadata["interrupted_owner"]["candidate_status"],
-            json!("unavailable")
+            recovered
+                .terminal_evidence()
+                .interrupted_owner
+                .as_ref()
+                .expect("interrupted owner")
+                .candidate_status,
+            InterruptedCandidate::Unavailable
         );
         test_lifecycle_store()
             .read_aggregate("owner-late-success")
@@ -5476,11 +5501,14 @@ fn dead_retry_launcher_persists_terminal_failure_under_strict_config_locking() {
                 store.read_aggregate(run_id).expect("aggregate").status(),
                 RunExecutionState::Failed
             );
-            assert_eq!(
-                store.read_record(run_id).expect("durable record").metadata["artifact_projection"]
-                    ["status"],
-                "complete"
-            );
+            assert!(matches!(
+                store
+                    .read_record(run_id)
+                    .expect("durable record")
+                    .terminal_evidence()
+                    .artifact_projection,
+                Some(ArtifactProjection::Complete)
+            ));
         })
     });
 }

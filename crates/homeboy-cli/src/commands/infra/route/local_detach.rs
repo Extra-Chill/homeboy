@@ -1525,8 +1525,8 @@ mod tests {
             );
             assert!(
                 cancelled
-                    .metadata
-                    .get("detached_cook_handoff_cancellation")
+                    .terminal_evidence()
+                    .detached_handoff_cancellation
                     .is_some(),
                 "cancellation must record detached child termination"
             );
@@ -1579,8 +1579,8 @@ mod tests {
             );
             assert!(
                 cancelled
-                    .metadata
-                    .get("detached_cook_handoff_cancellation")
+                    .terminal_evidence()
+                    .detached_handoff_cancellation
                     .is_some(),
                 "cancellation must use the durable child identity"
             );

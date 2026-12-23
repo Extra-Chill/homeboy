@@ -1465,8 +1465,11 @@ fn terminal_executor_artifacts_are_projected_under_logical_ids() {
         )
         .expect("terminal record")
         .record;
-        assert_eq!(
-            record.metadata["artifact_projection"]["status"], "complete",
+        assert!(
+            matches!(
+                record.terminal_evidence().artifact_projection,
+                Some(crate::agent_task_lifecycle::ArtifactProjection::Complete)
+            ),
             "{:#}",
             record.metadata
         );
@@ -1620,10 +1623,16 @@ fn terminal_executor_artifact_projection_rejects_mismatched_bytes() {
     )
     .expect("terminal record")
     .record;
-    assert_eq!(record.metadata["artifact_projection"]["status"], "failed");
-    assert!(record.metadata["artifact_projection"]["error"]
-        .as_str()
-        .is_some_and(|error| error.contains("does not match")));
+    assert!(matches!(
+        record.terminal_evidence().artifact_projection,
+        Some(crate::agent_task_lifecycle::ArtifactProjection::Failed(_))
+    ));
+    assert!(record
+        .terminal_evidence()
+        .artifact_projection
+        .as_ref()
+        .and_then(|projection| projection.failure())
+        .is_some_and(|failure| failure.error.contains("does not match")));
     let store = homeboy_core::observation::ObservationStore::open_initialized_in_roots(
         &context.path_roots(),
     )
@@ -1681,12 +1690,25 @@ fn controller_leaves_runner_artifact_projection_pending_when_it_cannot_mirror_by
         record_run_aggregate(&submitted.run_id, &plan, &aggregate).expect("controller projection");
 
         let record = reconcile_status(&submitted.run_id).expect("status");
-        assert_eq!(record.metadata["artifact_projection"]["status"], "pending");
-        assert!(record.metadata["artifact_projection"]["error"]
-            .as_str()
-            .is_some_and(|error| !error.is_empty()));
+        assert!(matches!(
+            record.terminal_evidence().artifact_projection,
+            Some(crate::agent_task_lifecycle::ArtifactProjection::Pending(_))
+        ));
+        assert!(record
+            .terminal_evidence()
+            .artifact_projection
+            .as_ref()
+            .and_then(|projection| projection.failure())
+            .is_some_and(|failure| !failure.error.is_empty()));
         assert_eq!(
-            record.metadata["artifact_projection"]["recovery_action"]["command"],
+            record
+                .terminal_evidence()
+                .artifact_projection
+                .as_ref()
+                .and_then(|projection| projection.failure())
+                .expect("recoverable projection")
+                .recovery_action
+                .command,
             format!("homeboy agent-task status {}", submitted.run_id)
         );
         assert!(
@@ -1762,10 +1784,16 @@ fn duplicate_runner_artifact_ids_fail_closed_before_projection() {
         record_run_aggregate(&submitted.run_id, &plan, &aggregate).expect("record aggregate");
 
         let record = reconcile_status(&submitted.run_id).expect("terminal record");
-        assert_eq!(record.metadata["artifact_projection"]["status"], "failed");
-        assert!(record.metadata["artifact_projection"]["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("reuses artifact id 'patch'")));
+        assert!(matches!(
+            record.terminal_evidence().artifact_projection,
+            Some(crate::agent_task_lifecycle::ArtifactProjection::Failed(_))
+        ));
+        assert!(record
+            .terminal_evidence()
+            .artifact_projection
+            .as_ref()
+            .and_then(|projection| projection.failure())
+            .is_some_and(|failure| failure.error.contains("reuses artifact id 'patch'")));
         assert!(
             run_owes_candidate_follow_up_in_store(&test_lifecycle_store(), &submitted.run_id)
                 .expect("duplicate identity retains the runner workspace")
@@ -2074,7 +2102,7 @@ fn mark_running_reclaims_stale_running_record() {
         mark_running_in_store(&lifecycle_store, "run-stale-dead-owner").expect("reclaimed");
 
     assert_eq!(running.state(), RunExecutionState::Running);
-    assert_eq!(running.metadata["reclaimed_stale_running"], json!(true));
+    assert!(running.runner_phase().reclaimed_stale_running);
     assert_eq!(
         running
             .run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner)

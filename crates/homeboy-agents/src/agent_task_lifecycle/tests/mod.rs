@@ -366,4 +366,5 @@ mod status_purity;
 mod submit_and_persist;
 mod task_state;
 mod terminal_and_reconcile;
+mod terminal_evidence;
 mod terminal_transitions;

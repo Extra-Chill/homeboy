@@ -1748,6 +1748,7 @@ impl AgentTaskLifecycleStore {
             record.keep_sealed_state_from(&SealedWrite(()), stored.as_ref());
             record.keep_cook_delivery_from(&SealedWrite(()), stored.as_ref());
             record.keep_candidate_acceptance_from(&SealedWrite(()), stored.as_ref());
+            record.replace_terminal_evidence_of(&SealedWrite(()), stored.as_ref());
             let committed = write_record_fenced(
                 self,
                 record,
@@ -1863,10 +1864,12 @@ impl AgentTaskLifecycleStore {
             rebound.set_submission(&SealedWrite(()), submission);
             // Explicit recovery starts a new execution; the ledger keeps the old receipt.
             rebound.set_cancellation(&SealedWrite(()), None);
-            rebound.metadata["pre_execution_recovery"] = serde_json::json!({
-                "schema": "homeboy/pre-execution-recovery/v1",
-                "reason": "retryable_pre_execution_failure",
-                "recovered_at": super::now_timestamp(),
+            rebound
+                .terminal_evidence_mut(&SealedWrite(()))
+                .pre_execution_recovery = Some(super::PreExecutionRecovery {
+                schema: "homeboy/pre-execution-recovery/v1".to_string(),
+                reason: "retryable_pre_execution_failure".to_string(),
+                recovered_at: super::now_timestamp(),
             });
             // The rearmed run is no longer the pre-execution failure it was.
             rebound.retire_pre_execution_outcome(&SealedWrite(()));
@@ -1944,6 +1947,7 @@ impl AgentTaskLifecycleStore {
             let runner_phase = record.runner_phase().clone();
             let delivery = record.cook_delivery().clone();
             let acceptance = record.candidate_acceptance().clone();
+            let evidence = record.terminal_evidence().clone();
             let mutation = mutate(&mut record).into();
             let changed = if matches!(mutation, RecordMutation::Skip) {
                 None
@@ -1955,6 +1959,8 @@ impl AgentTaskLifecycleStore {
                 Some("only a typed transition can change the Cook delivery")
             } else if *record.candidate_acceptance() != acceptance {
                 Some("only a typed transition can change the candidate acceptance")
+            } else if *record.terminal_evidence() != evidence {
+                Some("only a typed transition can change the terminal evidence")
             } else {
                 None
             };

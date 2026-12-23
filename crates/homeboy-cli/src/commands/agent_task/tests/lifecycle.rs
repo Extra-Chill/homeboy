@@ -7141,7 +7141,12 @@ fn diagnose_interrupted_local_owner_names_budget_and_duplication_instead_of_gene
         let record = lifecycle_status(run_id).expect("reconcile interrupted owner");
         assert_eq!(record.state(), RunExecutionState::Failed);
         assert_eq!(
-            record.metadata["stop_reason"],
+            record
+                .terminal_evidence()
+                .interrupted_owner
+                .as_ref()
+                .expect("interrupted owner")
+                .stop_reason,
             "local Cook observer was interrupted during provider execution"
         );
 
