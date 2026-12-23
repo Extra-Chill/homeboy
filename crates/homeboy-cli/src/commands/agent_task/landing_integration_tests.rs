@@ -143,6 +143,16 @@ fn run_ship(
     const FORGE: &str = r#"#!/bin/sh
 set -eu
 cd "${SHIP_FORGE_DIR:?}"
+# With a `cut-NAME` file, the first $2 calls that reach this point lose GitHub.
+cut() {
+  [ -f "cut-$1" ] || return 0
+  echo x >> "cut-$1"
+  [ "$(wc -l < "cut-$1")" -le "$2" ] || return 0
+  printf 'error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n' >&2
+  exit 1
+}
+# The client makes 4 calls per poll: 16 calls are 4 polls.
+cut all 16
 base=$(wc -l < merges | tr -d ' ')
 case "$1 $2" in
   'pr view')
@@ -163,18 +173,33 @@ case "$1 $2" in
       touch seen-1
       check=PENDING
     fi
+    draft=false
+    if [ -f draft ]; then draft=true; fi
     # No strict branch protection: both cached baseRefOid and CLEAN can lag.
-    printf '{"state":"%s","baseRefName":"main","baseRefOid":"base-0","headRefOid":"%s","mergeStateStatus":"%s","statusCheckRollup":[{"name":"test","state":"%s"}]}' "$state" "$head" "$status" "$check"
+    printf '{"state":"%s","isDraft":%s,"baseRefName":"main","baseRefOid":"base-0","headRefOid":"%s","mergeStateStatus":"%s","statusCheckRollup":[{"name":"test","state":"%s"}]}' "$state" "$draft" "$head" "$status" "$check"
     ;;
   'pr update-branch')
     n=${3##*/}
-    printf 'update %s base-%s\n' "$n" "$base" >> actions
-    printf 'update-%s-%s\n' "$n" "$base" > "head-$n"
+    cut update 4
+    if ! grep -qx "update-$n-$base" "head-$n" 2>/dev/null; then
+      printf 'update %s base-%s\n' "$n" "$base" >> actions
+      printf 'update-%s-%s\n' "$n" "$base" > "head-$n"
+    fi
+    cut update-reply 4
+    ;;
+  'pr ready')
+    cut ready 4
+    if [ -f draft ]; then rm draft; echo "ready ${3##*/}" >> actions; fi
+    cut ready-reply 4
     ;;
   'pr merge')
     n=${3##*/}
-    printf 'merge %s\n' "$n" >> actions
-    printf '%s\n' "$n" >> merges
+    cut merge 4
+    if ! grep -qx "$n" merges; then
+      printf 'merge %s\n' "$n" >> actions
+      printf '%s\n' "$n" >> merges
+    fi
+    cut merge-reply 4
     ;;
   'api repos/o/r/'*)
     case "$2" in
@@ -351,6 +376,58 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
         .contains("stale_base"));
 }
 
+/// Losing GitHub is a wait, whether it lasts for many polls or cuts a write
+/// off before or after it landed: each write takes effect once and stays
+/// within the default budget of one update. A closed PR blocks at once.
+#[cfg(unix)]
+#[test]
+fn ship_waits_out_a_github_outage_and_still_blocks_on_a_closed_pr() {
+    let writes = ["update 1 base-1", "ready 1", "merge 1"];
+    let closed = Some("PR is closed without merging");
+    // Rows are (forge files, forge writes, connection waits, blocked reason).
+    let rows: [(&[&str], &[&str], usize, Option<&str>); 5] = [
+        (&["draft", "cut-all"], &writes, 1, None),
+        (
+            &["draft", "cut-update", "cut-ready", "cut-merge"],
+            &writes,
+            3,
+            None,
+        ),
+        (
+            &[
+                "draft",
+                "cut-update-reply",
+                "cut-ready-reply",
+                "cut-merge-reply",
+            ],
+            &writes,
+            3,
+            None,
+        ),
+        (&["closed"], &[], 0, closed),
+        (&["closed", "cut-all"], &[], 1, closed),
+    ];
+    for (files, expected, waits, blocked) in rows {
+        let (result, code, actions) = run_ship(&[], files, 1, 1);
+        let child = &result["children"][0];
+        assert_eq!(code, i32::from(blocked.is_some()), "{files:?}: {result}");
+        assert_eq!(actions, expected, "{files:?}: {child}");
+        assert_eq!(child["operator_reason"].as_str(), blocked, "{files:?}");
+        let events = child["events"].as_array().unwrap();
+        let lost = events.iter().filter(|event| {
+            event["action"] == "waiting"
+                && event["detail"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("error connecting to api.github.com")
+        });
+        assert_eq!(lost.count(), waits, "{files:?}: {child}");
+        if blocked.is_some() {
+            assert_eq!(events.len(), waits + 1, "{files:?}: {child}");
+        }
+    }
+}
+
 /// A red child's repair retry that ends without publishing never sends ship to
 /// GitHub for its workspace SHA. Each unpublished retry is a typed
 /// `retry_failed` that spends `--max-updates`: within budget ship requests the
@@ -505,7 +582,9 @@ case "$1 $2" in
   'pr view') cat pr.json ;;
   'pr merge') ;;
   'pr diff') echo src/lib.php ;;
-  'run view') echo "log of job $4" ;;
+  'run view')
+    if grep -q Offline pr.json; then echo 'error connecting to api.github.com' >&2; exit 1; fi
+    echo "log of job $4" ;;
   'api -X') ;;
   'api repos/o/r/compare/main...pub-'*) printf '{"base_commit":{"sha":"base"},"behind_by":0}' ;;
   'api repos/o/r/commits/main/check-runs?per_page=100') printf '{"total_count":0,"check_runs":[]}' ;;
@@ -521,7 +600,7 @@ esac
         &'static str,
         &'static str,
     );
-    let rows: [Row; 5] = [
+    let rows: [Row; 6] = [
         (
             "cancelled then passed",
             &[("CI", "CANCELLED"), ("CI", "SUCCESS")],
@@ -546,6 +625,12 @@ esac
             &[("CI", "FAILURE"), ("Nightly", "SUCCESS")],
             "repair",
             "/job/1",
+        ),
+        (
+            "failed, but GitHub is lost before its log is read",
+            &[("Offline", "FAILURE")],
+            "waiting",
+            "error connecting to api.github.com",
         ),
     ];
     crate::test_support::with_isolated_home(|home| {

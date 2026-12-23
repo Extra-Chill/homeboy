@@ -86,6 +86,13 @@ A wait records a durable `waiting` event with its reason, including pending
 checks, missing required checks and previously queued repairs. While Ship waits
 on GitHub it also prints the reason, naming the outstanding checks, to stderr.
 Both happen once per change, not on every poll.
+
+Losing GitHub (a network outage or a GitHub server fault) is a wait, not a
+block: Ship keeps polling at the normal interval until its own deadline. When
+the connection drops during an update, rerun, ready or merge, the write may or
+may not have landed. Ship records it as `unconfirmed`, which spends no budget,
+and the next poll reads the PR again before acting.
+
 New publication proofs record `publication_sha` from the post-push remote read-back;
 older receipts use their verified remote tracking or binding SHA.
 
@@ -102,7 +109,7 @@ configured lifetime budgets retained in the original child Cook's
 Conflicts and non-flaky failures submit idempotent candidate feedback and admit
 `agent-task recover` on the same Cook. No independent replacement Cook is created.
 The command observes the PR while recovery runs. Unsupported repair admission,
-remote command failures and exhausted budgets block the child with an explicit
+remote commands GitHub rejects and exhausted budgets block the child with an explicit
 `operator_reason`. Any unmerged child, including one still waiting at the
 deadline, makes the exit nonzero.
 
@@ -114,7 +121,7 @@ reports `state` and an `operator_reason` naming why it is not merged:
 | `merged` | The PR merged. |
 | `waiting` | Waiting on GitHub (checks, a rerun, a base update or a merge) or on an earlier child in the ordered queue. |
 | `repair_requested` | Repair feedback is queued on the child's Cook, or Ship is waiting for the in-flight attempt's publication to match the PR head. |
-| `blocked` | A real block: exhausted budget, head mismatch, missing Cook publication, closed PR or a failed remote command. |
+| `blocked` | A real block: exhausted budget, head mismatch, missing Cook publication, closed PR or a remote command GitHub rejected. |
 
 When the observation deadline expires, unfinished children keep their last
 observed `waiting` or `repair_requested` state and report `timed_out: true`;

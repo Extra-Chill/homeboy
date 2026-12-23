@@ -98,15 +98,13 @@ fn invalid_child(message: &str) -> Error {
 }
 
 fn gh(args: &[&str]) -> Result<String> {
-    let output = homeboy_core::git::GhClient::for_host("github.com")
-        .output(args)
-        .map_err(|e| Error::internal_io(e.to_string(), None))?;
-    if !output.status.success() {
-        return Err(Error::internal_unexpected(
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+    homeboy_core::git::GhClient::for_host("github.com").run(&args)
+}
+/// Whether a later identical attempt can succeed: the failure says nothing
+/// about the PR. The GitHub client classifies its own errors.
+fn is_transient(error: &Error) -> bool {
+    error.retryable == Some(true)
 }
 fn gh_json(args: &[&str]) -> Result<Value> {
     serde_json::from_str(&gh(args)?).map_err(|e| Error::internal_unexpected(e.to_string()))
@@ -132,7 +130,39 @@ struct Child {
 }
 impl Child {
     fn count(&self, action: &str) -> usize {
-        self.events.iter().filter(|e| e["action"] == action).count()
+        self.taken(action).len()
+    }
+    /// The recorded `action` events, without those later marked `unconfirmed`.
+    fn taken(&self, action: &str) -> Vec<&Value> {
+        let mut taken = Vec::new();
+        for event in &self.events {
+            if event["action"] == action {
+                taken.push(event);
+            } else if event["action"] == "unconfirmed" && event["detail"]["action"] == action {
+                taken.pop();
+            }
+        }
+        taken
+    }
+    /// Record an action, then write it to GitHub. When GitHub becomes
+    /// unreachable the write may or may not have landed, so the action is
+    /// marked `unconfirmed`: it spends no budget, and the next poll decides
+    /// again from the PR's state.
+    fn perform(
+        &mut self,
+        action: &str,
+        detail: Value,
+        write: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<()> {
+        self.record(action, detail)?;
+        let result = write(self);
+        if let Some(error) = result.as_ref().err().filter(|e| is_transient(e)) {
+            self.record(
+                "unconfirmed",
+                json!({"action": action, "reason": error.message}),
+            )?;
+        }
+        result
     }
     /// Attempts to give the PR a new head: ship's base updates and repair
     /// retries that ended without publishing. Both spend `--max-updates`.
@@ -408,7 +438,18 @@ fn batch_result(children: &[Child], flakes: Vec<Value>) -> Value {
         "flake_ledger": flakes, "failure": failure})
 }
 
+/// Observe the PR once and take its next step. An error is a real block; a
+/// transient failure is a wait that the next poll retries.
 fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize) -> Result<()> {
+    match step(child, args, may_merge, max_updates) {
+        Err(error) if is_transient(&error) => {
+            child.record("waiting", json!({"reason": error.message}))
+        }
+        result => result,
+    }
+}
+
+fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize) -> Result<()> {
     let pr = gh_json(&[
         "pr",
         "view",
@@ -519,11 +560,11 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
         return repair(child, args, sha, Repair::conflicts("Landing found merge conflicts with the moved base. Rebase onto the PR base, repair conflicts, rerun gates and update this same PR."));
     }
     if let Some(BehindLanding::Update(reason)) = decision {
-        if child.events.iter().any(|event| {
-            event["action"] == "update"
-                && event["detail"]["sha"] == sha
-                && event["detail"]["base"] == base
-        }) {
+        if child
+            .taken("update")
+            .iter()
+            .any(|event| event["detail"]["sha"] == sha && event["detail"]["base"] == base)
+        {
             return child.record(
                 "waiting",
                 json!({"reason": "base update requested; awaiting new head", "sha": sha}),
@@ -534,12 +575,11 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
                 "stale_base: head {sha} is behind base {base} and the base update budget is exhausted"
             )));
         }
-        child.record(
+        return child.perform(
             "update",
             json!({"sha": sha, "base": base, "reason": reason}),
-        )?;
-        gh(&["pr", "update-branch", &child.url])?;
-        return Ok(());
+            |child| gh(&["pr", "update-branch", &child.url]).map(drop),
+        );
     }
     if checks.is_empty() || checks.iter().any(pending) {
         let names = sorted_names(checks.iter().filter(|c| pending(c)));
@@ -571,26 +611,29 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             return child.record("waiting", json!({"reason": "checks green; awaiting earlier children in the ordered queue", "sha": sha}));
         }
         if pr["isDraft"] == true {
-            child.record("ready", json!({"sha": sha}))?;
-            gh(&["pr", "ready", &child.url])?;
+            child.perform("ready", json!({"sha": sha}), |child| {
+                gh(&["pr", "ready", &child.url]).map(drop)
+            })?;
         }
-        child.record(
+        child.perform(
             "merge",
             json!({"sha": sha, "method": args.method, "admin": args.admin, "behind_base": behind.then_some(base)}),
+            |child| {
+                let method = format!("--{}", args.method);
+                let mut flags = vec![
+                    "pr",
+                    "merge",
+                    &child.url,
+                    &method,
+                    "--match-head-commit",
+                    sha,
+                ];
+                if args.admin {
+                    flags.push("--admin");
+                }
+                gh(&flags).map(drop)
+            },
         )?;
-        let method = format!("--{}", args.method);
-        let mut flags = vec![
-            "pr",
-            "merge",
-            &child.url,
-            &method,
-            "--match-head-commit",
-            sha,
-        ];
-        if args.admin {
-            flags.push("--admin");
-        }
-        gh(&flags)?;
         // `gh --delete-branch` also deletes the local branch and fails when a
         // worktree holds it, after the merge already happened. Delete only the
         // remote head; the next poll reads the merged state from GitHub.
@@ -622,13 +665,13 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             .find(|r| is_run_of(r, check));
         let check_repair = |lead: &str| Repair::check(&child.repo, check, run, lead);
         let Some(run) = run else {
-            let repair_request = check_repair("Landing check failed. Diagnose and repair it.");
+            let repair_request = check_repair("Landing check failed. Diagnose and repair it.")?;
             return repair(child, args, sha, repair_request);
         };
         if !base_check_passed(&base, check_name(check)) {
             let repair_request = check_repair(&format!(
                 "Landing check failed and has no successful baseline on {base_branch}."
-            ));
+            ))?;
             return repair(child, args, sha, repair_request);
         }
         let run_id = run["details_url"]
@@ -638,7 +681,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             .filter(|s| s.parse::<u64>().is_ok());
         let Some(run_id) = run_id else {
             let repair_request =
-                check_repair("Failed check cannot be rerun automatically; diagnose and repair.");
+                check_repair("Failed check cannot be rerun automatically; diagnose and repair.")?;
             return repair(child, args, sha, repair_request);
         };
         let evidence = observation_failures(&child.repo, run_id, sha, check_name(check), &changed);
@@ -646,10 +689,11 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             Ok(tests) if !tests.is_empty() => {
                 failures.extend(tests.into_iter().map(|test| (test, run_id.to_string())));
             }
+            Err(error) if is_transient(&error) => return Err(error),
             other => {
                 let repair_request = check_repair(&format!(
                     "Landing failed check lacks untouched-test evidence: {other:?}."
-                ));
+                ))?;
                 return repair(child, args, sha, repair_request);
             }
         }
@@ -657,8 +701,9 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
     // A failed run is acted on once per observed check set, not once per poll.
     let fingerprint = serde_json::to_string(&checks).unwrap_or_default();
     if child
-        .events
-        .iter()
+        .taken("rerun")
+        .into_iter()
+        .chain(child.taken("flake"))
         .any(|e| e["detail"]["fingerprint"] == fingerprint)
     {
         let names = sorted_names(checks.iter().filter(|c| !green(c)));
@@ -672,22 +717,28 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
         );
     }
     let failures = failures.into_iter().collect::<BTreeSet<_>>();
+    let may_rerun = child.count("rerun") < args.max_reruns;
+    if may_rerun {
+        let runs = failures.iter().map(|(_, run)| run).collect::<BTreeSet<_>>();
+        child.perform(
+            "rerun",
+            json!({"sha": sha, "fingerprint": fingerprint}),
+            |child| {
+                runs.into_iter().try_for_each(|run| {
+                    gh(&["run", "rerun", run, "--failed", "--repo", &child.repo]).map(drop)
+                })
+            },
+        )?;
+    }
+    // Recorded after the rerun, so a rerun GitHub never confirmed leaves this
+    // check set open for the next poll.
     for (test, _) in &failures {
         child.record(
             "flake",
             json!({"test": test, "sha": sha, "fingerprint": fingerprint}),
         )?;
     }
-    if child.count("rerun") < args.max_reruns {
-        child.record("rerun", json!({"sha": sha, "fingerprint": fingerprint}))?;
-        for run in failures
-            .into_iter()
-            .map(|(_, run)| run)
-            .collect::<BTreeSet<_>>()
-        {
-            gh(&["run", "rerun", &run, "--failed", "--repo", &child.repo])?;
-        }
-    } else {
+    if !may_rerun {
         let tests = failures
             .into_iter()
             .map(|(test, _)| test)
