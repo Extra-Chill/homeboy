@@ -264,6 +264,28 @@ fn start_scheduling_daemon() -> homeboy_core::Result<()> {
     homeboy_core::daemon::ensure_running(homeboy_core::daemon::DEFAULT_ADDR).map(drop)
 }
 
+/// Start the scheduling daemon without waiting for it. Its startup or
+/// replacement may wait for unrelated work, so it runs in a detached process
+/// that does not inherit this caller's pipes.
+pub fn wake_scheduling_daemon() -> homeboy_core::Result<()> {
+    use std::process::{Command, Stdio};
+
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(start) = SCHEDULING_DAEMON_START.with(std::cell::Cell::get) {
+        return start();
+    }
+    let program = homeboy_core::daemon::step_job::durable_step_program()?;
+    homeboy_core::process::spawn_detached(
+        Command::new(program)
+            .args(["daemon", "ensure-running"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .map(drop)
+    .map_err(|error| homeboy_core::Error::internal_io(error.to_string(), None))
+}
+
 #[cfg(any(test, feature = "test-support"))]
 type SchedulingDaemonStart = fn() -> homeboy_core::Result<()>;
 
