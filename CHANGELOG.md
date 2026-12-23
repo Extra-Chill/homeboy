@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.12] - 2026-12-23
+
+### Fixed
+- keep step start and finish times after job compaction
+- confirm a timed-out agent's diff before publishing it
+- ignore the primary checkout's untracked files at Cook admission
+
 ## [0.565.11] - 2026-12-23
 
 ### Changed
