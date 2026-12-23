@@ -39,6 +39,16 @@ const DELIVERY_KEYS: [(&str, &str); 6] = [
     ("publication_identity", "publication_identity"),
     ("recovery_review_form", "recovery_review_form"),
 ];
+/// Until #20917 a gate that failed as its base did had a status, and a candidate
+/// it stopped a blocker, of its own. Both were gate failures, and the report in
+/// the artifacts still tells them apart.
+const RETIRED_DELIVERY_VALUES: [(&str, &str); 2] = [
+    (
+        r#""state":"accepted_inherited_failure""#,
+        r#""state":"failed""#,
+    ),
+    (r#""code":"gate_baseline_red""#, r#""code":"gate_failed""#),
+];
 
 impl ObservationStore {
     pub(super) fn migrate_run_payloads(&self) -> Result<()> {
@@ -500,11 +510,9 @@ fn cook_delivery_sql(new: &str, old: &str) -> String {
         let kept = json(old, &format!("{RUN}.cook_delivery.{field}"));
         let readable = readable(key);
         let value = match field {
-            // A gate that failed as its base did had a status of its own until
-            // #20917. The report in the artifacts still says it was accepted.
-            "delivery" => format!(
-                "replace({}, '\"state\":\"accepted_inherited_failure\"', '\"state\":\"failed\"')",
-                json(new, &format!("{old_key}.{field}"))
+            "delivery" => RETIRED_DELIVERY_VALUES.iter().fold(
+                json(new, &format!("{old_key}.{field}")),
+                |sql, (old, new)| format!("replace({sql}, '{old}', '{new}')"),
             ),
             "artifacts" | "outcome" => json(new, &format!("{old_key}.{field}")),
             _ => current.clone(),

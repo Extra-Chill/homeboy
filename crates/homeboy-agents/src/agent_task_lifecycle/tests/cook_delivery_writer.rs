@@ -622,7 +622,9 @@ fn runs_recorded_before_typed_delivery_keep_it() {
         delivery["schema"] = json!("homeboy/cook-delivery/v2");
         match *id {
             "inherited-failure" => {
-                delivery["delivery"]["gates"][0]["state"] = json!("accepted_inherited_failure")
+                delivery["delivery"]["gates"][0]["state"] = json!("accepted_inherited_failure");
+                delivery["delivery"]["blocker"] =
+                    json!({"code": "gate_baseline_red", "message": "red", "evidence": "/x"});
             }
             "unknown-schema" => delivery["schema"] = json!("homeboy/cook-delivery/v1"),
             "unreadable-receipt" => run["metadata"]["partial_delivery"]["source"] = json!(7),
@@ -637,12 +639,16 @@ fn runs_recorded_before_typed_delivery_keep_it() {
         .expect("data version");
 
     assert_eq!(delivered("published"), before);
-    // A retired status reads as the failure it was.
+    // Retired values read as the gate failure they were.
     let inherited = delivered("inherited-failure").delivery().expect("delivery");
     assert!(inherited.published());
     assert_eq!(
         inherited.gates[0].state,
         crate::agent_task_gate::AgentTaskGateStatus::Failed
+    );
+    assert_eq!(
+        json!(inherited.blocker.expect("blocker").code),
+        "gate_failed"
     );
     let running = delivered("running");
     assert_eq!(running.partial_delivery.as_ref(), Some(&partial));
