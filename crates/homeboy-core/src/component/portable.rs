@@ -6,6 +6,13 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 thread_local! {
     static DISCOVERY_PATHS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    static REMOTE_READ_PATHS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Directories whose Git remote discovery read since the last call.
+#[cfg(test)]
+pub(crate) fn take_remote_read_paths_for_test() -> Vec<PathBuf> {
+    REMOTE_READ_PATHS.with(|paths| std::mem::take(&mut *paths.borrow_mut()))
 }
 
 #[cfg(test)]
@@ -299,6 +306,54 @@ pub fn discover_from_portable(dir: &Path) -> Option<Component> {
 }
 
 pub fn try_discover_from_portable(dir: &Path) -> Result<Option<Component>> {
+    Ok(read_portable_component(dir)?.map(|found| found.with_detected_remote(dir)))
+}
+
+/// [`try_discover_from_portable`] for a caller that wants one component. A
+/// manifest with another id is validated but never asks Git for its remote.
+pub(crate) fn try_discover_portable_id(dir: &Path, id: &str) -> Result<Option<Component>> {
+    Ok(read_portable_component(dir)?
+        .filter(|found| found.component.id == id)
+        .map(|found| found.with_detected_remote(dir)))
+}
+
+/// Whether `dir` has a valid portable manifest, without asking Git anything.
+pub(crate) fn has_portable_component(dir: &Path) -> Result<bool> {
+    Ok(read_portable_component(dir)?.is_some())
+}
+
+/// A component as its manifest alone describes it.
+struct PortableComponent {
+    component: Component,
+    declares_remote: bool,
+}
+
+impl PortableComponent {
+    fn with_detected_remote(self, dir: &Path) -> Component {
+        let mut component = self.component;
+        if !self.declares_remote {
+            #[cfg(test)]
+            REMOTE_READ_PATHS.with(|paths| paths.borrow_mut().push(dir.to_path_buf()));
+            match crate::git::release_download::detect_remote_url_within(
+                dir,
+                crate::git::DEFAULT_GIT_READ_PROBE_TIMEOUT,
+            ) {
+                crate::git::BoundedGitRead::Resolved(url) => component.remote_url = Some(url),
+                crate::git::BoundedGitRead::TimedOut => {
+                    crate::log_status!(
+                        "warning",
+                        "repository-identity metadata enrichment timed out for {}",
+                        dir.display()
+                    );
+                }
+                crate::git::BoundedGitRead::Unresolved => {}
+            }
+        }
+        component
+    }
+}
+
+fn read_portable_component(dir: &Path) -> Result<Option<PortableComponent>> {
     #[cfg(test)]
     DISCOVERY_PATHS.with(|paths| paths.borrow_mut().push(dir.to_path_buf()));
     let Some(portable) = read_portable_config(dir)? else {
@@ -314,30 +369,16 @@ pub fn try_discover_from_portable(dir: &Path) -> Result<Option<Component>> {
         obj.insert("local_path".to_string(), Value::String(local_path));
         obj.entry("remote_path".to_string())
             .or_insert(Value::String(String::new()));
-
-        // Auto-detect remote_url from git if not already set
-        if !obj.contains_key("remote_url") {
-            match crate::git::release_download::detect_remote_url_within(
-                dir,
-                crate::git::DEFAULT_GIT_READ_PROBE_TIMEOUT,
-            ) {
-                crate::git::BoundedGitRead::Resolved(url) => {
-                    obj.insert("remote_url".to_string(), Value::String(url));
-                }
-                crate::git::BoundedGitRead::TimedOut => {
-                    crate::log_status!(
-                        "warning",
-                        "repository-identity metadata enrichment timed out for {}",
-                        dir.display()
-                    );
-                }
-                crate::git::BoundedGitRead::Unresolved => {}
-            }
-        }
     }
+    let declares_remote = json.get("remote_url").is_some();
 
     serde_json::from_value::<Component>(json)
-        .map(Some)
+        .map(|component| {
+            Some(PortableComponent {
+                component,
+                declares_remote,
+            })
+        })
         .map_err(|error| {
             Error::validation_invalid_json(
                 error,

@@ -1,5 +1,7 @@
 use crate::component::{
-    load, load_in_root, portable::read_portable_config, try_discover_from_portable, Component,
+    load, load_in_root,
+    portable::{has_portable_component, read_portable_config, try_discover_portable_id},
+    try_discover_from_portable, Component,
 };
 use crate::error::{Error, Result};
 use crate::git::git_common_dir;
@@ -674,11 +676,9 @@ fn prefer_cwd_for_component(
     // IDs, while registered IDs must match the checkout below (#15252).
     let registered = load_at(config_root, component_id).ok();
     if registered.is_none() {
-        if let Some(mut discovered) = try_discover_from_portable(&cwd)? {
-            if discovered.id == component_id {
-                apply_standalone_fallbacks_at(config_root, &mut discovered);
-                return Ok(Some(discovered));
-            }
+        if let Some(mut discovered) = try_discover_portable_id(&cwd, component_id)? {
+            apply_standalone_fallbacks_at(config_root, &mut discovered);
+            return Ok(Some(discovered));
         }
     }
 
@@ -686,11 +686,9 @@ fn prefer_cwd_for_component(
     if registered.is_none() {
         if let Some(git_root) = detect_git_root(&cwd) {
             if git_root != cwd {
-                if let Some(mut discovered) = try_discover_from_portable(&git_root)? {
-                    if discovered.id == component_id {
-                        apply_standalone_fallbacks_at(config_root, &mut discovered);
-                        return Ok(Some(discovered));
-                    }
+                if let Some(mut discovered) = try_discover_portable_id(&git_root, component_id)? {
+                    apply_standalone_fallbacks_at(config_root, &mut discovered);
+                    return Ok(Some(discovered));
                 }
             }
         }
@@ -702,11 +700,7 @@ fn prefer_cwd_for_component(
             .unwrap_or(cwd);
         let mut matches = Vec::new();
         for directory in nested_portable_directories(&root) {
-            if let Some(discovered) = try_discover_from_portable(&directory)? {
-                if discovered.id == component_id {
-                    matches.push(discovered);
-                }
-            }
+            matches.extend(try_discover_portable_id(&directory, component_id)?);
         }
         if matches.len() > 1 {
             let paths = matches
@@ -733,8 +727,7 @@ fn prefer_cwd_for_component(
     if let Some(snapshot_root) = materialized_snapshot_root(&cwd) {
         let checkout_path = rebase_registered_path_to_checkout(&registered_path, &snapshot_root);
         for checkout in [checkout_path, snapshot_root] {
-            if try_discover_from_portable(&checkout)?.is_some_and(|found| found.id == component_id)
-            {
+            if try_discover_portable_id(&checkout, component_id)?.is_some() {
                 return portable_component_for_checkout(
                     config_root,
                     component_id,
@@ -1064,7 +1057,7 @@ fn task_checkout_predates_manifest(checkout: &Path, controller: &Path) -> Result
 /// checkout outside any git work tree has no tracking to consult, so a manifest
 /// there stays checkout-owned.
 fn checkout_owns_manifest(checkout: &Path) -> Result<bool> {
-    if try_discover_from_portable(checkout)?.is_none() {
+    if !has_portable_component(checkout)? {
         return Ok(false);
     }
     let in_work_tree =
@@ -1327,14 +1320,17 @@ fn registered_component_for_worktree_path(
     let Some(cwd_git_root) = detect_git_root(dir) else {
         return Ok(None);
     };
-    let input_remote = crate::git::remote_origin_url(&cwd_git_root);
-    let mut candidates = Vec::new();
     let registrations = match expected_id {
         Some(id) => load_at(config_root, id)
             .map(|component| vec![component])
             .unwrap_or_default(),
         None => crate::component::inventory::registered_base_at(config_root)?,
     };
+    if registrations.is_empty() {
+        return Ok(None);
+    }
+    let input_remote = crate::git::remote_origin_url(&cwd_git_root);
+    let mut candidates = Vec::new();
     for registered in registrations {
         let registered_path =
             PathBuf::from(shellexpand::tilde(&registered.local_path).into_owned());
@@ -1425,13 +1421,13 @@ fn most_specific_checkout_candidates(
 }
 
 fn path_has_portable_config(path: &Path) -> Result<bool> {
-    if try_discover_from_portable(path)?.is_some() {
+    if has_portable_component(path)? {
         return Ok(true);
     }
 
     if let Some(git_root) = detect_git_root(path) {
         if git_root != path {
-            return Ok(try_discover_from_portable(&git_root)?.is_some());
+            return has_portable_component(&git_root);
         }
     }
 
@@ -2044,8 +2040,14 @@ mod tests {
                 }
                 write_portable(&root.path().join("plugins/a"), "a");
                 write_portable(&root.path().join("plugins/b"), "b");
+                crate::component::portable::take_remote_read_paths_for_test();
                 let resolved = with_cwd(root.path(), || resolve_effective(Some("a"), None, None))
                     .expect("resolve nested component");
+                assert_eq!(
+                    crate::component::portable::take_remote_read_paths_for_test(),
+                    [root.path().join("plugins/a")],
+                    "only the wanted component's Git remote is read"
+                );
                 assert_eq!(
                     Path::new(&resolved.local_path),
                     root.path().join("plugins/a")

@@ -8,10 +8,8 @@ use super::types::{ReleaseSemverCommit, ReleaseSemverRecommendation};
 pub(super) fn build_semver_recommendation(
     component: &Component,
     requested_bump: &str,
-    scope: &ReleaseScope,
+    (latest_tag, commits): &(Option<String>, Vec<git::CommitInfo>),
 ) -> Result<Option<ReleaseSemverRecommendation>> {
-    let (latest_tag, commits) = resolve_tag_and_commits(scope)?;
-
     if commits.is_empty() {
         return Ok(None);
     }
@@ -21,7 +19,7 @@ pub(super) fn build_semver_recommendation(
     let is_explicit_version =
         requested_bump.contains('.') && requested_bump.split('.').all(|p| p.parse::<u32>().is_ok());
 
-    let recommended = git::recommended_release_bump(component, &commits)?.map(|bump| {
+    let recommended = git::recommended_release_bump(component, commits)?.map(|bump| {
         let is_pre_1_0 = super::version::read_component_version(component)
             .ok()
             .is_some_and(|version| version.version.starts_with("0."));
@@ -46,7 +44,7 @@ pub(super) fn build_semver_recommendation(
         return Ok(Some(ReleaseSemverRecommendation {
             latest_tag: latest_tag.clone(),
             range: commit_range(latest_tag.as_deref()),
-            commits: commit_rows(&commits),
+            commits: commit_rows(commits),
             recommended_bump: recommended.map(|r| r.as_str().to_string()),
             requested_bump: requested_bump.to_string(),
             is_underbump: false,
@@ -109,7 +107,7 @@ pub(super) fn build_semver_recommendation(
     Ok(Some(ReleaseSemverRecommendation {
         latest_tag: latest_tag.clone(),
         range: commit_range(latest_tag.as_deref()),
-        commits: commit_rows(&commits),
+        commits: commit_rows(commits),
         recommended_bump: recommended.map(|r| r.as_str().to_string()),
         requested_bump: requested.as_str().to_string(),
         is_underbump,
@@ -461,6 +459,15 @@ mod tests {
 
     use homeboy_test_support::git::repo as git_repo;
 
+    fn recommend(
+        component: &Component,
+        requested: &str,
+        scope: &ReleaseScope,
+    ) -> homeboy_core::error::Result<Option<crate::release::types::ReleaseSemverRecommendation>>
+    {
+        build_semver_recommendation(component, requested, &resolve_tag_and_commits(scope)?)
+    }
+
     #[test]
     fn test_build_semver_recommendation() {
         let temp = git_repo();
@@ -474,7 +481,7 @@ mod tests {
         };
 
         let release_scope = ReleaseScope::resolve(&component, "fixture").expect("release scope");
-        let recommendation = build_semver_recommendation(&component, "patch", &release_scope)
+        let recommendation = recommend(&component, "patch", &release_scope)
             .expect("recommendation should build")
             .expect("feature commit should recommend a release");
 
@@ -510,7 +517,7 @@ mod tests {
         }))
         .expect("component");
         let scope = ReleaseScope::resolve(&component, "consumer").unwrap();
-        let recommendation = build_semver_recommendation(&component, "none", &scope)
+        let recommendation = recommend(&component, "none", &scope)
             .unwrap()
             .expect("lock refresh is releasable");
         assert_eq!(recommendation.recommended_bump.as_deref(), Some("patch"));
@@ -534,7 +541,7 @@ mod tests {
             ..Default::default()
         };
         let release_scope = ReleaseScope::resolve(&component, "fixture").expect("release scope");
-        build_semver_recommendation(&component, requested, &release_scope)
+        recommend(&component, requested, &release_scope)
             .expect("recommendation should build without erroring")
     }
 
@@ -605,7 +612,7 @@ mod tests {
             ..Default::default()
         };
         let scope = ReleaseScope::resolve(&component, "fixture").expect("release scope");
-        build_semver_recommendation(&component, requested_bump, &scope)
+        recommend(&component, requested_bump, &scope)
             .expect("recommendation should build")
             .expect("breaking commit should recommend a release")
     }
@@ -1012,7 +1019,7 @@ mod tests {
             ..Default::default()
         };
         let scope = ReleaseScope::resolve(&component, "fixture").expect("scope");
-        let recommendation = build_semver_recommendation(&component, "none", &scope)
+        let recommendation = recommend(&component, "none", &scope)
             .expect("recommendation builds")
             .expect("some recommendation");
 
