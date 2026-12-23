@@ -316,6 +316,7 @@ case "$1 $2" in
   'pr diff') echo src/lib.php ;;
   'run view') [ "$4" = 77 ] && printf 'php\ttest\tok 1 parses\nphp\ttest\tthe worst step grew the heap by 14.24 x the source bytes, above the 12.5 x bound\n' ;;
   'api repos/o/r/compare/main...'*) printf '{"base_commit":{"sha":"base"},"behind_by":%s}' "$(cat behind)" ;;
+  'api repos/o/r/actions/runs?head_sha='*) printf '{"total_count":0,"workflow_runs":[]}' ;;
   'api repos/o/r/commits/main/check-runs?per_page=100') printf '{"total_count":0,"check_runs":[]}' ;;
   'api repos/o/r/commits/'*'/check-runs?per_page=100') printf '{"total_count":1,"check_runs":[{"id":77,"name":"php","details_url":"https://github.com/o/r/actions/runs/55/job/77"}]}' ;;
   'api repos/o/r/commits/pub') printf '{"commit":{"tree":{"sha":"pub-tree"}},"parents":[{"sha":"p0"}]}' ;;
