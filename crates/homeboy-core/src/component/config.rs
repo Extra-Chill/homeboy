@@ -297,6 +297,7 @@ pub struct PackageArtifact {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct GithubConfig {
     /// Control the repository's GitHub Latest marker; unset preserves GitHub defaults.
+    /// Whatever the setting, an older version never takes it from a newer one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_latest: Option<bool>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]

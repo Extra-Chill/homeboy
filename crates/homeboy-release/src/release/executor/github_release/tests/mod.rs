@@ -10,6 +10,7 @@ use super::{github_release_repair_commands, GitHubReleaseBody, GitHubReleaseRepa
 mod changelog_url_tests;
 mod delivery_tests;
 mod draft_lookup_tests;
+mod latest_marker_tests;
 mod notes_tests;
 mod repair_tests;
 mod result_builders;
@@ -30,6 +31,7 @@ pub(super) fn test_repair() -> GitHubReleaseRepairCommands {
         &test_repo(),
         &GithubConfig::default(),
         &["build/studio-web.zip".to_string()],
+        None,
         None,
         None,
     )

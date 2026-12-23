@@ -122,8 +122,13 @@ publish with `--latest`, preserving URLs such as
 with `--latest=false` and avoid taking that marker.
 
 Publication uses the releasing component's config, not sibling discovery, so
-non-owners must explicitly opt out. Leaving the setting unset preserves today's
-GitHub arguments and default Latest behavior. Repair commands follow the same
+non-owners must explicitly opt out. Leaving the setting unset keeps GitHub's
+default Latest behavior.
+
+Unless the component opted out, Homeboy reads the current Latest release before
+publishing. If it is a higher version of the same component, the older release
+publishes with `--latest=false`, even when `release_latest` is `true`. A failed
+read is logged and does not block the release. Repair commands follow the same
 policy.
 
 ## Output contracts

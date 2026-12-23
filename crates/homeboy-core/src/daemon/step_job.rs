@@ -42,6 +42,7 @@ use crate::env_materialization_plan::{EnvMaterializationPlan, EnvSecretRef};
 use crate::error::{Error, Result};
 use crate::job_cgroup::JobCgroup;
 use crate::process::ProcessStartIdentity;
+use crate::substrate_wait::CONTROLLER_SESSION_LOST;
 
 pub const STEP_JOB_TYPE: &str = "step";
 pub const STEP_JOB_VERSION: u32 = 1;
@@ -148,11 +149,30 @@ fn step_owner(request: &StepJobRequest) -> &str {
 
 /// Re-evaluate the same eligibility authority used by running steps.
 pub fn runner_wait_reason(runner: &str) -> Option<String> {
+    current_runner_eligibility().and_then(|probe| probe(runner).err())
+}
+
+fn current_runner_eligibility() -> Option<StepRunnerEligibility> {
     runner_eligibility()
         .read()
         .expect("step runner eligibility lock")
         .clone()
-        .and_then(|probe| probe(runner).err())
+        .map(|probe| eligibility_in_login_session(probe, super::login_session::own_user_resolves))
+}
+
+/// A controller that lost its login session cannot reach any runner, so its
+/// failed probes say nothing about the runner. Name the controller instead.
+pub(super) fn eligibility_in_login_session(
+    probe: StepRunnerEligibility,
+    own_user_resolves: impl Fn() -> bool + Send + Sync + 'static,
+) -> StepRunnerEligibility {
+    Arc::new(move |runner| {
+        if own_user_resolves() {
+            probe(runner)
+        } else {
+            Err(CONTROLLER_SESSION_LOST.to_string())
+        }
+    })
 }
 pub(super) const SUPERVISE_POLL: Duration = Duration::from_millis(100);
 
@@ -1548,10 +1568,7 @@ fn envelope_declares_no_cause(envelope: &Value) -> bool {
 /// straight to its child, which owns authorization: recovery steps exist
 /// precisely for runs that are already terminal.
 fn await_wait(request: &StepJobRequest, job: &ControllerJobHandle) -> Result<bool> {
-    let probe = runner_eligibility()
-        .read()
-        .expect("step runner eligibility lock")
-        .clone();
+    let probe = current_runner_eligibility();
     let started = Instant::now();
     await_wait_with(
         request,
@@ -1566,7 +1583,7 @@ fn await_wait(request: &StepJobRequest, job: &ControllerJobHandle) -> Result<boo
     )
 }
 
-fn await_wait_with(
+pub(super) fn await_wait_with(
     request: &StepJobRequest,
     job: &ControllerJobHandle,
     probe: Option<StepRunnerEligibility>,
@@ -1615,8 +1632,10 @@ fn await_wait_with(
         .and_then(|wait| wait["waiting_since"].as_str())
         .map(str::to_string)
         .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
-    let prior_elapsed = prior_wait
+    let mut prior_elapsed = prior_wait
         .as_ref()
+        // Time lost to the controller is never charged to the runner.
+        .filter(|wait| wait["reason"] != CONTROLLER_SESSION_LOST)
         .and_then(|wait| wait["waiting_since"].as_str())
         .and_then(|since| chrono::DateTime::parse_from_rfc3339(since).ok())
         .and_then(|since| {
@@ -1697,6 +1716,12 @@ fn await_wait_with(
                     blocked_since.get_or_insert_with(&now);
                 } else if observation.is_ok() {
                     blocked_since = None;
+                } else if observation
+                    .as_ref()
+                    .is_err_and(|reason| reason == CONTROLLER_SESSION_LOST)
+                {
+                    blocked_since = None;
+                    prior_elapsed = Duration::ZERO;
                 }
                 // A different refusal is still ineligible: don't reset backoff
                 // until eligibility itself changes.
