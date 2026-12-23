@@ -1426,18 +1426,31 @@ fn lease_writer_rejects_leases_without_a_supported_identity() {
 }
 
 #[test]
-fn health_route_refreshes_daemon_lease_heartbeat() {
+fn health_and_version_routes_return_the_lease_without_writing_it() {
     let _home = HomeGuard::new();
-    let mut state =
-        write_state("127.0.0.1:49152".parse().expect("addr"), None).expect("write lease");
-    state.last_seen_at = "2000-01-01T00:00:00Z".to_string();
+    let state = daemon_state_for_test(std::process::id(), "127.0.0.1:49152");
     let _owner = write_daemon_state_for_test(&state);
+    let path = crate::paths::daemon_state_file().expect("state path");
+    let lease_file = || {
+        let modified = std::fs::metadata(&path).and_then(|metadata| metadata.modified());
+        (
+            std::fs::read(&path).expect("lease bytes"),
+            modified.expect("lease mtime"),
+        )
+    };
+    let before = lease_file();
 
-    let response = route("GET", "/health");
-    let refreshed = read_status().expect("status").state.expect("state");
+    for route_path in ["/health", "/version"] {
+        let response = route("GET", route_path);
 
-    assert_eq!(response.status_code, 200);
-    assert_ne!(refreshed.last_seen_at, state.last_seen_at);
+        assert_eq!(response.status_code, 200, "{route_path}");
+        assert_eq!(
+            response.body["lease"],
+            serde_json::to_value(&state).expect("lease json"),
+            "{route_path}"
+        );
+        assert_eq!(lease_file(), before, "{route_path}");
+    }
 }
 
 #[test]

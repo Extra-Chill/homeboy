@@ -748,6 +748,8 @@ pub struct DaemonState {
     pub pid: u32,
     pub state_path: String,
     pub started_at: String,
+    /// Written once, equal to `started_at`. Released controllers need the field to
+    /// parse a lease; it says nothing about liveness.
     pub last_seen_at: String,
     pub build_identity: build_identity::BuildIdentity,
     #[serde(default = "lab_contract_version_before_lease_field")]
@@ -2613,7 +2615,7 @@ fn reserve_admission(
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let daemon_lease = heartbeat_lease()?;
+    let daemon_lease = fresh_lease()?;
     validate_admission_lease(expected_daemon_lease_id, &daemon_lease.lease_id)?;
     if let Some(reservation) =
         reservation::holding(body.get("reservation").and_then(|v| v.as_str()))?
@@ -7516,19 +7518,13 @@ fn write_state(
     Ok(state)
 }
 
-fn heartbeat_lease() -> Result<DaemonState> {
-    let path = crate::paths::daemon_state_file()?;
-    let mut validation = validate_lease_file(&path)?;
-    let Some(mut state) = validation
+/// The lease on disk, or an error when it is not fresh. Writes nothing.
+fn fresh_lease() -> Result<DaemonState> {
+    let validation = validate_lease_file(&crate::paths::daemon_state_file()?)?;
+    validation
         .state
-        .take()
         .filter(|_| validation.fresh && validation.running)
-    else {
-        return Err(Error::internal_unexpected("daemon lease is not fresh"));
-    };
-    state.last_seen_at = chrono::Utc::now().to_rfc3339();
-    write_lease(&path, &state)?;
-    Ok(state)
+        .ok_or_else(|| Error::internal_unexpected("daemon lease is not fresh"))
 }
 
 fn write_lease(path: &Path, state: &DaemonState) -> Result<()> {
