@@ -172,7 +172,6 @@ pub use artifact_promotion::{
 };
 pub(crate) use daemon_api::daemon_api_post_for_session;
 pub use daemon_api::{daemon_api_post, daemon_api_post_json};
-pub use failure::runner_exec_failure_error;
 pub use handoff::{runner_job_cancel, runner_job_cancel_projection};
 pub use recovery::{
     finish_scheduled_terminal_runner_exec_recovery,
