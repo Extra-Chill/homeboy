@@ -5,30 +5,15 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
-use homeboy_core::test_support::{HermeticTestContext, TestBinary};
-
-/// Generous for a loaded CI host, far below a service manager's stop timeout.
-const STARTUP_BUDGET: Duration = Duration::from_secs(60);
+use homeboy_core::test_support::{wait_until_daemon_serves, HermeticTestContext, TestBinary};
 
 struct ServeProcess {
     child: Child,
-    output: PathBuf,
-}
-
-impl ServeProcess {
-    /// Fail at once, with the exit status and output, if the daemon has ended.
-    fn assert_running(&mut self, before: &str) {
-        if let Some(status) = self.child.try_wait().expect("poll daemon serve") {
-            let output = fs::read_to_string(&self.output).unwrap_or_default();
-            panic!("daemon serve exited before {before}: {status}\n{output}");
-        }
-    }
+    log: PathBuf,
 }
 
 impl Drop for ServeProcess {
@@ -38,56 +23,26 @@ impl Drop for ServeProcess {
     }
 }
 
-fn spawn_serve(context: &HermeticTestContext, envs: &[(&str, String)]) -> ServeProcess {
-    let output = context.root().join("daemon-serve.log");
-    let log = fs::File::create(&output).expect("create daemon serve log");
+/// Start `daemon serve` and wait until it is serving, so SIGTERM reaches the
+/// running serve loop rather than process startup.
+fn start_serving(context: &HermeticTestContext, envs: &[(&str, String)]) -> ServeProcess {
+    let log = context.root().join("serve.log");
+    let output = fs::File::create(&log).expect("create serve log");
     let mut command = context.command(TestBinary::HomeboyFixture);
     command
         .args(["daemon", "serve"])
         .stdin(Stdio::null())
-        .stdout(log.try_clone().expect("share daemon serve log"))
-        .stderr(log);
+        .stdout(output.try_clone().expect("share serve log"))
+        .stderr(output);
     for (key, value) in envs {
         command.env(key, value);
     }
-    ServeProcess {
+    let mut serve = ServeProcess {
         child: command.spawn().expect("spawn daemon serve"),
-        output,
-    }
-}
-
-/// Wait until the daemon answers `/health`, so SIGTERM reaches the running
-/// serve loop. Its lease is not enough: that is published before the store is
-/// opened and recovered, which can outlast a short shutdown grace.
-fn wait_until_serving(context: &HermeticTestContext, serve: &mut ServeProcess) {
-    let state_path = context.daemon_dir().join("state.json");
-    let deadline = Instant::now() + STARTUP_BUDGET;
-    loop {
-        serve.assert_running("serving");
-        if lease_pid(&state_path) == Some(serve.child.id()) && answers_health(&state_path) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "daemon serve did not answer /health within {STARTUP_BUDGET:?}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-fn answers_health(state_path: &Path) -> bool {
-    let request = || -> std::io::Result<bool> {
-        let state: serde_json::Value = serde_json::from_slice(&fs::read(state_path)?)?;
-        let mut stream = TcpStream::connect(state["address"].as_str().unwrap_or_default())?;
-        // The socket accepts connections before the daemon serves them.
-        stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-        stream
-            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
-        let mut status = [0; 12];
-        stream.read_exact(&mut status)?;
-        Ok(&status == b"HTTP/1.1 200")
+        log,
     };
-    request().unwrap_or(false)
+    wait_until_daemon_serves(&mut serve.child, &context.daemon_dir(), &serve.log);
+    serve
 }
 
 fn lease_pid(state_path: &Path) -> Option<u32> {
@@ -121,8 +76,7 @@ fn wait_for_exit(serve: &mut ServeProcess, budget: Duration) -> Option<Duration>
 #[test]
 fn served_daemon_exits_on_sigterm_within_the_grace_period() {
     let context = HermeticTestContext::new();
-    let mut serve = spawn_serve(&context, &[]);
-    wait_until_serving(&context, &mut serve);
+    let mut serve = start_serving(&context, &[]);
 
     sigterm(&serve);
     let elapsed = wait_for_exit(&mut serve, homeboy_core::daemon::SHUTDOWN_GRACE)
@@ -144,7 +98,7 @@ fn served_daemon_whose_drain_wedges_still_exits_at_the_shutdown_deadline() {
     let context = HermeticTestContext::new();
     let gate = context.root().join("shutdown-drain.gate");
     let grace = Duration::from_millis(1500);
-    let mut serve = spawn_serve(
+    let mut serve = start_serving(
         &context,
         &[
             (
@@ -157,7 +111,6 @@ fn served_daemon_whose_drain_wedges_still_exits_at_the_shutdown_deadline() {
             ),
         ],
     );
-    wait_until_serving(&context, &mut serve);
     let pid = serve.child.id();
 
     sigterm(&serve);
@@ -165,7 +118,15 @@ fn served_daemon_whose_drain_wedges_still_exits_at_the_shutdown_deadline() {
     // the gate's full 45s timeout.
     let reached = Instant::now() + Duration::from_secs(10);
     while !gate.exists() {
-        serve.assert_running("reaching the wedged drain");
+        if let Some(status) = serve.child.try_wait().expect("poll daemon serve") {
+            // The gate may have appeared, and the deadline passed, since the check above.
+            assert!(
+                gate.exists(),
+                "daemon serve exited before the wedged drain ({status}): {}",
+                fs::read_to_string(&serve.log).unwrap_or_default()
+            );
+            break;
+        }
         assert!(
             Instant::now() < reached,
             "serve never reached the wedged drain"

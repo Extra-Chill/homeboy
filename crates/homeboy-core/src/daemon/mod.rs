@@ -49,6 +49,7 @@ pub mod lifecycle_plan;
 
 mod controller_supervisor;
 mod lifetime;
+mod login_session;
 pub mod orchestration;
 mod patch_capture;
 pub mod recovery_actions;
@@ -1031,6 +1032,9 @@ pub enum DaemonStaleReasonCode {
     LabContractVersionMismatch,
     RuntimePathsDrift,
     TransportUnreachable,
+    /// The daemon outlived the macOS login session it started in, so it and
+    /// its children can no longer look up their own user (#21146).
+    LoginSessionLost,
     /// The controller's bounded observation of a connected daemon did not
     /// complete (deadline exhausted or request timed out). This says nothing
     /// about daemon ownership: it is a retryable observation outcome, never a
@@ -1369,6 +1373,14 @@ pub(super) fn read_status_for_state_path(path: PathBuf) -> Result<DaemonStatus> 
 
 /// Read daemon ownership against explicitly injected state and observation paths.
 pub fn read_status_at_paths(path: PathBuf, jobs_path: PathBuf) -> Result<DaemonStatus> {
+    read_status_with(path, jobs_path, login_session::replaceable_loss)
+}
+
+fn read_status_with(
+    path: PathBuf,
+    jobs_path: PathBuf,
+    session_lost: impl FnOnce(&DaemonState) -> bool,
+) -> Result<DaemonStatus> {
     let state_path = path.display().to_string();
     let state_identity = daemon_state_identity(&path, &jobs_path)?;
     let owner_lock = probe_daemon_owner_lock_at(&path)?;
@@ -1398,6 +1410,16 @@ pub fn read_status_at_paths(path: PathBuf, jobs_path: PathBuf) -> Result<DaemonS
                 ..validation
             }
         };
+    }
+    if validation.running && validation.fresh {
+        if let Some(state) = validation.state.take_if(|state| session_lost(state)) {
+            validation = daemon_lease::stale_lease(
+                state,
+                true,
+                DaemonStaleReasonCode::LoginSessionLost,
+                "the controller daemon outlived its login session and can no longer look up its own user",
+            );
+        }
     }
     // Every daemon of one Unix user shares this ledger (#16089). Scope it to
     // this state dir's daemon scope (#16104) and the lease it recorded, live
@@ -2535,6 +2557,7 @@ fn daemon_endpoint_identity(path: &str) -> Result<serde_json::Value> {
             "pid": state.pid,
             "build_identity": state.build_identity,
         },
+        login_session::OWN_USER_RESOLVES: login_session::own_user_resolves(),
     }))
 }
 
