@@ -314,9 +314,10 @@ pub struct TestConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drift: Option<TestDriftConfig>,
 
-    /// Build manifests that can change any test: dependencies, features,
-    /// profiles, workspace members, test targets. A changed-scope run that
-    /// touches one, or one of `build.lockfile_paths`, runs the full suite.
+    /// Build manifests written in the language itself, such as `Package.swift`,
+    /// which `drift` patterns would otherwise treat as ordinary source. A
+    /// changed-scope run that touches one runs the full suite. Manifests that no
+    /// source pattern matches do so without being declared.
     ///
     /// Each entry is a path that matches at the component root and in every
     /// nested package.

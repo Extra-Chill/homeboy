@@ -347,14 +347,14 @@ local component.
   handles shallow CI clones automatically. Mutually exclusive with `--changed-only`.
   Rust test-support files such as `src/test_support.rs` select the owning crate's
   tests. When changed source maps to no tests, `review test` runs the full suite
-  instead. A changed test-harness file always runs the full suite, whatever else
-  changed: CI workflows, `homeboy.json`, PHPUnit/Jest/Vitest/Playwright configs,
-  `.config/nextest.toml`, `.cargo/config.toml`, and the `target.*.runner` program
-  that Cargo config declares. So does a build manifest or lockfile that the
-  component's extension declares in `test.build_manifests` or
-  `build.lockfile_paths`, such as `Cargo.toml` and `Cargo.lock` for Rust. The
-  receipt lists the files in `widening_files`. Changes that don't affect source,
-  tests, the test harness, or the build can still skip test execution.
+  instead. Only documentation can skip test execution: Markdown and similar
+  documents, license and readme files, and images or text files under `docs/`.
+  Any other file, such as a script, a build manifest, or CI configuration, runs
+  the full suite, even beside selected tests, because nothing says which tests
+  depend on it. The receipt lists these files in `widening_files`. A component
+  whose extension declares no `test.drift` patterns cannot tell a script from its
+  source, so there a script beside selected tests keeps the changed scope;
+  configuration files such as JSON, YAML, and TOML still run the full suite.
 - `--changed-only`: Run against files modified in the working tree (staged,
   unstaged, untracked). **Only the lint stage scopes natively** — test
   does not currently accept working-tree-only scoping, so they run against the

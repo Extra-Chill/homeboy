@@ -386,7 +386,7 @@ impl ExtensionManifest {
         self.test.as_ref().and_then(|t| t.drift.clone())
     }
 
-    /// Convenience: get the build manifests that can change any test.
+    /// Convenience: get the build manifests that source patterns would match.
     pub fn test_build_manifests(&self) -> &[String] {
         self.test
             .as_ref()

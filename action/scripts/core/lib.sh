@@ -286,8 +286,7 @@ valid_command_result_output() {
 # include `changed_scope_zero_tests_for_harness_change` means the
 # changed-scope selection picked zero tests because a test-harness config
 # file changed (`.github/workflows/**`, `homeboy.json`, phpunit/jest/vitest/
-# playwright configs -- see Extra-Chill/homeboy
-# crates/homeboy-core/src/extension/test/drift.rs `is_test_harness_config_path`).
+# playwright configs).
 # A harness change is the one change a zero-test run cannot evidence, so
 # Homeboy fails closed instead of silently passing. This asks Homeboy for
 # that verdict via its own structured output rather than re-implementing its

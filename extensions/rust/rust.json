@@ -100,7 +100,6 @@
   },
   "test": {
     "extension_script": "scripts/test-runner.sh",
-    "build_manifests": ["Cargo.toml"],
     "runtime_helpers": [
       { "id": "runtime-settings" }
     ],

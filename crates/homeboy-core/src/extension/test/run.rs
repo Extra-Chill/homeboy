@@ -1402,42 +1402,19 @@ pub fn run_main_test_workflow(
 /// Returns `(changed_scope, receipt)`: `changed_scope` is the scope the run
 /// executes as a changed-scope run (`None` once widened, so the run takes the
 /// same path as `--scope full`), and `receipt` is the scope recorded on the
-/// result. Widen when a harness or build file changed, whatever tests were
-/// selected, or when source changed but no tests were selected. Inventory mode already
-/// enumerates the full inventory.
+/// result. Widen when scope planning recorded a changed file that no selected
+/// test covers. Inventory mode already enumerates the full inventory.
 fn plan_changed_scope_widening(
-    component: &Component,
     planned: Option<TestScopeOutput>,
     inventory_mode: bool,
-) -> homeboy_core::Result<(Option<TestScopeOutput>, Option<TestScopeOutput>)> {
+) -> (Option<TestScopeOutput>, Option<TestScopeOutput>) {
     let Some(scope) = planned else {
-        return Ok((None, None));
+        return (None, None);
     };
     if inventory_mode || scope.source_changes_without_tests.is_empty() {
-        return Ok((Some(scope.clone()), Some(scope)));
+        return (Some(scope.clone()), Some(scope));
     }
-    let opts = super::resolve_drift_options(
-        component,
-        scope.changed_since.as_deref().unwrap_or_default(),
-    )?;
-    let harness_files: Vec<String> = scope
-        .source_changes_without_tests
-        .iter()
-        .filter(|file| opts.requires_full_suite(file))
-        .cloned()
-        .collect();
-    use homeboy_extension_contract::test_result::{
-        TEST_SCOPE_WIDENING_HARNESS_CHANGED, TEST_SCOPE_WIDENING_UNMAPPED_SOURCE,
-    };
-    let widened = if harness_files.is_empty() {
-        scope.widened_to_full(
-            TEST_SCOPE_WIDENING_UNMAPPED_SOURCE,
-            scope.source_changes_without_tests.clone(),
-        )
-    } else {
-        scope.widened_to_full(TEST_SCOPE_WIDENING_HARNESS_CHANGED, harness_files)
-    };
-    Ok((None, Some(widened)))
+    (None, Some(scope.widened_to_full()))
 }
 
 fn run_main_test_workflow_inner(
@@ -1460,18 +1437,17 @@ fn run_main_test_workflow_inner(
     };
     let inventory_mode = test_inventory_mode(&args.ci_env);
 
-    // Missing test mappings are not evidence, and neither is a partial run of a
-    // changed harness or build. Run the full suite through the same path as
-    // `--scope full` instead of failing before the runner starts.
+    // A missing test mapping is not evidence. Run the full suite through the
+    // same path as `--scope full` instead of failing before the runner starts.
     let (changed_scope, test_scope_receipt) =
-        plan_changed_scope_widening(component, planned_changed_scope, inventory_mode)?;
+        plan_changed_scope_widening(planned_changed_scope, inventory_mode);
     if let Some(widened) = test_scope_receipt
         .as_ref()
         .filter(|scope| scope.widened_from.is_some())
     {
         homeboy_core::log_status!(
             "test",
-            "changed scope since {} widened to the full suite ({}): {}",
+            "changed scope since {} widened to the full suite ({}): no selected test is known to cover {}",
             widened.changed_since.as_deref().unwrap_or("unknown"),
             widened.widening_reason.as_deref().unwrap_or("unknown"),
             widened.widening_files.join(", ")
@@ -1505,11 +1481,11 @@ fn run_main_test_workflow_inner(
         if scope.selected_files.is_empty() && !inventory_mode {
             let changed_ref = scope.changed_since.as_deref().unwrap_or("unknown");
 
-            // Unmapped source changes already widened to the full suite, so
+            // A change that may affect tests already widened to the full suite, so
             // this empty scope is a valid, passing no-test decision (#15022).
             let hints = vec![
                 format!(
-                    "No impacted tests found for --changed-since {changed_ref} (no production or test source changed)"
+                    "No impacted tests found for --changed-since {changed_ref} (only documentation or relocated code changed)"
                 ),
                 format!(
                     "Run full suite if needed: homeboy review test {}",
@@ -2066,7 +2042,7 @@ fn run_main_test_workflow_inner(
         .filter(|scope| scope.widened_from.is_some())
     {
         hints.push(format!(
-            "Changed scope since {} widened to the full suite ({}): {}.",
+            "Changed scope since {} widened to the full suite ({}): no selected test is known to cover {}.",
             widened.changed_since.as_deref().unwrap_or("unknown"),
             widened.widening_reason.as_deref().unwrap_or("unknown"),
             widened.widening_files.join(", ")
@@ -4606,7 +4582,7 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
         });
     }
 
-    /// A `--changed-since` scope that touches only documentation/config
+    /// A `--changed-since` scope that touches only documentation
     /// (nothing `source_changes_without_tests` would flag) selects zero
     /// tests, and that is an honest, decided outcome: valid, passing,
     /// empty evidence, and the extension runner is never invoked.
@@ -4655,8 +4631,8 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
         });
     }
 
-    /// A component whose extension runs a recording `test.sh` and declares the
-    /// build files that the shipped Rust extension declares.
+    /// A component whose extension runs a recording `test.sh` and selects tests
+    /// the way the shipped Rust extension does.
     fn zero_scope_fixture_component(home: &Path, source: &Path, id: &str) -> Component {
         let extension_id = format!("{id}-fixture");
         let extension_dir = home.join(".config/homeboy/extensions").join(&extension_id);
@@ -4667,11 +4643,7 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
         let manifest = serde_json::json!({
             "name": "Zero scope fixture",
             "version": "1.0.0",
-            "build": { "lockfile_paths": rust["build"]["lockfile_paths"] },
-            "test": {
-                "extension_script": "test.sh",
-                "build_manifests": rust["test"]["build_manifests"],
-            },
+            "test": { "extension_script": "test.sh", "drift": rust["test"]["drift"] },
         });
         std::fs::write(
             extension_dir.join(format!("{extension_id}.json")),
@@ -4693,28 +4665,22 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
         }
     }
 
-    /// A `--changed-since` scope that touches a test-harness file, or a build
-    /// manifest or lockfile that the extension declares, cannot be evidenced by
-    /// zero tests, nor by only the tests that changed beside it.
+    /// A `--changed-since` scope that touches a file which is neither source nor
+    /// documentation cannot be evidenced by zero tests, nor by only the tests
+    /// that changed beside it.
     /// The run is re-planned as a full-suite run through the same path
     /// `--scope full` uses: the runner executes with no changed-scope env, and
     /// the receipt records the widening and the files that caused it.
     /// Extra-Chill/homeboy#16237, Extra-Chill/homeboy#21078,
-    /// Extra-Chill/homeboy#21182.
+    /// Extra-Chill/homeboy#21182, Extra-Chill/homeboy#21195.
     #[cfg(unix)]
     #[test]
-    fn a_harness_or_build_change_widens_to_the_full_suite_whatever_else_changed() {
+    fn a_change_of_unknown_effect_widens_to_the_full_suite_whatever_else_changed() {
         homeboy_core::test_support::with_isolated_home(|home| {
             let source = tempfile::tempdir().expect("source workspace");
             let marker = source.path().join("runner-ran");
             let component =
                 zero_scope_fixture_component(home.path(), source.path(), "zero-scope-harness");
-            std::fs::create_dir(source.path().join(".cargo")).expect("cargo config directory");
-            std::fs::write(
-                source.path().join(".cargo/config.toml"),
-                "[target.'cfg(unix)']\nrunner = \"ci/wrap.sh\"\n",
-            )
-            .expect("cargo config");
             // CI exports changed-scope env for the whole job; a widened run
             // must scrub it rather than inherit it.
             let _scope = homeboy_core::test_support::EnvVarGuard::set("SCOPE_MODE", "changed");
@@ -4732,8 +4698,12 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
                     &[".github/workflows/ci.yml"][..],
                     ".github/workflows/ci.yml",
                 ),
-                (&["ci/wrap.sh"], "ci/wrap.sh"),
-                (&["ci/wrap.sh", "tests/some_test.rs"], "ci/wrap.sh"),
+                (&["scripts/check.sh"], "scripts/check.sh"),
+                (&["README.md", "scripts/check.sh"], "scripts/check.sh"),
+                (
+                    &["scripts/check.sh", "tests/some_test.rs"],
+                    "scripts/check.sh",
+                ),
                 (
                     &[".config/nextest.toml", "tests/some_test.rs"],
                     ".config/nextest.toml",
@@ -4757,7 +4727,7 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
                     args,
                     &RunDir::create().expect("run directory"),
                 )
-                .expect("a harness or build change widens to a full-suite run");
+                .expect("a change of unknown effect widens to a full-suite run");
 
                 let env = std::fs::read_to_string(&marker)
                     .expect("a widened run must invoke the runner for the full suite");
@@ -4775,7 +4745,7 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
                 let scope = result.test_scope.expect("widened scope receipt");
                 assert_eq!(scope.mode, "full", "{changed:?}");
                 assert_eq!(scope.widened_from.as_deref(), Some("changed"));
-                assert_eq!(scope.widening_reason.as_deref(), Some("harness_changed"));
+                assert_eq!(scope.widening_reason.as_deref(), Some("unmapped_source"));
                 assert_eq!(scope.widening_files, [widening_file]);
                 assert_eq!(scope.changed_since.as_deref(), Some("base"));
                 assert_eq!(scope.selected_count, 0);
@@ -4790,8 +4760,18 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
             let source = tempfile::tempdir().expect("source workspace");
             let component =
                 zero_scope_fixture_component(home.path(), source.path(), "zero-scope-source");
+            run_git(source.path(), &["init", "-q", "--initial-branch", "main"]);
+            run_git(
+                source.path(),
+                &["config", "user.email", "homeboy@example.com"],
+            );
+            run_git(source.path(), &["config", "user.name", "Homeboy Test"]);
+            run_git(
+                source.path(),
+                &["commit", "-q", "--allow-empty", "-m", "initial"],
+            );
             let mut args = fixture_workflow_args(&component);
-            args.changed_since = Some("base".to_string());
+            args.changed_since = Some("HEAD".to_string());
             args.precomputed_changed_files = Some(vec!["src/lib.rs".to_string()]);
 
             let result = run_main_test_workflow(
