@@ -16153,8 +16153,8 @@ fn operator_verified_incomplete_cook_publishes_complete() {
         assert!(test_lifecycle_store()
             .read_record(run_id)
             .unwrap()
-            .metadata
-            .get("operator_acceptance")
+            .candidate_acceptance()
+            .operator_acceptance
             .is_none());
         // #19572: a gate that only timed out never judged the candidate. The
         // refusal names the regate that replaces it with operator gates.
@@ -16206,8 +16206,8 @@ fn operator_verified_incomplete_cook_publishes_complete() {
         assert!(test_lifecycle_store()
             .read_record(run_id)
             .unwrap()
-            .metadata
-            .get("operator_acceptance")
+            .candidate_acceptance()
+            .operator_acceptance
             .is_none());
         backend.synthetic_gate_proof = Some(promotion);
         let markup = crate::agent_task_service::CookPublishRequest {
@@ -16218,15 +16218,15 @@ fn operator_verified_incomplete_cook_publishes_complete() {
         assert!(test_lifecycle_store()
             .read_record(run_id)
             .unwrap()
-            .metadata
-            .get("operator_acceptance")
+            .candidate_acceptance()
+            .operator_acceptance
             .is_none());
         assert_eq!(publish(true, &mut backend).unwrap()["status"], "validated");
         assert!(test_lifecycle_store()
             .read_record(run_id)
             .unwrap()
-            .metadata
-            .get("operator_acceptance")
+            .candidate_acceptance()
+            .operator_acceptance
             .is_none());
         let result = publish(false, &mut backend).unwrap();
         assert_eq!(result["status"], "review_ready");
@@ -18010,7 +18010,7 @@ fn dispatch_acceptance_receipt_is_awaited_and_terminal_attempts_stop_the_wait() 
         .unwrap()
         .expect("late receipt is observed");
         accept.join().unwrap();
-        assert_eq!(receipt["receipt"]["runner_job_id"], "late-accepted-job");
+        assert_eq!(receipt.receipt.runner_job_id, "late-accepted-job");
 
         // A terminal attempt with no receipt returns promptly.
         let rejected = "receipt-wait-rejected";

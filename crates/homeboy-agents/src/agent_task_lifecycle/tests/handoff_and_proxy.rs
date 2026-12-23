@@ -918,7 +918,6 @@ fn controller_proxy_is_queued_before_handoff_then_binds_runner_child() {
     assert_eq!(planned.state(), RunExecutionState::Queued);
     assert!(planned.runner_job_id().is_none());
     assert!(planned.lab_handoff().is_none());
-    assert!(planned.metadata.get("handoff_acceptance").is_none());
     assert!(
         load_plan_in_store(&lifecycle_store, "agent-task-controller-proxy")
             .expect("proxy plan")
@@ -952,7 +951,6 @@ fn controller_proxy_is_queued_before_handoff_then_binds_runner_child() {
     .expect("accepted child binds proxy");
     assert_eq!(running.state(), RunExecutionState::Running);
     assert_eq!(running.runner_job_id(), Some("job-123"));
-    assert!(running.metadata.get("handoff_acceptance").is_none());
     assert_eq!(
         running.lab_handoff().map(|handoff| handoff.state),
         Some(AgentTaskLabHandoffState::Accepted)

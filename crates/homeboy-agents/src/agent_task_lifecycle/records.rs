@@ -455,6 +455,12 @@ pub struct AgentTaskRunRecord {
     /// promotion, and gate state. It is the only acceptance authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance: Option<AgentTaskAcceptanceRecord>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent_task_service::inline_only"
+    )]
+    candidate_acceptance: Option<Box<super::CandidateAcceptance>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_identity: Option<WorkspaceIdentity>,
     #[serde(default)]
@@ -565,6 +571,9 @@ pub struct AgentTaskAcceptanceRecord {
     /// candidate. A changed candidate invalidates the verdict and resets it.
     #[serde(default)]
     pub repair_attempts: u8,
+    /// What the reviewer asked the repair to address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_feedback: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -611,7 +620,15 @@ impl AgentTaskAcceptanceRecord {
             evidence_refs: Vec::new(),
             history: Vec::new(),
             repair_attempts: 0,
+            repair_feedback: None,
         }
+    }
+
+    /// The feedback a repair of this rejected candidate must address.
+    pub(crate) fn rejection_feedback(&self) -> Option<&str> {
+        self.repair_feedback.as_deref().filter(|feedback| {
+            self.verdict == AgentTaskAcceptanceVerdict::Rejected && !feedback.is_empty()
+        })
     }
 
     pub(crate) fn matches_candidate(
@@ -669,6 +686,8 @@ pub struct AgentTaskCandidateAdoptionAttempt {
     pub terminal_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_requested_at: Option<String>,
     /// Durable controller outcome for idempotent adoption replay. A completed
     /// adoption can legitimately be non-green when remediation was blocked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -980,6 +999,7 @@ impl AgentTaskRunRecord {
             landing_events: Vec::new(),
             adoption_run_id: None,
             acceptance: None,
+            candidate_acceptance: None,
             workspace_identity: None,
             workspace_lifecycle_revision: 0,
             workspace_owner_lease: None,
@@ -1201,14 +1221,6 @@ impl AgentTaskRunRecord {
     }
 
     pub(crate) fn lab_handoff_validation_error(&self) -> Option<&'static str> {
-        if self.lab_handoff.is_none()
-            && self
-                .metadata
-                .get("handoff_acceptance")
-                .is_some_and(|value| !value.is_null())
-        {
-            return Some("Lab acceptance metadata has no typed handoff authority");
-        }
         self.lab_handoff
             .as_ref()
             .and_then(AgentTaskLabHandoff::validation_error)
@@ -1311,6 +1323,38 @@ impl AgentTaskRunRecord {
         if self.cook_delivery.is_none() {
             self.cook_delivery = stored.and_then(|stored| stored.cook_delivery.clone());
         }
+    }
+
+    /// What accepting the run's candidate depends on; empty when nothing is
+    /// recorded.
+    pub fn candidate_acceptance(&self) -> &super::CandidateAcceptance {
+        static EMPTY: std::sync::OnceLock<super::CandidateAcceptance> = std::sync::OnceLock::new();
+        self.candidate_acceptance
+            .as_deref()
+            .unwrap_or_else(|| EMPTY.get_or_init(Default::default))
+    }
+
+    pub(crate) fn candidate_acceptance_mut(
+        &mut self,
+        _: &SealedWrite,
+    ) -> &mut super::CandidateAcceptance {
+        self.candidate_acceptance.get_or_insert_with(Box::default)
+    }
+
+    /// Keep what this store recorded when a record imported from another store
+    /// replaces it.
+    pub(crate) fn keep_candidate_acceptance_from(
+        &mut self,
+        _: &SealedWrite,
+        stored: Option<&Self>,
+    ) {
+        if let Some(stored) = stored.and_then(|stored| stored.candidate_acceptance.clone()) {
+            self.candidate_acceptance = Some(stored);
+        }
+    }
+
+    pub(crate) fn has_candidate_acceptance(&self) -> bool {
+        self.candidate_acceptance.is_some()
     }
 
     pub(crate) fn has_cook_delivery(&self) -> bool {
@@ -1920,6 +1964,10 @@ impl AgentTaskRunRecord {
         // The new execution has delivered nothing yet.
         if existing.cook_delivery.is_some() {
             self.cook_delivery = Some(Box::default());
+        }
+        // Nor has its candidate been accepted, preserved or dispatched.
+        if existing.candidate_acceptance.is_some() {
+            self.candidate_acceptance = Some(Box::default());
         }
     }
 
@@ -2821,42 +2869,6 @@ mod tests {
             "metadata": metadata,
         }))
         .expect("record parses")
-    }
-
-    #[test]
-    fn metadata_acceptance_cannot_manufacture_handoff_authority() {
-        let record = record_with_metadata(json!({
-            "lifecycle_store_owner": "controller",
-            "runner_id": "homeboy-lab",
-            "handoff_acceptance": {
-                "state": "pending",
-                "started_at": "2026-01-01T00:00:00+00:00",
-                "deadline_at": "2026-01-01T00:02:00+00:00"
-            }
-        }));
-        assert!(record.lab_handoff.is_none());
-        assert!(record.lab_handoff_validation_error().is_some());
-        assert!(!super::has_expired_pending_runner_submission_intent(
-            &record,
-            chrono::DateTime::parse_from_rfc3339("2026-01-01T00:02:00+00:00")
-                .expect("timestamp")
-                .with_timezone(&chrono::Utc)
-        ));
-    }
-
-    #[test]
-    fn untyped_acceptance_is_not_runner_ownership() {
-        let accepted = record_with_metadata(json!({
-            "runner_id": "homeboy-lab",
-            "handoff_acceptance": {
-                "state": "accepted",
-                "accepted_at": "2026-01-01T00:01:00+00:00",
-                "runner_job_id": "job-1"
-            }
-        }));
-        assert!(!CookRunState::accepted_lab_handoff(&accepted));
-        assert!(accepted.lab_handoff_validation_error().is_some());
-        assert_eq!(accepted.runner_job_id(), None);
     }
 
     /// The handoff state is the authority: an accepted handoff owns the run's

@@ -914,11 +914,8 @@ fn cancel_resolved_run_in_store(
                 attempt.terminal_error = Some(reason.clone());
                 attempt.updated_at = now.clone();
                 attempt.heartbeat_at = now.clone();
+                attempt.cancel_requested_at = Some(now.clone());
             }
-            stored.ensure_metadata_object().insert(
-                "candidate_adoption_cancel_requested_at".to_string(),
-                json!(now),
-            );
             stored.updated_at = Some(now);
         })?;
 

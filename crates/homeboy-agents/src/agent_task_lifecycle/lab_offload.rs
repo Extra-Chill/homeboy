@@ -301,7 +301,6 @@ pub fn record_local_lab_identity_fallback(
     record.updated_at = Some(now_timestamp());
     let metadata = record.ensure_metadata_object();
     for key in [
-        "handoff_acceptance",
         "lab_staging_controller_job_id",
         "lab_staging_controller_runner_id",
         "remote_command",
@@ -774,13 +773,6 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
     let metadata = record.ensure_metadata_object();
     metadata.insert("provider_state".to_string(), json!("active"));
     metadata.insert("remote_command".to_string(), json!(input.remote_command));
-    record_pending_dispatch_acceptance_receipt(
-        metadata,
-        &run_id,
-        input.runner_id,
-        input.runner_job_id,
-        &accepted_at,
-    )?;
     // Fenced at the revision the acceptance was validated against: a write
     // committed since (a cancellation request, progress, a competing
     // acceptance) fails this commit instead of being overwritten (#15718).
@@ -790,6 +782,12 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
         AgentTaskAdvance::BindLabHandoff,
         |record, write| {
             record.set_lab_handoff(write, Some(accepted));
+            record_dispatch_acceptance_receipt(
+                record.candidate_acceptance_mut(write),
+                &run_id,
+                &input,
+                &accepted_at,
+            );
             let phase = record.runner_phase_mut(write);
             phase.kind = Some(LabRecordKind::LabOffloadDetachedHandoff);
             phase.retryable = Some(true);
@@ -819,40 +817,29 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
 /// The runner daemon is the authority that accepts a detached dispatch. Bind a
 /// retry receipt in this same record write, rather than trusting the controller
 /// dispatcher to record an acknowledgement after the handoff has returned.
-fn record_pending_dispatch_acceptance_receipt(
-    metadata: &mut serde_json::Map<String, Value>,
+fn record_dispatch_acceptance_receipt(
+    acceptance: &mut CandidateAcceptance,
     run_id: &str,
-    runner_id: &str,
-    runner_job_id: &str,
+    input: &DetachedLabRunRecord<'_>,
     accepted_at: &str,
-) -> Result<()> {
+) {
     // Dispatch is content-addressed by the accepted run, just like its outbox effect.
     let operation_key = format!("dispatch:{run_id}");
-    let receipts = metadata
-        .entry("cook_dispatch_acceptance_receipts".to_string())
-        .or_insert_with(|| json!([]));
-    let Some(receipts) = receipts.as_array_mut() else {
-        return Err(Error::internal_unexpected(
-            "dispatch acceptance receipt ledger is not an array",
-        ));
-    };
-    if receipts
-        .iter()
-        .any(|receipt| receipt["operation_key"] == json!(operation_key))
-    {
-        return Ok(());
+    if acceptance.dispatch_receipt(&operation_key).is_some() {
+        return;
     }
-    receipts.push(json!({
-        "schema": "homeboy/cook-dispatch-acceptance-receipt/v1",
-        "operation_key": operation_key,
-        "accepted_at": accepted_at,
-        "receipt": {
-            "accepted_by": "runner_daemon",
-            "runner_id": runner_id,
-            "runner_job_id": runner_job_id,
-        },
-    }));
-    Ok(())
+    acceptance
+        .dispatch_receipts
+        .push(DispatchAcceptanceReceipt {
+            schema: "homeboy/cook-dispatch-acceptance-receipt/v1".to_string(),
+            operation_key,
+            accepted_at: accepted_at.to_string(),
+            receipt: DispatchAcceptance {
+                accepted_by: "runner_daemon".to_string(),
+                runner_id: input.runner_id.to_string(),
+                runner_job_id: input.runner_job_id.to_string(),
+            },
+        });
 }
 
 /// Persist the controller-owned Lab proxy inside an explicitly rooted store.

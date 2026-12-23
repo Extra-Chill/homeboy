@@ -2678,8 +2678,8 @@ fn publish_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
         value["operator_override"] = override_receipt.clone();
     }
     if let Some(RecoveryPublicationReceipt::OperatorAcceptance(acceptance)) = receipt {
-        if acceptance.get("infrastructure_gates").is_some() {
-            value["operator_acceptance"] = acceptance.clone();
+        if acceptance.waiver.is_some() {
+            value["operator_acceptance"] = json!(acceptance);
         }
     }
     lifecycle_store.record_cook_finalization(run_id, value.clone())?;
@@ -2767,7 +2767,7 @@ pub(crate) fn cook_finalization_options_with_stores(
 
 /// The explicit scope an operator publishes under, before it is recorded.
 enum RecoveryPublicationReceipt {
-    OperatorAcceptance(Value),
+    OperatorAcceptance(agent_task_lifecycle::OperatorAcceptance),
     Partial(super::PartialDelivery),
 }
 
@@ -2776,10 +2776,10 @@ impl RecoveryPublicationReceipt {
     fn acceptance<'a>(
         receipt: Option<&'a Self>,
         record: &'a agent_task_lifecycle::AgentTaskRunRecord,
-    ) -> Option<&'a Value> {
+    ) -> Option<&'a agent_task_lifecycle::OperatorAcceptance> {
         match receipt {
             Some(Self::OperatorAcceptance(acceptance)) => Some(acceptance),
-            _ => record.metadata.get("operator_acceptance"),
+            _ => record.candidate_acceptance().operator_acceptance.as_ref(),
         }
     }
 
@@ -4083,7 +4083,7 @@ fn cook_review_dossier_with_stores_and_review_form(
     });
     let record = lifecycle_store.read_record(successful_run_id)?;
     let operator_verified = RecoveryPublicationReceipt::acceptance(receipt, &record)
-        .and_then(|attestation| attestation.get("promotion"))
+        .map(|attestation| &attestation.promotion)
         == serde_json::to_value(promotion).ok().as_ref();
     let repro = if operator_verified && promotion.applied_with_passing_verdict() {
         crate::agent_task_review_dossier::AgentTaskReviewRepro::OperatorVerified
@@ -4211,7 +4211,10 @@ fn cook_review_dossier_with_stores_and_review_form(
         }
     }
     if let Some(acceptance) = infrastructure_acceptance {
-        evidence.push(gate_override_evidence(&acceptance, "Infrastructure waiver"));
+        evidence.push(gate_override_evidence(
+            &json!(acceptance),
+            "Infrastructure waiver",
+        ));
     }
     // A form with a publication gap (missing, invalid, or failed gates) has no
     // verdict that can prove the task (#18931).
@@ -5009,12 +5012,12 @@ fn review_form_for_finalization_in_store(
                 let promotion = persisted_promotion_for_attempt_in_store(lifecycle_store, run_id)?;
                 if promotion.as_ref().is_some_and(|promotion| {
                     promotion.applied_with_passing_verdict()
-                        && serde_json::to_value(promotion).ok().as_ref() == attestation.get("promotion")
+                        && serde_json::to_value(promotion).ok().as_ref() == Some(&attestation.promotion)
                 }) {
                     form.completion = Some(crate::agent_task_review_dossier::AiReviewCompletion::Complete);
                     form.incomplete_reason.clear();
                     form.evidence.extend(operator_acceptance_evidence(
-                        attestation["evidence"].as_str().unwrap_or_default(),
+                        &attestation.evidence,
                     ));
                 }
             }
@@ -7340,17 +7343,16 @@ fn infrastructure_acceptance(
     run_id: &str,
     promotion: &AgentTaskPromotionReport,
     receipt: Option<&RecoveryPublicationReceipt>,
-) -> Result<Option<Value>> {
+) -> Result<Option<agent_task_lifecycle::InfrastructureWaiver>> {
     if !promotion.infrastructure_only_blocking_gates() {
         return Ok(None);
     }
     let record = store.read_record(run_id)?;
     Ok(RecoveryPublicationReceipt::acceptance(receipt, &record)
-        .filter(|value| {
-            value.get("infrastructure_gates").is_some()
-                && serde_json::to_value(promotion).ok().as_ref() == value.get("promotion")
+        .filter(|acceptance| {
+            serde_json::to_value(promotion).ok().as_ref() == Some(&acceptance.promotion)
         })
-        .cloned())
+        .and_then(|acceptance| acceptance.waiver.clone()))
 }
 
 fn gate_override_evidence(receipt: &Value, label: &str) -> AgentTaskReviewEvidence {

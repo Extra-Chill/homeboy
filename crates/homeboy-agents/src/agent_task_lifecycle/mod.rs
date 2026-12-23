@@ -36,6 +36,7 @@ pub mod agent_task_lifecycle_event;
 mod aggregate_transition;
 pub(crate) mod artifact_materialization;
 mod cancellation;
+mod candidate_acceptance;
 mod control_plane_identities;
 mod conversion;
 mod cook_baselines;
@@ -149,6 +150,10 @@ mod cook_membership;
 mod cook_workspace_binding;
 mod retry_lineage;
 mod run_submission;
+pub use candidate_acceptance::{
+    CandidateAcceptance, DispatchAcceptance, DispatchAcceptanceReceipt,
+};
+pub(crate) use candidate_acceptance::{InfrastructureWaiver, OperatorAcceptance, WaivedGate};
 pub use cook_membership::CookMembership;
 pub use cook_workspace_binding::*;
 pub use promotion_state::{PromotionProgress, PromotionProgressFrame};

@@ -1,6 +1,7 @@
 //! Explicit publication of an agent-declared partial Cook candidate.
 
 use super::*;
+use agent_task_lifecycle::{InfrastructureWaiver, OperatorAcceptance, WaivedGate};
 
 /// Prepare the explicit scope and its receipt before invoking the shared publisher.
 #[allow(
@@ -50,34 +51,40 @@ pub(super) fn prepare_publication_scope(
                 "an already partially published candidate cannot be attested as complete",
             ));
         }
-        let mut acceptance = json!({
-            "evidence": evidence,
-            "remaining_scope": reason,
-            "promotion": proof.promotion,
-        });
-        let recorded = record.metadata.get("operator_acceptance");
-        if infrastructure_waiver {
-            let gates = proof
+        let recorded = record.candidate_acceptance().operator_acceptance.as_ref();
+        let waiver = infrastructure_waiver.then(|| {
+            let gate_ids = proof
                 .promotion
                 .finalization_blocking_gates()
-                .map(|gate| &gate.id)
+                .map(|gate| gate.id.clone())
                 .collect::<Vec<_>>();
-            acceptance["gate_ids"] = json!(gates);
-            acceptance["infrastructure_gates"] = json!(gates
-                .iter()
-                .map(|id| json!({"id": id, "classification": "environment"}))
-                .collect::<Vec<_>>());
-            acceptance["candidate_sha"] = json!(proof
-                .promotion
-                .candidate
-                .as_ref()
-                .map(|candidate| &candidate.candidate_sha));
-            acceptance["operator"] = json!(recorded
-                .and_then(|recorded| recorded["operator"].as_str())
-                .map(str::to_owned)
-                .unwrap_or_else(super::super::cook_recovery::local_operator));
-            acceptance["reason"] = json!(evidence);
-        }
+            InfrastructureWaiver {
+                infrastructure_gates: gate_ids
+                    .iter()
+                    .map(|id| WaivedGate {
+                        id: id.clone(),
+                        classification: "environment".to_string(),
+                    })
+                    .collect(),
+                gate_ids,
+                candidate_sha: proof
+                    .promotion
+                    .candidate
+                    .as_ref()
+                    .map(|candidate| candidate.candidate_sha.clone()),
+                operator: recorded
+                    .and_then(|recorded| recorded.waiver.as_ref())
+                    .map(|waiver| waiver.operator.clone())
+                    .unwrap_or_else(super::super::cook_recovery::local_operator),
+                reason: evidence.to_string(),
+            }
+        });
+        let acceptance = OperatorAcceptance {
+            evidence: evidence.to_string(),
+            remaining_scope: reason.to_string(),
+            promotion: json!(proof.promotion),
+            waiver,
+        };
         if recorded.is_some_and(|recorded| recorded != &acceptance) {
             return Err(invalid(
                 "durable metadata already contains a different operator acceptance",

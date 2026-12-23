@@ -1,7 +1,8 @@
 //! v32 data repairs: rewrite legacy attempt payloads (4), then drop dead
 //! runner execution event arrays (5), then move Cook identity into the typed
-//! `cook_membership` field (6), submission identity into `submission` (7) and
-//! Cook delivery into `cook_delivery` (8).
+//! `cook_membership` field (6), submission identity into `submission` (7),
+//! Cook delivery into `cook_delivery` (8) and the evidence accepting a candidate
+//! depends on into `candidate_acceptance` (9).
 
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -18,7 +19,8 @@ const ATTEMPT_PAYLOAD_VERSION: i64 = 4;
 const RUNNER_EVENTS_VERSION: i64 = 5;
 const COOK_MEMBERSHIP_VERSION: i64 = 6;
 const SUBMISSION_VERSION: i64 = 7;
-pub(super) const REPAIRED_VERSION: i64 = 8;
+const DELIVERY_VERSION: i64 = 8;
+pub(super) const REPAIRED_VERSION: i64 = 9;
 const LEGACY_EVENTS: &str = "runner_job_events";
 const TERMINAL: &str = "runner_job_terminal";
 const RUN: &str = "$.agent_task_run";
@@ -39,6 +41,14 @@ const DELIVERY_KEYS: [(&str, &str); 6] = [
     ("publication_identity", "publication_identity"),
     ("recovery_review_form", "recovery_review_form"),
 ];
+/// Run metadata keys and the `candidate_acceptance` field that replaced each.
+const ACCEPTANCE_KEYS: [(&str, &str); 3] = [
+    ("candidate_adoption_replacements", "adoption_replacements"),
+    ("candidate_preserved", "candidate_preserved"),
+    ("cook_dispatch_acceptance_receipts", "dispatch_receipts"),
+];
+/// SQL for a typed field of the run document `new`, which replaces `old`.
+type Restore = fn(&str, &str) -> String;
 /// Until #20917 a gate that failed as its base did had a status, and a candidate
 /// it stopped a blocker, of its own. Both were gate failures, and the report in
 /// the artifacts still tells them apart.
@@ -75,8 +85,16 @@ impl ObservationStore {
         self.migrate_run_payload_batches(SUBMISSION_VERSION, "agent-task", |document| {
             self.move_submission(document)
         })?;
+        self.migrate_run_payload_batches(DELIVERY_VERSION, "agent-task", |document| {
+            self.move_whole(document, "cook_delivery", &DELIVERY_KEYS, cook_delivery_sql)
+        })?;
         self.migrate_run_payload_batches(REPAIRED_VERSION, "agent-task", |document| {
-            self.move_delivery(document)
+            self.move_whole(
+                document,
+                "candidate_acceptance",
+                &ACCEPTANCE_KEYS,
+                candidate_acceptance_sql,
+            )
         })
     }
 
@@ -260,7 +278,15 @@ impl ObservationStore {
         Ok(changed)
     }
 
-    fn move_delivery(&self, document: &mut Value) -> Result<bool> {
+    /// Move `keys` into the typed `target` together, or not at all when one of
+    /// them cannot be read.
+    fn move_whole(
+        &self,
+        document: &mut Value,
+        target: &str,
+        keys: &[(&str, &str)],
+        restore: Restore,
+    ) -> Result<bool> {
         inline_reference(self, document)?;
         let Some(record) = document.get_mut("agent_task_run") else {
             return Ok(false);
@@ -271,44 +297,42 @@ impl ObservationStore {
             return Ok(false);
         };
         inline_reference(self, metadata)?;
-        for (key, field) in DELIVERY_KEYS {
-            if let Some(value) = metadata.get_mut(key) {
+        for (key, field) in keys {
+            if let Some(value) = metadata.get_mut(*key) {
                 inline_reference(self, value)?;
                 // Large reports inside stay references: the typed field holds
                 // them as such.
-                if let Some(value) = value.get_mut(field) {
+                if let Some(value) = value.get_mut(*field) {
                     inline_reference(self, value)?;
                 }
             }
         }
         // As for the submission, the run stands in for the row it replaces.
-        let run = json!({ "agent_task_run": {
-            "metadata": &record["metadata"],
-            "cook_delivery": record.get("cook_delivery"),
-        }});
-        let delivery: Option<String> = self
+        let mut run = json!({ "agent_task_run": { "metadata": &record["metadata"] } });
+        run["agent_task_run"][target] = json!(record.get(target));
+        let typed: Option<String> = self
             .connection
             .query_row(
-                &format!("SELECT {}", cook_delivery_sql("?1", "?1")),
+                &format!("SELECT {}", restore("?1", "?1")),
                 [run.to_string()],
                 |row| row.get(0),
             )
             .map_err(sqlite_error(OPERATION))?;
         // A run with a value that did not parse keeps its keys, and is refused.
-        let Some(delivery) = delivery else {
+        let Some(typed) = typed else {
             return Ok(false);
         };
-        let delivery: Value = serde_json::from_str(&delivery)
-            .map_err(|e| Error::internal_json(e.to_string(), None))?;
-        let mut changed = record.get("cook_delivery") != Some(&delivery);
+        let typed: Value =
+            serde_json::from_str(&typed).map_err(|e| Error::internal_json(e.to_string(), None))?;
+        let mut changed = record.get(target) != Some(&typed);
         if !in_use {
             if let Some(metadata) = record["metadata"].as_object_mut() {
-                for (key, _) in DELIVERY_KEYS {
-                    changed |= metadata.remove(key).is_some();
+                for (key, _) in keys {
+                    changed |= metadata.remove(*key).is_some();
                 }
             }
         }
-        record["cook_delivery"] = delivery;
+        record[target] = typed;
         Ok(changed)
     }
 }
@@ -341,11 +365,11 @@ fn may_have_older_process(record: &Value) -> bool {
 /// repaired stores carry these triggers. They can go once no process that old
 /// can still be writing.
 fn typed_field_triggers() -> String {
-    type Restore = fn(&str, &str) -> String;
-    let fields: [(&str, Restore); 3] = [
+    let fields: [(&str, Restore); 4] = [
         ("cook_membership", cook_membership_sql),
         ("submission", submission_sql),
         ("cook_delivery", cook_delivery_sql),
+        ("candidate_acceptance", candidate_acceptance_sql),
     ];
     let mut triggers = String::new();
     for (field, restore) in fields {
@@ -448,16 +472,9 @@ fn submission_sql(new: &str, old: &str) -> String {
     )
 }
 
-/// SQL for the `cook_delivery` of the run document `new`, which replaces `old`,
-/// or NULL when neither holds one or `new` holds a value that cannot be read
-/// and `old` no typed one. As for the submission, an unchanged key says nothing
-/// new and a changed one is an older process's own step; a key it removed is
-/// one it cleared.
+/// SQL for the `cook_delivery` of the run document `new`, which replaces `old`.
 fn cook_delivery_sql(new: &str, old: &str) -> String {
-    let metadata = format!("{RUN}.metadata");
-    // JSON text, so that nulls inside recorded reports survive.
-    let json = |document: &str, path: &str| format!("NULLIF({document} -> '{path}', 'null')");
-    let kind = |path: &str| format!("json_type({new}, '{metadata}.{path}')");
+    let kind = |path: &str| format!("json_type({new}, '{RUN}.metadata.{path}')");
     let all = |paths: &[&str], expected: &str| {
         let kinds: Vec<_> = paths
             .iter()
@@ -465,10 +482,10 @@ fn cook_delivery_sql(new: &str, old: &str) -> String {
             .collect();
         kinds.join(" AND ")
     };
-    let typed = format!("json_type({old}, '{RUN}.cook_delivery') IS 'object'");
-    let readable = |key: &str| match key {
+    let readable = |key: &str| {
+        match key {
         "cook_delivery" => format!(
-            "json_extract({new}, '{metadata}.cook_delivery.schema') IS 'homeboy/cook-delivery/v2'
+            "json_extract({new}, '{RUN}.metadata.cook_delivery.schema') IS 'homeboy/cook-delivery/v2'
              AND {}",
             ["delivery", "artifacts", "outcome"]
                 .map(|field| format!(
@@ -500,23 +517,136 @@ fn cook_delivery_sql(new: &str, old: &str) -> String {
                 "text",
             )
         ),
+    }
     };
+    let columns = DELIVERY_KEYS.map(|(key, field)| {
+        let part = json_text(new, &format!("{RUN}.metadata.{key}.{field}"));
+        let value = match field {
+            "delivery" => RETIRED_DELIVERY_VALUES
+                .iter()
+                .fold(part, |sql, (old, new)| {
+                    format!("replace({sql}, '{old}', '{new}')")
+                }),
+            "artifacts" | "outcome" => part,
+            _ => json_text(new, &format!("{RUN}.metadata.{key}")),
+        };
+        MovedKey {
+            key,
+            field,
+            value,
+            readable: readable(key),
+        }
+    });
+    moved_keys_sql(new, old, "cook_delivery", &columns)
+}
+
+/// SQL for the `candidate_acceptance` of the run document `new`, which replaces
+/// `old`.
+fn candidate_acceptance_sql(new: &str, old: &str) -> String {
+    // Every entry of the list at `key` holds, at each path, one of these JSON
+    // types; `absent` stands for a missing value.
+    let entries = |key: &str, shape: &[(&str, &str)]| {
+        let mismatches: Vec<_> = shape
+            .iter()
+            .map(|(path, kinds)| {
+                format!(
+                    "COALESCE(json_type({new}, entry.fullkey || '.{path}'), 'absent') NOT IN ({kinds})"
+                )
+            })
+            .collect();
+        format!(
+            "json_type({new}, '{RUN}.metadata.{key}') IS 'array' AND NOT EXISTS (
+               SELECT 1 FROM json_each({new}, '{RUN}.metadata.{key}') AS entry WHERE {})",
+            mismatches.join(" OR ")
+        )
+    };
+    const TEXT: &str = "'text'";
+    const OPTIONAL_TEXT: &str = "'text', 'null', 'absent'";
+    const OPTIONAL_INTEGER: &str = "'integer', 'null', 'absent'";
+    let columns = ACCEPTANCE_KEYS.map(|(key, field)| MovedKey {
+        key,
+        field,
+        value: json_text(new, &format!("{RUN}.metadata.{key}")),
+        readable: match key {
+            "candidate_preserved" => {
+                format!("json_type({new}, '{RUN}.metadata.{key}') IN ('true', 'false')")
+            }
+            "cook_dispatch_acceptance_receipts" => entries(
+                key,
+                &[
+                    ("schema", TEXT),
+                    ("operation_key", TEXT),
+                    ("accepted_at", TEXT),
+                    ("receipt.accepted_by", TEXT),
+                    ("receipt.runner_id", TEXT),
+                    ("receipt.runner_job_id", TEXT),
+                ],
+            ),
+            _ => entries(
+                key,
+                &[
+                    ("candidate_sha", TEXT),
+                    ("ai_model", TEXT),
+                    ("state", TEXT),
+                    ("phase", TEXT),
+                    ("active_gate", TEXT),
+                    ("started_at", TEXT),
+                    ("updated_at", TEXT),
+                    ("heartbeat_at", TEXT),
+                    ("terminal_error", OPTIONAL_TEXT),
+                    ("completed_at", OPTIONAL_TEXT),
+                    ("resume_count", "'integer', 'absent'"),
+                    ("gate_last_progress_ms_ago", OPTIONAL_INTEGER),
+                    ("gate_process_group", OPTIONAL_INTEGER),
+                    ("gate_timeout_seconds", OPTIONAL_INTEGER),
+                    ("gate_started_at", OPTIONAL_TEXT),
+                    ("gate_output_tail", "'text', 'absent'"),
+                    ("remediation_run_id", OPTIONAL_TEXT),
+                    ("remediation_status_command", OPTIONAL_TEXT),
+                    ("superseded_recovery_intent", OPTIONAL_TEXT),
+                ],
+            ),
+        },
+    });
+    moved_keys_sql(new, old, "candidate_acceptance", &columns)
+}
+
+/// One metadata key moving into a field of a typed object: SQL for the value it
+/// holds as JSON text, and for whether the typed field can hold that value.
+struct MovedKey {
+    key: &'static str,
+    field: &'static str,
+    value: String,
+    readable: String,
+}
+
+/// SQL for the JSON text at `path`, so that nulls inside recorded reports
+/// survive.
+fn json_text(document: &str, path: &str) -> String {
+    format!("NULLIF({document} -> '{path}', 'null')")
+}
+
+/// SQL for the typed object `target` of the run document `new`, which replaces
+/// `old`, or NULL when neither holds one or `new` holds a value that cannot be
+/// read and `old` no typed one. As for the submission, an unchanged key says
+/// nothing new and a changed one is an older process's own step; a key it
+/// removed is one it cleared. Fields no key ever filled stay as they are.
+fn moved_keys_sql(new: &str, old: &str, target: &str, columns: &[MovedKey]) -> String {
+    let metadata = format!("{RUN}.metadata");
+    let typed = format!("json_type({old}, '{RUN}.{target}') IS 'object'");
     let mut fields = Vec::new();
     let mut present = Vec::new();
     let mut unreadable = Vec::new();
-    for (key, field) in DELIVERY_KEYS {
+    for MovedKey {
+        key,
+        field,
+        value,
+        readable,
+    } in columns
+    {
         let old_key = format!("{metadata}.{key}");
-        let current = json(new, &old_key);
-        let kept = json(old, &format!("{RUN}.cook_delivery.{field}"));
-        let readable = readable(key);
-        let value = match field {
-            "delivery" => RETIRED_DELIVERY_VALUES.iter().fold(
-                json(new, &format!("{old_key}.{field}")),
-                |sql, (old, new)| format!("replace({sql}, '{old}', '{new}')"),
-            ),
-            "artifacts" | "outcome" => json(new, &format!("{old_key}.{field}")),
-            _ => current.clone(),
-        };
+        let current = json_text(new, &old_key);
+        let kept = json_text(old, &format!("{RUN}.{target}.{field}"));
         fields.push(format!(
             "SELECT '{field}' AS field, CASE
                WHEN {typed} AND ({current} IS {} OR json_type({new}, '{metadata}') IS NOT 'object'
@@ -524,11 +654,20 @@ fn cook_delivery_sql(new: &str, old: &str) -> String {
                WHEN {current} IS NULL THEN NULL
                WHEN {readable} THEN {value}
                ELSE {kept} END AS value",
-            json(old, &old_key)
+            json_text(old, &old_key)
         ));
         present.push(format!("{current} IS NOT NULL"));
         unreadable.push(format!("({current} IS NOT NULL AND NOT ({readable}))"));
     }
+    let moved: Vec<_> = columns
+        .iter()
+        .map(|column| format!("'{}'", column.field))
+        .collect();
+    fields.push(format!(
+        "SELECT key, {old} -> fullkey FROM json_each({old}, '{RUN}.{target}')
+         WHERE key NOT IN ({})",
+        moved.join(", ")
+    ));
     format!(
         "(CASE WHEN {typed} OR (({}) AND NOT ({})) THEN
             (SELECT json_group_object(field, json(value)) FROM ({}) WHERE value IS NOT NULL)

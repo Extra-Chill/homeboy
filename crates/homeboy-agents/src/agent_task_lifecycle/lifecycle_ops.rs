@@ -2378,10 +2378,8 @@ where
         .get("acceptance")
         .cloned()
         .and_then(|value| serde_json::from_value::<AgentTaskAcceptanceRequirement>(value).ok());
-    if let Some(requirement) = acceptance_requirement {
-        validate_acceptance_requirement(&requirement)?;
-        metadata["acceptance_requirement"] =
-            serde_json::to_value(requirement).expect("acceptance requirement is serializable");
+    if let Some(requirement) = &acceptance_requirement {
+        validate_acceptance_requirement(requirement)?;
     }
     let mut bound_job_id = None;
     if let Some(runner_id) = execution_runner_id.as_deref() {
@@ -2597,6 +2595,9 @@ where
             record.resubmit_sealed_state_from(write, existing, keeps_lab_handoff, keep_placement);
         } else {
             record.bind_delivery_repair_base(write, plan.delivery_repair_base.as_ref());
+        }
+        if let Some(requirement) = &acceptance_requirement {
+            record.candidate_acceptance_mut(write).requirement = Some(requirement.clone());
         }
         bind_admission_workspace(record, write, &plan.metadata)?;
         if record
@@ -4587,18 +4588,12 @@ pub fn dispatch_acceptance_receipt_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
     operation_key: &str,
-) -> Result<Option<Value>> {
+) -> Result<Option<DispatchAcceptanceReceipt>> {
     let run_id = require_literal_run_id(run_id)?;
     Ok(lifecycle_store
         .read_record(&run_id)?
-        .metadata
-        .get("cook_dispatch_acceptance_receipts")
-        .and_then(Value::as_array)
-        .and_then(|receipts| {
-            receipts
-                .iter()
-                .find(|receipt| receipt["operation_key"] == operation_key)
-        })
+        .candidate_acceptance()
+        .dispatch_receipt(operation_key)
         .cloned())
 }
 
@@ -6043,13 +6038,12 @@ where
     if frozen_preparation.is_none() {
         restore_retry_plan_workspace_in_store(lifecycle_store, &mut plan)?;
     }
-    if frozen_preparation.is_none()
-        && source
+    if frozen_preparation.is_none() {
+        if let Some(feedback) = source
             .acceptance
             .as_ref()
-            .is_some_and(|acceptance| acceptance.verdict == AgentTaskAcceptanceVerdict::Rejected)
-    {
-        if let Some(feedback) = source.metadata["acceptance_repair"]["feedback"].as_str() {
+            .and_then(AgentTaskAcceptanceRecord::rejection_feedback)
+        {
             for task in &mut plan.tasks {
                 task.instructions.push_str(&format!(
                     "\n\nAddress this reviewer remediation feedback, then preserve the Cook's normal verification and review-form contract:\n{feedback}"
@@ -7576,16 +7570,13 @@ pub fn record_promotion_in_store(
                 acceptance.key_id = None;
                 acceptance.evidence_refs.clear();
                 acceptance.repair_attempts = 0;
+                acceptance.repair_feedback = None;
             }
         }
         if record.acceptance.is_none()
             && promotion.get("status").and_then(Value::as_str) == Some("applied")
         {
-            let requirement = record
-                .metadata
-                .get("acceptance_requirement")
-                .cloned()
-                .and_then(|value| serde_json::from_value(value).ok());
+            let requirement = record.candidate_acceptance().requirement.clone();
             let candidate = acceptance_candidate(&promotion);
             let base_sha = promotion
                 .pointer("/verified_base/sha")
@@ -7785,24 +7776,10 @@ pub fn record_acceptance_verdict_with_feedback_in_store(
         acceptance.signature = Some(attestation.signature.clone());
         acceptance.key_id = Some(attestation.key_id.clone());
         acceptance.evidence_refs = evidence_refs.clone();
-        let repair = if verdict == AgentTaskAcceptanceVerdict::Rejected {
+        acceptance.repair_feedback = None;
+        if verdict == AgentTaskAcceptanceVerdict::Rejected {
             acceptance.repair_attempts = acceptance.repair_attempts.saturating_add(1);
-            Some(json!({
-                "status": if acceptance.repair_attempts == 1 { "repair_available" } else { "repair_exhausted" },
-                "candidate": acceptance.candidate,
-                "base_sha": acceptance.base_sha,
-                "attempts": acceptance.repair_attempts,
-                "max_attempts": 1,
-                "evidence_refs": acceptance.evidence_refs,
-                "feedback": feedback,
-            }))
-        } else {
-            None
-        };
-        if let Some(repair) = repair {
-            record
-                .ensure_metadata_object()
-                .insert("acceptance_repair".to_string(), repair);
+            acceptance.repair_feedback = feedback;
         }
         record.updated_at = Some(now_timestamp());
         true

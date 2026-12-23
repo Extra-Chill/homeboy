@@ -844,7 +844,7 @@ fn validate_manual_finalization_policy(
         Err(error) if error.message.contains("agent-task run record not found") => return Ok(None),
         Err(error) => return Err(error),
     };
-    if record.metadata.get("acceptance_requirement").is_some() || record.acceptance.is_some() {
+    if record.candidate_acceptance().requirement.is_some() || record.acceptance.is_some() {
         return Err(Error::validation_invalid_argument(
             "acceptance",
             "awaiting_acceptance: manual finalization cannot replace a required durable acceptance decision; record acceptance for the corrected candidate first",
@@ -869,7 +869,7 @@ fn validate_durable_acceptance(
         Err(error) => return Err(error),
     };
     let Some(acceptance) = record.acceptance else {
-        if record.metadata.get("acceptance_requirement").is_some() {
+        if record.candidate_acceptance().requirement.is_some() {
             return Err(Error::validation_invalid_argument(
                 "acceptance",
                 "awaiting_acceptance: finalization requires a durable acceptance record after applied promotion",
