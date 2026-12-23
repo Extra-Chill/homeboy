@@ -386,6 +386,14 @@ impl ExtensionManifest {
         self.test.as_ref().and_then(|t| t.drift.clone())
     }
 
+    /// Convenience: get the build manifests that can change any test.
+    pub fn test_build_manifests(&self) -> &[String] {
+        self.test
+            .as_ref()
+            .map(|t| t.build_manifests.as_slice())
+            .unwrap_or(&[])
+    }
+
     /// Convenience: get deploy verifications (empty if no deploy capability).
     pub fn deploy_verifications(&self) -> &[DeployVerification] {
         self.deploy

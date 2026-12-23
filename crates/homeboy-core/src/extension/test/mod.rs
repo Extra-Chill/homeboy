@@ -1449,17 +1449,23 @@ fn component_source_path(component: &Component) -> PathBuf {
 /// Resolve drift detection options from the component's linked test extension.
 ///
 /// `test.drift` is the manifest contract for extension-owned drift behavior.
+/// Build files are the union of every linked extension's `test.build_manifests`
+/// and `build.lockfile_paths`.
 pub fn resolve_drift_options(
     component: &Component,
     since: &str,
 ) -> homeboy_core::error::Result<DriftOptions> {
     let source_path = component_source_path(component);
+    let mut declared = None;
+    let mut build_files =
+        homeboy_core::component::drift::extension_declared_lockfile_paths(component);
 
     if let Some(extensions) = &component.extensions {
         for extension_id in extensions.keys() {
             let manifest = crate::extension::catalog::load_extension(extension_id)?;
-            if let Some(config) = manifest.test_drift() {
-                return Ok(DriftOptions::from_config(
+            build_files.extend_from_slice(manifest.test_build_manifests());
+            if let (None, Some(config)) = (&declared, manifest.test_drift()) {
+                declared = Some(DriftOptions::from_config(
                     &source_path,
                     since,
                     &config,
@@ -1469,12 +1475,16 @@ pub fn resolve_drift_options(
         }
     }
 
-    Ok(DriftOptions::from_config(
-        &source_path,
-        since,
-        &homeboy_core::defaults::extension_provided_test_drift_config(),
-        &[],
-    ))
+    let mut opts = declared.unwrap_or_else(|| {
+        DriftOptions::from_config(
+            &source_path,
+            since,
+            &homeboy_core::defaults::extension_provided_test_drift_config(),
+            &[],
+        )
+    });
+    opts.build_files = build_files;
+    Ok(opts)
 }
 
 /// Compute which test files are impacted by changes since a git ref.
@@ -1618,9 +1628,9 @@ pub fn compute_changed_test_scope_for_files(
     let changed_files = component_relative_changed_files(component, changed_files);
     let selected_files =
         compute_changed_test_files_with_drift_options(component, &changed_files, &opts)?;
-    // The selected tests cannot evidence a harness change, so it is recorded
-    // whether or not anything else in the change selected tests.
-    let is_harness = |file: &String| drift::is_test_harness_config_path(&opts.root, file);
+    // The selected tests cannot evidence a harness or build change, so it is
+    // recorded whether or not anything else in the change selected tests.
+    let requires_full_suite = |file: &String| opts.requires_full_suite(file);
     let source_changes_without_tests = if selected_files.is_empty() {
         // A relocation refactor (symbol moved between files, unchanged name and
         // behavior) is coverage-neutral: it introduces no new untested surface,
@@ -1647,19 +1657,19 @@ pub fn compute_changed_test_scope_for_files(
             );
             changed_files
                 .iter()
-                .filter(|file| drift::is_source_relevant_change_unconfigured(&opts.root, file))
+                .filter(|file| drift::is_source_relevant_change_unconfigured(&opts, file))
                 .cloned()
                 .collect()
         };
 
         relevant
             .into_iter()
-            .filter(|file| is_harness(file) || !relocation_only.contains(file))
+            .filter(|file| requires_full_suite(file) || !relocation_only.contains(file))
             .collect()
     } else {
         changed_files
             .iter()
-            .filter(|file| is_harness(file))
+            .filter(|file| requires_full_suite(file))
             .cloned()
             .collect()
     };

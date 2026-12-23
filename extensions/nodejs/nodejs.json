@@ -242,6 +242,7 @@
   },
   "test": {
     "extension_script": "scripts/test/test-runner.sh",
+    "build_manifests": ["package.json"],
     "runtime_helpers": [
       { "id": "runtime-settings" }
     ],
