@@ -978,31 +978,32 @@ pub(super) fn with_preview_heartbeat<T>(
         let state_for_heartbeat = Arc::clone(&state);
         let events_for_heartbeat = Arc::clone(&events);
         scope.spawn(move || loop {
-            let (done, wake) = state_for_heartbeat
+            // `operation` may finish before this thread first waits, so the
+            // predicate, not only the notification, has to end the wait.
+            let (done, _) = state_for_heartbeat
                 .1
-                .wait_timeout(
+                .wait_timeout_while(
                     state_for_heartbeat
                         .0
                         .lock()
                         .expect("preview heartbeat state"),
                     PREVIEW_PROGRESS_HEARTBEAT,
+                    |done| !*done,
                 )
                 .expect("preview heartbeat wait");
             if *done {
                 break;
             }
-            if wake.timed_out() {
-                let event = serde_json::json!({
-                    "event": "cook_preview_heartbeat",
-                    "phase": phase,
-                    "elapsed_ms": started.elapsed().as_millis(),
-                });
-                eprintln!("{event}");
-                events_for_heartbeat
-                    .lock()
-                    .expect("preview heartbeat events")
-                    .push(event);
-            }
+            let event = serde_json::json!({
+                "event": "cook_preview_heartbeat",
+                "phase": phase,
+                "elapsed_ms": started.elapsed().as_millis(),
+            });
+            eprintln!("{event}");
+            events_for_heartbeat
+                .lock()
+                .expect("preview heartbeat events")
+                .push(event);
         });
 
         let stop = StopHeartbeat(Arc::clone(&state));
@@ -1542,4 +1543,21 @@ pub(super) fn preview_placement_policy(argv: &[String]) -> Value {
         "detach_after_handoff": !argv.iter().take_while(|value| value.as_str() != "--").any(|value| value == "--wait"),
         "route_executed": false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A phase that finishes before its heartbeat thread first waits must not
+    /// be held until the next heartbeat is due.
+    #[test]
+    fn a_finished_preview_phase_does_not_wait_for_a_heartbeat() {
+        for _ in 0..20 {
+            let started = std::time::Instant::now();
+            let mut progress = Vec::new();
+            with_preview_heartbeat(&mut progress, "destination_resolution", || {});
+            assert!(started.elapsed() < PREVIEW_PROGRESS_HEARTBEAT);
+        }
+    }
 }
