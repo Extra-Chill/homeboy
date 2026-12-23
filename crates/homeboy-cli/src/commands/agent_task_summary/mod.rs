@@ -1828,7 +1828,19 @@ fn provider_activity_line(payload: &Value) -> Option<String> {
     if let Some(elapsed) = count("elapsed_ms") {
         line.push_str(&format!(" · {}s elapsed", elapsed / 1000));
     }
-    if let (Some(activity), Some(age)) = (text("last_activity"), count("last_activity_age_ms")) {
+    // A call still running outranks the last event, which may be the finish of
+    // another call that the same turn started.
+    let running = activity.get("tool_in_flight").and_then(|running| {
+        Some((
+            running["call"].as_str()?,
+            running["running_ms"].as_u64()? / 1000,
+        ))
+    });
+    if let Some((call, seconds)) = running {
+        line.push_str(&format!(" · tool running {seconds}s: {call}"));
+    } else if let (Some(activity), Some(age)) =
+        (text("last_activity"), count("last_activity_age_ms"))
+    {
         line.push_str(&format!(" · {activity} {}s ago", age / 1000));
     }
     Some(line)

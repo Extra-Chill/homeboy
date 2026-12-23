@@ -610,6 +610,9 @@ fn attach_provider_activity(value: &mut Value, record: &AgentTaskRunRecord) {
         *ms = ms.saturating_add(elapsed_since_sample);
     }
     value["provider_activity"] = json!(activity);
+    if let Some(call) = &activity.tool_in_flight {
+        value["provider_activity"]["tool_in_flight"]["running_ms"] = json!(age_ms(call.started_at));
+    }
     value["provider_activity"]["last_activity_age_ms"] = json!(last_activity_age_ms);
 }
 
