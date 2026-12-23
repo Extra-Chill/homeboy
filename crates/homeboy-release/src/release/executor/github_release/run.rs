@@ -20,7 +20,7 @@ use super::notes::{
 };
 use super::repair::{
     gh_auth_failure_message, github_release_repair_commands, log_repair_commands,
-    publish_release_args,
+    publish_release_args, release_latest_arg,
 };
 use super::results::{
     create_failed_result, not_created_result, published_existing_draft_result,
@@ -206,6 +206,7 @@ pub(crate) fn run_github_release(
             &artifact_paths,
             notes_start_tag,
             persisted_notes,
+            release_latest_arg(component, &github, &tag),
         )
     };
 
@@ -244,6 +245,14 @@ pub(crate) fn run_github_release(
     }
 
     let repo_flag = format!("{}/{}", github.owner, github.repo);
+    let publish_draft = || {
+        let latest_arg = release_latest_arg(component, &github, &tag);
+        run_gh_command(
+            GhClient::for_repo_with_config(&github, &component.github)
+                .command(&publish_release_args(&tag, &repo_flag, latest_arg)),
+            github_release_upload_timeout(),
+        )
+    };
     if gh_release_exists(&github, &component.github, &tag, &repo_flag) {
         // A pre-existing release is a retry boundary. Read its PUBLICATION
         // state before deciding anything (issue #10441). By the time this step
@@ -348,11 +357,7 @@ pub(crate) fn run_github_release(
                 .map_err(|error| {
                 Error::validation_invalid_argument("release assets", error, None, None)
             })?;
-            let output = run_gh_command(
-                GhClient::for_repo_with_config(&github, &component.github)
-                    .command(&publish_release_args(&tag, &repo_flag, &component.github)),
-                github_release_upload_timeout(),
-            );
+            let output = publish_draft();
             if output.timed_out || output.exit_code != Some(0) {
                 let repair = repair_commands(None, None);
                 let diagnostic = gh_failure_diagnostic(
@@ -470,12 +475,7 @@ pub(crate) fn run_github_release(
                     repo_flag,
                     metadata.assets.len()
                 );
-                let publish_args = publish_release_args(&tag, &repo_flag, &component.github);
-                let publish_output = run_gh_command(
-                    GhClient::for_repo_with_config(&github, &component.github)
-                        .command(&publish_args),
-                    github_release_upload_timeout(),
-                );
+                let publish_output = publish_draft();
                 if publish_output.timed_out || publish_output.exit_code != Some(0) {
                     let repair = repair_commands(None, None);
                     let diagnostic = gh_failure_diagnostic(
@@ -613,11 +613,7 @@ pub(crate) fn run_github_release(
             ));
         }
         if metadata.is_draft {
-            let publish_args = publish_release_args(&tag, &repo_flag, &component.github);
-            let publish_output = run_gh_command(
-                GhClient::for_repo_with_config(&github, &component.github).command(&publish_args),
-                github_release_upload_timeout(),
-            );
+            let publish_output = publish_draft();
             if publish_output.timed_out || publish_output.exit_code != Some(0) {
                 let diagnostic = gh_failure_diagnostic(
                     "gh release edit --draft=false",
@@ -795,11 +791,7 @@ pub(crate) fn run_github_release(
             },
         ));
     }
-    let publish_args = publish_release_args(&tag, &repo_flag, &component.github);
-    let publish_output = run_gh_command(
-        GhClient::for_repo_with_config(&github, &component.github).command(&publish_args),
-        github_release_upload_timeout(),
-    );
+    let publish_output = publish_draft();
     if publish_output.timed_out || publish_output.exit_code != Some(0) {
         let diagnostic = gh_failure_diagnostic(
             "gh release edit --draft=false",

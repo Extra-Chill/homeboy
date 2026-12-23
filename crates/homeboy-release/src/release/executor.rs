@@ -1049,6 +1049,7 @@ mod tests {
                 &github_release::github_release_artifact_paths(&state),
                 None,
                 None,
+                None,
             );
             assert!(repair.create_command.contains(durable_path));
 
