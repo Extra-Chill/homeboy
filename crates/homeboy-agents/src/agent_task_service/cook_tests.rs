@@ -4463,7 +4463,7 @@ fn retired_layout_attempt_recovers() {
             let refusal =
                 agent_task_lifecycle::load_plan_for_execution_in_store(&store, &fixture.run_id)
                     .unwrap_err();
-            assert!(refusal.message.contains("retired workspace evidence"));
+            assert!(refusal.message.contains("retired evidence"));
             let step = crate::agent_task_service::plan_cook_recovery(&fixture.cook_id)
                 .unwrap()
                 .step;
@@ -4509,7 +4509,7 @@ fn retired_layout_attempt_recovers() {
                         Ok::<_, Error>(())
                     })
                     .unwrap();
-                assert!(!format!("{report:?}").contains("retired workspace evidence"));
+                assert!(!format!("{report:?}").contains("retired evidence"));
             }
             let promotion = persisted_promotion_for_attempt(&fixture.run_id)
                 .unwrap()

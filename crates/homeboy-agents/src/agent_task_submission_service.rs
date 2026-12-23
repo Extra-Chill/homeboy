@@ -12,7 +12,9 @@ use homeboy_control_plane_contract::{
 };
 use homeboy_lifecycle_contract::RunExecutionState;
 
-use crate::agent_task_lifecycle::{self, AgentTaskLifecycleStore, AgentTaskRunRecord};
+use crate::agent_task_lifecycle::{
+    self, AgentTaskLifecycleStore, AgentTaskRunRecord, ControlPlaneSubmission,
+};
 use crate::agent_task_scheduler::{
     AgentTaskAggregate, AgentTaskPlan, AgentTaskScheduler, HarvestExecutionContext,
     SharedAgentTaskExecutor,
@@ -21,12 +23,9 @@ use crate::agent_task_service::{
     aggregate_exit_code, bind_runner_snapshot_workspace_attestations, DerivedCookBaselineCapability,
 };
 use homeboy_core::{Error, Result};
-use serde_json::{json, Map, Value};
+use serde_json::Value;
 use std::fs::OpenOptions;
 use std::ops::ControlFlow;
-
-const SUBMISSION_METADATA_KEY: &str = "control_plane_submission";
-const SUBMISSION_METADATA_SCHEMA: &str = "homeboy/control-plane-submission/v1";
 
 pub struct PreparedAgentTaskSubmission {
     // Boxed: the plan is KiBs, and a prepared submission is moved through
@@ -243,14 +242,10 @@ fn admit_claimed_plan(
         bind_runner_snapshot_workspace_attestations(&mut prepared.plan)?;
     }
     lifecycle_store.write_controller_plan(run_id, &prepared.plan)?;
-    let binding = submission_metadata(request, &prepared.plan, &identity)
-        .remove(SUBMISSION_METADATA_KEY)
-        .expect("submission binding");
-    lifecycle_store.mutate_record(run_id, |record| {
-        record.metadata[SUBMISSION_METADATA_KEY] = binding;
-        record.updated_at = Some(agent_task_lifecycle::now_timestamp());
-        true
-    })?;
+    lifecycle_store.advance_control_plane_submission(
+        run_id,
+        &submission_binding(request, &prepared.plan, &identity)?,
+    )?;
     Ok(ControlFlow::Continue((identity, existing, harvest_context)))
 }
 
@@ -295,7 +290,7 @@ pub(crate) fn stage_prepared_plan(
             &lifecycle_store,
             &prepared.plan,
             request.run.as_str(),
-            submission_metadata(request, &prepared.plan, &identity),
+            submission_binding(request, &prepared.plan, &identity)?,
         )
     })
 }
@@ -356,21 +351,17 @@ pub(crate) fn reject_prepared_plan(
             .is_some_and(|record| record.state() == RunExecutionState::Running)
         {
             lifecycle_store.write_controller_plan(request.run.as_str(), &prepared.plan)?;
-            let binding = submission_metadata(request, &prepared.plan, &identity)
-                .remove(SUBMISSION_METADATA_KEY)
-                .expect("submission binding");
-            lifecycle_store.mutate_record(request.run.as_str(), |record| {
-                record.metadata[SUBMISSION_METADATA_KEY] = binding;
-                record.updated_at = Some(agent_task_lifecycle::now_timestamp());
-                true
-            })?;
+            lifecycle_store.advance_control_plane_submission(
+                request.run.as_str(),
+                &submission_binding(request, &prepared.plan, &identity)?,
+            )?;
             lifecycle_store.read_record(request.run.as_str())?
         } else {
             persist_plan(
                 &lifecycle_store,
                 &prepared.plan,
                 request.run.as_str(),
-                submission_metadata(request, &prepared.plan, &identity),
+                submission_binding(request, &prepared.plan, &identity)?,
             )?
         };
         lifecycle_store.record_pre_execution_failure(
@@ -450,7 +441,7 @@ fn submit_prepared_plan_locked(
         lifecycle_store,
         &prepared.plan,
         requested_run_id,
-        submission_metadata(request, &prepared.plan, &identity),
+        submission_binding(request, &prepared.plan, &identity)?,
     )?;
     if request.queue_only {
         return acknowledgement_outcome(
@@ -582,9 +573,9 @@ fn persist_plan(
     store: &AgentTaskLifecycleStore,
     plan: &AgentTaskPlan,
     run_id: &str,
-    submission_metadata: Map<String, Value>,
+    binding: ControlPlaneSubmission,
 ) -> Result<AgentTaskRunRecord> {
-    store.submit_plan_with_current_runtime_and_metadata(plan, run_id, Some(submission_metadata))
+    store.submit_plan_for_control_plane(plan, run_id, Some(binding))
 }
 
 fn record_pre_execution_failure(
@@ -710,7 +701,15 @@ fn submission_identity(
             "run id is already bound to a different plan identity",
         ));
     }
-    let Some(metadata) = existing.metadata.get(SUBMISSION_METADATA_KEY) else {
+    let Some(binding) = existing
+        .submission()
+        .and_then(|submission| submission.control_plane.as_ref())
+    else {
+        // A run bound before the binding was typed is not an unbound run.
+        agent_task_lifecycle::reject_retired_run_workspace_evidence(
+            &existing.metadata,
+            &existing.run_id,
+        )?;
         return Ok(SubmissionIdentity {
             idempotency_key: request.idempotency_key.clone(),
             actor: request.actor.clone(),
@@ -723,11 +722,11 @@ fn submission_identity(
         && !request.queue_only;
     let claimed_queue_to_run = claimed_plan_enrichment
         && existing.state() == RunExecutionState::Running
-        && metadata["queue_only"].as_bool() == Some(true)
+        && binding.queue_only
         && !request.queue_only;
     let concurrent_queue_completion = queued_plan_enrichment
         && existing.state().is_terminal()
-        && metadata["queue_only"].as_bool() == Some(false)
+        && !binding.queue_only
         && !request.queue_only;
     // A retry or recovery of an attempt whose owner died re-prepares its plan,
     // so attempt-specific fields (workspace attestations, refreshed
@@ -736,17 +735,13 @@ fn submission_identity(
     let dead_owner_recovery = !request.queue_only && attempt_owner_died(existing);
     let mut differing = Vec::new();
     for (field, matches) in [
-        ("schema", metadata["schema"] == SUBMISSION_METADATA_SCHEMA),
         (
             "idempotency_key",
-            metadata["idempotency_key"] == request.idempotency_key,
+            binding.idempotency_key == request.idempotency_key,
         ),
-        ("run_id", metadata["run_id"] == request.run.as_str()),
-        ("plan_id", metadata["plan_id"] == plan.plan_id),
-        ("task_ids", metadata["task_ids"] == json!(task_ids)),
         (
             "plan_sha256",
-            metadata["plan_sha256"] == plan_fingerprint
+            binding.plan_sha256 == plan_fingerprint
                 || queue_to_run
                 || claimed_queue_to_run
                 || concurrent_queue_completion
@@ -768,14 +763,8 @@ fn submission_identity(
     }
     Ok(SubmissionIdentity {
         idempotency_key: request.idempotency_key.clone(),
-        actor: metadata["actor"]
-            .as_str()
-            .unwrap_or(&request.actor)
-            .to_string(),
-        accepted_at: metadata["accepted_at"]
-            .as_str()
-            .unwrap_or(&existing.submitted_at)
-            .to_string(),
+        actor: binding.actor.clone(),
+        accepted_at: binding.accepted_at.clone(),
     })
 }
 
@@ -787,27 +776,18 @@ fn attempt_owner_died(existing: &AgentTaskRunRecord) -> bool {
         || (existing.state() == RunExecutionState::Running && !existing.owner_process_is_running())
 }
 
-fn submission_metadata(
+fn submission_binding(
     request: &ControlPlaneSubmissionRequest,
     plan: &AgentTaskPlan,
     identity: &SubmissionIdentity,
-) -> Map<String, Value> {
-    let mut metadata = Map::new();
-    metadata.insert(
-        SUBMISSION_METADATA_KEY.to_string(),
-        json!({
-            "schema": SUBMISSION_METADATA_SCHEMA,
-            "idempotency_key": identity.idempotency_key,
-            "run_id": request.run.as_str(),
-            "actor": identity.actor,
-            "accepted_at": identity.accepted_at,
-            "plan_id": plan.plan_id,
-            "task_ids": plan_task_ids(plan),
-            "plan_sha256": plan_fingerprint(plan).expect("prepared plan is serializable"),
-            "queue_only": request.queue_only,
-        }),
-    );
-    metadata
+) -> Result<ControlPlaneSubmission> {
+    Ok(ControlPlaneSubmission {
+        idempotency_key: identity.idempotency_key.clone(),
+        actor: identity.actor.clone(),
+        accepted_at: identity.accepted_at.clone(),
+        plan_sha256: plan_fingerprint(plan)?,
+        queue_only: request.queue_only,
+    })
 }
 
 fn plan_task_ids(plan: &AgentTaskPlan) -> Vec<String> {
@@ -898,6 +878,7 @@ mod tests {
     };
     use crate::agent_task_scheduler::{AgentTaskExecutionContext, AgentTaskExecutorAdapter};
     use homeboy_core::test_support::with_isolated_home;
+    use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
 
@@ -1156,6 +1137,37 @@ mod tests {
         });
     }
 
+    /// An unbound run accepts any request, so a run bound under the retired
+    /// metadata layout must not read as one.
+    #[test]
+    fn queued_run_bound_under_the_retired_layout_is_refused() {
+        with_isolated_home(|_| {
+            let run_id = "submission-retired-binding";
+            let request =
+                prepared_submission_request(Some(run_id), true, "queue-actor").expect("request");
+            queue_prepared_plan(
+                &request,
+                PreparedAgentTaskSubmission::new(test_plan("retired-plan")),
+            )
+            .expect("queued submission");
+            agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+                record.submission_for_test().control_plane = None;
+                record.metadata["control_plane_submission"] = json!({"plan_sha256": "retired"});
+            })
+            .expect("retired row");
+
+            let error = queue_prepared_plan(
+                &request,
+                PreparedAgentTaskSubmission::new(test_plan("retired-plan")),
+            )
+            .expect_err("a retired binding must not be replaced");
+            assert!(
+                format!("{error:?}").contains(&format!("homeboy agent-task recover {run_id}")),
+                "{error:?}"
+            );
+        });
+    }
+
     #[test]
     fn recovery_of_dead_owner_attempt_rebinds_reprepared_plan() {
         with_isolated_home(|_| {
@@ -1201,8 +1213,12 @@ mod tests {
             assert_eq!(outcome.record.state(), RunExecutionState::Succeeded);
             assert_eq!(outcome.acknowledgement.actor, "queue-actor");
             assert_eq!(
-                outcome.record.metadata[SUBMISSION_METADATA_KEY]["plan_sha256"],
-                plan_fingerprint(&reprepared).expect("fingerprint")
+                outcome
+                    .record
+                    .submission()
+                    .and_then(|submission| submission.control_plane.as_ref())
+                    .map(|binding| binding.plan_sha256.clone()),
+                Some(plan_fingerprint(&reprepared).expect("fingerprint"))
             );
         });
     }

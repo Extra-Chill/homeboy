@@ -92,10 +92,10 @@ pub use action_eligibility::*;
 pub use admission_wait_owner::*;
 pub(crate) use aggregate_transition::*;
 pub use cancellation::*;
+pub(crate) use control_plane_identities::canonical_fanout_mission;
 pub use control_plane_identities::{
     canonical_control_plane_identities, canonical_control_plane_identities_for_run,
-    canonical_fanout_mission, canonical_mission, split_transport_retry_suffix,
-    CanonicalControlPlaneIdentities,
+    canonical_mission, split_transport_retry_suffix, CanonicalControlPlaneIdentities,
 };
 pub(crate) use conversion::legacy_remote_run_id;
 pub use cook_continuation::*;
@@ -148,6 +148,7 @@ pub use cook_baseline::{CookBaseline, PriorAttemptCandidate};
 mod cook_membership;
 mod cook_workspace_binding;
 mod retry_lineage;
+mod run_submission;
 pub use cook_membership::CookMembership;
 pub use cook_workspace_binding::*;
 pub use promotion_state::{PromotionProgress, PromotionProgressFrame};
@@ -159,6 +160,7 @@ pub use records::*;
 pub use retry_lineage::RetryLineage;
 pub use run_cancellation::*;
 pub use run_owner::{DaemonJobOwner, ProcessOwner, RunOwnerRole, StoredRunOwner};
+pub use run_submission::{ControlPlaneSubmission, CookRepositoryComponent, RunSubmission};
 #[cfg(any(test, feature = "test-support"))]
 pub use runner_continuation::{
     clear_runner_continuation_provider_for_test, RunnerContinuationTestGuard,

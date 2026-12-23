@@ -311,11 +311,12 @@ impl RunFacts {
         repos.extend(prefixed(
             meta,
             AGENT_TASK_METADATA,
-            &[
-                "/activity_context/repository",
-                "/cook_repository_identity/component_id",
-                "/repo",
-            ],
+            &["/activity_context/repository"],
+        ));
+        repos.extend(prefixed(
+            meta,
+            AGENT_TASK,
+            &["/submission/repository/component_id"],
         ));
         repos.extend(run.component_id.clone());
         repos.extend(strings(meta, &["/repo", "/repository"]));
@@ -604,6 +605,7 @@ mod tests {
                 json!({
                     "run_id": "agent-task-7f3e2a10-cook",
                     "plan_id": "plan-ssi",
+                    "submission": {"repository": {"component_id": "importer-component"}},
                     "candidate": {
                         "base_sha": "1111aaaa2222bbbb",
                         "candidate_sha": "6cb73e9d0011",
@@ -725,6 +727,11 @@ mod tests {
                     "plan-other",
                     &["agent-task-0b9c-older"],
                     Some(RunHandleKind::IdFragment),
+                ),
+                (
+                    "importer-component@fix-3674-import",
+                    &["agent-task-7f3e2a10-cook"],
+                    Some(RunHandleKind::Branch),
                 ),
                 ("no-such-handle", &[], None),
                 ("other-repo#3674", &[], None),
