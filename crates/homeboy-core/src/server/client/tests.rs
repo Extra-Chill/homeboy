@@ -792,64 +792,40 @@ fn test_download_file_copies_large_local_file_without_stdout_payload() {
 
 #[test]
 fn managed_session_config_adds_controlmaster_args() {
-    let server = Server {
-        id: "bastion".to_string(),
-        aliases: Vec::new(),
-        host: "bastion.example.test".to_string(),
-        user: "deploy".to_string(),
-        port: 2222,
-        identity_file: None,
-        kind: Some("password-gated".to_string()),
-        auth: Some(super::super::ServerAuth {
-            mode: ServerAuthMode::KeyPlusPasswordControlmaster,
-            session: ServerSessionConfig {
-                control_path: Some("/tmp/homeboy-test-%h-%p-%r".to_string()),
-                persist: "4h".to_string(),
+    for mode in ["key_plus_password_controlmaster", "key_controlmaster"] {
+        let server: Server = serde_json::from_value(serde_json::json!({
+            "host": "bastion.example.test",
+            "user": "deploy",
+            "port": 2222,
+            "auth": {
+                "mode": mode,
+                "control_path": "/tmp/homeboy-test-%h-%p-%r",
+                "persist": "8h",
             },
-        }),
-        env: HashMap::new(),
-        runner: None,
-    };
+        }))
+        .expect("managed session server");
 
-    let client = SshClient::from_server(&server, "bastion").expect("client");
-    let args = client.build_ssh_args(Some("uptime"), false);
+        let client = SshClient::from_server(&server, "bastion").expect("client");
+        let args = client.build_ssh_args(Some("uptime"), false);
 
-    assert!(args.windows(2).any(|pair| {
-        pair == [
-            "-o".to_string(),
-            "ControlPath=/tmp/homeboy-test-%h-%p-%r".to_string(),
-        ]
-    }));
-    assert!(args.contains(&"ControlMaster=no".to_string()));
-    assert!(args.contains(&"BatchMode=yes".to_string()));
-    assert!(args.contains(&"2222".to_string()));
-    assert_eq!(args.last().map(String::as_str), Some("uptime"));
-}
-
-#[test]
-fn key_authenticated_session_adds_controlmaster_args_without_password_mode() {
-    let server: Server = serde_json::from_str(
-        r#"{
-            "host":"runner.example.test",
-            "user":"runner",
-            "auth":{
-                "mode":"key_controlmaster",
-                "control_path":"/tmp/homeboy-key-%h-%p-%r",
-                "persist":"8h"
-            }
-        }"#,
-    )
-    .expect("key session server");
-
-    let client = SshClient::from_server(&server, "runner").expect("client");
-    let args = client.build_ssh_args(Some("true"), false);
-
-    assert!(args.contains(&"ControlPath=/tmp/homeboy-key-%h-%p-%r".to_string()));
-    assert!(args.contains(&"ControlMaster=no".to_string()));
-    assert_eq!(
-        client.auth.as_ref().map(|session| session.persist.as_str()),
-        Some("8h")
-    );
+        for pair in [
+            ["-o", "ControlPath=/tmp/homeboy-test-%h-%p-%r"],
+            ["-o", "ControlMaster=no"],
+            ["-o", "BatchMode=yes"],
+            ["-p", "2222"],
+        ] {
+            assert!(
+                args.windows(2).any(|window| window == pair),
+                "{mode}: {pair:?} missing from {args:?}"
+            );
+        }
+        assert_eq!(args.last().map(String::as_str), Some("uptime"), "{mode}");
+        assert_eq!(
+            client.auth.as_ref().map(|session| session.persist.as_str()),
+            Some("8h"),
+            "{mode}"
+        );
+    }
 }
 
 #[test]
@@ -899,77 +875,42 @@ fn ssh_equivalent_command(fixture: &tempfile::TempDir, remote_command: &str) -> 
 #[cfg(unix)]
 #[test]
 fn ssh_equivalent_untimed_execution_reaps_remote_pipe_holder() {
-    let marker =
-        std::env::temp_dir().join(format!("homeboy-ssh-stream-drain-{}", std::process::id()));
-    let _ = std::fs::remove_file(&marker);
-    let fixture = tempfile::tempdir().expect("SSH-equivalent fixture");
-    let command = ssh_equivalent_command(
-        &fixture,
-        &wrap_owned_remote_command(&format!(
-            "sleep 5 & printf '%s' \"$!\" > {}; printf snapshot-output",
-            crate::engine::shell::quote_path(&marker.to_string_lossy())
-        )),
-    );
-    let started = Instant::now();
+    let piped = |command| {
+        run_command_with_stdin_source(
+            command,
+            StdinSource::Reader(Box::new(Cursor::new(b"piped input".to_vec()))),
+        )
+    };
+    let cases: [(&str, &str, &dyn Fn(Command) -> CommandOutput); 2] = [
+        ("inherited stdin", "", &run_ssh_with_child),
+        ("piped stdin", "cat >/dev/null; ", &piped),
+    ];
+    for (case, read_stdin, run) in cases {
+        let fixture = tempfile::tempdir().expect("SSH-equivalent fixture");
+        let marker = fixture.path().join("descendant.pid");
+        let command = ssh_equivalent_command(
+            &fixture,
+            &wrap_owned_remote_command(&format!(
+                "{read_stdin}sleep 5 & printf '%s' \"$!\" > {}; printf snapshot-output",
+                crate::engine::shell::quote_path(&marker.to_string_lossy())
+            )),
+        );
+        let started = Instant::now();
 
-    let output = run_ssh_with_child(command);
+        let output = run(command);
 
-    assert!(output.success, "{}", output.stderr);
-    assert_eq!(output.stdout, "snapshot-output");
-    assert!(
-        started.elapsed() < Duration::from_millis(750),
-        "successful output collection must not wait for a pipe-holding descendant"
-    );
-    std::thread::sleep(Duration::from_millis(100));
-    let pid = std::fs::read_to_string(&marker)
-        .expect("pipe-holding descendant pid")
-        .parse()
-        .expect("numeric descendant pid");
-    assert!(
-        !homeboy_engine_primitives::command::process_is_running(pid),
-        "successful SSH child leaked its descendant"
-    );
-    let _ = std::fs::remove_file(marker);
-}
-
-#[cfg(unix)]
-#[test]
-fn ssh_equivalent_untimed_piped_execution_reaps_remote_pipe_holder() {
-    let marker = std::env::temp_dir().join(format!(
-        "homeboy-ssh-piped-stream-drain-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&marker);
-    let fixture = tempfile::tempdir().expect("SSH-equivalent fixture");
-    let command = ssh_equivalent_command(
-        &fixture,
-        &wrap_owned_remote_command(&format!(
-            "cat >/dev/null; sleep 5 & printf '%s' \"$!\" > {}; printf piped-output",
-            crate::engine::shell::quote_path(&marker.to_string_lossy())
-        )),
-    );
-    let started = Instant::now();
-
-    let output = run_command_with_stdin_source(
-        command,
-        StdinSource::Reader(Box::new(Cursor::new(b"piped input".to_vec()))),
-    );
-
-    assert!(output.success, "{}", output.stderr);
-    assert_eq!(output.stdout, "piped-output");
-    assert!(
-        started.elapsed() < Duration::from_millis(750),
-        "piped SSH output collection must not wait for a pipe-holding descendant"
-    );
-    let pid = std::fs::read_to_string(&marker)
-        .expect("pipe-holding descendant pid")
-        .parse()
-        .expect("numeric descendant pid");
-    assert!(
-        !homeboy_engine_primitives::command::process_is_running(pid),
-        "piped SSH child leaked its descendant"
-    );
-    let _ = std::fs::remove_file(marker);
+        assert!(output.success, "{case}: {}", output.stderr);
+        assert_eq!(output.stdout, "snapshot-output", "{case}");
+        assert!(
+            started.elapsed() < Duration::from_millis(750),
+            "{case}: output collection must not wait for a pipe-holding descendant"
+        );
+        assert_eq!(
+            wait_until_gone(&read_pids(&marker), Duration::from_millis(100)),
+            Vec::<u32>::new(),
+            "{case}: successful SSH child leaked its descendant"
+        );
+    }
 }
 
 #[test]
@@ -1210,15 +1151,12 @@ fn an_interactive_session_carrying_a_command_requests_a_terminal() {
 /// long` before either branch ran, which stalled Lab handoff for every Cook.
 /// See #14304, and #8855, #8951, #9009, #10492 for the same limit elsewhere.
 #[test]
-fn owned_remote_wrapper_embeds_its_payload_once() {
-    let payload_body = "x".repeat(64 * 1024);
-    let command = format!(
-        "printf '%s' {}",
-        crate::error::posix_quote_arg(&payload_body)
-    );
+fn owned_remote_wrapper_embeds_its_payload_once_and_executes_it() {
+    let filler = "#".repeat(64 * 1024);
+    let command = format!("{filler}\nprintf '%s' homeboy-14304-marker");
     let wrapped = wrap_owned_remote_command(&command);
 
-    let occurrences = wrapped.matches(&payload_body).count();
+    let occurrences = wrapped.matches(&filler).count();
     assert_eq!(
         occurrences, 1,
         "wrapper must embed the remote payload once, found {occurrences} copies"
@@ -1232,20 +1170,13 @@ fn owned_remote_wrapper_embeds_its_payload_once() {
         "wrapper overhead {overhead} must stay below the payload size {}",
         command.len()
     );
-}
 
-/// The de-duplicated wrapper still executes the payload it was given.
-#[test]
-fn owned_remote_wrapper_executes_a_large_payload() {
-    let filler = "#".repeat(64 * 1024);
-    let command = format!("{filler}\nprintf '%s' homeboy-14304-marker");
     let mut process = Command::new("sh");
     process
-        .args(["-c", &wrap_owned_remote_command(&command)])
+        .args(["-c", &wrapped])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     crate::server::process_cleanup::configure_process_group_cleanup(&mut process);
-
     let output = execute_command_with_stdin_source_timeout(
         process,
         StdinSource::Reader(Box::new(Cursor::new(Vec::new()))),
@@ -1253,12 +1184,7 @@ fn owned_remote_wrapper_executes_a_large_payload() {
     );
 
     assert!(output.success, "{}", output.stderr);
-    assert!(
-        output.stdout.contains("homeboy-14304-marker"),
-        "expected the large payload to execute, got stdout={:?} stderr={:?}",
-        output.stdout,
-        output.stderr
-    );
+    assert_eq!(output.stdout, "homeboy-14304-marker");
 }
 
 #[test]
