@@ -4499,18 +4499,22 @@ mod tests {
     #[test]
     fn lab_gate_budget_starts_at_spawn_not_before_dependency_setup() {
         homeboy_core::test_support::with_isolated_home(|_| {
-            for (command, passes) in [
-                ("sleep 1.5; printf done", true),
+            // Only the passing gate needs setup longer than the budget: it is
+            // the one a budget started before setup would kill.
+            for (install, command, passes) in [
                 (
+                    "sleep 4; printf hydrated >> hydration-count",
+                    "sleep 1.5; printf done",
+                    true,
+                ),
+                (
+                    "printf hydrated >> hydration-count",
                     "printf started; printf 'gate log' >&2; exec sleep 10",
                     false,
                 ),
             ] {
                 let temp = tempfile::tempdir().unwrap();
-                repository_with_dependency_install(
-                    temp.path(),
-                    "sleep 4; printf hydrated >> hydration-count",
-                );
+                repository_with_dependency_install(temp.path(), install);
                 let mut request = request(temp.path());
                 request.timeout_seconds = 3;
                 request.no_progress_timeout_seconds = 3;

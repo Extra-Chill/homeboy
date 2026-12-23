@@ -1030,12 +1030,13 @@ fn assert_cancellation_is_final(order: CancelOrder) {
         .env("HOMEBOY_TEST_CANCEL_COMMIT_GATE", &commit)
         .args(["agent-task", "cancel", cook_id]);
     let cancelled = std::thread::spawn(move || bounded_output(cancel));
-    reached(&commit);
     if before {
+        reached(&commit);
         release(&bind);
         reached(&save);
     } else {
-        // The daemon settles the stopped step's exit before the cancel commits.
+        // The daemon settles the stopped step's exit before the cancel commits,
+        // either while the cancel is held or before it gets that far.
         let deadline = Instant::now() + Duration::from_secs(60);
         while !store
             .read_record(cook_id)
