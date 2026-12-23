@@ -3487,11 +3487,18 @@ fn list_retains_valid_records_and_diagnoses_malformed_manifests() {
     let store = dir.path().join("store");
     let record = fixture_record(source.path(), &dir.path().join("fixture@task"));
     write_record(&store, &record).unwrap();
+    // Neither the source checkout nor the worktree of this record exists.
+    let mut unrecoverable = fixture_record(
+        &dir.path().join("missing-source"),
+        &dir.path().join("missing-worktree"),
+    );
+    rebind_handle(&mut unrecoverable, "missing@source");
+    write_record(&store, &unrecoverable).unwrap();
     fs::write(store.join("malformed.json"), "not json\n").unwrap();
 
     let output = list_with_store(&store).unwrap();
 
-    assert_eq!(output.worktrees, vec![record]);
+    assert_eq!(output.worktrees, vec![record, unrecoverable]);
     assert_eq!(output.diagnostics.len(), 1);
     let diagnostic = &output.diagnostics[0];
     assert_eq!(diagnostic.code, "internal.json_error");

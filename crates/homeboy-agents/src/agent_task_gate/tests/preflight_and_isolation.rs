@@ -868,8 +868,20 @@ fn isolated_gate_npm_cache_shares_only_downloads() {
     assert!(!second_home.join(".npm/_npx").exists());
 
     let cleanup = || {
-        homeboy_core::engine::temp::cleanup_runtime_tmp(true, 0, Some("cache-gate-npm"), 10)
-            .expect("runtime-temp cleanup")
+        homeboy_core::engine::temp::cleanup_runtime_tmp_bounded(
+            homeboy_core::engine::temp::RuntimeTempCleanupOptions {
+                apply: true,
+                older_than_days: 0,
+                managed_older_than_days: None,
+                prefix: Some("cache-gate-npm"),
+                limit: 10,
+                run_max_bytes: u64::MAX,
+                run_max_count: usize::MAX,
+                cursor: None,
+                deadline: None,
+            },
+        )
+        .expect("runtime-temp cleanup")
     };
     assert_eq!(cleanup().removed_count, 0, "live gates protect the cache");
     drop(first);

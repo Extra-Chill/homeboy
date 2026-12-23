@@ -27,7 +27,7 @@
 //!   that "the database is deliberately not consulted at all" because the paths
 //!   it reaps never get a row. This is the category that actually reclaims
 //!   bytes in a degraded sweep.
-//! * `crate::engine::temp::cleanup_runtime_tmp` — store-free for entries that
+//! * `crate::engine::temp::cleanup_runtime_tmp_bounded` — store-free for entries that
 //!   name no run. Their liveness signals, the pin file's owner PID and the
 //!   invocation lease, are filesystem-local. An entry that names a run is
 //!   checked against the store, and is retained with a reason when the store
@@ -180,23 +180,6 @@ impl DegradedCleanupOptions {
             runtime_tmp_managed_days: Some(policy.runtime_tmp_managed_days),
             leaked_test_home_min_age: policy.leaked_test_home_min_age(),
             leaked_test_home_max_total_bytes: policy.leaked_test_home_max_total_bytes,
-        }
-    }
-}
-
-impl Default for DegradedCleanupOptions {
-    /// A dry run that reclaims nothing, so a partially-filled literal cannot
-    /// widen a delete predicate by omission.
-    fn default() -> Self {
-        Self {
-            apply: false,
-            limit: 0,
-            runtime_tmp_days: crate::defaults::RetentionConfig::default().runtime_tmp_days,
-            runtime_tmp_managed_days: None,
-            leaked_test_home_min_age: Duration::from_secs(
-                super::LEAKED_TEST_HOME_MIN_AGE_HOURS.saturating_mul(3_600),
-            ),
-            leaked_test_home_max_total_bytes: super::LEAKED_TEST_HOME_MAX_TOTAL_BYTES,
         }
     }
 }
@@ -442,12 +425,10 @@ mod tests {
             let database = crate::observation::store::database_path().expect("database path");
             assert!(!database.exists(), "fixture must start with no database");
 
+            let policy =
+                crate::cleanup::resolve_cleanup_policy(Default::default()).expect("resolve policy");
             let outcome = degraded_cleanup(
-                DegradedCleanupOptions {
-                    limit: 100,
-                    runtime_tmp_days: 7,
-                    ..DegradedCleanupOptions::default()
-                },
+                DegradedCleanupOptions::from_policy(&policy, false),
                 exhausted(),
                 "test",
             );

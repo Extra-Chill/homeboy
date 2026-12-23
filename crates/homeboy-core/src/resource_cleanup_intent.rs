@@ -14,13 +14,6 @@ pub enum ResourceCleanupIntent {
 }
 
 impl ResourceCleanupIntent {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::DryRun => "dry_run",
-            Self::Apply => "apply",
-        }
-    }
-
     pub fn is_apply(self) -> bool {
         matches!(self, Self::Apply)
     }
@@ -46,12 +39,6 @@ pub struct ResourceCleanupIntentOwnership {
     pub dry_run: ResourceCleanupOwnershipMetadata,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apply: Option<ResourceCleanupOwnershipMetadata>,
-}
-
-impl ResourceCleanupIntentOwnership {
-    pub fn validate_for_intent(&self, intent: ResourceCleanupIntent) -> Result<()> {
-        validate_resource_cleanup_ownership(self, intent)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
