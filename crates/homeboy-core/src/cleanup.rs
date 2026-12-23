@@ -3672,7 +3672,11 @@ mod tests {
                 .expect("cleanup worktree artifacts");
 
         assert_eq!(output.worktree_count, 1);
+        assert_eq!(output.mode, "apply");
         assert_eq!(output.applied_count, 2);
+        assert_eq!(output.remaining_count, 0);
+        assert!(output.next_command.is_none());
+        assert!(output.candidates.iter().all(|row| row.source_dirty));
         assert!(!repo.path().join("target").exists());
         assert!(!repo.path().join(".cargo-target").exists());
         assert_eq!(
@@ -4576,274 +4580,136 @@ mod tests {
             .any(|hint| hint.message.contains("Run from a git checkout")));
     }
 
+    /// One apply pass over a temp root holding every shape the scan tells apart.
+    /// Everything is two days old and gated at one day, except the recent build.
     #[test]
-    fn detached_homeboy_temp_artifacts_are_detected_conservatively() {
-        let temp_root = TempDir::new().expect("temp root");
-        fs::create_dir_all(temp_root.path().join("homeboy-4483-target/debug"))
-            .expect("mkdir target artifact");
-        fs::create_dir_all(temp_root.path().join("homeboy-target-4318/debug"))
-            .expect("mkdir target artifact");
-        fs::create_dir_all(temp_root.path().join("homeboy-d6b2bc65-build"))
-            .expect("mkdir build artifact");
-        fs::create_dir_all(temp_root.path().join("homeboy-runtime-helper-path"))
-            .expect("mkdir non-artifact temp");
-        fs::create_dir_all(temp_root.path().join("homeboy-main-source-28703209"))
-            .expect("mkdir source temp");
-        fs::write(
-            temp_root
-                .path()
-                .join("homeboy-main-source-28703209/Cargo.toml"),
-            "[package]\nname = \"homeboy\"\n",
-        )
-        .expect("write source manifest");
+    fn temp_root_pass_removes_only_aged_idle_homeboy_build_output() {
+        enum Expect {
+            /// Removed as this candidate kind.
+            Removed(&'static str),
+            /// Kept, and reported as skipped for this reason.
+            Skipped(&'static str),
+            /// Kept without being nominated or reported.
+            Ignored,
+        }
+        use Expect::*;
 
-        let candidates = self_temp_artifact_candidates(&ArtifactCleanupOptions {
-            path: None,
-            scope: ArtifactCleanupScope::ExactCheckout,
-            apply: false,
-            self_artifacts: false,
-            temp_roots: vec![temp_root.path().to_path_buf()],
-            sort: ArtifactCleanupSort::Discovery,
-            limit: None,
-            merged_only: false,
-            min_age_days: None,
-            include_active_worktrees: false,
-            max_scan_duration: None,
-            cursor: None,
-        })
-        .expect("temp artifact candidates");
-
-        assert_eq!(candidates.len(), 3);
-        assert!(candidates
-            .iter()
-            .any(|row| row.relative_path == "homeboy-4483-target"));
-        assert!(candidates
-            .iter()
-            .any(|row| row.relative_path == "homeboy-target-4318"));
-        assert!(candidates
-            .iter()
-            .any(|row| row.relative_path == "homeboy-d6b2bc65-build"));
-        assert!(!candidates
-            .iter()
-            .any(|row| row.relative_path == "homeboy-runtime-helper-path"));
-        assert!(!candidates
-            .iter()
-            .any(|row| row.relative_path == "homeboy-main-source-28703209"));
-    }
-
-    #[test]
-    fn apply_removes_detached_temp_artifacts_from_explicit_temp_root() {
         let _home = crate::test_support::HomeGuard::new();
         let repo = git_repo();
         let temp_root = TempDir::new().expect("temp root");
+        let root = temp_root.path();
+        let cases = [
+            (
+                "homeboy-4483-target",
+                Removed("detached_homeboy_temp_artifact"),
+            ),
+            (
+                "homeboy-target-4318",
+                Removed("detached_homeboy_temp_artifact"),
+            ),
+            (
+                "homeboy-d6b2bc65-build",
+                Removed("detached_homeboy_temp_artifact"),
+            ),
+            ("homeboy-runtime-helper-path", Ignored),
+            ("homeboy-unpacked-source/target", Ignored),
+            ("homeboy-other-project/target", Ignored),
+            (
+                "homeboy-aged-checkout/target",
+                Removed("temp_homeboy_checkout_target"),
+            ),
+            ("homeboy-recent-checkout/target", Skipped("1-day age gate")),
+            #[cfg(unix)]
+            ("homeboy-building-checkout/target", Skipped("active_build:")),
+            ("homeboy-tracked-checkout/target", Ignored),
+            (
+                "homeboy-empty-skeleton/target",
+                Removed("partial_homeboy_temp_target"),
+            ),
+            ("homeboy-skeleton-with-source/target", Ignored),
+        ];
+        for (artifact, _) in &cases {
+            write_file(&root.join(artifact).join("debug/homeboy"), "binary");
+        }
         write_file(
-            &temp_root.path().join("homeboy-4477-target/debug/homeboy"),
-            "binary",
+            &root.join("homeboy-unpacked-source/Cargo.toml"),
+            "[package]\nname = \"homeboy\"\n",
         );
+        // Same remote and layout as Homeboy, but another package.
+        let other = temp_homeboy_checkout(root, "homeboy-other-project");
+        write_file(&other.join("Cargo.toml"), "[package]\nname = \"other\"\n");
+        let aged = temp_homeboy_checkout(root, "homeboy-aged-checkout");
+        write_file(&aged.join("src/lib.rs"), "changed source");
+        temp_homeboy_checkout(root, "homeboy-recent-checkout");
+        let tracked = temp_homeboy_checkout(root, "homeboy-tracked-checkout");
+        git(&tracked, &["add", "target/debug/homeboy"]);
+        fs::create_dir_all(root.join("homeboy-empty-skeleton/src")).expect("mkdir src");
         write_file(
-            &temp_root
-                .path()
-                .join("homeboy-main-source-28703209/src/lib.rs"),
+            &root.join("homeboy-skeleton-with-source/src/lib.rs"),
             "source",
         );
-
-        let output = cleanup_artifacts(ArtifactCleanupOptions {
-            path: Some(repo.path().to_path_buf()),
-            scope: ArtifactCleanupScope::ExactCheckout,
-            apply: true,
-            self_artifacts: false,
-            temp_roots: vec![temp_root.path().to_path_buf()],
-            sort: ArtifactCleanupSort::Discovery,
-            limit: None,
-            merged_only: false,
-            min_age_days: None,
-            include_active_worktrees: false,
-            max_scan_duration: None,
-            cursor: None,
-        })
-        .expect("apply cleanup");
-
-        assert!(output
-            .candidates
-            .iter()
-            .any(|row| row.kind == "detached_homeboy_temp_artifact"
-                && row.relative_path == "homeboy-4477-target"));
-        assert!(!temp_root.path().join("homeboy-4477-target").exists());
-        assert!(temp_root
-            .path()
-            .join("homeboy-main-source-28703209")
-            .exists());
-    }
-
-    #[test]
-    fn temp_homeboy_source_checkout_targets_are_detected_conservatively() {
-        let temp_root = TempDir::new().expect("temp root");
-        let checkout = temp_homeboy_checkout(temp_root.path(), "homeboy-main-source-28703209");
-        write_file(&checkout.join("target/debug/homeboy"), "binary");
-
-        let non_homeboy = temp_root.path().join("homeboy-runtime-helper-path");
-        fs::create_dir_all(non_homeboy.join(".git")).expect("mkdir git");
-        write_file(
-            &non_homeboy.join("Cargo.toml"),
-            "[package]\nname = \"other\"\n",
-        );
-        write_file(&non_homeboy.join("target/debug/other"), "binary");
-
-        let candidates = self_temp_artifact_candidates(&ArtifactCleanupOptions {
-            path: None,
-            scope: ArtifactCleanupScope::ExactCheckout,
-            apply: false,
-            self_artifacts: false,
-            temp_roots: vec![temp_root.path().to_path_buf()],
-            sort: ArtifactCleanupSort::Discovery,
-            limit: None,
-            merged_only: false,
-            min_age_days: None,
-            include_active_worktrees: false,
-            max_scan_duration: None,
-            cursor: None,
-        })
-        .expect("temp artifact candidates");
-
-        let candidate = candidates
-            .iter()
-            .find(|row| row.kind == "temp_homeboy_checkout_target")
-            .expect("homeboy checkout target candidate");
-        assert_eq!(candidate.worktree, checkout.to_string_lossy());
-        assert_eq!(candidate.path, checkout.join("target").to_string_lossy());
-        assert_eq!(candidate.relative_path, "target");
-        assert_eq!(candidate.declared_by, "self_temp_root");
-        assert!(!candidates
-            .iter()
-            .any(|row| row.worktree == non_homeboy.to_string_lossy()));
-    }
-
-    #[test]
-    fn apply_removes_only_target_from_temp_homeboy_source_checkout() {
-        let _home = crate::test_support::HomeGuard::new();
-        let repo = git_repo();
-        let temp_root = TempDir::new().expect("temp root");
-        let checkout = temp_homeboy_checkout(temp_root.path(), "homeboy-main-4447-upgrade-full");
-        write_file(&checkout.join("target/debug/homeboy"), "binary");
-        write_file(&checkout.join("src/lib.rs"), "changed source");
-
-        let output = cleanup_artifacts(ArtifactCleanupOptions {
-            path: Some(repo.path().to_path_buf()),
-            scope: ArtifactCleanupScope::ExactCheckout,
-            apply: true,
-            self_artifacts: false,
-            temp_roots: vec![temp_root.path().to_path_buf()],
-            sort: ArtifactCleanupSort::Discovery,
-            limit: None,
-            merged_only: false,
-            min_age_days: None,
-            include_active_worktrees: false,
-            max_scan_duration: None,
-            cursor: None,
-        })
-        .expect("apply cleanup");
-
-        assert!(output.candidates.iter().any(|row| {
-            row.kind == "temp_homeboy_checkout_target" && row.worktree == checkout.to_string_lossy()
-        }));
-        assert!(!checkout.join("target").exists());
-        assert!(checkout.join(".git").exists());
-        assert_eq!(
-            fs::read_to_string(checkout.join("src/lib.rs")).expect("read source"),
-            "changed source"
-        );
-    }
-
-    #[test]
-    fn temp_homeboy_checkout_target_honors_the_caller_age_gate() {
-        let _home = crate::test_support::HomeGuard::new();
-        let repo = git_repo();
-        let temp_root = TempDir::new().expect("temp root");
-        let checkout = temp_homeboy_checkout(temp_root.path(), "homeboy-main-14394-age-gate");
-        let target = checkout.join("target/debug/homeboy");
-        write_file(&target, "binary");
-
-        let output = cleanup_artifacts(ArtifactCleanupOptions {
-            path: Some(repo.path().to_path_buf()),
-            apply: true,
-            temp_roots: vec![temp_root.path().to_path_buf()],
-            min_age_days: Some(1),
-            ..Default::default()
-        })
-        .expect("apply cleanup");
-
-        assert!(target.exists(), "a recent temp target must be retained");
-        assert!(output
-            .candidates
-            .iter()
-            .all(|candidate| candidate.path != checkout.join("target").to_string_lossy()));
-        assert!(output.skipped.iter().any(|row| {
-            row.path == checkout.join("target").to_string_lossy()
-                && row.reason.contains("1-day age gate")
-        }));
-    }
-
-    #[test]
-    fn aged_idle_temp_homeboy_checkout_target_is_removed_after_the_caller_age_gate() {
-        let _home = crate::test_support::HomeGuard::new();
-        let repo = git_repo();
-        let temp_root = TempDir::new().expect("temp root");
-        let checkout = temp_homeboy_checkout(temp_root.path(), "homeboy-main-14394-aged-target");
-        let target = checkout.join("target");
-        let binary = target.join("debug/homeboy");
-        let debug = target.join("debug");
-        write_file(&binary, "binary");
-        let old = SystemTime::now() - Duration::from_secs(2 * SECONDS_PER_DAY);
-        for path in [&target, &debug, &binary] {
-            fs::File::open(path)
-                .expect("open target entry")
-                .set_times(fs::FileTimes::new().set_modified(old))
-                .expect("age target entry");
+        #[cfg(unix)]
+        let _held = {
+            let building = temp_homeboy_checkout(root, "homeboy-building-checkout");
+            let lock = building.join("target/debug/.cargo-lock");
+            write_file(&lock, "");
+            active_build_lock_tests::hold(&lock)
+        };
+        for (artifact, _) in &cases {
+            if *artifact != "homeboy-recent-checkout/target" {
+                age_artifact(&root.join(artifact));
+            }
         }
 
         let output = cleanup_artifacts(ArtifactCleanupOptions {
             path: Some(repo.path().to_path_buf()),
             apply: true,
-            temp_roots: vec![temp_root.path().to_path_buf()],
+            temp_roots: vec![root.to_path_buf()],
             min_age_days: Some(1),
             ..Default::default()
         })
         .expect("apply cleanup");
 
-        assert!(!target.exists(), "an aged idle temp target must be removed");
-        assert!(output
-            .applied
-            .iter()
-            .any(|row| row.path == target.to_string_lossy()));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn temp_homeboy_checkout_target_with_a_held_lock_is_not_eligible_or_removed() {
-        let _home = crate::test_support::HomeGuard::new();
-        let repo = git_repo();
-        let temp_root = TempDir::new().expect("temp root");
-        let checkout = temp_homeboy_checkout(temp_root.path(), "homeboy-main-14394-held-lock");
-        let target = checkout.join("target");
-        let lock = target.join("debug/.cargo-lock");
-        write_file(&target.join("debug/homeboy"), "binary");
-        write_file(&lock, "");
-        let _held = active_build_lock_tests::hold(&lock);
-
-        let output = cleanup_artifacts(ArtifactCleanupOptions {
-            path: Some(repo.path().to_path_buf()),
-            apply: true,
-            temp_roots: vec![temp_root.path().to_path_buf()],
-            ..Default::default()
-        })
-        .expect("apply cleanup");
-
-        assert!(target.exists(), "a locked temp target must survive cleanup");
-        assert!(output
-            .skipped
-            .iter()
-            .any(|row| row.path == target.to_string_lossy()
-                && row.reason.starts_with("active_build:")));
+        for (artifact, expected) in &cases {
+            let path = root.join(artifact);
+            let display = path.to_string_lossy();
+            let applied = output.applied.iter().find(|row| row.path == display);
+            let skipped = output.skipped.iter().find(|row| row.path == display);
+            assert_eq!(
+                path.exists(),
+                !matches!(expected, Removed(_)),
+                "{artifact}: {:?}",
+                skipped.map(|row| &row.reason)
+            );
+            match expected {
+                Removed(kind) => {
+                    let row = output
+                        .candidates
+                        .iter()
+                        .find(|row| row.path == display)
+                        .unwrap_or_else(|| panic!("{artifact} was not nominated"));
+                    assert_eq!(row.kind, *kind, "{artifact}");
+                    assert_eq!(row.declared_by, "self_temp_root", "{artifact}");
+                    assert!(applied.is_some(), "{artifact} is not reported as applied");
+                }
+                Skipped(reason) => assert!(
+                    skipped.is_some_and(|row| row.reason.contains(reason)),
+                    "{artifact}: {:?}",
+                    skipped.map(|row| &row.reason)
+                ),
+                Ignored => assert!(
+                    applied.is_none() && skipped.is_none(),
+                    "{artifact} must not be reported"
+                ),
+            }
+        }
+        // Only the build output goes: the checkout and the skeleton stay.
+        assert!(aged.join(".git").exists());
+        assert_eq!(
+            fs::read_to_string(aged.join("src/lib.rs")).expect("read source"),
+            "changed source"
+        );
+        assert!(root.join("homeboy-empty-skeleton/src").exists());
     }
 
     #[cfg(unix)]
@@ -4881,97 +4747,6 @@ mod tests {
     }
 
     #[test]
-    fn temp_homeboy_source_checkout_target_with_tracked_changes_is_skipped() {
-        let temp_root = TempDir::new().expect("temp root");
-        let checkout = temp_homeboy_checkout(temp_root.path(), "homeboy-main-4447-upgrade");
-        write_file(
-            &checkout.join("target/generated.rs"),
-            "tracked target source",
-        );
-        git(&checkout, &["add", "target/generated.rs"]);
-
-        let candidates = self_temp_artifact_candidates(&ArtifactCleanupOptions {
-            path: None,
-            scope: ArtifactCleanupScope::ExactCheckout,
-            apply: false,
-            self_artifacts: false,
-            temp_roots: vec![temp_root.path().to_path_buf()],
-            sort: ArtifactCleanupSort::Discovery,
-            limit: None,
-            merged_only: false,
-            min_age_days: None,
-            include_active_worktrees: false,
-            max_scan_duration: None,
-            cursor: None,
-        })
-        .expect("temp artifact candidates");
-
-        assert!(!candidates
-            .iter()
-            .any(|row| row.kind == "temp_homeboy_checkout_target"));
-    }
-
-    #[test]
-    fn partial_homeboy_temp_target_is_skipped_when_source_skeleton_has_content() {
-        let temp_root = TempDir::new().expect("temp root");
-        let partial = temp_root.path().join("homeboy-upgrade-sync-main");
-        write_file(&partial.join("src/lib.rs"), "source");
-        write_file(&partial.join("target/debug/homeboy"), "binary");
-
-        let candidates = self_temp_artifact_candidates(&ArtifactCleanupOptions {
-            path: None,
-            scope: ArtifactCleanupScope::ExactCheckout,
-            apply: false,
-            self_artifacts: false,
-            temp_roots: vec![temp_root.path().to_path_buf()],
-            sort: ArtifactCleanupSort::Discovery,
-            limit: None,
-            merged_only: false,
-            min_age_days: None,
-            include_active_worktrees: false,
-            max_scan_duration: None,
-            cursor: None,
-        })
-        .expect("temp artifact candidates");
-
-        assert!(!candidates
-            .iter()
-            .any(|row| row.kind == "partial_homeboy_temp_target"));
-    }
-
-    #[test]
-    fn apply_removes_only_target_from_partial_homeboy_temp() {
-        let _home = crate::test_support::HomeGuard::new();
-        let repo = git_repo();
-        let temp_root = TempDir::new().expect("temp root");
-        let partial = temp_root.path().join("homeboy-upgrade-sync-main");
-        fs::create_dir_all(partial.join("src")).expect("mkdir src");
-        write_file(&partial.join("target/debug/homeboy"), "binary");
-
-        let output = cleanup_artifacts(ArtifactCleanupOptions {
-            path: Some(repo.path().to_path_buf()),
-            scope: ArtifactCleanupScope::ExactCheckout,
-            apply: true,
-            self_artifacts: false,
-            temp_roots: vec![temp_root.path().to_path_buf()],
-            sort: ArtifactCleanupSort::Discovery,
-            limit: None,
-            merged_only: false,
-            min_age_days: None,
-            include_active_worktrees: false,
-            max_scan_duration: None,
-            cursor: None,
-        })
-        .expect("apply cleanup");
-
-        assert!(output.candidates.iter().any(|row| {
-            row.kind == "partial_homeboy_temp_target" && row.worktree == partial.to_string_lossy()
-        }));
-        assert!(!partial.join("target").exists());
-        assert!(partial.join("src").exists());
-    }
-
-    #[test]
     fn zero_candidate_dry_run_omits_continuation() {
         let _home = crate::test_support::HomeGuard::new();
         let repo = git_repo();
@@ -5002,7 +4777,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_checkout_scope_keeps_dry_run_and_apply_off_sibling_worktrees() {
+    fn checkout_scope_decides_whether_sibling_worktrees_are_inspected() {
         crate::test_support::with_isolated_home(|_| {
             let repo = git_repo();
             let sibling_parent = TempDir::new().expect("sibling parent");
@@ -5013,6 +4788,21 @@ mod tests {
                 &sibling.join("node_modules/pkg/index.js"),
                 &"dependency artifact".repeat(1024),
             );
+
+            let repository_wide = cleanup_artifacts(ArtifactCleanupOptions {
+                scope: ArtifactCleanupScope::RepositoryWorktrees,
+                ..dry_run_options(repo.path())
+            })
+            .expect("repository-wide dry run");
+            assert_eq!(
+                repository_wide.scope,
+                ArtifactCleanupScope::RepositoryWorktrees
+            );
+            assert!(repository_wide
+                .candidates
+                .iter()
+                .any(|row| row.worktree.ends_with("artifact-worktree")
+                    && row.relative_path == "node_modules"));
 
             let options = ArtifactCleanupOptions {
                 path: Some(repo.path().to_path_buf()),
@@ -5065,32 +4855,6 @@ mod tests {
     }
 
     #[test]
-    fn repository_worktrees_scope_discovers_sibling_artifacts() {
-        let _home = crate::test_support::HomeGuard::new();
-        let repo = git_repo();
-        let sibling_parent = TempDir::new().expect("sibling parent");
-        let sibling = sibling_parent.path().join("artifact-worktree");
-        git(repo.path(), &["worktree", "add", sibling.to_str().unwrap()]);
-        write_file(
-            &sibling.join("node_modules/pkg/index.js"),
-            "dependency artifact",
-        );
-
-        let output = cleanup_artifacts(ArtifactCleanupOptions {
-            scope: ArtifactCleanupScope::RepositoryWorktrees,
-            ..dry_run_options(repo.path())
-        })
-        .expect("repository-wide dry run");
-
-        assert_eq!(output.scope, ArtifactCleanupScope::RepositoryWorktrees);
-        assert!(output
-            .candidates
-            .iter()
-            .any(|row| row.worktree.ends_with("artifact-worktree")
-                && row.relative_path == "node_modules"));
-    }
-
-    #[test]
     fn limit_applies_after_size_sort_and_removes_only_selected_artifacts() {
         let _home = crate::test_support::HomeGuard::new();
         let repo = git_repo();
@@ -5130,41 +4894,6 @@ mod tests {
         assert!(!repo.path().join("node_modules").exists());
         assert!(!repo.path().join("dist").exists());
         assert!(repo.path().join("target/debug/app").exists());
-    }
-
-    #[test]
-    fn apply_removes_declared_artifacts_only_and_preserves_dirty_source() {
-        let _home = crate::test_support::HomeGuard::new();
-        let repo = git_repo();
-        write_file(&repo.path().join("target/debug/app"), "artifact");
-        write_file(&repo.path().join("src/lib.rs"), "changed source");
-
-        let output = cleanup_artifacts(ArtifactCleanupOptions {
-            path: Some(repo.path().to_path_buf()),
-            scope: ArtifactCleanupScope::ExactCheckout,
-            apply: true,
-            self_artifacts: false,
-            temp_roots: Vec::new(),
-            sort: ArtifactCleanupSort::Discovery,
-            limit: None,
-            merged_only: false,
-            min_age_days: None,
-            include_active_worktrees: false,
-            max_scan_duration: None,
-            cursor: None,
-        })
-        .expect("apply cleanup");
-
-        assert_eq!(output.mode, "apply");
-        assert_eq!(output.applied_count, 1);
-        assert_eq!(output.remaining_count, 0);
-        assert!(output.next_command.is_none());
-        assert!(!repo.path().join("target").exists());
-        assert_eq!(
-            fs::read_to_string(repo.path().join("src/lib.rs")).expect("read source"),
-            "changed source"
-        );
-        assert!(output.candidates.iter().any(|row| row.source_dirty));
     }
 
     #[test]
@@ -5360,126 +5089,52 @@ mod tests {
         .expect("already removed artifact should be treated as removed");
     }
 
+    /// One checkout moves from no upstream, to ahead of it, to pushed. Its
+    /// target is reclaimed only once every commit is upstream.
     #[test]
-    fn branch_is_merged_detects_ancestor_and_unmerged_worktrees() {
-        // upstream "remote" repo
-        let remote = TempDir::new().expect("remote");
-        git(remote.path(), &["init", "--bare", "-b", "main"]);
-        let remote_url = remote.path().to_string_lossy().to_string();
-
-        let merged = git_repo();
-        assert!(
-            !branch_is_merged(merged.path()),
-            "a branch without an upstream is never merged"
-        );
-        git(merged.path(), &["remote", "add", "origin", &remote_url]);
-        git(merged.path(), &["push", "-u", "origin", "main"]);
-        // No commits ahead of upstream → merged (ancestor case).
-        assert!(branch_is_merged(merged.path()));
-
-        // Add a local commit that has not been pushed → not merged.
-        write_file(&merged.path().join("src/feature.rs"), "feature");
-        git(merged.path(), &["add", "src/feature.rs"]);
-        git(
-            merged.path(),
-            &[
-                "-c",
-                "user.name=Homeboy Test",
-                "-c",
-                "user.email=homeboy@example.test",
-                "commit",
-                "-m",
-                "unmerged feature",
-            ],
-        );
-        assert!(!branch_is_merged(merged.path()));
-    }
-
-    #[test]
-    fn merged_only_preserves_unmerged_worktree_target() {
-        // Applying cleanup records an observation run; keep it out of other tests' homes.
-        let _home = crate::test_support::HomeGuard::new();
-        let remote = TempDir::new().expect("remote");
-        git(remote.path(), &["init", "--bare", "-b", "main"]);
-        let remote_url = remote.path().to_string_lossy().to_string();
-
-        let repo = git_repo();
-        git(repo.path(), &["remote", "add", "origin", &remote_url]);
-        git(repo.path(), &["push", "-u", "origin", "main"]);
-
-        // Local unmerged commit → branch is ahead of upstream.
-        write_file(&repo.path().join("src/feature.rs"), "feature");
-        git(repo.path(), &["add", "src/feature.rs"]);
-        git(
-            repo.path(),
-            &[
-                "-c",
-                "user.name=Homeboy Test",
-                "-c",
-                "user.email=homeboy@example.test",
-                "commit",
-                "-m",
-                "unmerged feature",
-            ],
-        );
-        write_file(&repo.path().join("target/debug/app"), "artifact");
-
-        let output = cleanup_artifacts(ArtifactCleanupOptions {
-            path: Some(repo.path().to_path_buf()),
-            scope: ArtifactCleanupScope::ExactCheckout,
-            apply: true,
-            self_artifacts: false,
-            temp_roots: Vec::new(),
-            sort: ArtifactCleanupSort::Discovery,
-            limit: None,
-            cursor: None,
-            merged_only: true,
-            min_age_days: None,
-            include_active_worktrees: false,
-            max_scan_duration: None,
-        })
-        .expect("merged-only cleanup");
-
-        assert_eq!(output.applied_count, 0, "unmerged target must be preserved");
-        assert!(repo.path().join("target/debug/app").exists());
-        assert!(output.skipped.iter().any(|row| {
-            row.relative_path == "target" && row.reason.contains("not merged into its upstream")
-        }));
-        assert_eq!(output.remaining_count, 0);
-        assert!(output.next_command.is_none());
-    }
-
-    #[test]
-    fn merged_only_reclaims_merged_worktree_target() {
+    fn merged_only_reclaims_a_target_only_once_its_branch_is_upstream() {
         crate::test_support::with_isolated_home(|_| {
+            let repo = git_repo();
+            let artifact = repo.path().join("target/debug/app");
+            write_file(&artifact, "artifact");
+            let clean = || {
+                cleanup_artifacts(ArtifactCleanupOptions {
+                    path: Some(repo.path().to_path_buf()),
+                    apply: true,
+                    merged_only: true,
+                    ..Default::default()
+                })
+                .expect("merged-only cleanup")
+            };
+            let assert_preserved = |case: &str| {
+                let output = clean();
+                assert_eq!(output.applied_count, 0, "{case}");
+                assert!(artifact.exists(), "{case}");
+                assert!(
+                    output.skipped.iter().any(|row| {
+                        row.relative_path == "target"
+                            && row.reason.contains("not merged into its upstream")
+                    }),
+                    "{case}: {:?}",
+                    output.skipped
+                );
+                assert_eq!(output.remaining_count, 0, "{case}");
+                assert!(output.next_command.is_none(), "{case}");
+            };
+
+            assert_preserved("no upstream");
+
             let remote = TempDir::new().expect("remote");
             git(remote.path(), &["init", "--bare", "-b", "main"]);
             let remote_url = remote.path().to_string_lossy().to_string();
-
-            let repo = git_repo();
             git(repo.path(), &["remote", "add", "origin", &remote_url]);
             git(repo.path(), &["push", "-u", "origin", "main"]);
+            write_file(&repo.path().join("src/feature.rs"), "feature");
+            commit_all(repo.path());
+            assert_preserved("ahead of upstream");
 
-            // Branch tip equals upstream → merged. Leftover target/ should be reclaimed.
-            write_file(&repo.path().join("target/debug/app"), "artifact");
-
-            let output = cleanup_artifacts(ArtifactCleanupOptions {
-                path: Some(repo.path().to_path_buf()),
-                scope: ArtifactCleanupScope::ExactCheckout,
-                apply: true,
-                self_artifacts: false,
-                temp_roots: Vec::new(),
-                sort: ArtifactCleanupSort::Discovery,
-                limit: None,
-                cursor: None,
-                merged_only: true,
-                min_age_days: None,
-                include_active_worktrees: false,
-                max_scan_duration: None,
-            })
-            .expect("merged-only cleanup");
-
-            assert!(output.applied_count >= 1, "merged target must be reclaimed");
+            git(repo.path(), &["push", "origin", "main"]);
+            assert_eq!(clean().applied_count, 1, "merged target must be reclaimed");
             assert!(!repo.path().join("target").exists());
         });
     }
@@ -5599,6 +5254,19 @@ mod tests {
     fn write_file(path: &Path, content: &str) {
         fs::create_dir_all(path.parent().expect("parent")).expect("mkdir parent");
         fs::write(path, content).expect("write file");
+    }
+
+    /// Set every entry under `path` to two days old.
+    fn age_artifact(path: &Path) {
+        if path.is_dir() {
+            for entry in fs::read_dir(path).expect("read artifact") {
+                age_artifact(&entry.expect("artifact entry").path());
+            }
+        }
+        fs::File::open(path)
+            .expect("open artifact entry")
+            .set_modified(SystemTime::now() - Duration::from_secs(2 * SECONDS_PER_DAY))
+            .expect("age artifact entry");
     }
 
     fn artifact_candidate(relative_path: &str) -> ArtifactCleanupCandidate {
@@ -5760,72 +5428,6 @@ mod tests {
     }
 
     #[test]
-    fn bounded_measurement_resumes_one_large_declaration_without_losing_its_candidate() {
-        crate::test_support::with_isolated_home(|_| {
-            let repo = git_repo();
-            let depth = 24usize;
-            let mut leaf = repo.path().join("target");
-            for index in 0..depth {
-                leaf.push(format!("nested-{index}"));
-            }
-            write_file(&leaf.join("artifact"), "largest");
-            let worktrees = vec![WorktreeInfo {
-                path: repo.path().to_path_buf(),
-            }];
-            let options = ArtifactCleanupOptions {
-                scope: ArtifactCleanupScope::RepositoryWorktrees,
-                sort: ArtifactCleanupSort::Size,
-                ..ArtifactCleanupOptions::default()
-            };
-            let mut cursor = None;
-            let mut completed = None;
-            // One filesystem node is measured per pass. A depth-N tree has its
-            // root, N directories, and one file, so N + 2 passes is a strict
-            // worst-case bound including the final candidate-reporting pass.
-            for _ in 0..=depth + 1 {
-                let page = cleanup_artifacts_in_worktrees(
-                    repo.path().to_path_buf(),
-                    worktrees.clone(),
-                    &ArtifactCleanupOptions {
-                        cursor: cursor.clone(),
-                        ..options.clone()
-                    },
-                    false,
-                    Vec::new(),
-                    ArtifactInventoryBounds {
-                        measurement_step_limit: Some(1),
-                        ..ArtifactInventoryBounds::default()
-                    },
-                )
-                .expect("bounded measurement page");
-                if page.scan_complete {
-                    completed = Some(page);
-                    break;
-                }
-                let next = page.next_cursor.expect("measurement continuation");
-                assert_eq!(next.next_relative_path.as_deref(), Some("target"));
-                assert!(
-                    next.measurement_ref.is_some(),
-                    "inner-tree progress is durable"
-                );
-                assert!(next.measurement_checksum.is_some());
-                cursor = Some(
-                    parse_artifact_cleanup_cursor(
-                        &serde_json::to_string(&next).expect("serialize continuation cursor"),
-                    )
-                    .expect("parse continuation cursor"),
-                );
-            }
-            let completed = completed.expect("one declaration must finish in the node bound");
-            assert_eq!(completed.candidate_count, 1);
-            assert_eq!(completed.candidates[0].relative_path, "target");
-            assert_eq!(completed.candidates[0].size_bytes, 7);
-            assert_eq!(completed.candidates[0].usage_measurement, USAGE_MEASURED);
-            assert!(completed.next_cursor.is_none());
-        });
-    }
-
-    #[test]
     fn broad_measurement_checkpoint_keeps_cursor_bounded_and_is_removed_after_resume() {
         crate::test_support::with_isolated_home(|_| {
             let repo = git_repo();
@@ -5946,6 +5548,7 @@ mod tests {
             let options = ArtifactCleanupOptions {
                 scope: ArtifactCleanupScope::RepositoryWorktrees,
                 apply: true,
+                sort: ArtifactCleanupSort::Size,
                 ..ArtifactCleanupOptions::default()
             };
 
@@ -5980,6 +5583,7 @@ mod tests {
                 let next = page.next_cursor.expect("measurement continuation");
                 assert_eq!(next.worktree, worktrees[0].path.to_string_lossy());
                 assert_eq!(next.next_relative_path.as_deref(), Some("target"));
+                assert!(next.measurement_ref.is_some() && next.measurement_checksum.is_some());
                 cursor = Some(
                     parse_artifact_cleanup_cursor(
                         &serde_json::to_string(&next).expect("serialize continuation cursor"),
@@ -5990,6 +5594,8 @@ mod tests {
 
             assert_eq!(completed.candidate_count, 1);
             assert_eq!(completed.candidates[0].relative_path, "target");
+            assert_eq!(completed.candidates[0].size_bytes, expected_bytes);
+            assert_eq!(completed.candidates[0].usage_measurement, USAGE_MEASURED);
             assert_eq!(completed.applied_count, 1);
             assert_eq!(completed.reclaimed_bytes, expected_bytes);
             assert!(completed.next_cursor.is_none());
@@ -6062,17 +5668,7 @@ mod tests {
             let repo = repo_with_ignored_artifacts();
             let artifact = repo.path().join("target/debug/app");
             write_file(&artifact, "old artifact");
-            let old = SystemTime::now() - Duration::from_secs(2 * SECONDS_PER_DAY);
-            for path in [
-                &artifact,
-                &repo.path().join("target/debug"),
-                &repo.path().join("target"),
-            ] {
-                fs::File::open(path)
-                    .expect("open old artifact path")
-                    .set_times(fs::FileTimes::new().set_modified(old))
-                    .expect("age artifact path");
-            }
+            age_artifact(&repo.path().join("target"));
             let scan = collect_worktree_candidates(
                 &WorktreeInfo {
                     path: repo.path().to_path_buf(),
@@ -6238,39 +5834,6 @@ mod tests {
     }
 
     #[test]
-    fn extension_declarations_resolve_beside_supported_install_scopes_only() {
-        crate::test_support::with_isolated_home(|_| {
-            install_artifact_cleanup_extension("fixture", dependency_tree_declaration(true));
-            let repo = repo_with_ignored_artifacts();
-            write_file(&repo.path().join("deps/package/index.txt"), "installed");
-            write_file(&repo.path().join("modules/alpha/scope.marker"), "{}");
-            write_file(
-                &repo.path().join("modules/alpha/deps/index.txt"),
-                "installed",
-            );
-            // No marker here, so this tree is not an install scope the
-            // extension supports and must not be resolved.
-            write_file(
-                &repo.path().join("modules/beta/deps/index.txt"),
-                "installed",
-            );
-            commit_all(repo.path());
-
-            let output = cleanup_artifacts(dry_run_options(repo.path())).expect("dry run");
-
-            let paths: Vec<_> = output
-                .candidates
-                .iter()
-                .map(|row| row.relative_path.clone())
-                .collect();
-            assert!(paths.contains(&"deps".to_string()));
-            assert!(paths.contains(&"modules/alpha/deps".to_string()));
-            assert!(!paths.contains(&"modules/beta/deps".to_string()));
-            assert!(repo.path().join("deps/package/index.txt").exists());
-        });
-    }
-
-    #[test]
     fn extension_declarations_report_owner_category_and_rehydration_guidance() {
         crate::test_support::with_isolated_home(|_| {
             install_artifact_cleanup_extension("fixture", dependency_tree_declaration(false));
@@ -6308,39 +5871,116 @@ mod tests {
         });
     }
 
+    /// One apply pass over a declared `deps` tree in every Git state, plus a
+    /// release asset. Only ignored, untracked-by-Git output beside a scope
+    /// marker is removed.
     #[test]
-    fn release_assets_are_reported_but_never_removed() {
+    fn extension_declared_cleanup_removes_only_ignored_output_in_a_supported_scope() {
         crate::test_support::with_isolated_home(|_| {
-            install_artifact_cleanup_extension(
-                "fixture",
-                serde_json::json!([{
+            let mut declarations = dependency_tree_declaration(true);
+            declarations
+                .as_array_mut()
+                .expect("declarations")
+                .push(serde_json::json!({
                     "id": "packaged-output",
                     "category": "release_asset",
                     "path": "packaged",
-                }]),
+                }));
+            install_artifact_cleanup_extension("fixture", declarations);
+
+            // (artifact path, skip reason when it must be kept)
+            const REMOVED: Option<&str> = None;
+            const UNREPORTED: Option<&str> = Some("");
+            let cases = [
+                ("deps", REMOVED),
+                ("modules/ignored/deps", REMOVED),
+                ("modules/unmarked/deps", UNREPORTED),
+                ("modules/untracked/deps", Some("untracked work")),
+                (
+                    "modules/staged/deps",
+                    Some("tracked or staged source changes"),
+                ),
+                ("modules/committed/deps", Some("tracked by Git")),
+                ("packaged", Some("release asset")),
+            ];
+            let repo = TempDir::new().expect("repo tempdir");
+            init_git_repository(repo.path());
+            write_file(
+                &repo.path().join(".gitignore"),
+                "/deps/\n/packaged/\n/modules/ignored/deps/\n/modules/unmarked/deps/\n/modules/staged/deps/\n",
             );
-            let repo = repo_with_ignored_artifacts();
-            write_file(&repo.path().join("packaged/bundle.bin"), "deployable");
+            for scope in [
+                "",
+                "modules/ignored",
+                "modules/untracked",
+                "modules/staged",
+                "modules/committed",
+            ] {
+                write_file(&repo.path().join(scope).join("scope.marker"), "{}");
+            }
+            let content = |artifact: &str| repo.path().join(artifact).join("index.txt");
+            write_file(&content("modules/committed/deps"), "committed output");
+            commit_all(repo.path());
+            for (artifact, _) in cases {
+                write_file(&content(artifact), "committed output");
+            }
+            git(
+                repo.path(),
+                &["add", "--force", "modules/staged/deps/index.txt"],
+            );
 
-            let output = cleanup_artifacts(ArtifactCleanupOptions {
-                apply: true,
-                ..dry_run_options(repo.path())
-            })
-            .expect("apply");
+            let apply = || {
+                cleanup_artifacts(ArtifactCleanupOptions {
+                    apply: true,
+                    ..dry_run_options(repo.path())
+                })
+                .expect("apply")
+            };
+            let output = apply();
 
-            assert!(output
-                .candidates
-                .iter()
-                .all(|row| row.relative_path != "packaged"));
-            let skip = output
+            for (artifact, kept) in cases {
+                let skipped = output
+                    .skipped
+                    .iter()
+                    .find(|row| row.relative_path == artifact);
+                assert_eq!(content(artifact).exists(), kept.is_some(), "{artifact}");
+                assert_eq!(
+                    output
+                        .candidates
+                        .iter()
+                        .any(|row| row.relative_path == artifact),
+                    kept.is_none(),
+                    "{artifact}"
+                );
+                match kept {
+                    None | Some("") => assert!(skipped.is_none(), "{artifact}"),
+                    Some(reason) => assert!(
+                        skipped.is_some_and(|row| row.reason.contains(reason)),
+                        "{artifact}: {:?}",
+                        skipped.map(|row| &row.reason)
+                    ),
+                }
+            }
+            let packaged = output
                 .skipped
                 .iter()
                 .find(|row| row.relative_path == "packaged")
                 .expect("release asset is reported as skipped");
-            assert_eq!(skip.category, "release_asset");
-            assert_eq!(skip.declared_by, "extension:fixture");
-            assert!(skip.reason.contains("release asset"));
-            assert!(repo.path().join("packaged/bundle.bin").exists());
+            assert_eq!(packaged.category, "release_asset");
+            assert_eq!(packaged.declared_by, "extension:fixture");
+            assert!(output.reclaimed_allocated_bytes > 0);
+
+            // A second pass finds nothing left to do.
+            let again = apply();
+            assert_eq!(
+                (
+                    again.candidate_count,
+                    again.applied_count,
+                    again.failure_count
+                ),
+                (0, 0, 0)
+            );
+            assert_eq!(again.reclaimed_bytes, 0);
         });
     }
 
@@ -6540,9 +6180,11 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_task_worktree_registry_retains_cargo_targets() {
+    fn unreadable_task_worktree_registry_retains_liveness_protected_artifacts() {
         crate::test_support::with_isolated_home(|_| {
+            install_artifact_cleanup_extension("fixture", dependency_tree_declaration(false));
             let repo = repo_with_ignored_artifacts();
+            write_file(&repo.path().join("deps/package/index.txt"), "installed");
             write_file(&repo.path().join("target/release/homeboy"), "artifact");
             let store = crate::paths::observation_db()
                 .expect("observation database path")
@@ -6559,9 +6201,17 @@ mod tests {
             .expect("preview with unreadable registry");
 
             assert!(repo.path().join("target/release/homeboy").exists());
-            assert!(preview.skipped.iter().any(|row| {
-                row.relative_path == "target" && row.reason.contains("registry could not be read")
-            }));
+            for artifact in ["target", "deps"] {
+                assert!(
+                    preview
+                        .skipped
+                        .iter()
+                        .any(|row| row.relative_path == artifact
+                            && row.reason.contains("registry could not be read")),
+                    "{artifact}: {:?}",
+                    preview.skipped
+                );
+            }
             assert_eq!(preview.worktrees[0].liveness, LIVENESS_UNKNOWN);
             assert_eq!(preview.registry_quarantines.len(), 1);
             assert!(preview.registry_quarantines[0].planned);
@@ -6590,6 +6240,7 @@ mod tests {
             assert!(persistent.applied.is_empty());
             assert_eq!(persistent.registry_quarantines.len(), 1);
             assert!(repo.path().join("target").exists());
+            assert!(repo.path().join("deps/package/index.txt").exists());
 
             let run_id = output
                 .cleanup_run_ref
@@ -6632,38 +6283,12 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_registry_retains_liveness_protected_extension_artifacts() {
+    fn active_worktree_opt_in_reclaims_dependencies_but_never_a_rust_target() {
         crate::test_support::with_isolated_home(|_| {
             install_artifact_cleanup_extension("fixture", dependency_tree_declaration(false));
             let repo = repo_with_ignored_artifacts();
             write_file(&repo.path().join("deps/package/index.txt"), "installed");
-            let registry = crate::paths::observation_db()
-                .expect("observation database path")
-                .parent()
-                .expect("observation data root")
-                .join("task-worktrees");
-            fs::create_dir_all(&registry).expect("create task worktree registry");
-            fs::write(registry.join("corrupt.json"), "{").expect("write corrupt registry record");
-
-            let output = cleanup_artifacts(ArtifactCleanupOptions {
-                apply: true,
-                ..dry_run_options(repo.path())
-            })
-            .expect("cleanup with unknown liveness");
-
-            assert!(output.skipped.iter().any(|row| {
-                row.relative_path == "deps" && row.reason.contains("liveness-protected")
-            }));
-            assert!(repo.path().join("deps/package/index.txt").exists());
-        });
-    }
-
-    #[test]
-    fn active_worktree_protection_can_be_opted_out_of() {
-        crate::test_support::with_isolated_home(|_| {
-            install_artifact_cleanup_extension("fixture", dependency_tree_declaration(false));
-            let repo = repo_with_ignored_artifacts();
-            write_file(&repo.path().join("deps/package/index.txt"), "installed");
+            write_file(&repo.path().join("target/debug/app"), "artifact");
             register_active_task_worktree(repo.path());
 
             let output = cleanup_artifacts(ArtifactCleanupOptions {
@@ -6676,148 +6301,13 @@ mod tests {
 
             assert!(output.applied.iter().any(|row| row.relative_path == "deps"));
             assert!(!repo.path().join("deps").exists());
-        });
-    }
-
-    #[test]
-    fn opted_in_active_worktree_still_preserves_rust_target() {
-        crate::test_support::with_isolated_home(|_| {
-            let repo = repo_with_ignored_artifacts();
-            let target = repo.path().join("target");
-            write_file(&target.join("debug/app"), "artifact");
-            register_active_task_worktree(repo.path());
-
-            let output = cleanup_artifacts(ArtifactCleanupOptions {
-                path: Some(repo.path().to_path_buf()),
-                apply: true,
-                include_active_worktrees: true,
-                ..Default::default()
-            })
-            .expect("apply cleanup");
-
             assert!(
-                target.exists(),
+                repo.path().join("target/debug/app").exists(),
                 "an active worktree's Rust target must survive"
             );
             assert!(output.skipped.iter().any(|row| {
                 row.relative_path == "target" && row.reason.contains("active task worktree")
             }));
-        });
-    }
-
-    #[test]
-    fn untracked_work_inside_a_declared_artifact_path_is_protected() {
-        crate::test_support::with_isolated_home(|_| {
-            install_artifact_cleanup_extension("fixture", dependency_tree_declaration(false));
-            let repo = TempDir::new().expect("repo tempdir");
-            git(repo.path(), &["init", "-b", "main"]);
-            write_file(&repo.path().join("src/lib.rs"), "source");
-            write_file(&repo.path().join("scope.marker"), "{}");
-            git(repo.path(), &["add", "src/lib.rs", "scope.marker"]);
-            git(
-                repo.path(),
-                &[
-                    "-c",
-                    "user.name=Homeboy Test",
-                    "-c",
-                    "user.email=homeboy@example.test",
-                    "commit",
-                    "-m",
-                    "initial",
-                ],
-            );
-            // Nothing ignores this tree, so Git still considers its contents
-            // unaccounted-for work rather than reconstructable output.
-            write_file(&repo.path().join("deps/notes.txt"), "operator work");
-
-            let output = cleanup_artifacts(ArtifactCleanupOptions {
-                apply: true,
-                ..dry_run_options(repo.path())
-            })
-            .expect("apply");
-
-            assert!(output
-                .skipped
-                .iter()
-                .any(|row| row.relative_path == "deps" && row.reason.contains("untracked work")));
-            assert!(repo.path().join("deps/notes.txt").exists());
-        });
-    }
-
-    #[test]
-    fn tracked_changes_inside_a_declared_artifact_path_are_protected() {
-        crate::test_support::with_isolated_home(|_| {
-            install_artifact_cleanup_extension("fixture", dependency_tree_declaration(false));
-            let repo = repo_with_ignored_artifacts();
-            write_file(&repo.path().join("deps/generated.txt"), "generated");
-            git(repo.path(), &["add", "--force", "deps/generated.txt"]);
-
-            let output = cleanup_artifacts(ArtifactCleanupOptions {
-                apply: true,
-                ..dry_run_options(repo.path())
-            })
-            .expect("apply");
-
-            assert!(output.skipped.iter().any(|row| row.relative_path == "deps"
-                && row.reason.contains("tracked or staged source changes")));
-            assert!(repo.path().join("deps/generated.txt").exists());
-        });
-    }
-
-    #[test]
-    fn committed_artifact_content_is_protected_even_when_clean() {
-        crate::test_support::with_isolated_home(|_| {
-            install_artifact_cleanup_extension("fixture", dependency_tree_declaration(false));
-            let repo = TempDir::new().expect("repo tempdir");
-            git(repo.path(), &["init", "-b", "main"]);
-            write_file(&repo.path().join("src/lib.rs"), "source");
-            write_file(&repo.path().join("scope.marker"), "{}");
-            // A repository that commits its generated tree on purpose. The
-            // working tree is clean, so no status entry reports it.
-            write_file(&repo.path().join("deps/index.txt"), "committed output");
-            commit_all(repo.path());
-
-            let output = cleanup_artifacts(ArtifactCleanupOptions {
-                apply: true,
-                ..dry_run_options(repo.path())
-            })
-            .expect("apply");
-
-            assert!(output.candidates.is_empty());
-            assert!(output
-                .skipped
-                .iter()
-                .any(|row| row.relative_path == "deps" && row.reason.contains("tracked by Git")));
-            assert!(repo.path().join("deps/index.txt").exists());
-        });
-    }
-
-    #[test]
-    fn applying_extension_declared_cleanup_twice_is_idempotent() {
-        crate::test_support::with_isolated_home(|_| {
-            install_artifact_cleanup_extension("fixture", dependency_tree_declaration(false));
-            let repo = repo_with_ignored_artifacts();
-            write_file(&repo.path().join("deps/package/index.txt"), "installed");
-
-            let first = cleanup_artifacts(ArtifactCleanupOptions {
-                apply: true,
-                ..dry_run_options(repo.path())
-            })
-            .expect("first apply");
-            let second = cleanup_artifacts(ArtifactCleanupOptions {
-                apply: true,
-                ..dry_run_options(repo.path())
-            })
-            .expect("second apply");
-
-            assert_eq!(first.applied_count, 1);
-            assert!(first.reclaimed_allocated_bytes > 0);
-            assert_eq!(second.candidate_count, 0);
-            assert_eq!(second.applied_count, 0);
-            assert_eq!(second.failure_count, 0);
-            assert_eq!(second.reclaimed_bytes, 0);
-            assert!(!repo.path().join("deps").exists());
-            assert!(repo.path().join("src/lib.rs").exists());
         });
     }
 
