@@ -53,8 +53,6 @@ fn lost_exec_response_reconciles_the_single_accepted_durable_job() {
             updated_at_ms: Some(1),
             elapsed_ms: Some(1),
             heartbeat_age_ms: Some(1),
-            claim: Default::default(),
-            claim_expires_in_ms: None,
             durable_run_id: Some(run_id.to_string()),
             stale_reason: None,
             artifact_refs: Vec::new(),

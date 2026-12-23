@@ -1,6 +1,6 @@
 //! Rolling activity from Pi RPC stdout and the supervisor's worktree sample.
 
-use crate::agent_task_lifecycle::ProviderActivitySnapshot;
+use crate::agent_task_lifecycle::{ProviderActivitySnapshot, ToolCallInFlight};
 #[cfg(test)]
 use serde_json::json;
 use serde_json::Value;
@@ -12,7 +12,8 @@ pub(super) struct LiveActivity {
     scanned: usize,
     calls: u64,
     turns: u64,
-    in_flight: u64,
+    /// Unfinished calls by tool call ID, oldest first.
+    in_flight: Vec<(Option<String>, ToolCallInFlight)>,
     last_tool: Option<String>,
     files: Option<usize>,
     phase: Phase,
@@ -59,8 +60,7 @@ impl LiveActivity {
             let activity = match event["type"].as_str() {
                 Some("tool_execution_start") => {
                     self.calls += 1;
-                    self.in_flight += 1;
-                    self.last_tool = event["toolName"].as_str().map(|name| {
+                    let call = event["toolName"].as_str().map(|name| {
                         // Only show file arguments. Command text and tool content can
                         // contain credentials and must not enter the live record.
                         let path = match name {
@@ -79,10 +79,25 @@ impl LiveActivity {
                             |path| format!("{} {}", shorten(name), shorten(path)),
                         )
                     });
+                    self.in_flight.push((
+                        event["toolCallId"].as_str().map(str::to_owned),
+                        ToolCallInFlight {
+                            call: call.clone().unwrap_or_else(|| "unknown".into()),
+                            started_at: chrono::Utc::now(),
+                        },
+                    ));
+                    self.last_tool = call;
                     "tool started"
                 }
                 Some("tool_execution_end") => {
-                    self.in_flight = self.in_flight.saturating_sub(1);
+                    let id = event["toolCallId"].as_str();
+                    if let Some(ended) = self
+                        .in_flight
+                        .iter()
+                        .position(|(started, _)| started.as_deref() == id)
+                    {
+                        self.in_flight.remove(ended);
+                    }
                     "tool finished"
                 }
                 Some("turn_start") => "turn started",
@@ -92,10 +107,10 @@ impl LiveActivity {
                 }
                 _ => continue,
             };
-            let phase = if self.in_flight > 0 {
-                Phase::Tool
-            } else {
+            let phase = if self.in_flight.is_empty() {
                 Phase::Model
+            } else {
+                Phase::Tool
             };
             let previous = self.phase as usize;
             if previous != phase as usize {
@@ -146,6 +161,7 @@ impl LiveActivity {
             last_activity: self.last_activity.unwrap_or("provider started").into(),
             last_activity_at: self.last_activity_at,
             last_tool_call: self.last_tool.clone(),
+            tool_in_flight: self.in_flight.first().map(|(_, call)| call.clone()),
             tool_call_count: self.calls,
             turn_count: self.turns,
             files_changed: self.files,
@@ -186,5 +202,50 @@ mod tests {
             next["phase_elapsed_ms"],
             json!({"startup":100,"tool":100,"model":150})
         );
+    }
+
+    #[test]
+    fn live_activity_names_the_longest_running_call_in_flight() {
+        let start = |id: &str, tool: &str, args: Value| json!({"type": "tool_execution_start", "toolCallId": id, "toolName": tool, "args": args});
+        let end = |id: &str| json!({"type": "tool_execution_end", "toolCallId": id});
+        let find = || start("a", "bash", json!({"command": "find / -name secret"}));
+        let read = || start("b", "read", json!({"path": "src/foo.php"}));
+        for (case, events, expected) in [
+            ("both running", vec![find(), read()], Some("bash")),
+            (
+                "later call ended",
+                vec![find(), read(), end("b")],
+                Some("bash"),
+            ),
+            (
+                "earlier call ended",
+                vec![find(), read(), end("a")],
+                Some("read src/foo.php"),
+            ),
+            ("both ended", vec![find(), read(), end("b"), end("a")], None),
+        ] {
+            let mut activity = LiveActivity::default();
+            let output: String = events.iter().map(|event| format!("{event}\n")).collect();
+            let before = chrono::Utc::now();
+            activity.observe(output.as_bytes(), 100);
+            let after = chrono::Utc::now();
+            let snapshot = activity.snapshot(150, true).unwrap();
+            assert!(!json!(snapshot).to_string().contains("secret"), "{case}");
+            assert_eq!(
+                snapshot.sub_phase,
+                if expected.is_some() { "tool" } else { "model" },
+                "{case}"
+            );
+            let running = snapshot.tool_in_flight;
+            assert_eq!(
+                running.as_ref().map(|call| call.call.as_str()),
+                expected,
+                "{case}"
+            );
+            assert!(
+                running.is_none_or(|call| (before..=after).contains(&call.started_at)),
+                "{case}"
+            );
+        }
     }
 }

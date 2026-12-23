@@ -5714,6 +5714,42 @@ fn diagnose_keeps_running_runner_ownership_as_observation_not_root_cause() {
             human.contains("last tool: edit src/foo.php · 2 files changed"),
             "{human}"
         );
+        assert!(human.contains(" · tool started "), "{human}");
+
+        // Another call finished last, but one has run silently since before it.
+        let now = chrono::Utc::now();
+        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+            let activity = record.provider_activity.as_mut().unwrap();
+            activity.last_activity = "tool finished".into();
+            activity.last_activity_at = Some(now - chrono::Duration::seconds(1800));
+            activity.tool_in_flight = Some(
+                serde_json::from_value(json!({
+                    "call": "bash",
+                    "started_at": now - chrono::Duration::seconds(1832),
+                }))
+                .unwrap(),
+            );
+        })
+        .expect("persist call in flight");
+        let (status, _) = super::support::status(StatusArgs {
+            run_id: run_id.into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let running_ms = status["provider_activity"]["tool_in_flight"]["running_ms"]
+            .as_u64()
+            .expect("running time");
+        assert!(running_ms >= 1_832_000, "{running_ms}");
+        let human = crate::commands::agent_task_summary::render_agent_task_summary(
+            crate::commands::agent_task_summary::AgentTaskSummaryKind::StatusLine,
+            &status,
+        )
+        .unwrap();
+        assert!(
+            human.contains(&format!("tool running {}s: bash", running_ms / 1000)),
+            "{human}"
+        );
+        assert!(!human.contains("tool finished"), "{human}");
         assert!(diagnosis["root_cause"].is_null());
         assert_eq!(diagnosis["runner_diagnostic_probe"]["performed"], false);
         assert_eq!(

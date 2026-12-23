@@ -1902,10 +1902,6 @@ impl JobStore {
             daemon_lease_id: self.daemon_lease_id.clone(),
             target_runner_id: None,
             target_project_id: None,
-            claim_id: None,
-            claimed_by_runner_id: None,
-            claimed_at_ms: None,
-            claim_expires_at_ms: None,
             artifacts: Vec::new(),
             runner_job_projection,
         };
@@ -2995,10 +2991,6 @@ impl JobStore {
                 daemon_lease_id: self.daemon_lease_id.clone(),
                 target_runner_id: None,
                 target_project_id: None,
-                claim_id: None,
-                claimed_by_runner_id: None,
-                claimed_at_ms: None,
-                claim_expires_at_ms: None,
                 artifacts: Vec::new(),
                 runner_job_projection: None,
             };

@@ -45,7 +45,7 @@ conflict depends on its checks:
 
 | Checks on the current head | Action |
 |---|---|
-| pending, or a required check not reported yet | Wait, without spending the update budget. |
+| pending (including an unfinished workflow run), or a required check not reported yet | Wait, without spending the update budget. |
 | green, not its turn to merge | Wait. |
 | green, its turn | Merge as is when the base does not require up-to-date branches, the merge is clean and the base changed none of the head's files. Otherwise update and wait for checks on the new head. |
 | failed, none pending | Update, since the base may hold the fix. A check that fails again after that update goes to repair instead, even if the base moved again. |
@@ -68,7 +68,16 @@ publication. `--admin` explicitly permits administrator merges; it is off by
 default. Every check must finish successfully (including neutral or skipped
 conclusions). A check, identified by workflow and name or by status context, is
 judged by its latest run on the head: a cancelled run that a newer run replaced
-is ignored, and a newer failing or pending run overrides an older pass. Named required checks must exist. Empty rollups never
+is ignored, and a newer failing or pending run overrides an older pass.
+
+GitHub lists a job with `needs:` only once the jobs before it finish, so a head
+can show nothing but finished checks while its workflow has jobs to come. Before
+Ship acts on finished checks, green or failed, it reads the workflow runs for
+that exact head SHA. Each run that is not completed counts as a pending check
+named `workflow <name>`, so Ship waits without spending a budget. Only workflow
+runs count: a check suite from an app that never reports does not hold Ship.
+
+Named required checks must exist. Empty rollups never
 merge. Merges are pinned to the checked head SHA. Landing deletes only the remote
 head branch, so a local worktree holding the branch cannot fail a merge. Landing uses the selected
 Cook's verified remote publication SHA, not its pre-publication candidate.

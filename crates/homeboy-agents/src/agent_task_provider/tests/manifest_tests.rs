@@ -570,7 +570,7 @@ if [ "$1" = --version ]; then echo 'pi 1.0'; exit; fi
 if [ "$1" = --list-models ]; then echo 'sample-provider test'; exit; fi
 printf '%s\n' "$@" > '{}'
 IFS= read -r input || exit 77
-case "$input" in *'"type":"prompt"'*) ;; *) exit 78;; esac
+case "$input" in *'Search and read only the workspace'*'"type":"prompt"'*) ;; *) exit 78;; esac
 printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","stopReason":"stop","content":[{{"type":"text","text":"Native Pi completed."}}]}}}}'
 "#, observed.display())).unwrap();
     std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();

@@ -422,7 +422,7 @@ mod remote_transport_test;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use homeboy::core::api_jobs::{ActiveRunnerJobSummary, JobClaimMetadata, JobStatus};
+    use homeboy::core::api_jobs::{ActiveRunnerJobSummary, JobStatus};
     use serde_json::json;
 
     #[test]
@@ -616,8 +616,6 @@ mod tests {
             updated_at_ms: 1_700_000_001_000,
             elapsed_ms: 1_000,
             heartbeat_age_ms: 0,
-            claim: JobClaimMetadata::default(),
-            claim_expires_in_ms: None,
             lifecycle: None,
             durable_run_id: Some("bench-run-123".to_string()),
             stale_reason: None,

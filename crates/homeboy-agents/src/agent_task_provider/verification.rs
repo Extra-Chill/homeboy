@@ -72,6 +72,7 @@ pub(super) fn gates(request: &Value) -> Vec<&str> {
 }
 
 fn describe(request: &mut AgentTaskRequest, unavailable: &[String]) {
+    request.instructions.push_str("\n\nSearch and read only the workspace, its declared inputs and installed toolchains: the host's disk is terabytes shared with other work, and a recursive search of `/` or the home directory uses up the time budget.");
     let value = serde_json::to_value(&*request).expect("serializable request");
     if value.pointer("/inputs/homeboy/gates").is_none() {
         return;
@@ -175,5 +176,41 @@ mod tests {
             .contains("Your session is not the gate environment"));
         assert!(request.instructions.contains("custom-verify --exact 'a b'"));
         assert!(request.instructions.contains("1 private gates"));
+    }
+
+    #[test]
+    fn every_attempt_is_told_once_to_search_only_its_workspace() {
+        for (case, instructions, inputs) in [
+            ("no gates", "Implement it.", serde_json::json!({})),
+            (
+                "first attempt",
+                "Implement it.",
+                serde_json::json!({"homeboy": {"gates": {"verify": ["check"]}}}),
+            ),
+            (
+                "retry after feedback",
+                "Implement it.\n\nFix the failed gate.",
+                serde_json::json!({
+                    "homeboy": {"gates": {"verify": ["check"]}},
+                    "cook_loop": {"attempt": 1, "next_attempt": 2},
+                }),
+            ),
+        ] {
+            let mut request: AgentTaskRequest = serde_json::from_value(serde_json::json!({
+                "task_id": "scope", "executor": {"backend": "pi"},
+                "instructions": instructions, "inputs": inputs,
+            }))
+            .unwrap();
+            describe(&mut request, &[]);
+            assert!(request.instructions.starts_with(instructions), "{case}");
+            assert_eq!(
+                request
+                    .instructions
+                    .matches("Search and read only the workspace")
+                    .count(),
+                1,
+                "{case}"
+            );
+        }
     }
 }

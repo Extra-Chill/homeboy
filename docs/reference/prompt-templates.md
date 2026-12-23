@@ -1,10 +1,15 @@
 # Agent-task prompt templates
 
-Homeboy authors no agent-facing prose. A Cook attempt's model-visible
+A Cook attempt's model-visible
 instructions are the operator's prompt plus, when the operator declared one, the
 template for that attempt's purpose, rendered against structured Cook facts.
-With no template declared for a purpose, the model sees the operator's prompt
-unchanged and the facts stay available as request data.
+With no template declared for a purpose, the operator's prompt stands on its own
+and the facts stay available as request data.
+
+At launch, Homeboy places operator amendments directly after the task, then
+appends its own execution rules once to every attempt: search only
+the workspace, its declared inputs and installed toolchains, and leave the
+declared gates to Homeboy.
 
 Templates live in `agent_task.prompt_templates`, keyed by purpose. A value is
 inline text or a stored prompt reference (`prompt:<id>`, managed with
