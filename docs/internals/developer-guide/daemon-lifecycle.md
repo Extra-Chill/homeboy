@@ -38,6 +38,7 @@ ask it rather than re-deriving the answer.
 | What happens to a ledger job across restart? | `JobStore::restart_disposition` (`api_jobs/store/restart_disposition.rs`) supplies startup recovery and status evidence from the same ownership rules. |
 | Can it admit new root work? | `DaemonStatus::admits_work`. |
 | Does a live daemon need replacement? | `stale_daemon_action` (`daemon/control.rs`), independent of the active job count. |
+| Did it outlive its macOS login session? | `login_session.rs`, read by `read_status_at_paths` as `login_session_lost`. |
 | Is it shutting down? | The `serve` shutdown flag (SIGINT/SIGTERM or a requested stop). Once set, the daemon stops accepting connections, marks its lease stopping (`replacement_stop`), and workflow drivers yield at the next step boundary for the successor. A step launch that began before the stop records its child before the daemon exits; a later one is refused and left waiting for the successor (`begin_step_spawn`). |
 | What should recovery do next? | `recovery_actions::plan_recovery`, named on the wire as a `lifecycle_plan::Plan`. |
 | Which recovery commands exist? | `recovery_actions`, which defines each `homeboy daemon *` invocation once, as argv. |
@@ -77,6 +78,14 @@ A daemon whose executable an upgrade replaced stops itself once idle. On that
 self-stop it releases its lease and owner lock, then launches `daemon
 ensure-running` from the installed binary if admissions or workflows are
 waiting and no service manager owns the daemon.
+
+A macOS logout can leave the daemon running without a login session: it and
+its children can no longer look up their own user, so every `ssh` fails.
+Children inherit the dead session, so the daemon cannot start a working
+successor. The next command that ensures a daemon, and can look up its own
+user, sees it as stale and restarts it through the path above. Until then steps
+waiting for a runner report `controller_login_session_lost`, which does not
+count against the runner eligibility budget.
 
 ## Recovery
 

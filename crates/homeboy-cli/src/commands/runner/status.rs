@@ -747,6 +747,7 @@ fn daemon_stale_reason_code(reason: DaemonStaleReasonCode) -> &'static str {
         DaemonStaleReasonCode::LabContractVersionMismatch => "lab_contract_version_mismatch",
         DaemonStaleReasonCode::RuntimePathsDrift => "runtime_paths_drift",
         DaemonStaleReasonCode::TransportUnreachable => "transport_unreachable",
+        DaemonStaleReasonCode::LoginSessionLost => "login_session_lost",
         DaemonStaleReasonCode::ObservationUnavailable => "observation_unavailable",
     }
 }
