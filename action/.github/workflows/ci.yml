@@ -25,6 +25,10 @@ on:
         description: 'Newline-separated repository-relative globs that select all components in changed mode.'
         type: string
         default: ''
+      pull-request-direct-only:
+        description: 'In changed mode, pull requests select only directly changed components, without same-repo dependents. Pushes and merge groups always include dependents.'
+        type: boolean
+        default: false
       extension:
         description: 'Single extension ID override.'
         type: string
@@ -106,11 +110,11 @@ on:
         type: string
         default: ''
       differential-gating:
-        description: 'Enable PR differential gating for lint/test.'
+        description: 'Enable differential gating for lint/test on PRs, and on pushes in monorepo (components) mode.'
         type: string
         default: 'false'
       baseline-commands:
-        description: 'Commands to rerun at the PR base when differential-gating is true. Use auto, a comma-separated subset, or none.'
+        description: 'Commands to rerun at the base commit when differential-gating is true. Use auto, a comma-separated subset, or none.'
         type: string
         default: 'auto'
       retry-introduced-test-failures:
@@ -242,9 +246,9 @@ jobs:
         run: bash .homeboy-action/scripts/core/prepare-test-shard-workspace.sh prepare .homeboy-action
       # Detection is registry-free and does not require a root homeboy.json.
       # Pin the detector independently of the consumer's candidate binary.
-      - name: Install component detector (Homeboy >= 0.436.4)
+      - name: Install component detector (Homeboy >= 0.565.9)
         env:
-          HOMEBOY_VERSION: '0.436.4'
+          HOMEBOY_VERSION: '0.565.9'
           HOMEBOY_ACTION_SETUP_TIMEOUT_SECONDS: ${{ inputs.setup-timeout-seconds }}
         run: bash .homeboy-action/scripts/core/run-setup-with-timeout.sh 'install component detector' -- bash .homeboy-action/scripts/setup/install-homeboy-release.sh
       - name: Detect component matrix
@@ -254,6 +258,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
           SHARED_PATHS: ${{ inputs.shared-paths }}
+          PULL_REQUEST_DIRECT_ONLY: ${{ inputs.pull-request-direct-only }}
         run: python3 .homeboy-action/scripts/core/plan-components.py
       - name: Restore consumer Git exclusions
         if: always() && steps.prepare-detection.outcome == 'success'
