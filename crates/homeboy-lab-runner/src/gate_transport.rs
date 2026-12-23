@@ -49,13 +49,6 @@ impl LabGateTransport for NativeLabGateTransport {
                 .or(snapshot.summary.active_job_count)?;
             let free_slots =
                 budget.saturating_sub(held.max(step_slots).saturating_add(local_slots));
-            let reserve = capacity.get("gate_reserve")?;
-            let slots = reserve.get("slots")?.as_u64()? as usize;
-            let free_slots = if slots > 0 {
-                free_slots.min(slots.saturating_sub(reserve.get("active")?.as_array()?.len()))
-            } else {
-                free_slots
-            };
             (free_slots > 0).then_some(ReadyLabGateRunner {
                 runner_id: runner.id,
                 free_slots,
@@ -2974,7 +2967,7 @@ mod admission_wait_tests {
             "gate.lab.pressure_wait"
         );
         assert_eq!(
-            lab_admission_wait_phase(false, Some("gate_slot")),
+            lab_admission_wait_phase(false, Some("gate_cpu_weight")),
             "gate.lab.capacity_wait"
         );
         assert_eq!(

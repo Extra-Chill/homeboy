@@ -373,7 +373,7 @@ mod tests {
             let abandoned = queued_gate(&store);
             let waiting = queued_gate(&store);
             let detached = queued_gate(&store);
-            assert_eq!(store.gate_capacity()["queued_slots"], 3);
+            assert_eq!(store.active_runner_jobs().len(), 3);
 
             // Both owners opt in at enqueue; only one keeps heartbeating.
             store.observe_queued_job_at(abandoned, 1_000).unwrap();
@@ -400,7 +400,7 @@ mod tests {
             assert_eq!(store.get(waiting).unwrap().status, JobStatus::Queued);
             // A job whose owner never opted in keeps the no-deadline policy.
             assert_eq!(store.get(detached).unwrap().status, JobStatus::Queued);
-            assert_eq!(store.gate_capacity()["queued_slots"], 2);
+            assert_eq!(store.active_runner_jobs().len(), 2);
             assert!(!store
                 .active_runner_jobs()
                 .iter()
