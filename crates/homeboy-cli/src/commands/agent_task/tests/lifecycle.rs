@@ -4816,7 +4816,10 @@ fn cook_retry_run_recovers_a_historical_transport_recipe_after_zero_provider_exe
             .get("controller_runtime_recovery")
             .is_none());
         assert_eq!(
-            recovered.metadata["controller_identity"],
+            recovered
+                .submission()
+                .expect("submission")
+                .controller_identity,
             homeboy::core::build_identity::current().display
         );
     });

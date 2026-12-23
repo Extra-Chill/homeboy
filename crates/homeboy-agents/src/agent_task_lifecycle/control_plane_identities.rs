@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::AgentTaskRunRecord;
+use crate::agent_task_schedule::AgentTaskPlan;
 use homeboy_core::{Error, Result};
 
 /// Typed identities `agent-task status` reports beside the existing `run_id`.
@@ -15,9 +16,10 @@ pub struct CanonicalControlPlaneIdentities {
     pub cook_attempt_number: u32,
 }
 
-pub fn canonical_fanout_mission(metadata: &Value) -> Result<Option<MissionId>> {
-    let Some(fanout_id) = metadata.pointer("/fanout/id").and_then(Value::as_str) else {
-        if metadata.get("fanout").is_some() {
+/// The mission of the fanout portfolio a submitted plan declares.
+pub(crate) fn canonical_fanout_mission(plan: &AgentTaskPlan) -> Result<Option<MissionId>> {
+    let Some(fanout_id) = plan.metadata.pointer("/fanout/id").and_then(Value::as_str) else {
+        if plan.metadata.get("fanout").is_some() {
             return Err(Error::validation_invalid_argument(
                 "fanout",
                 "fanout metadata requires a nonempty string id",
@@ -39,7 +41,7 @@ pub fn canonical_fanout_mission(metadata: &Value) -> Result<Option<MissionId>> {
 }
 
 pub fn canonical_mission(record: &AgentTaskRunRecord) -> Result<Option<MissionId>> {
-    if let Some(mission) = canonical_fanout_mission(&record.metadata)? {
+    if let Some(mission) = record.submission().and_then(|bound| bound.fanout.clone()) {
         return Ok(Some(mission));
     }
     Ok(canonical_control_plane_identities(record)?.map(|identities| identities.mission))
