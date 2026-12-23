@@ -205,8 +205,9 @@ pub fn readiness_admission_reason(
 pub const LAB_GATE_CPU_WEIGHT_ENV: &str = "HOMEBOY_LAB_GATE_CPU_WEIGHT";
 
 /// CPUs a gate reserves when it was never measured and nothing declares its
-/// demand: a conservative multi-core test suite.
-pub const DEFAULT_GATE_CPU_WEIGHT: usize = 8;
+/// demand: the p90 use of unseen Lab gates (2.3 CPUs, #21104), rounded up.
+/// Load and pressure holds guard against an unseen gate that proves heavier.
+pub const DEFAULT_GATE_CPU_WEIGHT: usize = 3;
 
 /// The weight of a gate with no measurement or declaration: the operator's
 /// [`LAB_GATE_CPU_WEIGHT_ENV`], else [`DEFAULT_GATE_CPU_WEIGHT`].
@@ -269,17 +270,18 @@ impl GateHost {
 
 /// Why a gate reserving `weight` CPUs must wait, or `None` to admit it.
 /// `admitted_weight` is what gates already running on the runner reserve;
-/// `earlier_waiter` is whether a gate queued before this one still waits, so
-/// held gates start in arrival order. Admission holds while the reservations
-/// would exceed the runner's CPUs or its measured load already does, except
-/// that an idle gate lane always admits one gate so work makes progress.
+/// `waiter_ahead` is whether a gate ranked before this one still waits, so
+/// held gates start in priority, then arrival order. Admission holds while the
+/// reservations would exceed the runner's CPUs or its measured load already
+/// does, except that an idle gate lane always admits one gate so work makes
+/// progress.
 pub fn weighted_gate_admission_reason(
     host: &GateHost,
     admitted_weight: usize,
     weight: usize,
-    earlier_waiter: bool,
+    waiter_ahead: bool,
 ) -> Option<&'static str> {
-    if earlier_waiter {
+    if waiter_ahead {
         Some(GATE_QUEUE_REASON)
     } else if admitted_weight == 0 {
         None
@@ -304,7 +306,7 @@ pub fn load_exceeds_cpus(load: f64, cpus: usize) -> bool {
     load > cpus as f64 * LOAD_PER_CPU_LIMIT
 }
 
-/// A gate waits behind an earlier queued gate (FIFO).
+/// A gate waits behind a queued gate ranked ahead of it (priority, then arrival).
 pub const GATE_QUEUE_REASON: &str = "gate_queue";
 /// Admitting the gate would reserve more CPU weight than the runner has.
 pub const GATE_CPU_WEIGHT_REASON: &str = "gate_cpu_weight";

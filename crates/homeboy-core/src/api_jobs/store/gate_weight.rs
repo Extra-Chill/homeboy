@@ -11,7 +11,7 @@ use super::{JobStatus, JobStore, JobStoreInner, StoredJob};
 use crate::lab_capacity::gate_weight::{
     light_lane_admission_reason, light_lane_slots, LAB_GATE_LIGHT_ENV, LAB_GATE_WEIGHT_SOURCE_ENV,
 };
-use crate::lab_capacity::{GateHost, LAB_GATE_CPU_WEIGHT_ENV};
+use crate::lab_capacity::{GateHost, LabPriority, LAB_GATE_CPU_WEIGHT_ENV, LAB_PRIORITY_ENV};
 
 fn gate_env<'a>(stored: &'a StoredJob, name: &str) -> Option<&'a str> {
     if !crate::lab_capacity::is_gate(&stored.job) {
@@ -40,6 +40,16 @@ fn light_lane(stored: &StoredJob, cpus: usize) -> bool {
     gate_env(stored, LAB_GATE_LIGHT_ENV) == Some("1") && reserved_weight(stored, cpus) == 1
 }
 
+/// Where `stored` stands among queued jobs, lowest first: heavy gates by their
+/// [`LabPriority`], then arrival. Other jobs keep their arrival place in the
+/// normal lane.
+pub(super) fn queue_rank(stored: &StoredJob, cpus: usize) -> (LabPriority, u64, Uuid) {
+    let heavy = reserved_weight(stored, cpus) > 0 && !light_lane(stored, cpus);
+    let priority =
+        LabPriority::from_env_value(gate_env(stored, LAB_PRIORITY_ENV).filter(|_| heavy));
+    (priority, stored.job.created_at_ms, stored.job.id)
+}
+
 fn admitted(stored: &StoredJob) -> bool {
     !stored.job.status.is_terminal() && stored.local_child.is_some()
 }
@@ -53,7 +63,7 @@ fn runner_id(stored: &StoredJob) -> Option<&str> {
 
 impl JobStore {
     /// Workers waiting for admission in this daemon. Snapshot it before taking
-    /// the store lock: only these waiters hold a FIFO place.
+    /// the store lock: only these waiters hold a queue place.
     pub(super) fn live_admission_waiters(&self) -> HashSet<Uuid> {
         self.live_local_child_workers
             .lock()
@@ -96,19 +106,19 @@ impl JobStore {
             .filter(heavy)
             .map(|peer| reserved_weight(peer, host.cpus))
             .sum();
-        let arrival = (stored.job.created_at_ms, stored.job.id);
-        let earlier_waiter = peers().filter(heavy).any(|peer| {
+        let rank = queue_rank(stored, host.cpus);
+        let waiter_ahead = peers().filter(heavy).any(|peer| {
             peer.job.status == JobStatus::Queued
                 && peer.local_child.is_none()
                 && live_waiters.contains(&peer.job.id)
                 && reserved_weight(peer, host.cpus) > 0
-                && (peer.job.created_at_ms, peer.job.id) < arrival
+                && queue_rank(peer, host.cpus) < rank
         });
         crate::lab_capacity::weighted_gate_admission_reason(
             host,
             admitted_weight,
             weight,
-            earlier_waiter,
+            waiter_ahead,
         )
     }
 

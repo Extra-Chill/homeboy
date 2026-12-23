@@ -20,7 +20,16 @@ fn weighted_gates(store: &JobStore, count: usize, env: &[(&str, &str)]) -> Vec<U
         .iter()
         .map(|(name, value)| (name.to_string(), Value::String(value.to_string())))
         .collect::<serde_json::Map<_, _>>();
-    let first = store.inner.lock().unwrap().jobs.len() as u64;
+    // Finished gates leave the store, so arrivals follow the latest one held.
+    let first = store
+        .inner
+        .lock()
+        .unwrap()
+        .jobs
+        .values()
+        .map(|stored| stored.job.created_at_ms + 1)
+        .max()
+        .unwrap_or(1_000);
     let ids = (0..count)
         .map(|_| {
             store
@@ -39,7 +48,7 @@ fn weighted_gates(store: &JobStore, count: usize, env: &[(&str, &str)]) -> Vec<U
             for (index, id) in ids.iter().enumerate() {
                 let stored = inner.jobs.get_mut(id).unwrap();
                 // Distinct arrival times make the FIFO order deterministic.
-                stored.job.created_at_ms = 1_000 + first + index as u64;
+                stored.job.created_at_ms = first + index as u64;
                 stored.job.runner_job_projection = Some(crate::api_jobs::RunnerJobProjection {
                     runner_id: RUNNER.into(),
                     command: "homeboy test".into(),
@@ -81,7 +90,7 @@ fn reason(store: &JobStore, id: Uuid) -> Value {
 }
 
 #[test]
-fn heavy_gates_reserve_cpu_weight_and_the_rest_wait_in_order() {
+fn unseen_gates_reserve_the_default_weight_and_wait_by_priority_then_arrival() {
     crate::test_support::with_isolated_home(|home| {
         std::env::remove_var("HOMEBOY_LAB_GATE_RESERVE");
         std::env::set_var(
@@ -92,7 +101,7 @@ fn heavy_gates_reserve_cpu_weight_and_the_rest_wait_in_order() {
             home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
         )
         .unwrap();
-        let gates = heavy_gates(&store, 8);
+        let gates = heavy_gates(&store, 13);
         let _workers = gates
             .iter()
             .map(|id| LocalChildWorkerLiveness::register(&store, *id))
@@ -116,11 +125,11 @@ fn heavy_gates_reserve_cpu_weight_and_the_rest_wait_in_order() {
                 .copied()
                 .collect::<Vec<_>>()
         };
-        // 32 CPUs hold four 8-CPU gates, in arrival order; the rest wait.
-        assert_eq!(admitted(&store), gates[..4].to_vec());
-        assert_eq!(store.gate_capacity()["cpu_weight"]["reserved"], 32);
-        assert_eq!(reason(&store, gates[4]), "gate_cpu_weight");
-        for id in &gates[5..] {
+        // 32 CPUs hold ten unseen 3-CPU gates, in arrival order; the rest wait.
+        assert_eq!(admitted(&store), gates[..10].to_vec());
+        assert_eq!(store.gate_capacity()["cpu_weight"]["reserved"], 30);
+        assert_eq!(reason(&store, gates[10]), "gate_cpu_weight");
+        for id in &gates[11..] {
             assert_eq!(reason(&store, *id), "gate_queue");
             assert_eq!(store.get(*id).unwrap().status, JobStatus::Queued);
         }
@@ -132,8 +141,8 @@ fn heavy_gates_reserve_cpu_weight_and_the_rest_wait_in_order() {
                 admit(&store, *id);
             }
         }
-        assert_eq!(admitted(&store), gates[1..5].to_vec());
-        assert_eq!(reason(&store, gates[5]), "gate_cpu_weight");
+        assert_eq!(admitted(&store), gates[1..11].to_vec());
+        assert_eq!(reason(&store, gates[11]), "gate_cpu_weight");
 
         // Measured load above the CPU count holds a gate that would fit.
         store.fail(gates[1], "gate finished").unwrap();
@@ -141,13 +150,37 @@ fn heavy_gates_reserve_cpu_weight_and_the_rest_wait_in_order() {
             crate::lab_capacity::GATE_HOST_SAMPLE_ENV,
             r#"{"cpus":32,"load_average_1m":166.0}"#,
         );
-        assert!(!admit(&store, gates[5]));
-        assert_eq!(reason(&store, gates[5]), "gate_load");
+        assert!(!admit(&store, gates[11]));
+        assert_eq!(reason(&store, gates[11]), "gate_load");
         std::env::set_var(
             crate::lab_capacity::GATE_HOST_SAMPLE_ENV,
             r#"{"cpus":32,"load_average_1m":20.0}"#,
         );
-        assert!(admit(&store, gates[5]));
+        assert!(admit(&store, gates[11]));
+
+        // A later `high` gate goes ahead of the earlier `normal` waiter, which
+        // starts once no `high` gate waits.
+        let normal = gates[12];
+        let high = weighted_gates(
+            &store,
+            1,
+            &[
+                (crate::lab_capacity::LAB_GATE_CPU_WEIGHT_ENV, "3"),
+                (crate::lab_capacity::LAB_PRIORITY_ENV, "high"),
+            ],
+        )[0];
+        let _high_worker = LocalChildWorkerLiveness::register(&store, high);
+        assert!(!admit(&store, high), "running gates are never preempted");
+        assert!(!admit(&store, normal));
+        assert_eq!(reason(&store, high), "gate_cpu_weight");
+        assert_eq!(reason(&store, normal), "gate_queue");
+        let report = store.pending_admission_report(high).unwrap();
+        assert_eq!(report["queue_position"], 1);
+        store.fail(gates[2], "gate finished").unwrap();
+        assert!(!admit(&store, normal));
+        assert!(admit(&store, high));
+        store.fail(gates[3], "gate finished").unwrap();
+        assert!(admit(&store, normal));
         std::env::remove_var(crate::lab_capacity::GATE_HOST_SAMPLE_ENV);
     });
 }

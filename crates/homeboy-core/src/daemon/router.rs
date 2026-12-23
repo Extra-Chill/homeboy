@@ -90,7 +90,7 @@ where
                 "runner_optional_capabilities": homeboy_lab_contract::runner_optional_capabilities(),
                 (homeboy_lab_contract::LAB_HOST_TELEMETRY_VERSION_KEY): super::runner_exec_telemetry::capability_version(),
                 "runtime_paths": daemon_runtime_paths_body(),
-                "lease": heartbeat_lease().ok(),
+                "lease": fresh_lease().ok(),
             }),
             artifact: None,
         },
@@ -421,7 +421,7 @@ fn reconcile_provider_effect(body: Option<serde_json::Value>) -> Result<serde_js
 
 /// Health reads only the background freshness snapshot and the lease file.
 fn health_response(job_store: &JobStore) -> HttpResponse {
-    let lease = heartbeat_lease().ok();
+    let lease = fresh_lease().ok();
     let mut freshness = job_store
         .daemon_freshness_snapshot
         .lock()

@@ -669,8 +669,6 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         let verified_remote_sha = commit_sha.to_string();
 
         super::publication_write::advance_publication_branch(Path::new(path), head, commit_sha)?;
-        // HEAD is now the published merge; conclude the pending one.
-        homeboy_core::git::record_pending_merge(Path::new(path), &[])?;
         let upstream_ref = format!("refs/remotes/{push_remote}/{head}");
         let existing_upstream = run_git_trimmed(
             Path::new(path),
@@ -2466,51 +2464,83 @@ mod remote_base_tests {
 
     /// #20360: publishing a candidate re-verified onto a newer base into a
     /// destination whose own checked-out branch is the head leaves no
-    /// phantom staged changes. The checkout moves to the published commit
-    /// with its files, or, when it holds a change the publication does not
-    /// carry, stays where it was instead of moving under its index.
+    /// phantom staged changes, also when the newer base changed a file the
+    /// candidate changed. A destination holding work the publication does not
+    /// carry stays exactly as it was.
     #[test]
     fn publishing_onto_a_newer_base_leaves_the_destinations_own_branch_consistent() {
-        for operator_edit in [false, true] {
+        let shared = |first: &str, last: &str| format!("{first}\n2\n3\n4\n5\n6\n7\n8\n{last}\n");
+        // What the operator did on top of the staged candidate.
+        for operator in [
+            "nothing",
+            "staged",
+            "unstaged",
+            "untracked",
+            "staged-then-undone",
+        ] {
             let (repo, _origin) = publication_repo();
-            let path = repo.path().to_str().unwrap();
-            let base = homeboy_test_support::git::output(path, &["rev-parse", "main"]);
-            git(repo.path(), &["checkout", "-q", "--detach", "main"]);
-            std::fs::write(repo.path().join("upstream.txt"), "upstream").unwrap();
-            git(repo.path(), &["add", "upstream.txt"]);
-            git(repo.path(), &["commit", "-qm", "upstream"]);
-            std::fs::write(repo.path().join("candidate.txt"), "candidate").unwrap();
-            git(repo.path(), &["add", "candidate.txt"]);
-            git(repo.path(), &["commit", "-qm", "re-verified publication"]);
-            let published = homeboy_test_support::git::output(path, &["rev-parse", "HEAD"]);
-            // The promoted candidate is staged in the destination on the old base.
-            git(repo.path(), &["checkout", "-q", "-B", "feature", &base]);
-            let staged = if operator_edit {
-                "operator edit"
-            } else {
-                "candidate"
+            let root = repo.path();
+            let path = root.to_str().unwrap();
+            let output = |args: &[&str]| homeboy_test_support::git::output(path, args);
+            let write = |name: &str, contents: &str| {
+                std::fs::write(root.join(name), contents).unwrap();
             };
-            std::fs::write(repo.path().join("candidate.txt"), staged).unwrap();
-            git(repo.path(), &["add", "candidate.txt"]);
+            git(root, &["checkout", "-q", "--detach", "main"]);
+            write("shared.txt", &shared("base", "base"));
+            write("notes.txt", "base");
+            git(root, &["add", "."]);
+            git(root, &["commit", "-qm", "base"]);
+            let base = output(&["rev-parse", "HEAD"]);
+            write("shared.txt", &shared("upstream", "base"));
+            write("upstream.txt", "upstream");
+            git(root, &["add", "."]);
+            git(root, &["commit", "-qm", "upstream"]);
+            write("shared.txt", &shared("upstream", "candidate"));
+            git(root, &["commit", "-qam", "re-verified publication"]);
+            let published = output(&["rev-parse", "HEAD"]);
+            // The promoted candidate is staged in the destination on the old base.
+            git(root, &["checkout", "-q", "-B", "feature", &base]);
+            write("shared.txt", &shared("base", "candidate"));
+            git(root, &["add", "shared.txt"]);
+            match operator {
+                "staged" | "staged-then-undone" => {
+                    write("notes.txt", "operator");
+                    git(root, &["add", "notes.txt"]);
+                    if operator == "staged-then-undone" {
+                        write("notes.txt", "base");
+                    }
+                }
+                "unstaged" => write("notes.txt", "operator"),
+                "untracked" => write("operator.txt", "operator"),
+                _ => {}
+            }
+            let state = || {
+                (
+                    output(&["rev-parse", "HEAD"]),
+                    output(&["status", "--porcelain"]),
+                    output(&["diff", "HEAD"]),
+                    output(&["diff", "--cached"]),
+                )
+            };
+            let before = state();
 
             let tracking = RealAgentTaskPrFinalizationBackend
                 .push_branch(path, &published, "feature")
                 .unwrap();
 
             assert_eq!(tracking.verified_remote_sha, published);
-            let (head, status) = if operator_edit {
-                (base, "A  candidate.txt")
+            let expected = if operator == "nothing" {
+                (published, String::new(), String::new(), String::new())
             } else {
-                (published, "")
+                before
             };
-            assert_eq!(
-                homeboy_test_support::git::output(path, &["rev-parse", "HEAD"]),
-                head
-            );
-            assert_eq!(
-                homeboy_test_support::git::output(path, &["status", "--porcelain"]),
-                status
-            );
+            assert_eq!(state(), expected, "{operator}");
+            if operator == "untracked" {
+                assert_eq!(
+                    std::fs::read_to_string(root.join("operator.txt")).unwrap(),
+                    "operator"
+                );
+            }
         }
     }
 
@@ -2598,8 +2628,8 @@ mod remote_base_tests {
 
     /// #20291: recovery publishes to an existing PR branch that an operator
     /// has checked out in another worktree of the same repository. The push
-    /// lands on the remote branch and the operator's worktree is not
-    /// silently rewritten.
+    /// lands on the remote branch and the operator's clean worktree
+    /// fast-forwards with its index and files.
     #[test]
     fn push_to_a_branch_checked_out_in_another_worktree_publishes() {
         let (repo, _origin) = publication_repo();
@@ -2637,6 +2667,10 @@ mod remote_base_tests {
             homeboy_test_support::git::output(&operator_path, &["status", "--porcelain"]),
             "",
             "the operator's worktree is left consistent"
+        );
+        assert_eq!(
+            homeboy_test_support::git::output(&operator_path, &["rev-parse", "HEAD"]),
+            commit_sha
         );
     }
 

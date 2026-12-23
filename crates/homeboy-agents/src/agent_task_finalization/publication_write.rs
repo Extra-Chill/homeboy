@@ -4,10 +4,11 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use homeboy_core::git::{run_git_output, run_git_trimmed};
+use homeboy_core::git::{replay_onto, run_git, run_git_output, run_git_trimmed};
 use homeboy_core::{Error, Result};
 
 use crate::agent_task::AgentTaskCandidate;
+use crate::agent_task_candidate_tree::{commit_on, workspace_tree};
 use crate::agent_task_scheduler::HarvestError;
 use crate::agent_task_service::CookDeliveryBlockerCode;
 
@@ -109,47 +110,84 @@ fn candidate_delta_base(
 /// Advance the local branch `head` to the published `commit` without moving
 /// any checkout's HEAD under its index (#20291, #20360).
 ///
-/// A branch another worktree has checked out is left behind its upstream. The
-/// destination's own checked-out branch moves only when every local change is
-/// already in `commit` byte for byte, so the move loses nothing and leaves no
-/// phantom staged changes; otherwise it too stays behind its upstream.
+/// The worktree that has `head` checked out, the destination or another one,
+/// moves HEAD, index and files together, and only when that loses nothing.
+/// Otherwise it is left as it was, behind its upstream. The commit is already
+/// published, so a checkout that cannot move is reported, not an error.
 pub(super) fn advance_publication_branch(root: &Path, head: &str, commit: &str) -> Result<()> {
-    if homeboy_core::worktree::branch_checked_out_elsewhere(root, head)?.is_some() {
-        return Ok(());
-    }
-    let checked_out = run_git_trimmed(root, &["symbolic-ref", "-q", "HEAD"]).ok();
-    if checked_out.as_deref() != Some(format!("refs/heads/{head}").as_str()) {
-        run_git_trimmed(root, &["branch", "--force", head, commit])?;
-        return Ok(());
-    }
-    let quiet = |args: &[&str]| -> Result<bool> {
-        Ok(run_git_output(root, args, "observe publication checkout")?
-            .status
-            .success())
-    };
-    if !quiet(&["diff", "--quiet"])? {
-        return Ok(());
-    }
-    let staged = run_git_trimmed(root, &["diff", "--cached", "--no-renames", "--name-only"])?;
-    let mut contained = vec!["diff", "--cached", "--quiet", commit, "--"];
-    contained.extend(staged.lines());
-    if staged.is_empty() || quiet(&contained)? {
-        // A refusal (an untracked file in the way, a held index lock) leaves
-        // the branch behind its upstream; say why instead of swallowing it.
-        let reset = run_git_output(
-            root,
-            &["reset", "--quiet", "--merge", commit],
-            "advance publication checkout",
-        )?;
-        if !reset.status.success() {
-            homeboy_core::log_status!(
-                "publish",
-                "left {head} behind its published commit {commit}: git reset --merge failed: {}",
-                String::from_utf8_lossy(&reset.stderr).trim()
-            );
+    let checkouts = homeboy_core::worktree::branch_checkouts(root, head)?;
+    let left_behind = match checkouts.as_slice() {
+        [] => {
+            run_git_trimmed(root, &["branch", "--force", head, commit])?;
+            None
         }
+        [checkout] => advance_checkout(checkout, commit)
+            .unwrap_or_else(|error| Some(error.message))
+            .map(|reason| (checkout, reason)),
+        [checkout, ..] => Some((checkout, "several worktrees have it checked out".into())),
+    };
+    if let Some((checkout, reason)) = left_behind {
+        homeboy_core::log_status!(
+            "publish",
+            "left {head} in {} behind its published commit {commit}: {reason}",
+            checkout.display()
+        );
     }
     Ok(())
+}
+
+/// Move `checkout` to `commit`, or return why it was left untouched.
+///
+/// It moves when `commit` already holds every change the checkout has, whether
+/// committed, staged, unstaged or untracked. A clean checkout `commit`
+/// descends from has none; a published candidate's own changes are in `commit`
+/// even where a newer base changed other lines of the same files.
+fn advance_checkout(checkout: &Path, commit: &str) -> Result<Option<String>> {
+    // An unresolved merge has no index tree, so it fails here. The index is
+    // checked apart from the files: a staged version can differ from both.
+    let index_tree = run_git_trimmed(checkout, &["write-tree"])?;
+    let files_tree = workspace_tree(checkout)?;
+    let mut trees = vec![&files_tree];
+    if index_tree != files_tree {
+        trees.push(&index_tree);
+    }
+    for tree in trees {
+        let local = commit_on(checkout, "HEAD", tree)?;
+        // Replaying onto the local side means a keep-ours merge driver reads
+        // as a difference, never as local work `commit` holds.
+        if !replay_onto(checkout, None, &local, commit)?.is_contained_in(checkout, commit)? {
+            return Ok(Some(
+                "it has local changes the published commit does not hold".into(),
+            ));
+        }
+    }
+    // Only an ignored file can be at a path `commit` adds; Git would
+    // overwrite it.
+    let added = run_git(
+        checkout,
+        &[
+            "diff",
+            "--no-renames",
+            "--diff-filter=A",
+            "--name-only",
+            "-z",
+            &files_tree,
+            commit,
+        ],
+        "list paths the published commit adds",
+    )?;
+    if let Some(path) = added
+        .split('\0')
+        .find(|path| !path.is_empty() && checkout.join(path).symlink_metadata().is_ok())
+    {
+        return Ok(Some(format!("its ignored file {path} is in the way")));
+    }
+    if index_tree != files_tree {
+        run_git_trimmed(checkout, &["add", "--all"])?;
+    }
+    // Unlike `--hard`, refuses a file edited since it was checked above.
+    run_git_trimmed(checkout, &["reset", "--quiet", "--merge", commit])?;
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -291,25 +329,29 @@ mod tests {
         }
     }
 
-    /// #20406: when `git reset --merge` refuses to move the destination's own
-    /// checked-out branch (an untracked file in the way), the publication is
-    /// not failed; the branch stays behind and the untracked file survives.
+    /// A file in the way of the published commit, untracked or ignored, keeps
+    /// its contents: the publication is not failed and the branch stays behind.
     #[test]
-    fn refused_checkout_reset_leaves_the_branch_behind() {
-        let repo = repo();
-        let root = repo.path();
-        let base = output(root, &["rev-parse", "HEAD"]);
-        git(root, &["checkout", "-q", "-b", "feature"]);
-        let published = commit(root, "published.txt", "published");
-        git(root, &["reset", "-q", "--hard", &base]);
-        std::fs::write(root.join("published.txt"), "operator file").unwrap();
+    fn file_in_the_way_leaves_the_branch_behind() {
+        for ignored in [false, true] {
+            let repo = repo();
+            let root = repo.path();
+            let base = output(root, &["rev-parse", "HEAD"]);
+            git(root, &["checkout", "-q", "-b", "feature"]);
+            let published = commit(root, "published.txt", "published");
+            git(root, &["reset", "-q", "--hard", &base]);
+            std::fs::write(root.join("published.txt"), "operator file").unwrap();
+            if ignored {
+                std::fs::write(root.join(".git/info/exclude"), "published.txt\n").unwrap();
+            }
 
-        advance_publication_branch(root, "feature", &published).unwrap();
+            advance_publication_branch(root, "feature", &published).unwrap();
 
-        assert_eq!(output(root, &["rev-parse", "feature"]), base);
-        assert_eq!(
-            std::fs::read_to_string(root.join("published.txt")).unwrap(),
-            "operator file"
-        );
+            assert_eq!(output(root, &["rev-parse", "feature"]), base);
+            assert_eq!(
+                std::fs::read_to_string(root.join("published.txt")).unwrap(),
+                "operator file"
+            );
+        }
     }
 }

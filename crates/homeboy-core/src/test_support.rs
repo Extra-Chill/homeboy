@@ -1020,6 +1020,51 @@ fn process_tree_snapshot(_root: u32) -> String {
     "    (process-tree snapshot is only collected on Linux)".to_string()
 }
 
+/// Whether `pid` can still run its own code. An exiting Linux process closes
+/// its descriptors, releasing any lock they hold, before it becomes a zombie.
+/// In between it still reports as running but never returns to user code, so
+/// `PF_EXITING` tells it apart from a process that cleanup missed.
+pub fn process_can_run_code(pid: u32) -> bool {
+    use homeboy_engine_primitives::command::process_is_running;
+
+    if !process_is_running(pid) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        const PF_EXITING: u32 = 0x4;
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return process_is_running(pid);
+        };
+        // `flags` is field 9: the seventh field after the parenthesized name.
+        let flags = stat
+            .rsplit_once(')')
+            .and_then(|(_, fields)| fields.split_whitespace().nth(6))
+            .and_then(|flags| flags.parse::<u32>().ok())
+            .expect("process flags");
+        flags & PF_EXITING == 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    true
+}
+
+/// Wait for a process that cleanup has sent SIGKILL to stop running code.
+///
+/// Execution supervisors stop waiting shortly after SIGKILL and report
+/// incomplete cleanup, so on a busy host a killed process can briefly outlive
+/// the call that killed it. A process that was never killed fails the test, as
+/// long as the fixture keeps running until the test ends.
+pub fn wait_for_killed_process(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while process_can_run_code(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "process {pid} survived cleanup and can still run code"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Isolates one test's Homeboy state: config, data, artifact, runtime, and
 /// invocation roots.
 ///
