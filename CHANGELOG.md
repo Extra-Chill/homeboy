@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.22] - 2026-12-23
+
+### Changed
+- optimize SQLite, clap and serde_json in dev builds
+
+### Fixed
+- run the full suite when a build manifest changes
+
 ## [0.565.21] - 2026-12-23
 
 ### Fixed
