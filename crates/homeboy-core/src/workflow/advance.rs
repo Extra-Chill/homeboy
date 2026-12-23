@@ -32,6 +32,7 @@ use serde_json::Value;
 use super::definition::{Join, Retry, RetryRepeat, StepDefinition, StepKind, WorkflowDefinition};
 use super::gate::GateFacts;
 use super::template::{self, TemplateValues};
+use super::timing::{phase_id, AttemptEnd};
 
 pub const WORKFLOW_STATE_SCHEMA: &str = "homeboy/workflow-state/v1";
 
@@ -389,9 +390,31 @@ pub struct StepResult {
     /// What the step's job consumed, recorded when it finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<homeboy_engine_primitives::resource_usage::ResourceUsage>,
+    /// When the step's child started, if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    /// When the step's job ended; the driver may observe it later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
 }
 
 impl StepResult {
+    /// How the attempt this result settles ended.
+    fn attempt_end(
+        &self,
+        now_ms: u64,
+        spawned_at_ms: Option<u64>,
+        run_id: Option<String>,
+    ) -> AttemptEnd {
+        AttemptEnd {
+            at_ms: self.finished_at_ms.unwrap_or(now_ms),
+            started_at_ms: self.started_at_ms.or(spawned_at_ms),
+            outcome: Some(self.recorded_outcome()),
+            usage: self.usage.clone(),
+            child_run_id: run_id,
+        }
+    }
+
     fn recorded_outcome(&self) -> String {
         self.outcome
             .clone()
@@ -705,6 +728,11 @@ impl Machine<'_> {
             return;
         };
         let retry = self.step_definition(&id).retry.clone();
+        let step = &self.state.steps[&id];
+        let end = result.attempt_end(self.now_ms, step.spawned_at_ms, step.run_id.clone());
+        self.state
+            .timing
+            .close(&phase_id(&id, None), step.attempt, end);
         let step = self.step(&id);
         let outcome = result.recorded_outcome();
         step.error = (outcome != "succeeded")
@@ -774,6 +802,11 @@ impl Machine<'_> {
 
     fn finish_item(&mut self, id: &str, index: usize, result: &StepResult) {
         let retry = self.step_definition(id).retry.clone();
+        let item = &self.state.steps[id].items[index];
+        let end = result.attempt_end(self.now_ms, item.spawned_at_ms, item.run_id.clone());
+        self.state
+            .timing
+            .close(&phase_id(id, Some(index)), item.attempt, end);
         let item = &mut self.step(id).items[index];
         let outcome = result.recorded_outcome();
         item.error = (outcome != "succeeded")

@@ -1575,42 +1575,140 @@ fn fan_out_runs_items_two_at_a_time_and_joins() {
     }
 }
 
-/// A store that retains one terminal job compacts each settled item as soon
-/// as the next one settles, usually before the driver's next poll. The
-/// driver still observes every item from its durable tombstone and finishes.
+/// A store that retains one terminal job compacts each settled step as soon as
+/// the next one settles, usually before the driver's next poll. The driver
+/// still observes every item from its durable tombstone and finishes, and the
+/// instance still reports when each step, item and attempt was queued, started
+/// and finished once none of their jobs is left.
 #[test]
-fn items_compacted_before_the_driver_observes_them_still_settle() {
+fn workflow_job_times_and_settlement_survive_step_compaction() {
     with_isolated_home(|home| {
-        let store = JobStore::open_with_retention(
-            home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
-            100,
-            1,
-        )
-        .unwrap()
-        .with_daemon_lease("workflow-test".to_string());
-        let request = request(fan_out(json!("all"), "true"), home.path());
-        let job_id = admit(&store, &request);
+        let path = home.path().join(crate::paths::OBSERVATION_DB_FILENAME);
+        let store = JobStore::open_with_retention(&path, 100, 1)
+            .unwrap()
+            .with_daemon_lease("workflow-test".to_string());
+        // `prepare` and item 2 both fail their first attempt.
+        let mut definition = fan_out(
+            json!("all"),
+            "sleep 0.2; [ $1 != 2 ] || ! mkdir item 2>/dev/null",
+        );
+        let script = format!(
+            "if mkdir prepared 2>/dev/null; then exit 1; fi; {}",
+            definition["steps"][0]["exec"]["args"][1].as_str().unwrap()
+        );
+        definition["steps"][0]["exec"]["args"][1] = json!(script);
+        definition["steps"][0]["retry"] = json!({"max": 1, "on": ["failed"], "backoff": "1s"});
+        definition["steps"][1]["retry"] = json!({"max": 1, "on": ["failed"]});
+        let original = request(definition, home.path());
+        let job_id = admit(&store, &original);
         crate::daemon::start_controller_job(job_id, &store).unwrap();
         assert_eq!(
             wait_terminal(&store, job_id, 30).status,
             JobStatus::Succeeded
         );
-        let status = workflow_status(&store, &request.instance).unwrap();
-        let items = status["steps"]["work"]["items"].as_array().unwrap();
-        assert!(
-            items.iter().all(|item| item["outcome"] == "succeeded"),
-            "{status}"
+        // Resuming the finished instance reuses every step it ran.
+        let mut resumed = original.clone();
+        resumed.resumed_from = Some(original.instance.clone());
+        resumed.instance = resumed.definition.instance_id_with_resume(
+            &resumed.inputs,
+            None,
+            resumed.resumed_from.as_deref(),
         );
+        let job_id = admit(&store, &resumed);
+        crate::daemon::start_controller_job(job_id, &store).unwrap();
+        assert_eq!(
+            wait_terminal(&store, job_id, 30).status,
+            JobStatus::Succeeded
+        );
+        for _ in 0..2 {
+            let unrelated = store.create("unrelated");
+            store.start(unrelated.id).unwrap();
+            store.complete(unrelated.id, None).unwrap();
+        }
         store.compact_retained_history().unwrap();
-        let compacted = (0..3)
-            .map(|index| format!("{}/work/1/item-{index}/1", request.instance))
-            .filter(|key| {
-                store
-                    .controller_job_for_key(key)
-                    .is_some_and(|child| store.get(child.id).is_err())
-            })
-            .count();
-        assert!(compacted >= 2, "items were not compacted: {status}");
+        drop(store);
+        let store = JobStore::open_without_reconciliation(&path).unwrap();
+        for key in [
+            "prepare/1/1",
+            "prepare/1/2",
+            "work/1/item-0/1",
+            "work/1/item-1/1",
+            "work/1/item-1/2",
+            "work/1/item-2/1",
+            "report/1/1",
+        ] {
+            let child = store
+                .controller_job_for_key(&format!("{}/{key}", original.instance))
+                .unwrap();
+            assert!(store.get(child.id).is_err(), "{key} was not compacted");
+        }
+
+        for instance in [&original.instance, &resumed.instance] {
+            let view = workflow_status(&store, instance).unwrap();
+            let at = |entry: &Value, field: &str| {
+                let text = entry[field]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("no {field}: {entry}"));
+                chrono::DateTime::parse_from_rfc3339(text)
+                    .unwrap()
+                    .timestamp_millis()
+            };
+            let ran = |entry: &Value, attempts: &[&str]| {
+                let rows = entry["attempts"].as_array().unwrap();
+                assert_eq!(rows.len(), attempts.len(), "{entry}");
+                for (index, (row, status)) in rows.iter().zip(attempts).enumerate() {
+                    assert_eq!(row["attempt"], index + 1);
+                    assert_eq!(row["status"], *status);
+                    for timed in [row, entry] {
+                        let (queued, started, finished) = (
+                            at(timed, "queued_at"),
+                            at(timed, "started_at"),
+                            at(timed, "finished_at"),
+                        );
+                        assert_eq!(timed["queued_ms"], started - queued, "{timed}");
+                        assert_eq!(timed["elapsed_ms"], finished - started, "{timed}");
+                        assert!(queued <= started && started <= finished, "{timed}");
+                    }
+                }
+                assert_eq!(entry["finished_at"], rows.last().unwrap()["finished_at"]);
+            };
+            let steps = &view["steps"];
+            ran(&steps["prepare"], &["failed", "succeeded"]);
+            // The backoff before the retry is queue time, not execution time.
+            let retry = &steps["prepare"]["attempts"][1];
+            assert!(retry["queued_ms"].as_u64().unwrap() >= 900, "{retry}");
+            let work = &steps["work"];
+            for (index, attempts) in [&["succeeded"][..], &["failed", "succeeded"], &["succeeded"]]
+                .into_iter()
+                .enumerate()
+            {
+                let item = &work["items"][index];
+                assert_eq!(item["outcome"], "succeeded", "{view}");
+                ran(item, attempts);
+                assert!(at(work, "started_at") <= at(item, "started_at"));
+                assert!(at(item, "finished_at") <= at(work, "finished_at"));
+            }
+            ran(&steps["report"], &["succeeded"]);
+        }
+        // Reused work is timed on the resumed instance but not charged to it.
+        assert!(crate::observation::ObservationStore::open_initialized()
+            .unwrap()
+            .phase_spans(&resumed.instance)
+            .unwrap()
+            .is_empty());
+
+        // A checkpoint written before queue time was kept still separates a
+        // measured child's execution from its wait.
+        let job = store.controller_job_for_key(&original.instance).unwrap();
+        let checkpoint = store.controller_job_state(job.id).unwrap().checkpoint;
+        let mut state: InstanceState = serde_json::from_value(checkpoint.unwrap()).unwrap();
+        for span in &mut state.timing.completed.spans {
+            span.attributes.clear();
+        }
+        let view = projection(&state, None);
+        let retry = &view["steps"]["prepare"]["attempts"][1];
+        assert!(retry["queued_ms"].as_u64().unwrap() >= 900, "{retry}");
+        assert!(retry["finished_at"].is_string(), "{retry}");
     });
 }
 

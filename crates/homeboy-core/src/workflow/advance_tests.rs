@@ -48,6 +48,8 @@ fn foreach_per_item_pipelines_without_changing_join() {
                     run_id: None,
                     failure_fingerprint: None,
                     usage: None,
+                    started_at_ms: None,
+                    finished_at_ms: None,
                 }),
                 now,
             )
@@ -107,6 +109,8 @@ fn foreach_failure_keeps_item_error_and_first_failure_reason() {
                 run_id: None,
                 failure_fingerprint: None,
                 usage: None,
+                started_at_ms: None,
+                finished_at_ms: None,
             }),
             1,
         );
@@ -159,6 +163,8 @@ fn foreach_with_a_terminally_failed_item_still_fails_beside_recoverable_ones() {
                 run_id: None,
                 failure_fingerprint: None,
                 usage: None,
+                started_at_ms: None,
+                finished_at_ms: None,
             }),
             1,
         );
@@ -289,6 +295,8 @@ fn succeeded_steps_and_items_discard_process_errors() {
                 run_id: None,
                 failure_fingerprint: None,
                 usage: None,
+                started_at_ms: None,
+                finished_at_ms: None,
             }),
             1,
         );
@@ -529,6 +537,8 @@ fn world(submission: &StepSubmission) -> StepResult {
         run_id,
         failure_fingerprint: None,
         usage: None,
+        started_at_ms: None,
+        finished_at_ms: None,
     }
 }
 
@@ -610,6 +620,8 @@ fn fan_out_scenario() -> Scenario {
             run_id,
             failure_fingerprint: None,
             usage: None,
+            started_at_ms: None,
+            finished_at_ms: None,
         }
     }
     Scenario {
@@ -743,6 +755,8 @@ fn drive(scenario: &Scenario, crash: Option<(usize, Crash)>) -> Ledger {
                     run_id: None,
                     failure_fingerprint: None,
                     usage: None,
+                    started_at_ms: None,
+                    finished_at_ms: None,
                 });
                 continue;
             }
@@ -929,6 +943,8 @@ fn terminal_instances_ignore_every_event() {
             run_id: None,
             failure_fingerprint: None,
             usage: None,
+            started_at_ms: None,
+            finished_at_ms: None,
         }),
         Event::Cancel { reason: None },
     ] {

@@ -52,6 +52,8 @@ fn queued_approval_is_owned_by_outbox_and_route_reaches_steps() {
                 error: None,
                 failure_fingerprint: None,
                 usage: None,
+                started_at_ms: None,
+                finished_at_ms: None,
             }),
             1,
         );

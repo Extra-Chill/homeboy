@@ -2512,9 +2512,9 @@ impl JobStore {
         .and_then(|tombstone| tombstone.terminal_job)
     }
 
-    /// Snapshot the requested step jobs once, including terminal event history.
-    /// Missing/compacted records retain their replay status where available.
-    pub(crate) fn controller_job_timings(&self, keys: &[String]) -> HashMap<String, Value> {
+    /// The id, status and timeout error of each requested step job, read once.
+    /// A compacted job keeps its replay status where available.
+    pub(crate) fn step_job_links(&self, keys: &[String]) -> HashMap<String, Value> {
         let inner = self.inner.lock().expect("job store mutex poisoned");
         let submissions = keys
             .iter()
@@ -2534,12 +2534,8 @@ impl JobStore {
         if let Some(persistence) = &self.persistence {
             if let Ok(guard) = persistence.connection() {
                 if let Some(connection) = guard.as_ref() {
-                    for stored in sql_store::read_jobs_with_events_readonly(
-                        connection,
-                        &persistence.path,
-                        &ids,
-                    )
-                    .unwrap_or_default()
+                    for stored in sql_store::read_jobs_readonly(connection, &persistence.path, &ids)
+                        .unwrap_or_default()
                     {
                         records.insert(stored.job.id, stored);
                     }
@@ -2564,32 +2560,6 @@ impl JobStore {
                     .and_then(|controller| controller.workflow_timeout_error(job.status))
                 {
                     value["timeout_error"] = serde_json::json!(error);
-                }
-                let events = stored.map_or(&[][..], |stored| stored.events.as_slice());
-                // Controller admission is not child execution: only the step's
-                // running progress event proves that the command actually started.
-                if let Some(started) = events
-                    .iter()
-                    .find(|event| {
-                        event
-                            .data
-                            .as_ref()
-                            .is_some_and(|data| data["phase"] == "running")
-                    })
-                    .map(|event| event.timestamp_ms)
-                {
-                    let timestamp = |ms: u64| {
-                        chrono::DateTime::from_timestamp_millis(ms as i64)
-                            .map(|time| time.to_rfc3339())
-                    };
-                    value["queued_at"] = serde_json::json!(timestamp(job.created_at_ms));
-                    value["started_at"] = serde_json::json!(timestamp(started));
-                    value["queued_ms"] =
-                        serde_json::json!(started.saturating_sub(job.created_at_ms));
-                    if let Some(finished) = job.finished_at_ms {
-                        value["finished_at"] = serde_json::json!(timestamp(finished));
-                        value["elapsed_ms"] = serde_json::json!(finished.saturating_sub(started));
-                    }
                 }
                 Some((key.clone(), value))
             })
