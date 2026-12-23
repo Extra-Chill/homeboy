@@ -111,8 +111,17 @@ pub(super) fn generate_changelog_entries(
     options: &ReleaseOptions,
     release_scope: &ReleaseScope,
 ) -> Result<std::collections::HashMap<String, Vec<String>>> {
-    let (latest_tag, commits) = resolve_tag_and_commits(release_scope)?;
+    let range = resolve_tag_and_commits(release_scope)?;
+    changelog_entries_for_range(component, component_id, options, range)
+}
 
+/// [`generate_changelog_entries`] for a commit range the caller already read.
+pub(super) fn changelog_entries_for_range(
+    component: &Component,
+    component_id: &str,
+    options: &ReleaseOptions,
+    (latest_tag, commits): (Option<String>, Vec<git::CommitInfo>),
+) -> Result<std::collections::HashMap<String, Vec<String>>> {
     if commits.is_empty() {
         if options.bump_policy.bump_type_explicit {
             return Ok(no_source_changes_entries());

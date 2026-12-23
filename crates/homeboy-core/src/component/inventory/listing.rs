@@ -1,6 +1,6 @@
 use crate::component::{
     discover_from_portable,
-    portable::{infer_portable_component_id, read_portable_config},
+    portable::{infer_portable_component_id, read_portable_config, try_discover_portable_id},
     Component,
 };
 use crate::error::{Error, Result};
@@ -690,10 +690,10 @@ fn load_core(config_root: Option<&Path>, id: &str) -> Result<Component> {
             }
         } else if let Some(git_root) = crate::component::resolution::detect_git_root(&cwd) {
             if git_root != cwd {
-                if let Some(component) = discover_from_portable(&git_root) {
-                    if component.id == id {
-                        return Ok(component);
-                    }
+                match try_discover_portable_id(&git_root, id) {
+                    Ok(Some(component)) => return Ok(component),
+                    Ok(None) => {}
+                    Err(error) => crate::log_status!("warning", "{}", error),
                 }
             }
         }
