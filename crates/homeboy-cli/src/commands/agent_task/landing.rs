@@ -139,6 +139,19 @@ impl Child {
     fn updates_spent(&self) -> usize {
         self.count("update") + self.count("retry_failed")
     }
+    /// Whether the last base update already tried to fix the failing check
+    /// `name`, and `sha` is a head published since.
+    fn failed_before_update(&self, name: &str, sha: &str) -> bool {
+        self.events
+            .iter()
+            .rfind(|e| e["action"] == "update")
+            .is_some_and(|e| {
+                e["detail"]["sha"] != sha
+                    && e["detail"]["checks"]
+                        .as_array()
+                        .is_some_and(|checks| checks.iter().any(|check| check == name))
+            })
+    }
     /// Whether the bound run is a repair retry this child rebound onto.
     fn bound_to_retry(&self) -> bool {
         self.events
@@ -510,18 +523,25 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
         .as_array()
         .map(|rollup| homeboy_core::git::latest_checks(rollup))
         .ok_or_else(|| Error::internal_unexpected("missing check rollup"))?;
+    // The base may hold the fix for a failed check, so a behind head gets one
+    // update per failing check. A check that fails again after it is repaired
+    // like one on an up-to-date head: the repair attempt starts from the live
+    // PR head, so it keeps the base merge however far the base moved since.
+    let to_repair = checks
+        .iter()
+        .filter(|c| !green(c) && (!behind || child.failed_before_update(check_name(c), sha)))
+        .collect::<Vec<_>>();
     // Replacing a head restarts its CI, so a behind head is left alone (`None`)
     // until its checks finish, and while a green one waits for its turn; the
-    // waits below name the reason. A failed head updates, since the base may
-    // hold the fix. A green head whose turn it is may merge behind its base
-    // only when protection allows it, the merge is clean and the base touched
-    // none of its files.
+    // waits below name the reason. A green head whose turn it is may merge
+    // behind its base only when protection allows it, the merge is clean and
+    // the base touched none of its files.
     let decision = if !behind || checks.iter().any(pending) {
         None
     } else if !checks.iter().all(green) {
-        Some(BehindLanding::Update(
-            "a check failed and the head is behind its base".into(),
-        ))
+        to_repair
+            .is_empty()
+            .then(|| BehindLanding::Update("a check failed and the head is behind its base".into()))
     } else if may_merge && checks_green(&checks, &args.required_checks) {
         let branch = pr["baseRefName"].as_str().unwrap_or_default();
         Some(behind::decide(
@@ -552,7 +572,8 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
         }
         child.record(
             "update",
-            json!({"sha": sha, "base": base, "reason": reason}),
+            json!({"sha": sha, "base": base, "reason": reason,
+                "checks": sorted_names(checks.iter().filter(|c| !green(c)))}),
         )?;
         gh(&["pr", "update-branch", &child.url])?;
         return Ok(());
@@ -630,7 +651,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
         .ok_or_else(|| Error::internal_unexpected("PR has no base branch"))?;
     let base = gh_json(&["api", &base_check_runs_endpoint(&child.repo, base_branch)])?;
     let mut failures = Vec::new();
-    for check in checks.iter().filter(|c| !green(c)) {
+    for check in to_repair {
         let run = runs["check_runs"]
             .as_array()
             .into_iter()
