@@ -41,16 +41,14 @@ fn hanging_category_returns_typed_partial_evidence_and_later_category_completes(
     assert_eq!(categories[1]["outcome"], "completed", "{output:#}");
     assert!(categories[1]["failure"].is_null(), "{output:#}");
 
-    fixture.release_descendant();
-    assert!(
-        !fixture.survivor.exists(),
-        "the timed-out category's descendant survived its process-group deadline"
-    );
+    fixture.assert_descendant_was_killed();
 }
 
 #[test]
 fn excluded_worktree_categories_never_enter_their_internals() {
     let fixture = CleanupHangFixture::new();
+    // Nothing here depends on a hang, so let the included category return.
+    std::fs::write(&fixture.no_hang, "").expect("disable fixture hang");
     let output = fixture.run(&[
         "cleanup",
         "--include",
@@ -69,7 +67,9 @@ fn excluded_worktree_categories_never_enter_their_internals() {
 fn retained_storage_hang_returns_a_bounded_typed_continuation() {
     let fixture = CleanupHangFixture::new();
     let started = Instant::now();
-    let output = fixture.run(&["cleanup", "retained-storage", "--limit", "7"]);
+    // Retained storage has no later category to leave time for, so its limit can
+    // sit closer to the 5s the supervisor reserves for termination.
+    let output = fixture.run_with_timeout(&["cleanup", "retained-storage", "--limit", "7"], 8_000);
 
     assert!(started.elapsed() < Duration::from_secs(15), "{output:#}");
     assert_eq!(output["success"], false, "{output:#}");
@@ -87,8 +87,7 @@ fn retained_storage_hang_returns_a_bounded_typed_continuation() {
         .as_str()
         .is_some_and(|progress| progress.contains("retained_storage")));
 
-    fixture.release_descendant();
-    assert!(!fixture.survivor.exists());
+    fixture.assert_descendant_was_killed();
 }
 
 #[test]
@@ -129,16 +128,15 @@ fn controller_scratch_timeout_in_primary_category_set_is_typed_and_resumable() {
         .iter()
         .any(|category| category["category"] == "terminal_runs"));
 
-    fixture.release_descendant();
-    assert!(!fixture.survivor.exists());
+    fixture.assert_descendant_was_killed();
 }
 
 struct CleanupHangFixture {
     root: tempfile::TempDir,
     script: PathBuf,
     invoked: PathBuf,
-    release: PathBuf,
-    survivor: PathBuf,
+    no_hang: PathBuf,
+    descendant_pid: PathBuf,
 }
 
 impl CleanupHangFixture {
@@ -146,13 +144,13 @@ impl CleanupHangFixture {
         let root = tempfile::tempdir().expect("cleanup fixture");
         let script = root.path().join("cleanup-category-fixture.sh");
         let invoked = root.path().join("invoked");
-        let release = root.path().join("release");
-        let survivor = root.path().join("survivor");
+        let no_hang = root.path().join("no-hang");
+        let descendant_pid = root.path().join("descendant-pid");
         homeboy_test_support::write_executable(&script, format!(
-                "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$1\" >> '{}'\ncase \"$1\" in\n  repo_artifacts|retained_storage|controller_scratch)\n    (while [ ! -f '{}' ]; do sleep 0.01; done; touch '{}') &\n    while :; do sleep 1; done\n    ;;\nesac\n",
+                "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$1\" >> '{}'\n[ ! -e '{}' ] || exit 0\ncase \"$1\" in\n  repo_artifacts|retained_storage|controller_scratch)\n    sleep 600 &\n    echo $! > '{}'\n    while :; do sleep 1; done\n    ;;\nesac\n",
                 invoked.display(),
-                release.display(),
-                survivor.display(),
+                no_hang.display(),
+                descendant_pid.display(),
             ), 0o755)
         .expect("write cleanup fixture");
 
@@ -160,8 +158,8 @@ impl CleanupHangFixture {
             root,
             script,
             invoked,
-            release,
-            survivor,
+            no_hang,
+            descendant_pid,
         }
     }
 
@@ -192,10 +190,29 @@ impl CleanupHangFixture {
         })
     }
 
-    fn release_descendant(&self) {
-        std::fs::write(&self.release, "release").expect("release fixture descendant");
-        std::thread::sleep(Duration::from_millis(300));
+    /// The category's descendant started and did not outlive its deadline. It
+    /// would otherwise run for ten minutes.
+    fn assert_descendant_was_killed(&self) {
+        let pid = std::fs::read_to_string(&self.descendant_pid).expect("descendant started");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // A killed orphan stays visible until its new parent reaps it.
+        while process_exists(pid.trim()) {
+            assert!(
+                Instant::now() < deadline,
+                "the timed-out category's descendant survived its process-group deadline"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
+}
+
+fn process_exists(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .output()
+        .expect("check descendant process")
+        .status
+        .success()
 }
 
 fn homeboy_bin() -> PathBuf {
