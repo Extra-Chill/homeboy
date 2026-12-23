@@ -1192,7 +1192,8 @@ fn complete_detached_cook_handoff_parent_in_store(
 pub(crate) enum CookHandoffEvent<'a> {
     /// `(launcher_id)` takes ownership of a pre-supervisor parent.
     Claim(&'a str),
-    /// `(launcher_id, supervisor_job_id)` transfers custody before step start.
+    /// `(launcher_id, supervisor_job_id)` transfers custody to the submitted
+    /// step. Its child may already have bound: then this changes nothing.
     Admit(&'a str, &'a str),
     /// `(launcher_id, child_pid, child_start_identity, supervisor_job_id)`.
     Supervise(&'a str, u32, &'a ProcessStartIdentity, &'a str),
@@ -1234,8 +1235,15 @@ pub(crate) fn cook_handoff_event_admits(
                 && detached_cook_launcher_is_live(record, chrono::Utc::now()))
         }
         (PreSupervisor, FailClaimed(launcher_id, _))
-        | (PreSupervisor | StepAdmitted, Admit(launcher_id, _) | Supervise(launcher_id, ..)) => {
+        | (PreSupervisor, Admit(launcher_id, _))
+        | (PreSupervisor | StepAdmitted, Supervise(launcher_id, ..)) => {
             live && handoff.launcher_id() == Some(launcher_id)
+        }
+        // The daemon starts a step as it accepts it, so the child can record
+        // first. The job that already holds the handoff stays admitted (#21192).
+        (_, Admit(launcher_id, job_id)) => {
+            handoff.launcher_id() == Some(launcher_id)
+                && handoff.supervisor_job_id.as_deref() == Some(job_id)
         }
         (_, Reserve(attempt_run_id)) if reserved.is_some() => reserved == Some(attempt_run_id),
         (Materialized, Reserve(_)) => true,
@@ -1267,8 +1275,9 @@ pub(crate) fn cook_handoff_event_admits(
 }
 
 /// Apply one handoff event under the store lock and return the written
-/// record. A refused terminal event is a successful no-op returning the
-/// current record; a refused claim, supervision or reservation is an error.
+/// record. A refused terminal event, or an admission of the job that already
+/// holds the handoff, is a successful no-op returning the current record; a
+/// refused claim, admission, supervision or reservation is an error.
 pub(crate) fn apply_cook_handoff_event(
     lifecycle_store: &AgentTaskLifecycleStore,
     cook_id: &str,
@@ -1278,11 +1287,16 @@ pub(crate) fn apply_cook_handoff_event(
     let admits = |record: &AgentTaskRunRecord| {
         cook_handoff_event_admits(lifecycle_store, cook_id, record, event)
     };
+    let mut already_admitted = None;
     let decide = |record: &AgentTaskRunRecord, write: &SealedWrite| {
         if !admits(record) {
             return None;
         }
         let mut handoff = record.detached_handoff()?.clone();
+        if matches!(event, Admit(..)) && handoff.admission != DetachedAdmission::PreSupervisor {
+            already_admitted = Some(record.clone());
+            return None;
+        }
         match event {
             Complete(attempt_run_id) => {
                 handoff.admission = DetachedAdmission::Materialized;
@@ -1367,6 +1381,9 @@ pub(crate) fn apply_cook_handoff_event(
         })
     };
     let record = lifecycle_store.transition_when(cook_id, decide)?;
+    if let Some(record) = already_admitted {
+        return Ok(record);
+    }
     let (message, existing) = match (record, event) {
         (Some(record), _) => {
             // Explicit handoff failures own the terminal announcement. Lease expiry
