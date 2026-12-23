@@ -4,6 +4,16 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.19] - 2026-12-23
+
+### Changed
+- notice a finished provider without waiting out the poll interval
+- delete the reverse-broker job claim fields
+
+### Fixed
+- keep a Cook cancelled during launch cancelled
+- wait for a head's workflow runs to finish, not only its listed checks
+
 ## [0.565.18] - 2026-12-23
 
 ### Fixed
