@@ -105,6 +105,14 @@ impl Fixture {
             .unwrap_or(0)
     }
 
+    /// Log every read of the remote, and return the log.
+    fn log_remote_reads(&self) -> PathBuf {
+        let log = self.remote.join("reads");
+        let upload_pack = format!("echo read >> '{}'; git-upload-pack", log.display());
+        self.local(&["config", "remote.origin.uploadpack", &upload_pack]);
+        log
+    }
+
     fn remote(&self, args: &[&str]) -> String {
         output(&self.remote, args).trim().to_string()
     }
@@ -170,8 +178,13 @@ fn several_components_release_with_one_update_of_main() {
     let fixture = Fixture::new();
     let before = fixture.remote(&["rev-parse", "main"]);
 
+    let reads = fixture.log_remote_reads();
     let preview = fixture.release(true);
     assert_eq!(statuses(&preview), ["planned"; 3], "{preview:?}");
+    // Per component: one tag fetch shared by the bump and the plan, one branch
+    // fetch, and two lookups of the next tag.
+    let reads = std::fs::read_to_string(&reads).unwrap().lines().count();
+    assert!(reads <= 3 * 4, "the preview read the remote {reads} times");
     assert_eq!(fixture.main_updates(), 0);
     assert_eq!(fixture.local(&["rev-parse", "HEAD"]), before);
     assert_eq!(fixture.local(&["tag", "--list", "*-v1.0.1"]), "");

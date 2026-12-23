@@ -130,9 +130,10 @@ pub use pr_refresh::{
 pub(crate) use primitives::list_tracked_markdown_files;
 pub use primitives::{
     clone_repo, clone_repo_at_ref, clone_repo_at_ref_with_timeout, commit_staged_with_author,
-    default_branch_name, default_remote_branch, default_remote_branch_until,
-    fetch_and_merge_upstream_ff_only, fetch_remote_tracking_refs_until, get_component_path_prefix,
-    get_git_root, get_git_root_with_timeout, git_command, git_probe_path, has_staged_changes,
+    component_path_prefix_in, default_branch_name, default_remote_branch,
+    default_remote_branch_until, fetch_and_merge_upstream_ff_only,
+    fetch_remote_tracking_refs_until, get_component_path_prefix, get_git_root,
+    get_git_root_with_timeout, git_command, git_probe_path, has_staged_changes,
     is_workdir_clean_or_not_git, pull_repo, remote_revision, resolve_default_remote,
     resolve_default_remote_until, run_git, run_git_bytes_with_env, run_git_complete_output_timeout,
     run_git_output, run_git_output_with_env, run_git_output_with_env_timeout,

@@ -442,7 +442,8 @@ fn run_planned_command(
         // `None` would produce an unclassified `skipped` result (without a
         // version or a reason), notably when a primary checkout is behind its
         // already-fetched upstream.
-        let early_plan_result = super::plan(&input.component_id, &options);
+        let early_plan_result =
+            super::planner::plan_with_fetched_tags(&input.component_id, &options);
         let early_plan = early_plan_result.as_ref().ok().cloned();
         let skipped_reason = early_plan.as_ref().and_then(skipped_reason_from_plan);
 

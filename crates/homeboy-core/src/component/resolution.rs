@@ -1317,13 +1317,19 @@ fn registered_component_for_worktree_path(
     dir: &Path,
     expected_id: Option<&str>,
 ) -> Result<Option<Component>> {
+    let expected = match expected_id {
+        // An unregistered ID has no worktrees, so it needs no Git root.
+        Some(id) => match load_at(config_root, id) {
+            Ok(component) => Some(component),
+            Err(_) => return Ok(None),
+        },
+        None => None,
+    };
     let Some(cwd_git_root) = detect_git_root(dir) else {
         return Ok(None);
     };
-    let registrations = match expected_id {
-        Some(id) => load_at(config_root, id)
-            .map(|component| vec![component])
-            .unwrap_or_default(),
+    let registrations = match expected {
+        Some(component) => vec![component],
         None => crate::component::inventory::registered_base_at(config_root)?,
     };
     if registrations.is_empty() {

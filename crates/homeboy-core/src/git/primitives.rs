@@ -891,8 +891,12 @@ pub fn git_probe_path(path: &Path) -> std::path::PathBuf {
 /// (e.g. "frontend" for `/repo/frontend`). Returns None if local_path IS the
 /// git root (not a monorepo component).
 pub fn get_component_path_prefix(local_path: &str) -> Option<String> {
-    let git_root = get_git_root(local_path).ok()?;
-    let root = std::path::Path::new(&git_root).canonicalize().ok()?;
+    component_path_prefix_in(&get_git_root(local_path).ok()?, local_path)
+}
+
+/// [`get_component_path_prefix`] for a caller that already resolved the root.
+pub fn component_path_prefix_in(git_root: &str, local_path: &str) -> Option<String> {
+    let root = std::path::Path::new(git_root).canonicalize().ok()?;
     let component = std::path::Path::new(local_path).canonicalize().ok()?;
 
     if root == component {
