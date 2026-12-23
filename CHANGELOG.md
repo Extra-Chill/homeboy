@@ -4,6 +4,15 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.14] - 2026-12-23
+
+### Changed
+- start the next step as soon as a step ends
+
+### Fixed
+- replace a macOS daemon that lost its login session
+- keep Latest on the highest version
+
 ## [0.565.13] - 2026-12-23
 
 ### Changed

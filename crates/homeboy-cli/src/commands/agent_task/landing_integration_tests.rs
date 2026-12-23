@@ -129,7 +129,7 @@ fn run_ordered_ship(closed: bool, skip_blocked: bool) -> (Value, i32, Vec<String
 
 /// Run Ship against a fake forge. `files` toggle forge behavior, `merged_before`
 /// advances the base tip before Ship starts, and `children` are PRs 1..=n.
-/// Returned actions hold each update and merge, and `wait` where Ship sat out a
+/// Returned actions hold each update, ready and merge, and `wait` where Ship sat out a
 /// poll interval; the interval itself does not pass, since only Ship's own
 /// reads and actions change the fake forge.
 #[cfg(unix)]
@@ -436,14 +436,15 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
 #[test]
 fn ship_waits_out_a_github_outage_and_still_blocks_on_a_closed_pr() {
     let writes = ["update 1 base-1", "ready 1", "merge 1"];
+    let cut_off = ["update", "ready", "merge"];
     let closed = Some("PR is closed without merging");
-    // Rows are (forge files, forge writes, connection waits, blocked reason).
-    let rows: [(&[&str], &[&str], usize, Option<&str>); 5] = [
-        (&["draft", "cut-all"], &writes, 1, None),
+    // Rows are (forge files, forge writes, writes cut off, blocked reason).
+    let rows: [(&[&str], &[&str], &[&str], Option<&str>); 5] = [
+        (&["draft", "cut-all"], &writes, &[], None),
         (
             &["draft", "cut-update", "cut-ready", "cut-merge"],
             &writes,
-            3,
+            &cut_off,
             None,
         ),
         (
@@ -454,29 +455,41 @@ fn ship_waits_out_a_github_outage_and_still_blocks_on_a_closed_pr() {
                 "cut-merge-reply",
             ],
             &writes,
-            3,
+            &cut_off,
             None,
         ),
-        (&["closed"], &[], 0, closed),
-        (&["closed", "cut-all"], &[], 1, closed),
+        (&["closed"], &[], &[], closed),
+        (&["closed", "cut-all"], &[], &[], closed),
     ];
-    for (files, expected, waits, blocked) in rows {
-        let (result, code, actions) = run_ship(&[], files, 1, 1);
+    for (files, expected, cut_off, blocked) in rows {
+        let (result, code, mut actions) = run_ship(&[], files, 1, 1);
         let child = &result["children"][0];
         assert_eq!(code, i32::from(blocked.is_some()), "{files:?}: {result}");
+        // How often Ship waited is not the contract; what it wrote is.
+        actions.retain(|action| action != "wait");
         assert_eq!(actions, expected, "{files:?}: {child}");
         assert_eq!(child["operator_reason"].as_str(), blocked, "{files:?}");
         let events = child["events"].as_array().unwrap();
-        let lost = events.iter().filter(|event| {
+        let unconfirmed = events
+            .iter()
+            .filter(|event| event["action"] == "unconfirmed")
+            .map(|event| event["detail"]["action"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(unconfirmed, cut_off, "{files:?}: {child}");
+        let lost = |event: &Value| {
             event["action"] == "waiting"
                 && event["detail"]["reason"]
                     .as_str()
                     .unwrap()
                     .contains("error connecting to api.github.com")
-        });
-        assert_eq!(lost.count(), waits, "{files:?}: {child}");
+        };
+        let outage = files.iter().any(|file| file.starts_with("cut-"));
+        assert_eq!(events.iter().any(lost), outage, "{files:?}: {child}");
         if blocked.is_some() {
-            assert_eq!(events.len(), waits + 1, "{files:?}: {child}");
+            // Only the outage delays the block.
+            let (last, before) = events.split_last().unwrap();
+            assert_eq!(last["action"], "blocked", "{files:?}: {child}");
+            assert!(before.iter().all(lost), "{files:?}: {child}");
         }
     }
 }
