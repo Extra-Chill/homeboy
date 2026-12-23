@@ -3925,7 +3925,7 @@ fn queued_retry_acquires_the_local_dispatch_lease_a_fresh_cook_does() {
         let active = || {
             homeboy_core::local_gate_admission::Registry::in_data_root(&data_root)
                 .expect("local capacity registry")
-                .snapshot()["active_slots"]
+                .snapshot()["agents"]["active_slots"]
                 .as_u64()
                 .unwrap()
         };

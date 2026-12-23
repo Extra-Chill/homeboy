@@ -3,7 +3,7 @@
 //! host also charges against its step budget.
 use homeboy_core::lab_capacity::{LabPriority, LAB_BUDGET_ENV, LAB_PRIORITY_ENV};
 use homeboy_core::local_gate_admission::{
-    LocalGateClaim, LocalGatePermit, LocalGateQueueObservation, Registry,
+    LocalGateClaim, LocalGatePermit, LocalGateQueueObservation, LocalWorkKind, Registry,
 };
 use homeboy_core::Result;
 use std::ops::ControlFlow;
@@ -96,6 +96,7 @@ pub(super) fn acquire(
             .unwrap_or_else(|| cook_id.clone()),
         cook_id,
         run_id: homeboy_core::observation::phase_context::current().map(|(_, id)| id),
+        kind: LocalWorkKind::Gate,
         // Only a public gate index is persisted: private command text is never a capacity channel.
         gate: format!("gate-{index}"),
         priority: LabPriority::from_env_value(env(LAB_PRIORITY_ENV).as_deref()),

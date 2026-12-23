@@ -1451,6 +1451,8 @@ the command reports only what the capacity result contains.
     `lab_routes[]` entry carries `skew`, comparing controller and daemon
     releases (null when unverified).
   - `local_capacity` reports the controller separately, as `Local` in the summary.
+    Its `agents` and `gates` objects each carry their own slot limit; see
+    [Local host admission](../agent-task-gate-verdicts.md#local-host-admission).
   - `next_reset`: the soonest reset among exhausted accounts.
 - The summary prints one block per pool and one line per account:
 
