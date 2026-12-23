@@ -59,7 +59,7 @@ pub(super) fn run(command: CandidateCommand) -> crate::commands::CmdResult<Value
     if !into.exists() {
         let source = resolve_source_checkout(
             &into,
-            &record.metadata,
+            &record,
             recipe
                 .as_ref()
                 .and_then(|r| r.finalization["source_worktree_path"].as_str()),
@@ -181,7 +181,7 @@ pub(super) fn run(command: CandidateCommand) -> crate::commands::CmdResult<Value
 /// continues to use the canonical ref or retained bundle independently.
 fn resolve_source_checkout(
     into: &Path,
-    metadata: &Value,
+    record: &homeboy::agents::agent_task_lifecycle::AgentTaskRunRecord,
     recipe_source: Option<&str>,
     repo_component: Option<&str>,
 ) -> Result<std::path::PathBuf> {
@@ -198,7 +198,8 @@ fn resolve_source_checkout(
             .is_ok()
     };
     for source in [
-        metadata
+        record
+            .metadata
             .pointer("/cook_delivery/artifacts/promotion/target/path")
             .and_then(Value::as_str),
         recipe_source,
@@ -211,7 +212,8 @@ fn resolve_source_checkout(
             return Ok(path.to_path_buf());
         }
     }
-    if let Some(source) = metadata
+    if let Some(source) = record
+        .metadata
         .pointer("/source_checkout/local_path")
         .and_then(Value::as_str)
     {
@@ -226,10 +228,9 @@ fn resolve_source_checkout(
             }
         }
     }
-    let component_id = metadata
-        .pointer("/cook_repository_identity/component_id")
-        .and_then(Value::as_str)
-        .or_else(|| metadata["repo"].as_str())
+    let component_id = record
+        .repository_component()
+        .map(|component| component.component_id.as_str())
         .or(repo_component);
     let mut registration_error = None;
     if let Some(id) = component_id {
@@ -750,8 +751,12 @@ mod tests {
                     .unwrap();
                 homeboy::agents::agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                     record.metadata["source_checkout"] = json!({"local_path": removed});
-                    record.metadata["cook_repository_identity"] =
-                        json!({"component_id": "checkout-component"});
+                    record.submission_for_test().repository = Some(
+                        homeboy::agents::agent_task_lifecycle::CookRepositoryComponent {
+                            component_id: "checkout-component".into(),
+                            component_registered: true,
+                        },
+                    );
                     if case == "unpromoted" {
                         record.set_state_for_test(
                             homeboy_lifecycle_contract::RunExecutionState::Failed,

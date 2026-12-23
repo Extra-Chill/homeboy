@@ -221,21 +221,22 @@ impl AgentTaskLifecycleStore {
         plan: &AgentTaskPlan,
         run_id: &str,
     ) -> Result<AgentTaskRunRecord> {
-        self.submit_plan_with_current_runtime_and_metadata(plan, run_id, None)
+        self.submit_plan_for_control_plane(plan, run_id, None)
     }
 
-    pub(crate) fn submit_plan_with_current_runtime_and_metadata(
+    /// Submit a plan with the control-plane request that binds the run.
+    pub(crate) fn submit_plan_for_control_plane(
         &self,
         plan: &AgentTaskPlan,
         run_id: &str,
-        submission_metadata: Option<serde_json::Map<String, Value>>,
+        control_plane: Option<super::ControlPlaneSubmission>,
     ) -> Result<AgentTaskRunRecord> {
         super::lifecycle_ops::submit_plan_with_runtime_admission_in_store(
             self,
             plan,
             Some(run_id),
             super::lifecycle_ops::execution_runner_id(),
-            submission_metadata,
+            control_plane,
             |_| Ok(homeboy_core::controller_runtime::current()),
         )
     }
@@ -1363,6 +1364,21 @@ impl AgentTaskLifecycleStore {
         .map(|_| ())
     }
 
+    /// Bind a claimed run to the control-plane request that executes it.
+    pub(crate) fn advance_control_plane_submission(
+        &self,
+        run_id: &str,
+        request: &super::ControlPlaneSubmission,
+    ) -> Result<Option<AgentTaskRunRecord>> {
+        self.advance_when(run_id, AgentTaskAdvance::BindSubmission, |record, write| {
+            let mut submission = record.submission().cloned().unwrap_or_default();
+            submission.control_plane = Some(request.clone());
+            record.set_submission(write, Some(submission));
+            record.updated_at = Some(super::now_timestamp());
+            true
+        })
+    }
+
     /// Record retry lineage through a revision-fenced lifecycle advance.
     pub(crate) fn advance_retry_lineage(
         &self,
@@ -1792,12 +1808,14 @@ impl AgentTaskLifecycleStore {
 
             let mut rebound = record.clone();
             seal(&mut rebound, &SealedWrite(()))?;
-            // The submission's execution intents replace the terminal record's.
+            // The submission and its execution intents replace the terminal record's.
             let intents = rebound.execution_step().clone();
+            let submission = rebound.submission().cloned();
             rebound.keep_sealed_state_from(&SealedWrite(()), Some(&existing));
             if !intents.is_empty() || !rebound.execution_step().is_empty() {
                 *rebound.execution_step_mut(&SealedWrite(())) = intents;
             }
+            rebound.set_submission(&SealedWrite(()), submission);
             // Explicit recovery starts a new execution; the ledger keeps the old receipt.
             rebound.set_cancellation(&SealedWrite(()), None);
             rebound.metadata["pre_execution_recovery"] = serde_json::json!({
@@ -1805,8 +1823,6 @@ impl AgentTaskLifecycleStore {
                 "reason": "retryable_pre_execution_failure",
                 "recovered_at": super::now_timestamp(),
             });
-            rebound.metadata["controller_identity"] =
-                serde_json::json!(homeboy_core::build_identity::current().display);
             // The rearmed run is no longer the pre-execution failure it was.
             crate::agent_task_service::CookOutcome::retire_pre_execution_failure(
                 &mut rebound.metadata,
@@ -1878,6 +1894,7 @@ impl AgentTaskLifecycleStore {
             let guard = RecordWriteGuard::annotation(&record);
             let workspace = record.cook_workspace_binding().cloned();
             let baseline = record.cook_baseline().cloned();
+            let submission = record.submission().cloned();
             let membership = record.cook_membership().cloned();
             let retry_lineage = record.retry_lineage().cloned();
             let cancellation = record.cancellation().cloned();
@@ -1917,6 +1934,7 @@ impl AgentTaskLifecycleStore {
             }
             record.set_cook_workspace_binding(&SealedWrite(()), workspace);
             record.set_cook_baseline(&SealedWrite(()), baseline);
+            record.set_submission(&SealedWrite(()), submission);
             record.set_cook_membership(&SealedWrite(()), membership);
             record.set_retry_lineage(&SealedWrite(()), retry_lineage);
             write_record_fenced(
@@ -3530,21 +3548,15 @@ fn plan_id_component(record: &AgentTaskRunRecord) -> Option<String> {
         source.and_then(|source| source.get("repository_identity")),
     )
     .or_else(|| {
-        crate::agent_task_service::admitted_component_id(
-            record.metadata.get("cook_repository_identity"),
-        )
+        record
+            .repository_component()
+            .and_then(|component| component.admitted_id())
+            .map(ToString::to_string)
     })
     .or_else(|| {
         source
             .and_then(|source| source["repository"].as_str())
             .filter(|component| !component.is_empty())
-            .map(ToString::to_string)
-    })
-    .or_else(|| {
-        record
-            .metadata
-            .get("repo")
-            .and_then(Value::as_str)
             .map(ToString::to_string)
     })
     .or_else(|| {
