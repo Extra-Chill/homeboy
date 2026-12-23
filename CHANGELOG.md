@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.10] - 2026-12-23
+
+### Changed
+- Cook identity as typed run fields
+- run every SSH runner as a host service
+
 ## [0.565.9] - 2026-12-23
 
 ### Changed
