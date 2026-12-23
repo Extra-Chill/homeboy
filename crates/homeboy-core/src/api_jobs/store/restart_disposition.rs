@@ -34,7 +34,7 @@ pub(super) struct RestartDisposition {
     queued: bool,
     /// A queued direct runner exec startup replays from its durable request.
     direct_readmission: bool,
-    remote_claim: Option<Option<u64>>,
+    remote: bool,
     recorded_result: Option<(JobStatus, i64)>,
 }
 
@@ -131,7 +131,7 @@ impl RestartDisposition {
             Some(LocalChildLiveness::Unsupported(_)) => Evidence::BlockingAmbiguous,
             None if current_lease => Evidence::MissingChildIdentityRecoverable,
             None if in_scope
-                && self.remote_claim.is_none()
+                && !self.remote
                 && (self.controller_owned || !self.queued)
                 && linked_state != Some(DaemonLinkedDurableRunState::Active) =>
             {
@@ -141,7 +141,7 @@ impl RestartDisposition {
         }
     }
 
-    pub(super) fn dead_generation_recovery(&self, now: u64) -> DeadGenerationRecovery<'_> {
+    pub(super) fn dead_generation_recovery(&self) -> DeadGenerationRecovery<'_> {
         use DeadGenerationRecovery as Recovery;
         if !self.active {
             return Recovery::Terminal;
@@ -155,8 +155,8 @@ impl RestartDisposition {
         let recover_linked = Recovery::Fail {
             recover_linked_result: true,
         };
-        if let Some(claim) = self.remote_claim {
-            return if self.queued || claim.is_some_and(|expires| expires > now) {
+        if self.remote {
+            return if self.queued {
                 Recovery::Remote
             } else {
                 recover_linked
@@ -232,7 +232,6 @@ impl JobStore {
         });
         let controller_pending_admission = queued
             && stored.job.started_at_ms.is_none()
-            && stored.job.claim_id.is_none()
             && stored.local_child.is_none()
             && stored.remote_runner.is_none()
             && driver.is_some()
@@ -253,10 +252,7 @@ impl JobStore {
             direct_readmission: stored.pending_admission_reason.is_some()
                 && super::super::remote_runner::unreserved_direct_execution_runner_id(stored)
                     .is_some(),
-            remote_claim: stored
-                .remote_runner
-                .as_ref()
-                .map(|_| stored.job.claim_expires_at_ms),
+            remote: stored.remote_runner.is_some(),
             recorded_result: recovered_terminal_from_result(&stored.events),
         }
     }

@@ -965,6 +965,25 @@ fn daemon_job_acceptance_stamps_current_lease_and_old_job_json_remains_readable(
         .remove("daemon_lease_id");
     let decoded: Job = serde_json::from_value(legacy).expect("read old public job schema");
     assert!(decoded.daemon_lease_id.is_none());
+
+    // Rows stored by releases that recorded a runner claim on the job.
+    drop(store);
+    rusqlite::Connection::open(&path)
+        .expect("open ledger")
+        .execute(
+            "UPDATE daemon_jobs SET body = json_set(body,
+                 '$.job.claim_id', 'claim-1',
+                 '$.job.claimed_at_ms', 1,
+                 '$.job.claim_expires_at_ms', 2)
+             WHERE job_id = ?1",
+            [job.id.to_string()],
+        )
+        .map(|rows| assert_eq!(rows, 1))
+        .expect("store claim fields");
+    let reopened = JobStore::open_without_reconciliation(&path).expect("reopen daemon store");
+    let loaded = reopened.get(job.id).expect("claimed job loads");
+    assert_eq!(loaded.status, JobStatus::Queued);
+    assert_eq!(loaded.daemon_lease_id.as_deref(), Some("lease-current"));
 }
 
 /// A daemon worker can record its terminal result *before* the status

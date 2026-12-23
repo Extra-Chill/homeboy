@@ -687,7 +687,7 @@ impl JobStore {
         for job_id in selected {
             let stored = inner.jobs.get_mut(&job_id).expect("selected job exists");
             let restart = self.restart_disposition_with_child_probe(stored, &inspect_local_child);
-            let recovery = restart.dead_generation_recovery(now);
+            let recovery = restart.dead_generation_recovery();
             diagnostics.matching_job_ids.push(job_id);
             match recovery {
                 DeadGenerationRecovery::Terminal => continue,

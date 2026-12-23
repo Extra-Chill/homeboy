@@ -225,13 +225,6 @@ pub(super) fn sample_active_job(
         updated_at_ms: 0,
         elapsed_ms: 0,
         heartbeat_age_ms: 0,
-        claim: JobClaimMetadata {
-            claim_id: None,
-            claimed_by_runner_id: Some("homeboy-lab".to_string()),
-            claimed_at_ms: None,
-            claim_expires_at_ms: None,
-        },
-        claim_expires_in_ms: None,
         lifecycle: None,
         durable_run_id: durable_run_id.map(str::to_string),
         stale_reason: None,
