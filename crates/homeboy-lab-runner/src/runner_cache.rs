@@ -245,9 +245,7 @@ slot_protected() {
       return 0 ;;
   esac
   reference_protects configured_homeboy_path "$configured" && return 0
-  for reference in "$HOME"/.local/share/homeboy/runner-service/*/host/homeboy; do
-    reference_protects runner_service_link "$reference" && return 0
-  done
+  reference_protects runner_service_link "$HOME/__SERVICE_LINK__" && return 0
   reference_protects local_bin_link "$HOME/.local/bin/homeboy" && return 0
   return 1
 }
@@ -264,7 +262,11 @@ slot_process_owned() {
         configured = posix_quote_arg(configured),
         functions = SLOT_FUNCTIONS
             .replace("__HEX16__", &"[0-9a-f]".repeat(16))
-            .replace("__HEX64__", &"[0-9a-f]".repeat(64)),
+            .replace("__HEX64__", &"[0-9a-f]".repeat(64))
+            .replace(
+                "__SERVICE_LINK__",
+                &crate::connection::service_binary_link()
+            ),
     )
 }
 
@@ -403,7 +405,7 @@ mod tests {
         let service = content_addressed_slot(&root, 'b');
         let local_bin = content_addressed_slot(&root, 'c');
         let unreferenced = content_addressed_slot(&root, 'd');
-        let service_link = home.join(".local/share/homeboy/runner-service/lab/host/homeboy");
+        let service_link = home.join(crate::connection::service_binary_link());
         fs::create_dir_all(service_link.parent().expect("service dir")).expect("service dir");
         symlink(service.join("homeboy"), &service_link).expect("service link");
         let local_bin_link = home.join(".local/bin/homeboy");
@@ -469,9 +471,9 @@ mod tests {
             assert!(slot.exists());
         }
 
-        let late_link = home.join(".local/share/homeboy/runner-service/late/host/homeboy");
-        fs::create_dir_all(late_link.parent().expect("late dir")).expect("late dir");
-        symlink(unreferenced.join("homeboy"), &late_link).expect("late link");
+        // The service is repointed at the slot after the inventory listed it.
+        fs::remove_file(&service_link).expect("remove service link");
+        symlink(unreferenced.join("homeboy"), &service_link).expect("late link");
         let refused = run_shell_as(
             &delete_command(
                 root_arg,
@@ -484,10 +486,10 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8_lossy(&refused.stdout),
-            format!("runner_service_link:{}", late_link.display())
+            format!("runner_service_link:{}", service_link.display())
         );
         assert!(unreferenced.exists());
-        fs::remove_file(&late_link).expect("remove late link");
+        fs::remove_file(&service_link).expect("remove late link");
 
         let deletion = run_shell_as(
             &delete_command(

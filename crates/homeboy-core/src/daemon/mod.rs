@@ -1687,6 +1687,7 @@ fn dispatch_connection(
 /// so its window outlasts handlers legitimately blocked on the admission
 /// fence instead of restarting a busy but healthy daemon.
 const SELF_HEALTH_PROBE_INTERVAL: Duration = Duration::from_secs(10);
+const SELF_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const SELF_HEALTH_FAILURE_LIMIT: usize = 12;
 
 fn health_failures(previous: usize, healthy: bool) -> usize {
@@ -1697,8 +1698,7 @@ fn health_failures(previous: usize, healthy: bool) -> usize {
     }
 }
 
-fn probe_self_health(address: SocketAddr) -> std::io::Result<bool> {
-    let timeout = Duration::from_secs(5);
+fn probe_self_health(address: SocketAddr, timeout: Duration) -> std::io::Result<bool> {
     let mut stream = TcpStream::connect_timeout(&address, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;

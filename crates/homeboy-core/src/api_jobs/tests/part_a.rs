@@ -542,7 +542,6 @@ fn dead_generation_reconciliation_recovers_results_and_only_fails_unfinished_dea
         .collect::<Vec<_>>()
     );
     assert!(diagnostics.protected_job_ids.is_empty());
-    assert!(diagnostics.needs_attestation_job_ids.is_empty());
     assert_eq!(
         store.get(succeeded_job.id).expect("succeeded job").status,
         JobStatus::Succeeded

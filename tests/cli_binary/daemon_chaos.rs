@@ -23,6 +23,7 @@
 //! | 15 | Host reboot kills the daemon; `workflow status` reads without starting one (#20091) | `workflow_status_after_a_killed_daemon_reads_without_starting_one` |
 //! | 16 | Binary replaced under a chain that never goes idle (#20827) | `binary_replacement_under_a_self_admitting_workflow_chain` |
 //! | 17 | Daemon stopped, or killed, between starting a step's child and recording it (#21071) | `stop_mid_step_spawn_hands_over_the_child` and `kill_mid_step_spawn_never_spawns_again` |
+//! | 18 | Serving path wedged with the process alive; the self-health watchdog ends it (#21072) | `wedged_serving_path_ends_the_daemon` |
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -1303,4 +1304,55 @@ fn interrupted_step_spawn_case(signal: libc::c_int) {
     });
     std::fs::write(&finish, "").unwrap();
     assert_eq!(spawned(), child, "the step's process started once");
+}
+
+/// Case 18: a daemon whose connection workers are all held stops answering
+/// `/health`, and its own watchdog ends it for restart.
+#[test]
+fn wedged_serving_path_ends_the_daemon() {
+    let home = tempfile::tempdir().expect("home");
+    let stderr = home.path().join("daemon.stderr");
+    let mut reaper = Reaper::default();
+    reaper.children.push(
+        homeboy_at(&homeboy_bin(), home.path())
+            .args(["daemon", "serve", "--addr", "127.0.0.1:0"])
+            .env("HOMEBOY_TEST_DAEMON_SELF_HEALTH_PROBE_MS", "200")
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let serving = wait_status(
+        &homeboy_bin(),
+        home.path(),
+        Duration::from_secs(60),
+        "daemon serving",
+        serving_and_admitting,
+    );
+    let address = serving["data"]["daemon"]["address"]
+        .as_str()
+        .expect("address");
+
+    // Clients that never send a request hold every connection worker.
+    let _stalled: Vec<_> = (0..32)
+        .map(|_| std::net::TcpStream::connect(address).expect("stalled client"))
+        .collect();
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let exit = loop {
+        if let Some(exit) = reaper.children[0].try_wait().unwrap() {
+            break exit;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the watchdog left a wedged daemon running"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let stderr = std::fs::read_to_string(&stderr).unwrap();
+    assert_eq!(exit.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("fatal daemon self-health watchdog"),
+        "{stderr}"
+    );
 }

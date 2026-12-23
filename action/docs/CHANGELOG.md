@@ -2,6 +2,16 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.31.1] - 2026-12-22
+
+### Fixed
+- give repeated invocations in one job distinct artifact names
+
+## [2.31.0] - 2026-12-22
+
+### Added
+- make one release commit for a components: all run
+
 ## [2.30.2] - 2026-12-22
 
 ### Fixed

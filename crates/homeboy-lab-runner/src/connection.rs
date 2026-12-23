@@ -2095,8 +2095,8 @@ pub use service::{
 };
 pub(crate) use service::{
     observe_local_service_units, observe_service_units, probe_runner_binary_version,
-    service_daemon_active_jobs, service_unit_name as runner_service_unit_name,
-    ServiceUnitObservation,
+    service_already_runs, service_binary_link, service_daemon_active_jobs,
+    service_unit_name as runner_service_unit_name, ServiceUnitObservation,
 };
 use session_store::*;
 pub(crate) use session_store::{controller_id, read_session};

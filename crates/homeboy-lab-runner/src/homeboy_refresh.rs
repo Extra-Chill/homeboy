@@ -693,7 +693,10 @@ fn refresh_homeboy_binary_inner_in_roots(
     };
     // Never stop a daemon whose work the restart would cost (#20228). Checked
     // before promotion, so a deferred refresh changes nothing.
+    let already_running = ssh_maintenance
+        && super::connection::service_already_runs(&plan.runner_id, &selected_binary_path);
     let replacement = match post_lease_status.as_ref() {
+        _ if already_running => ReplacementTarget::NoRestart,
         Some(status) if reconnect_session_after_promotion(status).is_some() => {
             ReplacementTarget::Connected(
                 (status.active_job_state == super::RunnerActiveJobState::Available)
@@ -846,7 +849,11 @@ fn refresh_homeboy_binary_inner_in_roots(
         Some(ref status) => status.clone(),
         None => super::connection::status(&plan.runner_id)?,
     };
-    let refresh_session = reconnect_session_after_promotion(&post_promotion_status);
+    // The session whose daemon this refresh restarts. A service that already
+    // runs the selected binary is only attached to.
+    let refresh_session = (!already_running)
+        .then(|| reconnect_session_after_promotion(&post_promotion_status))
+        .flatten();
     let refresh_owned_lease = refresh_session.clone().and_then(refresh_owned_lease);
     if runner.kind != RunnerKind::Ssh && refresh_session.is_none() {
         // Connect serves SSH runners only. A non-SSH runner with no
@@ -873,10 +880,11 @@ fn refresh_homeboy_binary_inner_in_roots(
     promotion_lease.assert_generation()?;
     set_refresh_live_sub_phase("reconnect");
     // Preserve custody by restarting on the connected daemon's state directory.
-    if refresh_session.is_none() {
-        // No daemon is connected. Point
-        // the unit at the promoted binary and restart it; the reconnect
-        // below attaches to the restarted daemon.
+    if already_running {
+        phase_summary.push(refresh_phase("restart_not_needed", true, 0));
+    } else if refresh_session.is_none() {
+        // No daemon is connected. Point the unit at the promoted binary and
+        // restart it; the reconnect below attaches to the restarted daemon.
         if let Err(error) = super::connection::repoint_and_restart_runner_service(
             &plan.runner_id,
             &selected_binary_path,

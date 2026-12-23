@@ -380,6 +380,9 @@ and re-admits unstarted jobs held for admission when it has a durable request.
 If any job cannot be handed off, refresh leaves the daemon and selection
 unchanged and reports `restart_deferred` in the default output and human
 summary. A failed restart is reported separately as a typed failure.
+When a healthy runner service already executes a binary identical to the
+selected one, refresh records the selection, connects, and reports the
+`restart_not_needed` phase instead of restarting, whatever jobs are active.
 `reconnect_required` is always false; success requires the readiness
 postcondition. `runner status`
 also reports controller, configured executable, active daemon version,
@@ -783,8 +786,8 @@ homeboy runner service status homeboy-lab
 
 Every SSH runner's daemon is a systemd user unit on the runner host. `connect`
 installs it when the host has none. `install` rewrites and restarts it on an
-idle runner. `refresh-homeboy` repoints the unit's binary and restarts
-it. `status` reports the unit
+idle runner. `refresh-homeboy` repoints the unit's binary and restarts it,
+unless the unit already runs the selected binary. `status` reports the unit
 and the daemon lease it holds. See
 [Runner Service](../architecture/runner-connection.md#runner-service).
 
@@ -1328,9 +1331,8 @@ Recognized slot layouts:
 - `dev/<16-hex>/homeboy` — a dev-sync native build slot.
 
 A slot is `selected` (never removed) when any of these resolve into it:
-the configured `homeboy_path` (`configured_homeboy_path:<path>`), any
-runner-service link `~/.local/share/homeboy/runner-service/host/homeboy` or a legacy
-`~/.local/share/homeboy/runner-service/*/controllers/*/homeboy`
+the configured `homeboy_path` (`configured_homeboy_path:<path>`), the
+runner-service link `~/.local/share/homeboy/runner-service/host/homeboy`
 (`runner_service_link:<path>`), or
 `~/.local/bin/homeboy` (`local_bin_link:<path>`). A reference that exists but
 cannot be resolved protects every slot (`ambiguous`, `unresolved_<kind>:<path>`).
