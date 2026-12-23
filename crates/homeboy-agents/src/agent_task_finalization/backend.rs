@@ -1715,7 +1715,8 @@ mod remote_base_tests {
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Move {
             Unmoved,
-            /// `main` gains two commits touching other files.
+            /// `main` gains two commits touching other files, in a clone the
+            /// candidate's checkout never fetched (#17610).
             MainDisjoint,
             /// `main` edits the candidate's file in another hunk.
             MainOverlap,
@@ -1817,12 +1818,6 @@ mod remote_base_tests {
                 "retry on local",
                 Move::MainOverlap,
                 None,
-                Expect::Published(Some(PublicationBaseMove::Reverified)),
-            ),
-            (
-                "reverified",
-                Move::MainOverlap,
-                Some(HomeboyGateStatus::Passed),
                 Expect::Published(Some(PublicationBaseMove::Reverified)),
             ),
             (
@@ -2659,49 +2654,6 @@ mod remote_base_tests {
             homeboy_test_support::git::output(&operator_path, &["rev-parse", "HEAD"]),
             commit_sha
         );
-    }
-
-    /// #17610: a base advanced on origin after the candidate was gated is
-    /// counted from the gated base, fetching the live tip it has never seen.
-    #[test]
-    fn publication_target_counts_commits_the_gated_base_lacks() {
-        let (repo, origin) = publication_repo();
-        let path = repo.path().to_str().unwrap();
-        let verified = homeboy_test_support::git::output(path, &["rev-parse", "main"]);
-        let other = tempfile::tempdir().unwrap();
-        git(
-            other.path(),
-            &["clone", origin.path().to_str().unwrap(), "."],
-        );
-        git(other.path(), &["config", "user.email", "test@example.com"]);
-        git(other.path(), &["config", "user.name", "Test"]);
-        for index in 0..2 {
-            std::fs::write(other.path().join(format!("advance{index}.txt")), "x").unwrap();
-            git(other.path(), &["add", "."]);
-            git(other.path(), &["commit", "-m", "advance"]);
-        }
-        git(other.path(), &["push", "origin", "main"]);
-
-        let mut options = super::super::tests::options();
-        options.path = path.to_string();
-        let observe = |verified: &str| {
-            super::super::target::observe_publication_target(
-                &mut RealAgentTaskPrFinalizationBackend,
-                &options,
-                "feature",
-                verified,
-            )
-            .unwrap()
-        };
-        let target = observe(&verified);
-        assert_eq!(
-            target.kind,
-            super::super::target::PublicationTargetKind::BaseBranch
-        );
-        let live = target.live_sha.expect("live base");
-        assert_ne!(live, verified);
-        assert_eq!(target.behind_by, Some(2));
-        assert_eq!(observe(&live).behind_by, Some(0));
     }
 
     /// #20405: a PR branch cut from `main` with no commits of its own, then

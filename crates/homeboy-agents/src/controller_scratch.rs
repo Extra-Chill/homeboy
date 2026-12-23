@@ -2458,7 +2458,9 @@ fn prune_reclaimed_attempt_dirs(index: &ControllerScratchIndex, position: usize)
         .resources
         .iter()
         .map(|resource| Path::new(&resource.path))
-        .filter(|path| path.exists())
+        // Only this run's leases can sit below its directory. Checking every
+        // row made each removal stat the whole store.
+        .filter(|path| path.starts_with(&run_dir) && path.exists())
         .collect();
     prune_empty_dirs(&run_dir, &registered, ATTEMPT_LEASE_DEPTH);
 }
