@@ -542,10 +542,33 @@ impl JobStore {
         let _ = self.clear_controller_completion(job_id);
         drop(inner);
         drop(transaction);
+        let (ended, changed) = &*self.ended_controller_jobs;
+        *ended.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        changed.notify_all();
         if self.daemon_scope.is_some() {
             crate::daemon::allocator::trim_after_terminal_job();
         }
         Ok(job)
+    }
+
+    /// How many controller jobs have ended through this store. Read it before
+    /// looking at their statuses, then pass it to
+    /// [`JobStore::wait_for_ended_controller_job`].
+    pub(crate) fn ended_controller_jobs(&self) -> u64 {
+        *self
+            .ended_controller_jobs
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait until a controller job ends after `seen` was read, or `timeout`
+    /// passes. An end recorded by another process does not wake this, so
+    /// callers still look again after a timeout.
+    pub(crate) fn wait_for_ended_controller_job(&self, seen: u64, timeout: Duration) {
+        let (ended, changed) = &*self.ended_controller_jobs;
+        let guard = ended.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = changed.wait_timeout_while(guard, timeout, |ended| *ended == seen);
     }
 
     /// One bounded pass; a blocked entry cannot strand independent completions.
