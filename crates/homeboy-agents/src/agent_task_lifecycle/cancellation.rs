@@ -697,6 +697,33 @@ pub(super) fn ensure_rooted_exact_cancellation_supported(
     Ok(())
 }
 
+/// Settle a live handoff parent whose cancellation was requested before its
+/// child was stopped, or `None` when no cancellation is pending.
+pub(super) fn settle_requested_handoff_cancellation(
+    record: &AgentTaskRunRecord,
+) -> Option<AgentTaskTransition> {
+    let mut settled = record.cancellation()?.clone();
+    let request = settled.request.clone()?;
+    let cancelled_at = now_timestamp();
+    let mut prepared = Box::new(record.clone());
+    prepared.updated_at = Some(cancelled_at.clone());
+    settle_run(
+        &mut prepared,
+        RunExecutionState::Cancelled,
+        ControlPlaneState::Cancelled,
+    );
+    settled.requested_at = Some(request.requested_at);
+    settled.cancelled_at = Some(cancelled_at);
+    settled.reason = Some(request.reason);
+    settled.provenance = request.provenance;
+    Some(AgentTaskTransition::SettleCancellation {
+        prepared,
+        cancellation: Box::new(settled),
+        aggregate: None,
+        record_transition: false,
+    })
+}
+
 fn deferred_cancellation(reason: Option<&str>) -> CancellationRequest {
     CancellationRequest {
         requested_at: now_timestamp(),
@@ -799,6 +826,24 @@ fn cancel_resolved_run_in_store(
         }
         match child.observation() {
             homeboy_core::process::ProcessIdentityState::Live => {
+                // The daemon may deliver the stopped step's exit before the
+                // commit below. The request makes that exit settle the handoff
+                // as cancelled instead of failed (#21148).
+                lifecycle_store.advance_when(
+                    &record.run_id,
+                    AgentTaskAdvance::RequestCancellation,
+                    |stored, write| {
+                        if stored.state().is_terminal() {
+                            return false;
+                        }
+                        stored.cancellation_mut(write).request = Some(SupersededCancellation {
+                            requested_at: now_timestamp(),
+                            reason: reason.unwrap_or("cancel requested").to_string(),
+                            provenance: provenance.clone(),
+                        });
+                        true
+                    },
+                )?;
                 let termination = homeboy_core::process::terminate_process_tree(
                     pid,
                     homeboy_core::process::PROCESS_TREE_SIGTERM_GRACE,
@@ -1131,6 +1176,8 @@ fn cancel_resolved_run_in_store(
     let runner_id = record.runner_id().map(str::to_string);
     let runner_job_id = record.runner_job_id().map(str::to_string);
 
+    #[cfg(feature = "test-support")]
+    homeboy_core::test_support::wait_at_file_gate("HOMEBOY_TEST_CANCEL_COMMIT_GATE")?;
     // The provider can publish its terminal reservation after the initial read
     // above. Make the final decision under the record mutation lock so a late
     // success is either observed here or cancellation wins before it can be

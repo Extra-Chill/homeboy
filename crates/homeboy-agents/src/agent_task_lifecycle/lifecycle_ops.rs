@@ -196,6 +196,7 @@ pub fn record_detached_cook_handoff_parent_in_store(
     let record = submit_plan_with_runtime_admission_in_store_optional::<fn(&str) -> Result<Value>>(
         lifecycle_store,
         &plan,
+        None,
         Some(&cook_id),
         None,
         None,
@@ -454,6 +455,7 @@ fn submit_unmaterialized_cook_root(
     submit_plan_with_runtime_admission_in_store_optional(
         store,
         &plan,
+        None,
         Some(cook_id),
         execution_runner_id(),
         Some(metadata),
@@ -1003,26 +1005,33 @@ pub fn require_detached_cook_handoff_fence_open_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     cook_id: &str,
 ) -> Result<()> {
-    let cook_id = sanitize_run_id(cook_id);
-    match lifecycle_store.read_record(&cook_id) {
-        // After materialization the Cook index's mission fence governs. A child
-        // that already ran its agent did materialize, whatever the parent says.
-        Ok(record)
-            if record.detached_handoff().is_some()
-                && record.detached_admission() != Some(&DetachedAdmission::Materialized)
-                && record.state() == RunExecutionState::Cancelled
-                && materialized_child_of_cancelled_handoff(lifecycle_store, &cook_id, &record)
-                    .is_none() =>
-        {
-            Err(Error::validation_invalid_argument(
-                "cook_id",
-                "detached Cook handoff was cancelled before its attempt could materialize",
-                Some(cook_id),
-                None,
-            ))
-        }
-        _ => Ok(()),
+    match cancelled_detached_cook_handoff_in_store(lifecycle_store, cook_id) {
+        Some(parent) => Err(Error::validation_invalid_argument(
+            "cook_id",
+            "detached Cook handoff was cancelled before its attempt could materialize",
+            Some(parent.run_id),
+            None,
+        )),
+        None => Ok(()),
     }
+}
+
+/// The handoff parent whose cancellation closes the fence, or `None` while the
+/// fence is open. The parent is then the Cook's outcome: an attempt its recipe
+/// declares may have no record, and never gets one (#21148).
+pub(crate) fn cancelled_detached_cook_handoff_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    cook_id: &str,
+) -> Option<AgentTaskRunRecord> {
+    let cook_id = sanitize_run_id(cook_id);
+    // After materialization the Cook index's mission fence governs. A child
+    // that already ran its agent did materialize, whatever the parent says.
+    lifecycle_store.read_record(&cook_id).ok().filter(|record| {
+        record.detached_handoff().is_some()
+            && record.detached_admission() != Some(&DetachedAdmission::Materialized)
+            && record.state() == RunExecutionState::Cancelled
+            && materialized_child_of_cancelled_handoff(lifecycle_store, &cook_id, record).is_none()
+    })
 }
 
 /// The child attempt that materialized and ran even though its handoff parent
@@ -1290,6 +1299,11 @@ pub(crate) fn apply_cook_handoff_event(
                 });
             }
             Fail(reason) | FailClaimed(_, reason) | Expire(reason) => {
+                if let Some(cancelled) =
+                    super::cancellation::settle_requested_handoff_cancellation(record)
+                {
+                    return Some(cancelled);
+                }
                 let boundary = if matches!(event, Expire(_)) {
                     DetachedFailureBoundary::AdmissionLease
                 } else {
@@ -2146,6 +2160,7 @@ where
     submit_plan_with_runtime_admission_in_store_optional(
         lifecycle_store,
         plan,
+        None,
         requested_run_id,
         execution_runner_id,
         None,
@@ -2164,6 +2179,7 @@ pub(crate) fn submit_cook_attempt_in_store<F>(
     lifecycle_store: &AgentTaskLifecycleStore,
     plan: &AgentTaskPlan,
     run_id: &str,
+    handoff_cook_id: Option<&str>,
     execution_runner_id: Option<String>,
     submission_metadata: serde_json::Map<String, Value>,
     mission_placement: Option<&homeboy_lab_contract::ExecutionPlacementDecision>,
@@ -2175,6 +2191,7 @@ where
     submit_plan_with_runtime_admission_in_store_optional(
         lifecycle_store,
         plan,
+        handoff_cook_id,
         Some(run_id),
         execution_runner_id,
         Some(submission_metadata),
@@ -2213,6 +2230,7 @@ fn submit_plan_with_runtime_admission_in_store_without_runtime(
     submit_plan_with_runtime_admission_in_store_optional::<fn(&str) -> Result<Value>>(
         lifecycle_store,
         plan,
+        None,
         requested_run_id,
         None,
         None,
@@ -2228,6 +2246,7 @@ fn submit_plan_with_runtime_admission_in_store_without_runtime(
 fn submit_plan_with_runtime_admission_in_store_optional<F>(
     lifecycle_store: &AgentTaskLifecycleStore,
     plan: &AgentTaskPlan,
+    handoff_cook_id: Option<&str>,
     requested_run_id: Option<&str>,
     execution_runner_id: Option<String>,
     submission_metadata: Option<serde_json::Map<String, Value>>,
@@ -2633,7 +2652,26 @@ where
     // The rearm below validates it again and atomically replaces it with the
     // queued submission, clearing its synthetic failure aggregate.
     if !pre_execution_recovery || admit_runtime.is_none() {
-        lifecycle_store.advance_record(&mut record, AgentTaskAdvance::Submit, &seal_submission)?;
+        let mut submit = || {
+            lifecycle_store.advance_record(&mut record, AgentTaskAdvance::Submit, &seal_submission)
+        };
+        match handoff_cook_id {
+            // This commit admits the Cook's first attempt, and its Cook is
+            // cancelled under the same lock, so a cancel that won leaves no
+            // attempt behind.
+            Some(cook_id) => lifecycle_store
+                .with_store_lock(|| {
+                    require_detached_cook_handoff_fence_open_in_store(lifecycle_store, cook_id)?;
+                    submit()
+                })
+                .inspect_err(|_| {
+                    if let (None, Some(lease)) = (&existing, plan.workspace_owner_lease.as_ref()) {
+                        let _ =
+                            release_local_workspace_owner_in_store(&workspace_claim_store, lease);
+                    }
+                })?,
+            None => submit()?,
+        }
     }
 
     let Some(admit_runtime) = admit_runtime else {
@@ -6088,6 +6126,7 @@ where
     let mut record = submit_plan_with_runtime_admission_in_store_optional(
         lifecycle_store,
         &plan,
+        None,
         requested_run_id,
         execution_runner_id(),
         Some(metadata),

@@ -325,7 +325,7 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
     }
     // Status follows continuation authority, not promotion's candidate selection.
     // Exact attempts and non-Cook runs retain their existing read behavior.
-    let target = if args.exact {
+    let target = if args.exact && agent_task_lifecycle::run_record_exists_readonly(&args.run_id)? {
         resolve_cook_reader_target(&args.run_id, true)?
     } else {
         AgentTaskCookReaderTarget {
@@ -833,7 +833,11 @@ fn recipe_only_status(run_or_cook_id: &str, exact: bool) -> homeboy::core::Resul
         };
         attempt
     };
-    if agent_task_lifecycle::run_record_exists_readonly(&attempt.run_id)? {
+    // Another subject answers when the Cook was cancelled before this attempt
+    // was recorded: nothing is left to recover.
+    if agent_task_lifecycle::run_record_exists_readonly(&attempt.run_id)?
+        || agent_task_service::cook_subject_run_id(run_or_cook_id)? != attempt.run_id
+    {
         return Ok(None);
     }
     // `recover` continues the exact attempt for this state (#15925).

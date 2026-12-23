@@ -316,13 +316,18 @@ fn materialize_cook_attempt_with_stores_and_runtime(
     if !lifecycle_store.record_exists(run_id)? {
         // The detached handoff placeholder only owns first-attempt admission.
         // Once indexed, later attempts derive ownership from the Cook index.
-        if !agent_task_lifecycle::cook_index_exists_in_store(lifecycle_store, cook_id)? {
+        let handoff_cook_id =
+            (!agent_task_lifecycle::cook_index_exists_in_store(lifecycle_store, cook_id)?)
+                .then_some(cook_id);
+        if let Some(cook_id) = handoff_cook_id {
             agent_task_lifecycle::reserve_detached_cook_handoff_materialization_in_store(
                 lifecycle_store,
                 cook_id,
                 run_id,
             )?;
         }
+        #[cfg(feature = "test-support")]
+        homeboy_core::test_support::wait_at_file_gate("HOMEBOY_TEST_COOK_ATTEMPT_COMMIT_GATE")?;
         // The durable identity/progress observation must accompany the first
         // queued record commit. Publishing it immediately afterward leaves a
         // window where the daemon watchdog sees an ownerless queued Cook and
@@ -347,6 +352,7 @@ fn materialize_cook_attempt_with_stores_and_runtime(
                     lifecycle_store,
                     plan,
                     run_id,
+                    handoff_cook_id,
                     execution_runner_id,
                     submission_metadata,
                     mission_placement.as_ref(),
