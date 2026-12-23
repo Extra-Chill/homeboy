@@ -103,7 +103,12 @@ where
         spawn_orchestration_reconciler(job_store.clone(), stop)
     });
     helpers.spawn("work-intent-deliverer", |stop| {
-        spawn_work_intent_deliverer(job_store.clone(), observation_db.clone(), stop)
+        spawn_work_intent_deliverer(
+            job_store.clone(),
+            observation_db.clone(),
+            WORK_INTENT_DELIVERY_INTERVAL,
+            stop,
+        )
     });
     if let (Some(idle), Some(flag)) = (owned_lifetime, shutdown.as_ref()) {
         helpers.spawn("daemon-lifetime", |stop| {

@@ -2146,15 +2146,28 @@ fn orchestration_tick_loop(
 /// Step terminal delivery is the inbound half of the same progress path: its
 /// consumer is what commits a crashed step's recovery successor. It therefore
 /// shares this cadence instead of the slower orchestration recovery tick,
-/// which operators may disable.
+/// which operators may disable. A job that ends in this daemon starts the next
+/// pass early; the interval covers work committed by other processes.
 const WORK_INTENT_DELIVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// How often the deliverer checks, in memory, whether a job ended.
+const ENDED_JOB_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
 fn spawn_work_intent_deliverer(
     job_store: JobStore,
     observation_db: PathBuf,
+    interval: std::time::Duration,
     shutdown: mpsc::Receiver<()>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || loop {
+        // Read before delivering, so a step that ends during this pass starts
+        // the next one at once.
+        let ended_jobs = job_store.ended_controller_jobs();
+        // Terminals go first: their consumers commit the successor intents
+        // drained below. Consumer failures keep custody with their own durable
+        // backoff.
+        isolated_tick(|| {
+            let _ = job_store.deliver_pending_step_terminals();
+        });
         isolated_tick(|| {
             #[cfg(feature = "test-support")]
             if let Err(error) =
@@ -2172,13 +2185,13 @@ fn spawn_work_intent_deliverer(
                 Err(error) => eprintln!("homeboy daemon: work intent delivery failed: {error}"),
             }
         });
-        // Consumer failures keep custody with their own durable backoff.
-        isolated_tick(|| {
-            let _ = job_store.deliver_pending_step_terminals();
-        });
-        if shutdown.recv_timeout(WORK_INTENT_DELIVERY_INTERVAL)
-            != Err(mpsc::RecvTimeoutError::Timeout)
-        {
+        let pass_ended = Instant::now();
+        while job_store.ended_controller_jobs() == ended_jobs && pass_ended.elapsed() < interval {
+            if shutdown.recv_timeout(ENDED_JOB_POLL) != Err(mpsc::RecvTimeoutError::Timeout) {
+                return;
+            }
+        }
+        if shutdown.try_recv() != Err(mpsc::TryRecvError::Empty) {
             return;
         }
     })
