@@ -128,16 +128,6 @@ fn fanout_help_names_ship_batch_input() {
         .contains("homeboy agent-task ship --batch <instance>"));
 }
 
-#[cfg(unix)]
-fn run_ordered_ship(closed: bool, skip_blocked: bool) -> (Value, i32, Vec<String>) {
-    let mut flags = vec!["--ordered"];
-    if skip_blocked {
-        flags.push("--skip-blocked");
-    }
-    let files: &[&str] = if closed { &["closed"] } else { &[] };
-    run_ship(&flags, files, 0, 3)
-}
-
 /// Run Ship against a fake forge. `files` toggle forge behavior, `merged_before`
 /// advances the base tip before Ship starts, and `children` are PRs 1..=n.
 /// Returned actions hold each update, ready and merge, and `wait` where Ship sat out a
@@ -317,42 +307,13 @@ esac
 
 #[cfg(unix)]
 #[test]
-fn ordered_ship_refreshes_each_green_child_only_on_its_turn() {
-    let (result, code, actions) = run_ordered_ship(false, false);
-    assert_eq!(code, 0, "{result}");
-    // Each request to GitHub is followed by a wait, but a confirmed merge hands
-    // the turn to the next child without one.
-    assert_eq!(
-        actions,
-        [
-            "wait",
-            "merge 1",
-            "wait",
-            "update 2 base-1",
-            "wait",
-            "merge 2",
-            "wait",
-            "update 3 base-2",
-            "wait",
-            "merge 3",
-            "wait"
-        ]
-    );
-    let children = result["children"].as_array().unwrap();
-    assert!(children.iter().all(|child| child["state"] == "merged"));
-    assert!(children[2]["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|event| event["detail"]["reason"]
-            == "checks green; awaiting earlier children in the ordered queue"));
-}
-
-#[cfg(unix)]
-#[test]
 fn ordered_ship_stops_on_a_block_unless_skipping_is_explicit() {
     for skip in [false, true] {
-        let (result, code, actions) = run_ordered_ship(true, skip);
+        let mut flags = vec!["--ordered"];
+        if skip {
+            flags.push("--skip-blocked");
+        }
+        let (result, code, actions) = run_ship(&flags, &["closed"], 0, 3);
         assert_eq!(code, 1);
         let blocked = &result["children"][0];
         assert_eq!(blocked["state"], "blocked");
@@ -503,6 +464,18 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
         assert_eq!(actions, expected, "{row}: {result}");
         let repaired = files.contains(&"red-again");
         assert_eq!(code, i32::from(repaired), "{row}: {result}");
+        for child in result["children"].as_array().unwrap() {
+            assert_eq!(child["state"] == "merged", !repaired, "{row}: {child}");
+        }
+        if flags.contains(&"--ordered") {
+            // The green second child was seen, and held for the first.
+            let queued = result["children"][1]["events"].as_array().unwrap();
+            let held = "checks green; awaiting earlier children in the ordered queue";
+            assert!(
+                queued.iter().any(|e| e["detail"]["reason"] == held),
+                "{row}: {queued:?}"
+            );
+        }
         let events = result["children"][0]["events"].as_array().unwrap();
         let update = events.iter().position(|e| e["action"] == "update").unwrap();
         assert_eq!(events[update]["detail"]["reason"], reason, "{row}");
