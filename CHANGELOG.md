@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.27] - 2026-12-23
+
+### Changed
+- provider execution state as one typed field
+
+### Fixed
+- run the full suite when a changed file may affect tests
+
 ## [0.565.26] - 2026-12-23
 
 ### Changed
