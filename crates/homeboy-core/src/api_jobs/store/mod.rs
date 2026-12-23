@@ -37,7 +37,7 @@ mod controller_completion;
 #[cfg(test)]
 mod daemon_scope_tests;
 #[cfg(test)]
-mod gate_reserve_tests;
+mod direct_admission_tests;
 mod gate_weight;
 #[cfg(test)]
 mod gate_weight_tests;
@@ -509,8 +509,6 @@ impl Drop for LocalChildWorkerLiveness {
 pub(super) struct LocalChildExecution {
     reservation_id: String,
     reservation_expires_at_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    gate_slot: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) process: Option<LocalChildProcessIdentity>,
 }
@@ -3476,15 +3474,13 @@ impl JobStore {
     /// The executing daemon's admission reconciler, shared by the worker and
     /// maintenance pass. Accepted work has no admission deadline.
     pub(crate) fn reconcile_direct_admission(&self, job_id: Uuid) -> Result<bool> {
-        let reserve = crate::lab_capacity::gate_reserve(&crate::lab_capacity::allowed_cpus());
         let gate_host = crate::lab_capacity::GateHost::observe();
         let live_waiters = self.live_admission_waiters();
         let (
             thresholds,
             class,
             previous,
-            gate,
-            active,
+            active_readiness,
             weighted_wait,
             profile,
             host,
@@ -3504,27 +3500,11 @@ impl JobStore {
                 .and_then(|value| serde_json::from_value(value.clone()).ok())
                 .unwrap_or_default();
             let class = readiness_lane::admission_class(&stored).map(str::to_owned);
-            let readiness = readiness_lane::is_readiness(&stored);
             (
                 thresholds,
                 class,
                 stored.pending_admission_reason.clone(),
-                crate::lab_capacity::is_gate(&stored.job),
-                if readiness {
-                    Self::active_readiness_jobs(&inner, job_id)
-                } else {
-                    inner
-                        .jobs
-                        .values()
-                        .filter(|candidate| {
-                            crate::lab_capacity::is_gate(&candidate.job)
-                                && !candidate.job.status.is_terminal()
-                                && candidate.local_child.is_some()
-                                && candidate.job.id != job_id
-                                && !readiness_lane::is_readiness(candidate)
-                        })
-                        .count()
-                },
+                Self::active_readiness_jobs(&inner, job_id),
                 Self::weighted_gate_wait(&inner, job_id, &gate_host, &live_waiters),
                 admission_host::AdmissionProfile::of(&stored),
                 admission_host::AdmissionHost::of(&stored),
@@ -3543,10 +3523,13 @@ impl JobStore {
         };
         let mut pressure = crate::runner_pressure::sample(&thresholds);
         if class.as_deref() == Some(crate::runner_pressure::READINESS_ADMISSION_CLASS) {
-            // A readiness probe never runs the gate command: full gate slots,
-            // CPU weight and bulk pressure never queue it (#20123).
-            pressure.admission_reason =
-                crate::lab_capacity::readiness_admission_reason(&pressure, &thresholds, active);
+            // A readiness probe never runs the gate command: runner job
+            // capacity, CPU weight and bulk pressure never queue it (#20123).
+            pressure.admission_reason = crate::lab_capacity::readiness_admission_reason(
+                &pressure,
+                &thresholds,
+                active_readiness,
+            );
         } else if class.as_deref() == Some(crate::runner_pressure::CONVERGENCE_ADMISSION_CLASS) {
             // A runner refresh clears the build skew that pressured work is
             // waiting on; queueing it behind that pressure never converges
@@ -3557,15 +3540,8 @@ impl JobStore {
             // governs it; controller CPU/load never holds it (#20206). The
             // memory guard still holds.
             pressure.admission_reason = pressure.convergence_admission_reason(&thresholds);
-        } else if gate && !reserve.is_empty() {
-            pressure.admission_reason = crate::lab_capacity::gate_admission_reason(
-                &pressure,
-                &thresholds,
-                active,
-                crate::lab_capacity::gate_slots(&reserve),
-            );
         } else if light || pressure.admission_reason.is_none() {
-            // Shared-lane gates reserve their CPU demand, not one slot (#19800).
+            // Gates reserve their CPU demand, not one slot (#19800).
             // Light gates are bounded by their own lane only, never by load
             // the heavy gates make (#20171).
             pressure.admission_reason = weighted_wait.map(str::to_string);
@@ -3647,43 +3623,8 @@ impl JobStore {
 
     pub(crate) fn gate_capacity(&self) -> Value {
         let inner = self.inner.lock().expect("job store mutex poisoned");
-        let gates = inner
-            .jobs
-            .values()
-            .filter(|stored| {
-                crate::lab_capacity::is_gate(&stored.job) && !stored.job.status.is_terminal()
-            })
-            .collect::<Vec<_>>();
-        let reserve = crate::lab_capacity::gate_reserve(&crate::lab_capacity::allowed_cpus());
         let host = crate::lab_capacity::GateHost::observe();
-        let mut active = gates
-            .iter()
-            .filter_map(|stored| {
-                let slot = stored.local_child.as_ref()?.gate_slot?;
-                Some(serde_json::json!({
-                    "slot": slot,
-                    "cpus": crate::lab_capacity::gate_cpu_slice(&reserve, slot),
-                    "job_id": stored.job.id,
-                }))
-            })
-            .collect::<Vec<_>>();
-        active.sort_by_key(|entry| entry["slot"].as_u64());
-        serde_json::json!({
-            "slots": crate::lab_capacity::gate_slots(&reserve),
-            "reserved_cpus": reserve,
-            "active": active,
-            "queued_slots": gates.iter().filter(|stored| stored.local_child.is_none()).count(),
-            "cpu_weight": Self::gate_weight_capacity(&inner, &host),
-        })
-    }
-
-    pub(crate) fn local_child_gate_slot(&self, job_id: Uuid) -> Result<Option<usize>> {
-        let inner = self.inner.lock().expect("job store mutex poisoned");
-        Ok(self
-            .read_stored_job(&inner, job_id, false)?
-            .local_child
-            .as_ref()
-            .and_then(|child| child.gate_slot))
+        serde_json::json!({ "cpu_weight": Self::gate_weight_capacity(&inner, &host) })
     }
 
     pub(crate) fn has_pending_direct_execution(&self, job_id: Uuid) -> Result<bool> {
@@ -3710,7 +3651,6 @@ impl JobStore {
                                 matches!(
                                     reason,
                                     "pressure"
-                                        | "gate_slot"
                                         | crate::lab_capacity::READINESS_SLOT_REASON
                                         | crate::lab_capacity::WORKSPACE_DISK_PRESSURE
                                 ) || crate::lab_capacity::is_weighted_gate_reason(reason)
@@ -4148,7 +4088,6 @@ impl JobStore {
                     ));
                 }
             }
-            let reserve = crate::lab_capacity::gate_reserve(&crate::lab_capacity::allowed_cpus());
             // Readiness jobs hold only a readiness lane slot (#20123).
             let readiness = readiness_lane::is_readiness(job);
             if readiness
@@ -4157,56 +4096,19 @@ impl JobStore {
             {
                 return Ok(false);
             }
-            let reserved_gate =
-                !readiness && !reserve.is_empty() && crate::lab_capacity::is_gate(&job.job);
-            let mut gate_slot = None;
-            if reserved_gate {
-                // The durable child reservation is the slot: count and reserve
-                // under the same transaction, including children re-adopted after restart.
-                let active = inner
-                    .jobs
-                    .values()
-                    .filter(|candidate| {
-                        candidate.job.id != job_id
-                            && !candidate.job.status.is_terminal()
-                            && candidate.local_child.is_some()
-                            && crate::lab_capacity::is_gate(&candidate.job)
-                            && !readiness_lane::is_readiness(candidate)
-                    })
-                    .collect::<Vec<_>>();
-                let slots = crate::lab_capacity::gate_slots(&reserve);
-                if active.len() >= slots {
-                    return Ok(false);
-                }
-                gate_slot = (0..slots).find(|slot| {
-                    !active.iter().any(|candidate| {
-                        candidate
-                            .local_child
-                            .as_ref()
-                            .and_then(|child| child.gate_slot)
-                            == Some(*slot)
-                    })
-                });
-                if gate_slot.is_none() {
-                    return Ok(false);
-                }
-            }
-            if let Some((_, capacity)) = runner_capacity.filter(|_| !reserved_gate && !readiness) {
+            if let Some((_, capacity)) = runner_capacity.filter(|_| !readiness) {
                 let active = inner.jobs.values().filter(|candidate| {
                     candidate.job.id != job_id
                         && !candidate.job.status.is_terminal()
                         && candidate.local_runner.is_some()
                         && !readiness_lane::is_readiness(candidate)
-                        && candidate
-                            .local_child
-                            .as_ref()
-                            .is_some_and(|child| child.gate_slot.is_none())
+                        && candidate.local_child.is_some()
                 });
                 if active.count() + active_steps + local_gate_holders >= capacity {
                     return Ok(false);
                 }
                 // Count and reserve CPU weight under the same transaction, so
-                // concurrent shared-lane gates never admit past the runner's CPUs.
+                // concurrent gates never admit past the runner's CPUs.
                 if Self::weighted_gate_wait(inner, job_id, &gate_host, &live_waiters).is_some() {
                     return Ok(false);
                 }
@@ -4224,7 +4126,6 @@ impl JobStore {
             stored.local_child = Some(LocalChildExecution {
                 reservation_id: reservation_id.clone(),
                 reservation_expires_at_ms,
-                gate_slot,
                 process: None,
             });
             let sequence = self.next_event_sequence.fetch_add(1, Ordering::SeqCst) + 1;

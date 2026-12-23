@@ -1,5 +1,7 @@
 //! A real runner service owns its job observation across transport replacement.
 use serde_json::{json, Value};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -45,7 +47,10 @@ struct ServiceDaemonGuard {
 impl Drop for ServiceDaemonGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
+            // The daemon runs below the fake service manager, in its group.
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{}", child.id())])
+                .status();
             let _ = child.wait();
         }
     }
@@ -521,7 +526,6 @@ esac
                 binary_path.parent().expect("binary directory").display()
             ),
         });
-        server["runner"]["service_managed"] = Value::Bool(true);
         std::fs::write(&server_path, server.to_string()).expect("configure fake service PATH");
 
         // The shim gates the host unit's (re)start, which is where the daemon
@@ -570,7 +574,7 @@ esac
 
         assert_eq!(
             std::fs::read_to_string(root.join("systemctl.log")).expect("service command log"),
-            "--user daemon-reload\n--user enable --now homeboy-runner-jobs.service\n--user enable --now homeboy-runner.service\n",
+            "--user show-environment\n--user daemon-reload\n--user enable --now homeboy-runner-jobs.service\n--user enable --now homeboy-runner.service\n",
             "install must block at its first service start, before waiting for the lease"
         );
 
@@ -649,9 +653,19 @@ esac
         );
         assert!(exec.try_wait().expect("poll waiting runner exec").is_none());
 
-        let service_process = Command::new(binary)
-            .args(["daemon", "serve", "--addr", "127.0.0.1:0"])
+        // A unit's daemon has systemd as its parent, and its lease says so. A
+        // shell named `systemd` is that parent here.
+        let service_manager = fake_bin.join("systemd");
+        std::os::unix::fs::symlink("/bin/sh", &service_manager).expect("fake service manager");
+        let service_process = Command::new(&service_manager)
+            .args([
+                "-c",
+                "\"$0\" daemon serve --addr 127.0.0.1:0 & wait",
+                binary,
+            ])
+            .process_group(0)
             .env_clear()
+            .env("INVOCATION_ID", "fixture-unit")
             .env("HOME", root)
             .env(homeboy_core::paths::DAEMON_STATE_DIR_ENV, &state_dir)
             .env(homeboy_core::paths::DAEMON_STARTUP_TOKEN_ENV, startup_token)

@@ -177,8 +177,8 @@ fn verify_refreshed_unit(
     }
 }
 
-/// Observe the runner's service units after convergence. Only a changed
-/// runner binary triggers the handoff for a stale service-managed host unit.
+/// Observe an SSH runner's host unit after convergence. Only a changed runner
+/// binary triggers the handoff for a stale unit.
 pub(crate) fn converge_runner_service_binaries(
     runner: &Runner,
     mut entry: RunnerUpgradeEntry,
@@ -190,8 +190,10 @@ pub(crate) fn converge_runner_service_binaries(
     let Some(target) = entry.new_version.clone() else {
         return entry;
     };
+    if runner.kind != RunnerKind::Ssh {
+        return entry;
+    }
     progress::begin_step(&runner.id, progress::ConvergenceStep::ServiceBinaries);
-    let service_managed = runner.settings.service_managed;
     let observe_and_classify =
         |observe: &mut dyn FnMut(&str) -> Result<Vec<ServiceUnitObservation>>| {
             observe(&runner.id).map(|observations| {
@@ -200,7 +202,7 @@ pub(crate) fn converge_runner_service_binaries(
         };
     let mut services = match observe_and_classify(&mut *observe) {
         Ok(services) => services,
-        Err(error) if service_managed => vec![RunnerServiceBinaryEntry {
+        Err(error) => vec![RunnerServiceBinaryEntry {
             unit: crate::connection::runner_service_unit_name(),
             binary: String::new(),
             binary_version: None,
@@ -214,15 +216,8 @@ pub(crate) fn converge_runner_service_binaries(
             )),
             recovery_commands: Vec::new(),
         }],
-        Err(error) => {
-            entry.detail = format!(
-                "{}; runner service inventory unavailable: {}",
-                entry.detail, error.message
-            );
-            return entry;
-        }
     };
-    if service_managed && services.is_empty() {
+    if services.is_empty() {
         services.push(RunnerServiceBinaryEntry {
             unit: crate::connection::runner_service_unit_name(),
             binary: String::new(),
@@ -231,14 +226,15 @@ pub(crate) fn converge_runner_service_binaries(
             active_state: None,
             target_version: target.clone(),
             status: "unknown".to_string(),
-            reason: Some("runner is service-managed but its host unit was not found".to_string()),
+            reason: Some("the runner's host unit was not found".to_string()),
             recovery_commands: Vec::new(),
         });
     }
 
-    if let Some(unit) = services.first_mut().filter(|unit| {
-        entry.upgraded && service_managed && unit.status == "stale" && !unit.binary.is_empty()
-    }) {
+    if let Some(unit) = services
+        .first_mut()
+        .filter(|unit| entry.upgraded && unit.status == "stale" && !unit.binary.is_empty())
+    {
         match refresh(runner, &entry.homeboy_path) {
             ServiceRefreshOutcome::Refreshed {
                 admission_note,
@@ -530,11 +526,8 @@ mod tests {
         }
     }
 
-    fn runner(service_managed: bool) -> Runner {
-        let mut runner =
-            super::super::tests::ssh_runner("homeboy-lab", Some("/home/u/.local/bin/homeboy"));
-        runner.settings.service_managed = service_managed;
-        runner
+    fn runner() -> Runner {
+        super::super::tests::ssh_runner("homeboy-lab", Some("/home/u/.local/bin/homeboy"))
     }
 
     fn never_refresh(_: &Runner, _: &str) -> ServiceRefreshOutcome {
@@ -576,7 +569,7 @@ mod tests {
         .into_iter();
         let mut refreshed_paths = Vec::new();
         let entry = converge_runner_service_binaries(
-            &runner(true),
+            &runner(),
             converged_entry("homeboy-lab", "0.417.15"),
             &mut |_| Ok(observations.next().expect("observed at most twice")),
             &mut |runner, path| {
@@ -604,7 +597,7 @@ mod tests {
     #[test]
     fn deferred_restart_reports_the_unit_pending_with_its_restart_command() {
         let entry = converge_runner_service_binaries(
-            &runner(true),
+            &runner(),
             converged_entry("homeboy-lab", "0.417.15"),
             &mut |_| Ok(vec![unit(HOST_UNIT, "0.417.14")]),
             &mut |_, _| {
@@ -636,7 +629,7 @@ mod tests {
     #[test]
     fn refresh_that_does_not_converge_the_unit_stays_blocking() {
         let entry = converge_runner_service_binaries(
-            &runner(true),
+            &runner(),
             converged_entry("homeboy-lab", "0.417.15"),
             &mut |_| Ok(vec![unit(HOST_UNIT, "0.417.14")]),
             &mut |_, _| ServiceRefreshOutcome::Refreshed {
@@ -667,7 +660,7 @@ mod tests {
         ] {
             let mut observations = [vec![unit(HOST_UNIT, "0.417.14")], after].into_iter();
             let (updated, skipped) = converge_service_binaries_for_entries_with(
-                &[runner(true)],
+                &[runner()],
                 vec![converged_entry("homeboy-lab", "0.417.15")],
                 Vec::new(),
                 &mut |_| Ok(observations.next().expect("observed at most twice")),
@@ -690,9 +683,9 @@ mod tests {
     }
 
     #[test]
-    fn service_managed_runner_without_its_unit_is_not_converged() {
+    fn runner_without_its_unit_is_not_converged() {
         let entry = converge_runner_service_binaries(
-            &runner(true),
+            &runner(),
             converged_entry("homeboy-lab", "0.417.15"),
             &mut |_| Ok(Vec::new()),
             &mut never_refresh,
@@ -703,26 +696,14 @@ mod tests {
     }
 
     #[test]
-    fn inventory_failure_is_not_a_claim_for_unmanaged_runners() {
-        let entry = converge_runner_service_binaries(
-            &runner(false),
-            converged_entry("homeboy-lab", "0.417.15"),
-            &mut |_| Err(homeboy_core::error::Error::internal_unexpected("ssh down")),
-            &mut never_refresh,
-        );
-        assert!(entry.success);
-        assert!(entry.detail.contains("inventory unavailable: ssh down"));
-    }
-
-    #[test]
     fn entries_with_stale_services_move_from_converged_to_not_converged() {
-        let runners = vec![runner(false)];
+        let runners = vec![runner()];
         let (updated, skipped) = converge_service_binaries_for_entries_with(
             &runners,
             vec![converged_entry("homeboy-lab", "0.417.15")],
             Vec::new(),
             &mut |_| Ok(vec![unit(HOST_UNIT, "0.395.1")]),
-            &mut never_refresh,
+            &mut |_, _| ServiceRefreshOutcome::Deferred("busy".to_string()),
         );
         assert!(updated.is_empty());
         assert_eq!(skipped.len(), 1);
@@ -731,7 +712,7 @@ mod tests {
 
     #[test]
     fn failed_binary_convergence_does_not_touch_the_shared_service() {
-        let runner = runner(true);
+        let runner = runner();
         let failure = runner_upgrade_failure_entry(
             &runner.id,
             "/old/homeboy".to_string(),
@@ -759,7 +740,7 @@ mod tests {
     /// binary and every service binary against the target, read-only.
     #[test]
     fn check_reports_selected_and_service_binary_versions() {
-        let runner = runner(false);
+        let runner = runner();
         let mut probed = Vec::new();
         let check = check_runner_with(
             &runner,
@@ -790,7 +771,7 @@ mod tests {
     #[test]
     fn check_reports_a_stale_selected_binary() {
         let check = check_runner_with(
-            &runner(false),
+            &runner(),
             "0.417.15",
             &mut |_, _| Ok(Some("homeboy 0.417.14+bf3743f".to_string())),
             &mut |_| Ok(Vec::new()),

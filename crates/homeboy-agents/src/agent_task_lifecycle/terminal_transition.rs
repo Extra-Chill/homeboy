@@ -117,6 +117,8 @@ pub enum AgentTaskAdvance {
     CookWorkspace,
     /// Record baseline evidence without changing execution state or custody.
     CookBaseline,
+    /// Bind a run to its Cook without changing execution state or custody.
+    CookMembership,
     /// Record retry successors or recovery without changing execution state or
     /// custody.
     RetryLineage,
@@ -164,6 +166,7 @@ impl AgentTaskAdvance {
             Self::CookContinuation => "cook_continuation",
             Self::CookWorkspace => "cook_workspace",
             Self::CookBaseline => "cook_baseline",
+            Self::CookMembership => "cook_membership",
             Self::RetryLineage => "retry_lineage",
             Self::ExecutionPlacement => "execution_placement",
             Self::PromotionProgress => "promotion_progress",
@@ -271,6 +274,14 @@ impl AgentTaskAdvance {
         if prepared.cook_baseline() != stored.cook_baseline() && self != Self::CookBaseline {
             return Some("this transition cannot change the Cook baseline");
         }
+        if prepared.cook_membership() != stored.cook_membership()
+            && !matches!(
+                self,
+                Self::Submit | Self::CookMembership | Self::InheritExecutionSupervisor
+            )
+        {
+            return Some("this transition cannot change the Cook membership");
+        }
         if prepared.retry_lineage() != stored.retry_lineage()
             && !matches!(self, Self::Submit | Self::RetryLineage)
         {
@@ -347,6 +358,7 @@ impl AgentTaskAdvance {
             Self::CookContinuation
             | Self::CookWorkspace
             | Self::CookBaseline
+            | Self::CookMembership
             | Self::RetryLineage
             | Self::ExecutionPlacement
             | Self::PromotionProgress

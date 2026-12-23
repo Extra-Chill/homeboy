@@ -92,7 +92,6 @@ fn reason(store: &JobStore, id: Uuid) -> Value {
 #[test]
 fn unseen_gates_reserve_the_default_weight_and_wait_by_priority_then_arrival() {
     crate::test_support::with_isolated_home(|home| {
-        std::env::remove_var("HOMEBOY_LAB_GATE_RESERVE");
         std::env::set_var(
             crate::lab_capacity::GATE_HOST_SAMPLE_ENV,
             r#"{"cpus":32,"load_average_1m":4.0}"#,
@@ -128,6 +127,20 @@ fn unseen_gates_reserve_the_default_weight_and_wait_by_priority_then_arrival() {
         // 32 CPUs hold ten unseen 3-CPU gates, in arrival order; the rest wait.
         assert_eq!(admitted(&store), gates[..10].to_vec());
         assert_eq!(store.gate_capacity()["cpu_weight"]["reserved"], 30);
+        // A child recorded by a build with the reserved gate lane still loads
+        // and keeps its weight (#21105).
+        let path = home.path().join(crate::paths::OBSERVATION_DB_FILENAME);
+        let updated = rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE daemon_jobs SET body = json_set(body, '$.local_child.gate_slot', 0)
+                 WHERE job_id = ?1 AND json_type(body, '$.local_child') = 'object'",
+                [gates[0].to_string()],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+        let reopened = JobStore::open_without_reconciliation(path).unwrap();
+        assert_eq!(reopened.gate_capacity()["cpu_weight"]["reserved"], 30);
         assert_eq!(reason(&store, gates[10]), "gate_cpu_weight");
         for id in &gates[11..] {
             assert_eq!(reason(&store, *id), "gate_queue");
@@ -191,7 +204,6 @@ fn unseen_gates_reserve_the_default_weight_and_wait_by_priority_then_arrival() {
 #[test]
 fn lab_capacity_gate_weight_light_gate_admits_beside_heavy_gates_up_to_its_cap() {
     crate::test_support::with_isolated_home(|home| {
-        std::env::remove_var("HOMEBOY_LAB_GATE_RESERVE");
         std::env::remove_var(crate::lab_capacity::gate_weight::GATE_LIGHT_SLOTS_ENV);
         let store = JobStore::open_without_reconciliation(
             home.path().join(crate::paths::OBSERVATION_DB_FILENAME),

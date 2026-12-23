@@ -1053,8 +1053,8 @@ fn retry_lineage_does_not_require_force_after_continuation_only_cook_successors(
     };
     let fail = |run_id: &str, provider_executions: usize| {
         lifecycle_store
-            .mutate_record(run_id, |record| {
-                record.metadata["cook_id"] = json!("cook-without-recipe");
+            .rewrite_record_for_test(run_id, |record| {
+                record.set_cook_id_for_test("cook-without-recipe");
                 record.metadata["provider_executions"] =
                     json!(vec![json!({ "state": "succeeded" }); provider_executions]);
                 set_run_state(record, RunExecutionState::Failed);
@@ -1326,8 +1326,8 @@ fn terminal_cook_report_preserves_each_attempts_lifecycle_status() {
     }
     for (attempt, run_id) in [(1, first), (2, second)] {
         store
-            .mutate_record(run_id, |record| {
-                record.metadata["cook_id"] = json!(cook_id);
+            .rewrite_record_for_test(run_id, |record| {
+                record.set_cook_id_for_test(cook_id);
                 set_run_state(
                     record,
                     if attempt == 1 {

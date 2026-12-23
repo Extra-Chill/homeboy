@@ -257,22 +257,14 @@ Replace or clear the whole environment map:
         #[arg(long)]
         request: String,
     },
-    /// Connect to a runner by starting a loopback-only remote daemon and SSH tunnel
+    /// Attach to a runner host's daemon service through an SSH tunnel, installing the service when the host has none
     Connect {
         #[arg(long)]
         reason: Option<String>,
         /// Runner ID. Omit to select the only configured non-local runner.
         id: Option<String>,
-
-        /// Operator-confirm a live lease/PID/build adoption within the trusted remote SSH UID boundary; never stops or replaces a daemon
-        #[arg(long)]
-        adopt_live_lease: Option<String>,
-
-        /// Current remote daemon PID paired with --adopt-live-lease
-        #[arg(long)]
-        expected_live_pid: Option<u32>,
     },
-    /// Disconnect and reconnect a runner using the lease-safe lifecycle
+    /// Close and reopen a runner's tunnel and session; the runner's daemon keeps running
     Restart {
         id: Option<String>,
         #[arg(long)]
@@ -320,16 +312,12 @@ Replace or clear the whole environment map:
         #[arg(long)]
         attest_absent: bool,
     },
-    /// Close a runner tunnel and remove its persisted session state
+    /// Close a runner tunnel and remove its persisted session state; the runner's daemon and jobs keep running
     Disconnect {
         #[arg(long)]
         reason: Option<String>,
         /// Runner ID. Omit to select the only configured non-local runner.
         id: Option<String>,
-
-        /// Retire only this controller's matching local tunnel/session state after a read-only SSH probe proves zero active jobs; it never stops the remote daemon
-        #[arg(long)]
-        local_recovery: bool,
     },
     /// Build or select the Homeboy binary used for runner/Lab jobs
     RefreshHomeboy {

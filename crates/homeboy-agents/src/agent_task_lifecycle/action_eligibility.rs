@@ -37,7 +37,7 @@ fn project_action_eligibility(
     plan: Option<&AgentTaskPlan>,
     state: &CookRunState,
 ) -> ControlPlaneActionEligibilityReport {
-    if record.metadata.get("cook_id").is_some() && super::legal_actions(state).is_empty() {
+    if record.cook_id().is_some() && super::legal_actions(state).is_empty() {
         return ControlPlaneActionEligibilityReport {
             schema: CONTROL_PLANE_ACTION_ELIGIBILITY_SCHEMA.to_string(),
             run: RunId::new(&record.run_id).expect("validated durable run ID"),
@@ -251,11 +251,9 @@ fn resume_availability(
     if state.recoverable
         && record.runner_id().is_some()
         && record.runner_job_id().is_some()
-        && record.metadata["cook_id"].as_str().is_some()
+        && record.cook_id().is_some()
     {
-        let cook_id = record.metadata["cook_id"]
-            .as_str()
-            .expect("checked cook_id");
+        let cook_id = record.cook_id().expect("checked cook_id");
         return unavailable(format!(
             "candidate_recoverable holds an unpromoted candidate; resume only re-reads terminal evidence and cannot verify it: recover the cook with `homeboy agent-task recover {cook_id}`"
         ));
@@ -336,7 +334,7 @@ fn retry_availability(
     if state.fenced {
         return unavailable("Cook mission was cancelled; retries are not admitted");
     }
-    let terminal_cook = state.terminal && record.metadata["cook_id"].is_string();
+    let terminal_cook = state.terminal && record.cook_id().is_some();
     if !state.retryable && !terminal_cook {
         return unavailable("retry requires a failed, cancelled, or partial-failure run");
     }
@@ -350,7 +348,7 @@ fn retry_availability(
     if super::is_unmaterialized_cook_admission(record) {
         return unavailable(super::unmaterialized_cook_retry_error(record).message);
     }
-    if record.metadata["cook_id"].is_string() {
+    if record.cook_id().is_some() {
         let admission = super::AgentTaskLifecycleStore::from_environment().and_then(|store| {
             crate::agent_task_service::retry_admission_for_projection(&store, &record.run_id)
         });
@@ -933,7 +931,7 @@ mod tests {
     fn candidate_recoverable_cook_resume_names_recover() {
         let mut record = record(RunExecutionState::CandidateRecoverable);
         record.set_runner_binding_for_test(Some("runner-7"), Some("job-7"));
-        record.metadata["cook_id"] = serde_json::json!("cook-15732");
+        record.set_cook_id_for_test("cook-15732");
 
         let resume = lifecycle_action_eligibility(&record, None)
             .actions

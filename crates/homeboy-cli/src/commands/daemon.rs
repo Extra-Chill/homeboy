@@ -27,9 +27,6 @@ enum DaemonCommand {
     EnsureRunning {
         #[arg(long, default_value = daemon::DEFAULT_ADDR)]
         addr: String,
-        /// Controller-generated idempotency key for a replacement operation.
-        #[arg(long)]
-        replacement_operation_id: Option<String>,
     },
     /// Resolve and run the right daemon recovery from the current status report
     ///
@@ -325,14 +322,8 @@ pub struct DaemonArtifactGetOutput {
 
 pub fn run(args: DaemonArgs) -> CmdResult<DaemonOutput> {
     match args.command {
-        DaemonCommand::EnsureRunning {
-            addr,
-            replacement_operation_id,
-        } => Ok((
-            DaemonOutput::EnsureRunning(daemon::ensure_running_with_replacement_operation(
-                &addr,
-                replacement_operation_id.as_deref(),
-            )?),
+        DaemonCommand::EnsureRunning { addr } => Ok((
+            DaemonOutput::EnsureRunning(daemon::ensure_running(&addr)?),
             0,
         )),
         DaemonCommand::Recover { attest_absent, .. } if !attest_absent.is_empty() => Ok((

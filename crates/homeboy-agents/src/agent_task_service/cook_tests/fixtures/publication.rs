@@ -960,9 +960,8 @@ pub(super) fn record_tracked_promotion_continuation_in_stores(
     )
     .unwrap();
     lifecycle_store
-        .mutate_record(&options.identity.initial_run_id, |record| {
-            record.metadata["cook_id"] = serde_json::json!(options.identity.cook_id);
-            record.metadata["cook_attempt"] = serde_json::json!(1);
+        .rewrite_record_for_test(&options.identity.initial_run_id, |record| {
+            record.set_cook_membership_for_test(&options.identity.cook_id, 1);
             true
         })
         .unwrap();

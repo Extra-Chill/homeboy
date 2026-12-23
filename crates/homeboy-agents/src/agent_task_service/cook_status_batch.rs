@@ -10,7 +10,6 @@ use std::collections::{BTreeMap, HashMap};
 
 use homeboy_core::Result;
 use serde::Serialize;
-use serde_json::Value;
 
 use super::{
     cook_recovery_command_prefix_for_record, cook_recovery_command_with_prefix, CookDelivery,
@@ -99,7 +98,8 @@ pub fn cook_status_batch_in_store(
             records
                 .iter()
                 .filter(|record| {
-                    cook_id(record)
+                    record
+                        .cook_id()
                         .and_then(|id| latest.get(id))
                         .is_some_and(|latest| std::ptr::eq(*latest, *record))
                 })
@@ -133,29 +133,17 @@ pub fn cook_status_batch_in_store(
     })
 }
 
-fn cook_id(record: &AgentTaskRunRecord) -> Option<&str> {
-    record.metadata.get("cook_id").and_then(Value::as_str)
-}
-
-fn cook_attempt(record: &AgentTaskRunRecord) -> u64 {
-    record
-        .metadata
-        .get("cook_attempt")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-}
-
 /// Each Cook's latest attempt: the highest attempt number, then the latest
 /// submission.
 fn latest_attempt_per_cook(records: &[AgentTaskRunRecord]) -> BTreeMap<&str, &AgentTaskRunRecord> {
     let mut latest: BTreeMap<&str, &AgentTaskRunRecord> = BTreeMap::new();
     for record in records {
-        let Some(cook_id) = cook_id(record) else {
+        let Some(cook_id) = record.cook_id() else {
             continue;
         };
         let newer = latest.get(cook_id).is_none_or(|current| {
-            (cook_attempt(record), &record.submitted_at)
-                > (cook_attempt(current), &current.submitted_at)
+            (record.cook_attempt(), &record.submitted_at)
+                > (current.cook_attempt(), &current.submitted_at)
         });
         if newer {
             latest.insert(cook_id, record);
@@ -177,7 +165,7 @@ impl CookStatusRow {
             .as_ref()
             .and_then(CookDelivery::pr_url)
             .map(str::to_string);
-        let cook_id = cook_id(record).unwrap_or(&record.run_id).to_string();
+        let cook_id = record.cook_id().unwrap_or(&record.run_id).to_string();
         let command = |args: &[&str]| {
             cook_recovery_command_with_prefix(
                 &cook_recovery_command_prefix_for_record(record),

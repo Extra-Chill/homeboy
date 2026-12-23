@@ -91,7 +91,7 @@ pub(crate) fn friction(store: &ObservationStore, args: RunsFrictionArgs) -> CmdR
     for run in &runs {
         let cook_id = run
             .metadata_json
-            .pointer("/agent_task_run/metadata/cook_id")
+            .pointer("/agent_task_run/cook_membership/cook_id")
             .and_then(Value::as_str)
             .unwrap_or(&run.id);
         cook_aliases.insert(run.id.clone(), cook_id.to_string());

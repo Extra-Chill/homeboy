@@ -47,39 +47,12 @@ pub fn observe(limit: Option<usize>) -> LabCapacity {
     }
 }
 
-/// Reserve the last CPUs, leaving at least one for steps.
-/// Oversized requests are clamped to preserve step progress.
-/// Unset, invalid, or zero requests reserve no CPUs.
-pub fn gate_reserve(allowed: &[usize]) -> Vec<usize> {
-    let requested = std::env::var("HOMEBOY_LAB_GATE_RESERVE")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
-    let count = requested.min(allowed.len().saturating_sub(1));
-    allowed[allowed.len() - count..].to_vec()
-}
-
-/// Gate concurrency is independent of CPU count; an empty reserve disables it.
-pub fn gate_slots(reserve: &[usize]) -> usize {
-    std::env::var("HOMEBOY_LAB_GATE_SLOTS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(1)
-        .max(1)
-        .min(reserve.len())
-}
-
-/// A gate always pins to its slot's disjoint share, even with just one slot.
-pub fn gate_cpu_slice(reserve: &[usize], slot: usize) -> Vec<usize> {
-    cpu_share(reserve, Some(gate_slots(reserve)), slot, true).unwrap_or_default()
-}
-
 /// The CPUs a host-wide local gate in `slot` may use: one of `slots` equal,
 /// disjoint shares of `allowed`. Gates of Cooks run with `--placement local`
 /// on a Lab host otherwise inherit every CPU and size their tooling to the
 /// whole machine (#18833). `None` when the share would already be every CPU.
 pub fn local_gate_cpu_slice(allowed: &[usize], slots: usize, slot: usize) -> Option<Vec<usize>> {
-    cpu_share(allowed, Some(slots.max(1)), slot, false)
+    cpu_slice(allowed, Some(slots.max(1)), slot)
 }
 
 /// Direct runner executions are the gate lane; workflow steps use step permits.
@@ -89,28 +62,10 @@ pub fn is_gate(job: &crate::api_jobs::Job) -> bool {
         .is_some_and(|projection| projection.kind == "runner.exec")
 }
 
-/// Gates are judged by the same pressure predicate as Cook steps, then by
-/// their reserved slots. A lane that bypasses pressure the other lane waits on
-/// keeps the host above it and starves the waiter indefinitely (#19204).
-pub fn gate_admission_reason(
-    pressure: &crate::runner_pressure::RunnerPressure,
-    thresholds: &crate::runner_pressure::PressureThresholds,
-    active: usize,
-    slots: usize,
-) -> Option<String> {
-    if pressure.above(thresholds) {
-        Some("pressure".into())
-    } else if active >= slots {
-        Some("gate_slot".into())
-    } else {
-        None
-    }
-}
-
 /// Readiness jobs ([`crate::runner_pressure::READINESS_ADMISSION_CLASS`]) a
-/// runner holds at once. They never run the gate command, so they bypass full
-/// gate slots, runner job capacity, CPU weight and bulk CPU/IO pressure; this
-/// small bound keeps the lane itself from overloading the host (#20123).
+/// runner holds at once. They never run the gate command, so they bypass
+/// runner job capacity, CPU weight and bulk CPU/IO pressure; this small bound
+/// keeps the lane itself from overloading the host (#20123).
 pub const READINESS_LANE_SLOTS: usize = 2;
 
 /// A readiness job waits for one of the [`READINESS_LANE_SLOTS`].
@@ -1052,31 +1007,13 @@ impl Drop for StepPermit {
 /// CPU count (`nproc`, test runners, `make -j`) then fit their share. No
 /// limit, or a share that would cover every CPU, leaves the step unpinned.
 pub fn cpu_slice(allowed: &[usize], limit: Option<usize>, slot: usize) -> Option<Vec<usize>> {
-    let reserved = gate_reserve(allowed).len();
-    cpu_share(
-        &allowed[..allowed.len() - reserved],
-        limit,
-        slot,
-        reserved > 0,
-    )
-}
-
-fn cpu_share(
-    allowed: &[usize],
-    limit: Option<usize>,
-    slot: usize,
-    pin_full: bool,
-) -> Option<Vec<usize>> {
     if allowed.is_empty() {
         return None;
-    }
-    if pin_full && limit.unwrap_or(1) <= 1 {
-        return Some(allowed.to_vec());
     }
     let limit = limit.filter(|limit| *limit > 1)?;
     let width = (allowed.len() / limit).max(1);
     if width >= allowed.len() {
-        return pin_full.then(|| allowed.to_vec());
+        return None;
     }
     let start = (slot % limit) * width % allowed.len();
     Some(allowed[start..(start + width).min(allowed.len())].to_vec())
@@ -1879,28 +1816,9 @@ mod tests {
     fn pinned_child_nproc_reports_its_slice() {
         crate::test_support::with_isolated_home(|_| {
             let allowed = allowed_cpus();
-            let mut slices = cpu_slice(&allowed, Some(2), 1)
+            let slices = cpu_slice(&allowed, Some(2), 1)
                 .into_iter()
-                .chain(local_gate_cpu_slice(&allowed, 2, 1))
-                .collect::<Vec<_>>();
-            if allowed.len() >= 5 {
-                std::env::set_var("HOMEBOY_LAB_GATE_RESERVE", "4");
-                let reserve = gate_reserve(&allowed);
-                assert_eq!(gate_slots(&reserve), 1);
-                std::env::set_var("HOMEBOY_LAB_GATE_SLOTS", "0");
-                assert_eq!(gate_slots(&reserve), 1);
-                std::env::set_var("HOMEBOY_LAB_GATE_SLOTS", "99");
-                assert_eq!(gate_slots(&reserve), 4);
-                std::env::set_var("HOMEBOY_LAB_GATE_SLOTS", "2");
-                let first = gate_cpu_slice(&reserve, 0);
-                let second = gate_cpu_slice(&reserve, 1);
-                assert_eq!(first.len(), 2);
-                assert_eq!(second.len(), 2);
-                assert!(first.iter().all(|cpu| !second.contains(cpu)));
-                slices.extend([first, second]);
-                std::env::remove_var("HOMEBOY_LAB_GATE_RESERVE");
-                std::env::remove_var("HOMEBOY_LAB_GATE_SLOTS");
-            }
+                .chain(local_gate_cpu_slice(&allowed, 2, 1));
             for slice in slices {
                 let mut command = std::process::Command::new("sh");
                 command.args(["-c", "nproc"]);
@@ -1912,22 +1830,6 @@ mod tests {
                     slice.len().to_string()
                 );
             }
-        });
-    }
-
-    #[test]
-    fn reserve_excludes_cpus_even_without_a_step_limit() {
-        crate::test_support::with_isolated_home(|_| {
-            std::env::set_var("HOMEBOY_LAB_GATE_RESERVE", "2");
-            let allowed = vec![1, 3, 5, 7, 9];
-            for limit in [None, Some(1), Some(2), Some(16)] {
-                for slot in 0..16 {
-                    let slice = cpu_slice(&allowed, limit, slot).unwrap();
-                    assert!(!slice.is_empty());
-                    assert!(slice.iter().all(|cpu| ![7, 9].contains(cpu)));
-                }
-            }
-            std::env::remove_var("HOMEBOY_LAB_GATE_RESERVE");
         });
     }
 

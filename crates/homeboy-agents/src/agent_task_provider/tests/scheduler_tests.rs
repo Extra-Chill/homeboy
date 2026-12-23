@@ -557,13 +557,15 @@ fn scheduler_rotates_from_an_incapable_plan_level_primary_to_a_capable_fallback(
 
 #[test]
 fn policy_denial_prose_without_a_declared_structured_path_is_not_reclassified() {
-    let command = format!(
-        "node {}",
-        script("process.stdout.write(JSON.stringify({status:'failed',summary:'permission policy denied external_directory /state/provider-evidence/files/abc/input'}));")
-    );
-    let (mut request, provider) = request("task-evidence-policy-prose", command);
-    request.executor.config = json!({"evidence_inputs":[{"path":"/state/provider-evidence/files/abc/input","read_only":true}]});
-    let outcome = run_provider_command(&request, &provider, None);
+    let path = "/state/provider-evidence/files/abc/input";
+    let prose = format!("permission policy denied external_directory {path}");
+    let fake = FakePi::new(&FakePi::answer(&prose));
+    let mut request = fake.request("task-evidence-policy-prose");
+    // Add to the config: replacing it drops the fake's `command`, and the
+    // fallback is whatever real `pi` is on PATH.
+    request.executor.config["evidence_inputs"] = json!([{"path": path, "read_only": true}]);
+    let outcome = run_provider_command(&request, &fake.provider(), None);
+    assert!(format!("{outcome:?}").contains(&prose), "{outcome:?}");
     assert_ne!(
         outcome.failure_classification,
         Some(AgentTaskFailureClassification::PolicyDenied)

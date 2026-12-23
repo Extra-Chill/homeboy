@@ -79,7 +79,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
     let durable_read = agent_task_lifecycle::exact_durable_local_read_in_store(&store, run_id)?;
     let record = durable_read.record;
-    let cook_id = record.metadata["cook_id"].as_str().unwrap_or(&args.run_id);
+    let cook_id = record.cook_id().unwrap_or(&args.run_id);
     let feedback =
         homeboy::agents::agent_task_feedback::CookFeedbackStore::from_current_data_root()?
             .status_value(cook_id)?;
@@ -88,11 +88,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     let local = homeboy::core::local_gate_admission::snapshot().unwrap_or_default();
     let admission_wait = homeboy::core::local_gate_admission::waiting_cook(
         &local,
-        &[
-            &args.run_id,
-            &record.run_id,
-            record.metadata["cook_id"].as_str().unwrap_or(""),
-        ],
+        &[&args.run_id, &record.run_id, record.cook_id().unwrap_or("")],
     )
     .or_else(|| {
         recovery_attempt
@@ -442,7 +438,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         .and_then(|decision| decision.runner.as_ref())
         .map(|runner| runner.runner_id.as_str())
         .or_else(|| record.runner_id());
-    let lab_cook = record.metadata["cook_id"].is_string()
+    let lab_cook = record.cook_id().is_some()
         && decision.as_ref().is_some_and(|decision| {
             decision.selected == homeboy_lab_contract::EffectiveExecutionPlacement::Lab
         });
@@ -477,7 +473,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     } else if lab_staging_root_cause(&record).is_some() {
         vec![format!(
             "homeboy agent-task retry {}",
-            posix_quote_arg(record.metadata["cook_id"].as_str().unwrap_or(run_id))
+            posix_quote_arg(record.cook_id().unwrap_or(run_id))
         )]
     } else {
         next_commands
@@ -790,12 +786,7 @@ fn attach_gate_hold_cause(value: &mut Value, record: &AgentTaskRunRecord) {
 }
 
 fn attach_steers(value: &mut Value, record: &AgentTaskRunRecord) {
-    super::super::feedback::attach_steers(
-        value,
-        record.metadata["cook_id"]
-            .as_str()
-            .unwrap_or(&record.run_id),
-    );
+    super::super::feedback::attach_steers(value, record.cook_id().unwrap_or(&record.run_id));
 }
 
 const UNCLASSIFIED_ROOT_CAUSE: &str = "internal.unexpected";
@@ -1088,9 +1079,7 @@ fn summarize_failed_gates(value: &mut Value, record: &AgentTaskRunRecord) {
         .replace('_', " ");
     let mut lines = vec![format!(
         "Cook {}: {} ({reason})",
-        record.metadata["cook_id"]
-            .as_str()
-            .unwrap_or(&record.run_id),
+        record.cook_id().unwrap_or(&record.run_id),
         value["state"].as_str().unwrap_or("unknown"),
     )];
     for (index, gate) in value["gates"].as_array().into_iter().flatten().enumerate() {
@@ -1359,9 +1348,7 @@ pub(super) fn attach_cook_completion(value: &mut Value, record: &AgentTaskRunRec
         return;
     };
     let selected_candidate = record
-        .metadata
-        .get("cook_id")
-        .and_then(Value::as_str)
+        .cook_id()
         .and_then(|cook_id| agent_task_service::select_cook_candidate(cook_id).ok())
         .and_then(|selection| serde_json::to_value(selection).ok());
     let finalization_requested = recipe.finalization["no_finalize"] != true;
@@ -1958,7 +1945,7 @@ pub(super) fn current_lifecycle_next_actions(
         )
         .with_kind(CommandNextActionKind::Show),
     ];
-    let Some(cook_id) = record.metadata.get("cook_id").and_then(Value::as_str) else {
+    let Some(cook_id) = record.cook_id() else {
         return actions;
     };
     let Some(status) = current_lifecycle_status(record) else {
@@ -2105,7 +2092,7 @@ pub(super) fn retry_replay_action(record: &AgentTaskRunRecord) -> RetryReplayAct
     let runner_id = decision_lab_runner
         .or_else(|| record.runner_id())
         .filter(|id| !id.trim().is_empty());
-    let cook_owned = record.metadata["cook_id"].is_string();
+    let cook_owned = record.cook_id().is_some();
     let local_owner = match runner_id {
         Some(runner_id) => json!({ "placement": "runner", "runner_id": runner_id }),
         // Even when policy allows an override, replay is not that override.
@@ -2130,7 +2117,7 @@ pub(super) fn retry_replay_action(record: &AgentTaskRunRecord) -> RetryReplayAct
     let has_generic_lab_replay = plan.metadata.get("generic_lab_command_replay").is_some();
     // Cook-owned retries stay on the controller lifecycle. Lab routing makes
     // the same Cook-first decision before it considers generic replay.
-    if record.metadata["cook_id"].is_string() && has_generic_lab_replay {
+    if record.cook_id().is_some() && has_generic_lab_replay {
         return RetryReplayAction::unavailable(
             local_owner,
             "Cook-owned generic Lab replay must continue through the controller Cook lifecycle",

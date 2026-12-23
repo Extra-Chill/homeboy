@@ -4,6 +4,29 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.11] - 2026-12-23
+
+### Changed
+- delete the unused reserved-CPU gate lane
+
+## [0.565.10] - 2026-12-23
+
+### Changed
+- Cook identity as typed run fields
+- run every SSH runner as a host service
+
+## [0.565.9] - 2026-12-23
+
+### Changed
+- stop adopting controller jobs without a scope
+
+### Fixed
+- kill a descendant adopted after the kill deadline
+- stop rewriting the lease file on every request
+- size unseen gates by measured demand and honor priority
+- keep the destination worktree consistent when a Cook publishes its branch
+- settle gate runs that have no daemon job
+
 ## [0.565.8] - 2026-12-22
 
 ### Fixed

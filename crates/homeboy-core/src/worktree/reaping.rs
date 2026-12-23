@@ -36,7 +36,7 @@ pub fn append_reaping_audit_in_root(
         if let Some(run) = store.get_run(run_id)? {
             if let Some(cook_id) = run
                 .metadata_json
-                .pointer("/agent_task_run/metadata/cook_id")
+                .pointer("/agent_task_run/cook_membership/cook_id")
                 .and_then(serde_json::Value::as_str)
             {
                 let reference = format!("refs/homeboy/candidates/{cook_id}");

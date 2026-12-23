@@ -400,7 +400,7 @@ fn ensure_cook_attempt_index(
             )
         })?;
     let record = lifecycle_store.read_record(run_id)?;
-    if let Some(cook_id) = record.metadata.get("cook_id").and_then(Value::as_str) {
+    if let Some(cook_id) = record.cook_id() {
         if cook_id != recipe.cook_id {
             return Err(Error::validation_invalid_argument(
                 "cook_id",
@@ -410,8 +410,8 @@ fn ensure_cook_attempt_index(
             ));
         }
     }
-    if let Some(recorded_attempt) = record.metadata.get("cook_attempt").and_then(Value::as_u64) {
-        if recorded_attempt != u64::from(attempt.attempt) {
+    if let Some(recorded_attempt) = record.cook_attempt() {
+        if recorded_attempt != attempt.attempt {
             return Err(Error::validation_invalid_argument(
                 "cook_attempt",
                 "durable run record belongs to a different Cook attempt",
@@ -1912,40 +1912,30 @@ mod tests {
     }
 
     /// #16368: an attempt resolves its Cook from its own identity and reads
-    /// only that Cook's recipe, whether it is a control-plane retry stamped
-    /// with `cook_id`, a legacy `retry-<uuid>` the store repair stamps from its
-    /// recipe, or a structural run id that has no record yet.
+    /// only that Cook's recipe, whether it is a control-plane retry whose
+    /// record names its Cook or a structural run id that has no record yet.
     #[test]
     fn attempt_recipe_lookup_reads_only_the_owning_recipe() {
         let context = homeboy_core::test_support::HermeticTestContext::new();
         let recipe_store = CookRecipeStore::new(context.path_roots());
         let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
-        let legacy = ("legacy-cook", "retry-6a1f1f0e-legacy");
         let stamped = ("stamped-cook", "retry-9b2c2a1d-stamped");
         let structural = ("structural-cook", "structural-cook-attempt-1-abcd1234");
-        for (cook_id, run_id) in [legacy, stamped, structural] {
+        for (cook_id, run_id) in [stamped, structural] {
             recipe_store
                 .persist_recipe(&recipe(cook_id, run_id, plan(cook_id, "lookup")))
                 .expect("persist recipe");
         }
-        for (cook_id, run_id) in [legacy, stamped] {
-            lifecycle_store
-                .submit_plan_with_runtime_admission(&plan(cook_id, "lookup"), run_id, |_| {
-                    Ok(serde_json::json!({}))
-                })
-                .expect("submit attempt");
-        }
         lifecycle_store
-            .record_metadata_value(stamped.1, "cook_id", serde_json::json!(stamped.0))
-            .expect("stamp control-plane retry");
-        assert!(lifecycle_store.read_record(legacy.1).unwrap().metadata["cook_id"].is_null());
-        // The store as builds before the Cook-owner repair left it.
-        rusqlite::Connection::open(lifecycle_store.observation_db_path())
-            .unwrap()
-            .pragma_update(None, "user_version", 2)
-            .unwrap();
+            .submit_plan_with_runtime_admission(&plan(stamped.0, "lookup"), stamped.1, |_| {
+                Ok(serde_json::json!({}))
+            })
+            .expect("submit attempt");
+        lifecycle_store
+            .advance_cook_owner(stamped.1, stamped.0)
+            .expect("name the owning Cook");
 
-        for (cook_id, run_id) in [legacy, stamped, structural] {
+        for (cook_id, run_id) in [stamped, structural] {
             super::super::cook_recipe::RECIPE_READS.with(|reads| reads.set(0));
             let found = recipe_store
                 .load_recipe_for_attempt(run_id, None)
@@ -1958,10 +1948,6 @@ mod tests {
                 "{run_id}"
             );
         }
-        assert_eq!(
-            lifecycle_store.read_record(legacy.1).unwrap().metadata["cook_id"],
-            legacy.0
-        );
         // Declaring an attempt whose record already exists stamps its owner,
         // so a non-structural id resolves without any scan.
         let declared = "retry-declared";

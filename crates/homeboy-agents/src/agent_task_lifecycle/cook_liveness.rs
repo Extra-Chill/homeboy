@@ -307,9 +307,7 @@ pub fn cook_continuation_stall_at(
         return None;
     };
     let cook_id = record
-        .metadata
-        .get("cook_id")
-        .and_then(Value::as_str)
+        .cook_id()
         .filter(|id| !id.is_empty())
         .unwrap_or(&record.run_id);
     let next_action = format!("homeboy agent-task recover {cook_id}");
