@@ -52,10 +52,20 @@ pub struct ProviderActivitySnapshot {
     pub last_activity: String,
     pub last_activity_at: Option<chrono::DateTime<chrono::Utc>>,
     pub last_tool_call: Option<String>,
+    /// The longest-running tool call that has not finished.
+    pub tool_in_flight: Option<ToolCallInFlight>,
     pub tool_call_count: u64,
     pub turn_count: u64,
     pub files_changed: Option<usize>,
     pub phase_elapsed_ms: std::collections::BTreeMap<String, u64>,
+}
+
+/// Records when the call started, not its age: status works the age out when
+/// it is read, so it keeps growing while the provider is silent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallInFlight {
+    pub call: String,
+    pub started_at: chrono::DateTime<chrono::Utc>,
 }
 
 pub const AGENT_TASK_RECORD_HEALTH_SCHEMA: &str = "homeboy/agent-task-record-health/v1";
