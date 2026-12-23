@@ -1470,7 +1470,10 @@ impl<'a> CookDeliveryContext<'a, '_> {
             code,
             CookDeliveryBlockerCode::ReviewMissing | CookDeliveryBlockerCode::Environment
         )
-        .then(|| format!("homeboy agent-task recover {}", self.cook_id));
+        .then(|| match error.details["next_action"].as_str() {
+            Some(action) => action.to_string(),
+            None => format!("homeboy agent-task recover {}", self.cook_id),
+        });
         let blocker =
             CookDeliveryBlocker::from_target_move(&error).unwrap_or_else(|| CookDeliveryBlocker {
                 code,

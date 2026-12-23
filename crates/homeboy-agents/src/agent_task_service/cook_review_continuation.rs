@@ -74,6 +74,11 @@ fn run_review_continuation(
     ) {
         return Ok(true);
     }
+    // A read-only turn cannot restore what a stopped agent left broken, so it
+    // must not vouch for that candidate (#21118).
+    if super::cook::unconfirmed_timeout_candidate(&aggregate).is_some() {
+        return Ok(false);
+    }
     let plan = lifecycle_store.read_controller_plan(run_id)?;
     let selected = aggregate
         .selected_outcome()

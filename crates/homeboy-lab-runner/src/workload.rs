@@ -2,7 +2,7 @@ use homeboy_agents::agent_task_dispatch_service::ResolvedAgentTaskProviderPolicy
 use homeboy_agents::agent_task_gate::VerifyGateOptions;
 use homeboy_agents::agent_task_scheduler::AgentTaskPlan;
 use homeboy_agents::agent_task_timeout::{
-    effective_provider_max_timeout_ms, effective_provider_timeout_ms,
+    effective_provider_max_timeout_ms, effective_provider_timeout_ms, PROVIDER_RESUME_TURN_MS,
 };
 use homeboy_core::error::{Error, Result};
 use homeboy_core::lab_contract::{
@@ -256,12 +256,14 @@ fn agent_task_wait_budget_ms(
                     ),
                     task.limits.max_timeout_ms,
                 )
+                .saturating_add(PROVIDER_RESUME_TURN_MS)
             })
             .fold(0, u64::saturating_add),
         None => effective_provider_max_timeout_ms(
             effective_provider_timeout_ms(command_provider_timeout_ms(args), None),
             None,
-        ),
+        )
+        .saturating_add(PROVIDER_RESUME_TURN_MS),
     };
     Some(provider_ms.saturating_add(gate_budget_ms))
 }
@@ -1552,7 +1554,7 @@ mod tests {
 
         assert_eq!(
             agent_task.wait_budget_ms,
-            Some(3 * 30 * 60 * 1_000 + 600 * 1_000)
+            Some(3 * 30 * 60 * 1_000 + PROVIDER_RESUME_TURN_MS + 600 * 1_000)
         );
     }
 
@@ -1583,6 +1585,7 @@ mod tests {
                 .wait_budget_ms,
             Some(
                 DEFAULT_PROVIDER_TIMEOUT_MS * DEFAULT_PROVIDER_TIMEOUT_EXTENSION_FACTOR
+                    + PROVIDER_RESUME_TURN_MS
                     + 600 * 1_000
             ),
             "a plan-less cook keeps the default provider extension cap plus its gate budget"
@@ -1593,7 +1596,10 @@ mod tests {
             lab_runner_workload_agent_task_from_command(&dispatch_args, Some("dispatch-run"), None)
                 .expect("dispatch workload contract")
                 .wait_budget_ms,
-            Some(DEFAULT_PROVIDER_TIMEOUT_MS * DEFAULT_PROVIDER_TIMEOUT_EXTENSION_FACTOR),
+            Some(
+                DEFAULT_PROVIDER_TIMEOUT_MS * DEFAULT_PROVIDER_TIMEOUT_EXTENSION_FACTOR
+                    + PROVIDER_RESUME_TURN_MS
+            ),
             "a plan-less dispatch keeps the default provider extension cap"
         );
     }
@@ -1617,7 +1623,7 @@ mod tests {
             lab_runner_workload_agent_task_from_command(&args, Some("cook-run"), None)
                 .expect("cook workload contract")
                 .wait_budget_ms,
-            Some(3 * 1_800_000 + 600 * 1_000)
+            Some(3 * 1_800_000 + PROVIDER_RESUME_TURN_MS + 600 * 1_000)
         );
     }
 

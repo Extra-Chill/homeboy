@@ -37,6 +37,11 @@ pub const PROVIDER_TIMEOUT_EXTENSION_STEP_MS: u64 = 600_000;
 /// window). Anything staler would be about to stall out anyway.
 pub const PROVIDER_TIMEOUT_EXTENSION_RECENT_PROGRESS_MS: u64 = 120_000;
 
+/// Bound for one turn that resumes a settled provider session: restating
+/// omitted outputs, or confirming the diff of a session stopped at its deadline.
+/// It runs after the provider's wall-clock budget.
+pub const PROVIDER_RESUME_TURN_MS: u64 = 300_000;
+
 /// The hard ceiling a provider's wall-clock budget can be extended to.
 ///
 /// `base_timeout_ms` is the already-resolved per-attempt budget. An explicit

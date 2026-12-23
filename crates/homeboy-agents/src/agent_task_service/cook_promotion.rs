@@ -3245,6 +3245,13 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
                 Ok(record) => supplied_review_form_from_metadata(&record.metadata, run_or_cook_id)?,
                 Err(_) => None,
             };
+            if supplied.is_none() {
+                super::cook::refuse_unconfirmed_timeout_candidate(
+                    lifecycle_store,
+                    &options.identity.cook_id,
+                    run_or_cook_id,
+                )?;
+            }
             return finalize(
                 run_or_cook_id,
                 options,
@@ -3430,6 +3437,24 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
         matches!(scope, RecoveryScope::OperatorAccepted(_)),
     )?;
     let promotion = &proof.promotion;
+    // An operator who names the publication has read the diff; a moved-target
+    // re-verification continues a publication that already passed this check.
+    if reverification.is_none()
+        && request.title.is_none()
+        && request.review_form.is_none()
+        && request.evidence.is_none()
+        && supplied_review_form_from_metadata(
+            &lifecycle_store.read_record(&run_id)?.metadata,
+            &run_id,
+        )?
+        .is_none()
+    {
+        super::cook::refuse_unconfirmed_timeout_candidate(
+            lifecycle_store,
+            &recipe.cook_id,
+            &run_id,
+        )?;
+    }
     let mut options = super::cook_recipe::reconstruct_options_without_dispatcher(&recipe)?;
     use crate::agent_task_finalization::PublicationReverificationSkip;
     let reverification_skip = if let Some(blocker) = target_blocker {
