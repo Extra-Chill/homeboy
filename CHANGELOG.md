@@ -4,6 +4,16 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.566.5] - 2026-12-24
+
+### Changed
+- take the run resource's state and phase from the run projection
+
+### Fixed
+- end a cancelled step's runner wait promptly; merge service tests
+- no needs-attention alert for an attempt that has a successor
+- log the daemon's own resource use and slow requests
+
 ## [0.566.4] - 2026-12-24
 
 ### Changed
