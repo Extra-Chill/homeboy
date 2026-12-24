@@ -104,15 +104,6 @@ impl RunStatus {
         !matches!(self, Self::Running)
     }
 
-    /// Whether the record settled without the observed work being proven here.
-    ///
-    /// `HandedOff` is terminal but its outcome lives on a remote run, so a
-    /// reader must be told where to look rather than reading terminality as a
-    /// verdict.
-    pub fn defers_outcome_to_a_remote_run(self) -> bool {
-        matches!(self, Self::HandedOff)
-    }
-
     /// The control-plane state of an observation run with this status. The
     /// one mapping every projection reads: the control-plane run resource and
     /// activity both derive from it, so a run cannot be terminal in one view
@@ -189,26 +180,9 @@ mod tests {
         assert_eq!(RunStatus::from_label("something-else"), None);
     }
 
-    /// A handoff is settled locally but proves nothing locally. Both halves of
-    /// that statement have to be readable, or a consumer will pick one and be
-    /// wrong: treat it as open (phantom) or treat it as a pass (false proof).
+    /// A handoff is settled locally; treating it as open leaves a phantom run.
     #[test]
-    fn handed_off_is_terminal_but_defers_its_outcome() {
+    fn handed_off_is_terminal() {
         assert!(RunStatus::HandedOff.is_terminal());
-        assert!(RunStatus::HandedOff.defers_outcome_to_a_remote_run());
-
-        for status in [
-            RunStatus::Running,
-            RunStatus::Pass,
-            RunStatus::Fail,
-            RunStatus::Error,
-            RunStatus::Skipped,
-            RunStatus::Stale,
-        ] {
-            assert!(
-                !status.defers_outcome_to_a_remote_run(),
-                "{status:?} owns its own outcome"
-            );
-        }
     }
 }

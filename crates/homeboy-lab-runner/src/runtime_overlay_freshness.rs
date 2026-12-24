@@ -374,6 +374,7 @@ mod tests {
 
     use chrono::{Duration, Utc};
 
+    use homeboy_core::materialization_currency::Currency;
     use homeboy_core::server::RunnerSettings;
 
     use super::{
@@ -516,8 +517,7 @@ mod tests {
             provenance.status,
             RuntimeOverlayBuildStatus::UnknownProbeFailed
         );
-        assert!(provenance.currency.is_unknown());
-        assert!(!provenance.currency.is_current());
+        assert!(matches!(provenance.currency, Currency::Unknown { .. }));
         assert!(provenance.source_sha.is_none());
         assert!(provenance.built_from_sha.is_none());
         assert!(provenance.commits_behind.is_none());

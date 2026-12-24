@@ -727,7 +727,7 @@ fn labeled_run(id: &str, command: &str, metadata: Value) -> RunRecord {
 }
 
 #[test]
-fn match_run_label_resolves_label_from_command_id_and_metadata() {
+fn run_matches_label_resolves_label_from_command_id_and_metadata() {
     let cases = [
         ("persisted-id", "", serde_json::json!(null)),
         (
@@ -802,14 +802,17 @@ fn match_run_label_resolves_label_from_command_id_and_metadata() {
 
     for (index, (label, _, _)) in cases.iter().enumerate() {
         assert_eq!(
-            match_run_label(&runs, label).map(|run| run.id),
-            Some(runs[index].id.clone()),
+            runs.iter()
+                .position(|run| run_lookup::run_matches_label(run, label)),
+            Some(index),
             "label source `{label}` should resolve"
         );
     }
 
     // An unknown label matches nothing.
-    assert!(match_run_label(&runs, "nope").is_none());
+    assert!(!runs
+        .iter()
+        .any(|run| run_lookup::run_matches_label(run, "nope")));
 }
 
 #[test]

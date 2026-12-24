@@ -305,75 +305,6 @@ impl ArtifactManifest {
     }
 }
 
-impl ArtifactManifestEntry {
-    pub(crate) fn to_artifact_contract(
-        &self,
-    ) -> Result<crate::artifact_contract::ArtifactContract> {
-        validate_entry_shape(self)?;
-        let mut extra = std::collections::BTreeMap::new();
-        if let Some(id) = &self.id {
-            extra.insert("id".to_string(), Value::String(id.clone()));
-        }
-        // Optional structured fields all serialize into `extra` through the same
-        // to_value + map_err plumbing, so funnel them through one helper that
-        // takes the map key and the serialization-context label.
-        if let Some(provenance) = &self.provenance {
-            extra.insert(
-                "provenance".to_string(),
-                serialize_extra_field(provenance, "artifact provenance")?,
-            );
-        }
-        if let Some(viewer) = &self.viewer {
-            extra.insert(
-                "viewer".to_string(),
-                serialize_extra_field(viewer, "artifact viewer")?,
-            );
-        }
-        if let Some(public_url_state) = &self.public_url_state {
-            extra.insert(
-                "public_url_state".to_string(),
-                serialize_extra_field(public_url_state, "artifact public URL state")?,
-            );
-        }
-
-        Ok(crate::artifact_contract::ArtifactContract {
-            schema: crate::artifact_contract::ARTIFACT_CONTRACT_SCHEMA.to_string(),
-            kind: self.kind.clone(),
-            artifact_type: "file".to_string(),
-            path: Some(self.path.clone()),
-            url: None,
-            public_url: self.public_url.clone(),
-            role: self.role.clone(),
-            label: self.label.clone(),
-            semantic_key: self.semantic_key.clone(),
-            size_bytes: self.size_bytes,
-            sha256: self.sha256.clone(),
-            metadata: self.metadata.clone(),
-            extra,
-        })
-    }
-
-    pub fn to_artifact_ref(
-        &self,
-        id: impl Into<String>,
-        run_id: impl Into<String>,
-    ) -> Result<crate::artifact_ref::ArtifactRef> {
-        Ok(crate::artifact_contract::artifact_contract_to_ref(
-            &self.to_artifact_contract()?,
-            id,
-            run_id,
-        ))
-    }
-}
-
-/// Serializes an optional structured manifest field into a JSON value, mapping
-/// any serialization failure to a contextual internal-json error. Shared by the
-/// `extra` field assembly in [`ArtifactManifestEntry::to_artifact_contract`].
-fn serialize_extra_field<T: Serialize>(value: &T, context: &str) -> Result<Value> {
-    serde_json::to_value(value)
-        .map_err(|e| Error::internal_json(e.to_string(), Some(format!("serialize {context}"))))
-}
-
 pub fn manifest_path(root: impl AsRef<Path>) -> PathBuf {
     root.as_ref().join(ARTIFACT_MANIFEST_FILE)
 }
@@ -775,70 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_descriptor_fields_and_projects_artifact_contracts() {
-        let entry = ArtifactManifestEntry {
-            id: Some("artifact-1".to_string()),
-            path: "reports/summary.json".to_string(),
-            kind: "summary".to_string(),
-            role: Some("summary".to_string()),
-            label: Some("Summary".to_string()),
-            semantic_key: Some("run.summary".to_string()),
-            content_type: Some("application/json".to_string()),
-            provenance: Some(ArtifactManifestProvenance {
-                producer: Some("homeboy-extension".to_string()),
-                run_id: Some("run-1".to_string()),
-                source: Some("invocation".to_string()),
-                metadata: json!({ "step": "report" }),
-            }),
-            viewer: Some(ArtifactManifestViewer {
-                url: Some("https://viewer.example.test/report".to_string()),
-                links: vec![ArtifactManifestViewerLink {
-                    kind: "report-viewer".to_string(),
-                    url: "https://viewer.example.test/report".to_string(),
-                    replay: Some(json!({ "mode": "summary" })),
-                }],
-            }),
-            public_url: Some("https://artifacts.example.test/reports/summary.json".to_string()),
-            public_url_state: Some(ArtifactManifestPublicUrlState {
-                url: Some("https://artifacts.example.test/reports/summary.json".to_string()),
-                reachable: Some(true),
-                status_code: Some(200),
-                error: None,
-            }),
-            size_bytes: Some(17),
-            sha256: Some(
-                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
-            ),
-            redaction: Some(ArtifactRedactionState::Raw),
-            metadata: json!({ "format": "homeboy-proof" }),
-        };
-
-        let contract = entry.to_artifact_contract().expect("contract");
-
-        assert_eq!(
-            contract.schema,
-            crate::artifact_contract::ARTIFACT_CONTRACT_SCHEMA
-        );
-        assert_eq!(contract.kind, "summary");
-        assert_eq!(contract.path.as_deref(), Some("reports/summary.json"));
-        assert_eq!(
-            contract.public_url.as_deref(),
-            Some("https://artifacts.example.test/reports/summary.json")
-        );
-        assert_eq!(contract.extra["id"], "artifact-1");
-        assert_eq!(
-            contract.extra["provenance"]["producer"],
-            "homeboy-extension"
-        );
-        assert_eq!(
-            contract.extra["viewer"]["links"][0]["kind"],
-            "report-viewer"
-        );
-        assert_eq!(contract.extra["public_url_state"]["reachable"], true);
-    }
-
-    #[test]
-    fn descriptor_projection_rejects_empty_viewer_links() {
+    fn manifest_validation_rejects_empty_viewer_links() {
         let entry = ArtifactManifestEntry {
             kind: "summary".to_string(),
             viewer: Some(ArtifactManifestViewer {
@@ -852,8 +720,8 @@ mod tests {
             ..entry("report.json")
         };
 
-        let err = entry
-            .to_artifact_contract()
+        let err = ArtifactManifest::new(vec![entry])
+            .validate_shape()
             .expect_err("invalid viewer link should fail");
 
         assert_eq!(err.code.as_str(), "validation.invalid_argument");

@@ -15,10 +15,8 @@
 //!
 //! 1. [`Currency`] — the verdict, with `Unknown` as a first-class outcome
 //!    rather than something that collapses into `Current`.
-//! 2. [`CurrencyEvidence`] — what a verdict rests on, and in particular
-//!    whether that evidence can prove byte equality
-//!    ([`CurrencyEvidence::proves_content_equality`]) or only provenance
-//!    equality.
+//! 2. [`CurrencyEvidence`] — what a verdict rests on: only a content digest
+//!    proves byte equality, a revision proves provenance equality.
 //! 3. Comparators ([`compare_content_digests`], [`compare_source_revisions`],
 //!    [`compare_identities`]) that all fail *closed* to `Unknown` when either
 //!    side of the comparison is missing.
@@ -102,16 +100,6 @@ impl CurrencyEvidence {
             Self::BuildTimestamp => "build_timestamp",
         }
     }
-
-    /// Whether a `Current` verdict drawn from this evidence proves the two
-    /// sides hold the same bytes.
-    ///
-    /// This is the distinction the codebase kept losing: a revision match and a
-    /// digest match were both stored as `true`, so a caller could not tell
-    /// "these are the same bytes" from "these claim the same provenance".
-    pub const fn proves_content_equality(self) -> bool {
-        matches!(self, Self::ContentDigest)
-    }
 }
 
 /// The verdict for one currency comparison.
@@ -156,25 +144,12 @@ impl Currency {
         }
     }
 
-    /// Whether the comparison affirmatively succeeded.
-    ///
-    /// Deliberately false for `Unknown`, so `is_current()` can never be the
-    /// place a missing probe turns into a clean bill of health.
-    pub fn is_current(&self) -> bool {
-        matches!(self, Self::Current)
-    }
-
     /// Whether the comparison affirmatively failed.
     ///
     /// Also false for `Unknown`: a caller that needs to distinguish "known bad"
     /// from "unproven" gets two separate predicates rather than one negation.
     pub fn is_stale(&self) -> bool {
         matches!(self, Self::Stale { .. })
-    }
-
-    /// Whether the comparison could not be made.
-    pub fn is_unknown(&self) -> bool {
-        matches!(self, Self::Unknown { .. })
     }
 
     /// The explanation attached to a non-`Current` verdict.
@@ -221,13 +196,6 @@ impl MaterializedIdentity {
             source_revision: None,
             dirty: false,
         }
-    }
-
-    /// Attach descriptive provenance.
-    pub fn with_provenance(mut self, source_revision: Option<String>, dirty: bool) -> Self {
-        self.source_revision = source_revision;
-        self.dirty = dirty;
-        self
     }
 }
 
@@ -281,8 +249,7 @@ pub fn compare_content_digests(
 /// Compare a recorded and observed source revision.
 ///
 /// Evidence: [`CurrencyEvidence::SourceRevision`]. A `Current` verdict here
-/// proves shared provenance, not byte equality — see
-/// [`CurrencyEvidence::proves_content_equality`].
+/// proves shared provenance, not byte equality.
 pub fn compare_source_revisions(
     subject: &str,
     recorded: Option<&str>,
@@ -352,9 +319,10 @@ mod tests {
             compare_source_revisions("rig", Some("   "), Some("abc1234")),
             compare_source_revisions("rig", Some("abc1234"), Some("")),
         ] {
-            assert!(verdict.is_unknown(), "expected unknown, got {verdict:?}");
-            assert!(!verdict.is_current());
-            assert!(!verdict.is_stale());
+            assert!(
+                matches!(verdict, Currency::Unknown { .. }),
+                "expected unknown, got {verdict:?}"
+            );
         }
     }
 
@@ -388,7 +356,7 @@ mod tests {
 
         // Equal digest strings under unequal constructions are a coincidence,
         // not a proof, so this must not report Current.
-        assert!(verdict.is_unknown());
+        assert!(matches!(verdict, Currency::Unknown { .. }));
         assert!(verdict
             .reason()
             .unwrap_or_default()
@@ -397,10 +365,15 @@ mod tests {
 
     #[test]
     fn provenance_fields_are_not_comparison_inputs() {
-        let local = MaterializedIdentity::new("alg", "sha256:a")
-            .with_provenance(Some("abc1234".to_string()), true);
-        let remote = MaterializedIdentity::new("alg", "sha256:a")
-            .with_provenance(Some("def5678".to_string()), false);
+        let local = MaterializedIdentity {
+            source_revision: Some("abc1234".to_string()),
+            dirty: true,
+            ..MaterializedIdentity::new("alg", "sha256:a")
+        };
+        let remote = MaterializedIdentity {
+            source_revision: Some("def5678".to_string()),
+            ..MaterializedIdentity::new("alg", "sha256:a")
+        };
 
         // Differing revision and dirty flag, identical bytes: the bytes decide.
         assert_eq!(

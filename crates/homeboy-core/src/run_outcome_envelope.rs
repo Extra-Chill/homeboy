@@ -1,9 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::artifact_ref::{artifact_uri, ArtifactRef, EvidenceRef, ARTIFACT_REF_SCHEMA};
-use crate::lab_contract::JobArtifactMetadata;
-use crate::runner_execution_envelope::RunnerExecutionRecord;
+use crate::artifact_ref::{ArtifactRef, EvidenceRef};
 
 pub const RUN_OUTCOME_ENVELOPE_SCHEMA: &str = "homeboy/run-outcome-envelope/v1";
 pub const RUN_OUTCOME_ENVELOPE_FILE: &str = "run-outcome-envelope.json";
@@ -72,34 +70,6 @@ impl RunOutcomeEnvelope {
         self
     }
 
-    pub fn from_runner_execution_record(run_id: &str, record: &RunnerExecutionRecord) -> Self {
-        let mut envelope = Self::new(record.status.clone())
-            .with_run_id(Some(run_id.to_string()))
-            .with_runner_id(Some(record.runner_id.clone()));
-        envelope.add_runner_execution_artifact_refs(run_id, record.artifact_refs.clone());
-        envelope
-    }
-
-    pub fn add_job_artifact_refs(
-        &mut self,
-        run_id: &str,
-        artifacts: impl IntoIterator<Item = JobArtifactMetadata>,
-    ) {
-        for artifact in artifacts {
-            self.push_artifact_ref(job_artifact_metadata_ref(run_id, artifact));
-        }
-    }
-
-    pub fn add_runner_execution_artifact_refs(
-        &mut self,
-        run_id: &str,
-        artifacts: impl IntoIterator<Item = JobArtifactMetadata>,
-    ) {
-        for artifact in artifacts {
-            self.push_artifact_ref(runner_execution_artifact_ref(run_id, artifact));
-        }
-    }
-
     /// Inspection view: everything except the opaque `result` payload, which is
     /// cleared to `Value::Null` so `skip_serializing_if` drops the key.
     pub fn projection(&self) -> RunOutcomeProjection {
@@ -107,30 +77,6 @@ impl RunOutcomeEnvelope {
             result: Value::Null,
             ..self.clone()
         }
-    }
-
-    fn push_artifact_ref(&mut self, artifact: ArtifactRef) {
-        if self
-            .artifact_refs
-            .iter()
-            .any(|existing| existing.id == artifact.id && existing.run_id == artifact.run_id)
-        {
-            return;
-        }
-        self.evidence_refs.push(EvidenceRef {
-            schema: crate::artifact_ref::EVIDENCE_REF_SCHEMA.to_string(),
-            kind: "artifact".to_string(),
-            target: artifact.canonical_uri(),
-            label: artifact
-                .semantic_key
-                .clone()
-                .or_else(|| artifact.role.clone())
-                .unwrap_or_else(|| artifact.id.clone()),
-            role: artifact.role.clone(),
-            semantic_key: artifact.semantic_key.clone(),
-            artifact: Some(artifact.clone()),
-        });
-        self.artifact_refs.push(artifact);
     }
 }
 
@@ -141,87 +87,6 @@ pub struct RunOutcomeHandoffRef {
     pub lifecycle_owner: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_id: Option<String>,
-}
-
-fn job_artifact_metadata_ref(run_id: &str, artifact: JobArtifactMetadata) -> ArtifactRef {
-    let metadata = artifact.metadata.as_ref();
-    project_artifact_ref(
-        run_id,
-        ArtifactProjection {
-            id: artifact.id,
-            kind: metadata_string(metadata, "kind"),
-            path: artifact.path,
-            url: artifact.url,
-            role: metadata_string(metadata, "role"),
-            semantic_key: metadata_string(metadata, "semantic_key")
-                .or_else(|| metadata_string(metadata, "semanticKey")),
-        },
-    )
-}
-
-fn runner_execution_artifact_ref(run_id: &str, artifact: JobArtifactMetadata) -> ArtifactRef {
-    project_artifact_ref(
-        run_id,
-        ArtifactProjection::from_named(artifact.id, artifact.name, artifact.path, artifact.url),
-    )
-}
-
-struct ArtifactProjection {
-    id: String,
-    kind: Option<String>,
-    path: Option<String>,
-    url: Option<String>,
-    role: Option<String>,
-    semantic_key: Option<String>,
-}
-
-impl ArtifactProjection {
-    fn from_named(
-        id: String,
-        name: Option<String>,
-        path: Option<String>,
-        url: Option<String>,
-    ) -> Self {
-        Self {
-            id,
-            kind: name.clone(),
-            path,
-            url,
-            role: None,
-            semantic_key: name,
-        }
-    }
-}
-
-fn project_artifact_ref(run_id: &str, artifact: ArtifactProjection) -> ArtifactRef {
-    let artifact_type = artifact_type(artifact.path.as_deref(), artifact.url.as_deref());
-    let path = artifact
-        .path
-        .unwrap_or_else(|| artifact_uri(run_id, &artifact.id));
-    ArtifactRef {
-        schema: ARTIFACT_REF_SCHEMA.to_string(),
-        id: artifact.id,
-        run_id: run_id.to_string(),
-        kind: artifact.kind.unwrap_or_else(|| "artifact".to_string()),
-        artifact_type,
-        path,
-        url: artifact.url,
-        public_url: None,
-        role: artifact.role,
-        semantic_key: artifact.semantic_key,
-    }
-}
-
-fn metadata_string(metadata: Option<&Value>, key: &str) -> Option<String> {
-    metadata?.get(key)?.as_str().map(ToString::to_string)
-}
-
-fn artifact_type(path: Option<&str>, url: Option<&str>) -> String {
-    if path.is_some() || url.is_some() {
-        "file".to_string()
-    } else {
-        "reference".to_string()
-    }
 }
 
 fn run_outcome_envelope_schema() -> String {
@@ -235,153 +100,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn run_outcome_envelope_normalizes_artifact_and_evidence_refs() {
-        let mut envelope = RunOutcomeEnvelope::new("succeeded")
-            .with_run_id(Some("run-1".to_string()))
-            .with_runner_id(Some("runner-1".to_string()))
-            .with_exit_code(0);
-        envelope.add_job_artifact_refs(
-            "run-1",
-            vec![JobArtifactMetadata {
-                id: "summary".to_string(),
-                name: Some("summary.json".to_string()),
-                path: Some("summary.json".to_string()),
-                url: Some("https://artifacts.example.test/summary.json".to_string()),
-                mime: Some("application/json".to_string()),
-                size_bytes: Some(42),
-                sha256: Some("abc123".to_string()),
-                metadata: Some(json!({
-                    "kind": "run_summary",
-                    "role": "summary",
-                    "semantic_key": "run.summary"
-                })),
-            }],
-        );
-
-        let value = serde_json::to_value(&envelope).expect("json");
-
-        assert_eq!(value["schema"], RUN_OUTCOME_ENVELOPE_SCHEMA);
-        assert_eq!(value["artifact_refs"][0]["schema"], ARTIFACT_REF_SCHEMA);
-        assert_eq!(value["artifact_refs"][0]["kind"], "run_summary");
-        assert_eq!(
-            value["evidence_refs"][0]["target"],
-            "homeboy://run/run-1/artifact/summary"
-        );
-        assert_eq!(value["evidence_refs"][0]["role"], "summary");
-    }
-
-    #[test]
     fn run_outcome_projection_exposes_inspection_fields_without_result_payload() {
-        let mut envelope = RunOutcomeEnvelope::new("succeeded")
+        let envelope = RunOutcomeEnvelope::new("succeeded")
             .with_run_id(Some("run-1".to_string()))
             .with_runner_id(Some("runner-1".to_string()))
             .with_exit_code(0)
             .with_result(json!({ "large": "payload" }));
-        envelope.add_job_artifact_refs(
-            "run-1",
-            vec![JobArtifactMetadata {
-                id: "summary".to_string(),
-                name: Some("summary.json".to_string()),
-                path: Some("summary.json".to_string()),
-                url: None,
-                mime: None,
-                size_bytes: None,
-                sha256: None,
-                metadata: None,
-            }],
-        );
-
         let value = serde_json::to_value(envelope.projection()).expect("projection json");
 
         assert_eq!(value["schema"], RUN_OUTCOME_ENVELOPE_SCHEMA);
         assert_eq!(value["run_id"], "run-1");
         assert_eq!(value["runner_id"], "runner-1");
-        assert_eq!(value["artifact_refs"][0]["id"], "summary");
         assert!(value.get("result").is_none());
-    }
-
-    #[test]
-    fn run_outcome_envelope_projects_terminal_runner_execution_record() {
-        let record = RunnerExecutionRecord::terminal("job-1", "lab-a", "daemon", 0)
-            .with_job_id("job-1")
-            .with_mirror_run_id(Some("run-1".to_string()))
-            .with_artifact_refs(vec![JobArtifactMetadata {
-                id: "report".to_string(),
-                name: Some("summary".to_string()),
-                path: Some("artifacts/summary.json".to_string()),
-                url: None,
-                ..Default::default()
-            }]);
-
-        let value = serde_json::to_value(RunOutcomeEnvelope::from_runner_execution_record(
-            "run-1", &record,
-        ))
-        .expect("outcome json");
-
-        assert_eq!(value["schema"], RUN_OUTCOME_ENVELOPE_SCHEMA);
-        assert_eq!(value["status"], "succeeded");
-        assert_eq!(value["run_id"], "run-1");
-        assert_eq!(value["runner_id"], "lab-a");
-        assert_eq!(value["artifact_refs"][0]["id"], "report");
-        assert_eq!(
-            value["evidence_refs"][0]["target"],
-            "homeboy://run/run-1/artifact/report"
-        );
-        assert!(value.get("transport").is_none());
-        assert!(value.get("materialized_paths").is_none());
-        assert!(value.get("next_actions").is_none());
-    }
-
-    #[test]
-    fn artifact_projection_serialized_output_snapshot_preserves_source_semantics() {
-        let job_snake = job_artifact_metadata_ref(
-            "run-1",
-            job_artifact(
-                "job-snake",
-                Some(json!({
-                    "kind": "report",
-                    "role": "summary",
-                    "semantic_key": "snake-wins",
-                    "semanticKey": "camel-loses"
-                })),
-            ),
-        );
-        let job_camel = job_artifact_metadata_ref(
-            "run-1",
-            job_artifact("job-camel", Some(json!({ "semanticKey": "camel" }))),
-        );
-        let execution = runner_execution_artifact_ref(
-            "run-1",
-            JobArtifactMetadata {
-                id: "execution".to_string(),
-                name: None,
-                path: None,
-                url: Some("https://example.test/execution.json".to_string()),
-                ..Default::default()
-            },
-        );
-
-        assert_eq!(
-            serde_json::to_string(&vec![job_snake, job_camel, execution])
-                .expect("artifact projection json"),
-            concat!(
-                r#"[{"schema":"homeboy/artifact-ref/v1","id":"job-snake","run_id":"run-1","kind":"report","type":"reference","path":"homeboy://run/run-1/artifact/job-snake","role":"summary","semantic_key":"snake-wins"},"#,
-                r#"{"schema":"homeboy/artifact-ref/v1","id":"job-camel","run_id":"run-1","kind":"artifact","type":"reference","path":"homeboy://run/run-1/artifact/job-camel","semantic_key":"camel"},"#,
-                r#"{"schema":"homeboy/artifact-ref/v1","id":"execution","run_id":"run-1","kind":"artifact","type":"file","path":"homeboy://run/run-1/artifact/execution","url":"https://example.test/execution.json"}]"#,
-            )
-        );
-    }
-
-    fn job_artifact(id: &str, metadata: Option<Value>) -> JobArtifactMetadata {
-        JobArtifactMetadata {
-            id: id.to_string(),
-            name: None,
-            path: None,
-            url: None,
-            mime: None,
-            size_bytes: None,
-            sha256: None,
-            metadata,
-        }
     }
 }

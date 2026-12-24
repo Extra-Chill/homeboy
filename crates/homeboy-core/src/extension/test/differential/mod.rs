@@ -190,11 +190,6 @@ impl TestMeasurement {
         }
     }
 
-    pub fn with_metric_kind(mut self, kind: MetricKind) -> Self {
-        self.metric_kind = kind;
-        self
-    }
-
     pub fn with_exit_code(mut self, exit_code: i32) -> Self {
         self.exit_code = exit_code;
         self

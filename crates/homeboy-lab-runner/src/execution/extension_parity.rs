@@ -95,10 +95,6 @@ pub enum ExtensionParityProbe {
 }
 
 impl ExtensionParityProbe {
-    pub fn allows_provider_readiness(&self) -> bool {
-        matches!(self, Self::Current)
-    }
-
     pub fn error(&self) -> Option<&Error> {
         match self {
             Self::Current => None,
@@ -1759,7 +1755,6 @@ mod tests {
                 },
             );
 
-            assert!(!stale.allows_provider_readiness());
             assert!(matches!(
                 stale,
                 ExtensionParityProbe::NeedsMaterialization { .. }
@@ -1767,8 +1762,8 @@ mod tests {
             assert!(stale
                 .error()
                 .is_some_and(|error| error.message.contains("stale extension parity")));
-            assert!(current.allows_provider_readiness());
-            assert!(!missing.allows_provider_readiness());
+            assert!(matches!(current, ExtensionParityProbe::Current));
+            assert!(matches!(missing, ExtensionParityProbe::Blocked { .. }));
             assert!(missing.error().is_some_and(|error| {
                 error.message.contains("missing required extension parity")
                     && error.details["tried"].as_array().is_some_and(|tried| {

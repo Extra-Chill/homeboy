@@ -214,7 +214,6 @@ The hook engine lives in `crates/homeboy-core/src/engine/hooks.rs` and provides:
 - `resolve_hooks(component, event)` — merge extension + component hooks for an event (no project layer)
 - `resolve_hooks_with_project(component, project_hooks, event)` — merge extension + project + component hooks for an event
 - `run_hooks(component, event, failure_mode)` — resolve and execute locally (no project layer)
-- `run_hooks_remote(ssh_client, component, event, failure_mode, vars)` — resolve (no project layer), expand template variables, and execute via SSH
 - `run_hooks_remote_with_project(ssh_client, component, project_hooks, event, failure_mode, vars)` — resolve with the project layer, expand template variables, and execute via SSH; used for `post:deploy`
 - `run_project_scoped_hooks_remote(ssh_client, target_hooks, event, failure_mode, vars)` — read only a deploy target's own hook map (no extension/component merge), expand template variables, and execute via SSH; used for `post:deploy:project`
 - `run_commands(commands, working_dir, event, failure_mode)` — low-level local executor

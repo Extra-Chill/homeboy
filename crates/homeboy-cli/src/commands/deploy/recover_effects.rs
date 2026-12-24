@@ -128,7 +128,7 @@ mod tests {
             provenance: serde_json::json!({}),
         };
         store
-            .upsert_imported_run_with_resource_projection(
+            .upsert_imported_run_with_events(
                 &RunRecord {
                     id: run.to_string(),
                     kind: "deployment-provider-effect".to_string(),
@@ -143,8 +143,10 @@ mod tests {
                     rig_id: None,
                     metadata_json: serde_json::json!({}),
                 },
-                &projection,
                 true,
+                None,
+                Some(&projection),
+                &[],
             )
             .expect("record effect run");
         let intent = ControlPlaneActionIntent {

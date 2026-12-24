@@ -677,13 +677,14 @@ mod run_context_tests {
             );
 
             let run = store
-                .start_run(
-                    sample_run("test", "homeboy").with_run_context(RunContext::from_provenance(
-                        RunProvenance::default()
-                            .with_source_snapshot(explicit_snapshot.clone())
-                            .with_lab_offload(explicit_lab.clone()),
-                    )),
-                )
+                .start_run(NewRunRecord {
+                    run_context: RunContext::from_provenance(RunProvenance {
+                        source_snapshot: Some(explicit_snapshot.clone()),
+                        lab_offload: Some(explicit_lab.clone()),
+                        ..RunProvenance::default()
+                    }),
+                    ..sample_run("test", "homeboy")
+                })
                 .expect("start run");
 
             assert_eq!(run.metadata_json["source_snapshot"], explicit_snapshot);
@@ -706,13 +707,13 @@ mod run_context_tests {
             );
 
             let run = store
-                .start_run_with_context(
-                    sample_run("test", "homeboy"),
-                    RunContext::from_provenance(
-                        RunProvenance::default()
-                            .with_artifact_mirror(serde_json::json!({ "mirror": "typed" })),
-                    ),
-                )
+                .start_run(NewRunRecord {
+                    run_context: RunContext::from_provenance(RunProvenance {
+                        artifact_mirror: Some(serde_json::json!({ "mirror": "typed" })),
+                        ..RunProvenance::default()
+                    }),
+                    ..sample_run("test", "homeboy")
+                })
                 .expect("start run");
 
             assert!(run.metadata_json.get("source_snapshot").is_none());
@@ -1327,7 +1328,7 @@ mod notification_delivery_marker_tests {
     use super::*;
 
     #[test]
-    fn first_notification_delivery_marker_wins_and_preserves_metadata() {
+    fn first_notification_claim_wins_and_the_receipt_preserves_metadata() {
         let context = HermeticTestContext::new();
         let roots = context.path_roots();
         let store = ObservationStore::open_initialized_in_roots(&roots).expect("init store");
@@ -1338,16 +1339,15 @@ mod notification_delivery_marker_tests {
         assert!(!store.is_notification_delivered("nonexistent-run").unwrap());
         assert!(!store.is_notification_delivered(&run.id).unwrap());
 
-        // Runner and controller race to deliver: only the first marker wins.
-        let runner_won = store
-            .mark_notification_delivered(&run.id, "runner-direct")
+        // Two observers race to deliver: only the first claim wins, and a claim
+        // is not a delivery.
+        assert!(store.claim_notification(&run.id).unwrap());
+        assert!(!store.claim_notification(&run.id).unwrap());
+        assert!(!store.is_notification_delivered(&run.id).unwrap());
+        store
+            .record_notification_receipt(&run.id, "outbox", &serde_json::json!({ "ok": true }))
             .unwrap();
-        let controller_won = store
-            .mark_notification_delivered(&run.id, "controller")
-            .unwrap();
-
-        assert!(runner_won);
-        assert!(!controller_won);
+        assert!(!store.claim_notification(&run.id).unwrap());
         assert!(store.is_notification_delivered(&run.id).unwrap());
         let fetched = store
             .get_run(&run.id)
@@ -1355,7 +1355,7 @@ mod notification_delivery_marker_tests {
             .expect("run exists");
         assert_eq!(fetched.metadata_json["scenario"], "fixture");
         let marker = &fetched.metadata_json["notification_delivered"];
-        assert_eq!(marker["by"], "runner-direct");
+        assert_eq!(marker["by"], "outbox");
         assert!(marker["at"].as_str().is_some());
     }
 }

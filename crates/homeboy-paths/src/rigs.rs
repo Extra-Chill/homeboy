@@ -71,11 +71,6 @@ pub fn rig_logs_dir_in_root(config_root: &Path, id: &str) -> PathBuf {
     rig_state_dir_in_root(config_root, id).join("logs")
 }
 
-/// Rig-owned baseline root below an already-resolved config root.
-pub fn rig_baseline_root_in_root(config_root: &Path, id: &str) -> PathBuf {
-    rig_state_dir_in_root(config_root, id).join("baselines")
-}
-
 /// Active rig run leases below an already-resolved config root.
 pub fn rig_leases_dir_in_root(config_root: &Path) -> PathBuf {
     rig_registry_root_in_root(config_root).join("rig-leases")
@@ -129,10 +124,6 @@ mod tests {
         assert_eq!(
             rig_logs_dir_in_root(&root, "studio-dev"),
             state_dir.join("logs")
-        );
-        assert_eq!(
-            rig_baseline_root_in_root(&root, "studio-dev"),
-            state_dir.join("baselines")
         );
     }
 }

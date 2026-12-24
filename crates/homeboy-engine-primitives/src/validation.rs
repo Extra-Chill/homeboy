@@ -57,10 +57,6 @@ impl ValidationCollector {
         });
     }
 
-    pub fn has_errors(&self) -> bool {
-        !self.errors.is_empty()
-    }
-
     pub fn finish(self) -> Result<()> {
         match self.errors.len() {
             0 => Ok(()),
@@ -157,11 +153,8 @@ mod tests {
     #[test]
     fn finish_if_errors_drains_the_collector_for_reuse() {
         let mut v = ValidationCollector::new();
-        assert!(!v.has_errors());
         v.push("field_a", "problem a", None);
-        assert!(v.has_errors());
         assert!(v.finish_if_errors().is_err());
-        assert!(!v.has_errors());
         assert!(v.finish_if_errors().is_ok());
     }
 }

@@ -5,10 +5,7 @@ use std::process::Command;
 
 use crate::commands::test::{run as run_test, TestArgs};
 use homeboy_core::component::{Component, ComponentScriptsConfig, ScopedExtensionConfig};
-use homeboy_core::engine::run_dir::RunDir;
-use homeboy_core::extension::component_script::{
-    run_component_scripts, run_component_scripts_with_env, run_component_scripts_with_run_dir,
-};
+use homeboy_core::extension::component_script::run_component_scripts_with_env;
 use homeboy_core::git::ChangeSet;
 use homeboy_core::test_support::{with_isolated_home, GitFixture};
 use homeboy_extension_contract::ExtensionCapability;
@@ -150,9 +147,15 @@ fn homeboy_manifest_seeds_an_isolated_warm_cargo_target_per_checkout() {
                 ..Default::default()
             });
 
-            let output =
-                run_component_scripts(&component, ExtensionCapability::Test, checkout, false)
-                    .expect("component script should run");
+            let output = run_component_scripts_with_env(
+                &component,
+                ExtensionCapability::Test,
+                checkout,
+                false,
+                &[],
+                &[],
+            )
+            .expect("component script should run");
 
             assert!(
                 output.success,
@@ -211,9 +214,15 @@ fn managed_cargo_target_preserves_explicit_absolute_override_and_reports_local()
             caller_target.to_string_lossy().to_string(),
         );
 
-        let output =
-            run_component_scripts(&component, ExtensionCapability::Test, dir.path(), false)
-                .expect("component script should run");
+        let output = run_component_scripts_with_env(
+            &component,
+            ExtensionCapability::Test,
+            dir.path(),
+            false,
+            &[],
+            &[],
+        )
+        .expect("component script should run");
 
         assert!(output.success);
         assert_eq!(
@@ -272,33 +281,6 @@ fn linked_extension_env_provider_sees_component_and_extra_env() {
             fs::read_to_string(dir.path().join("marker")).unwrap(),
             "/tmp/homeboy-provider-cache:provided"
         );
-    });
-}
-
-#[test]
-fn test_run_component_scripts_with_run_dir() {
-    with_isolated_home(|_| {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let run_dir = RunDir::create().expect("run dir");
-        let component = script_component(
-            dir.path(),
-            "test -n \"$HOMEBOY_RUN_DIR\" && printf ok > marker",
-        );
-
-        let output = run_component_scripts_with_run_dir(
-            &component,
-            ExtensionCapability::Test,
-            dir.path(),
-            &run_dir,
-            false,
-            &[],
-            &[],
-        )
-        .expect("component script should run with run dir");
-
-        assert!(output.success);
-        assert_eq!(fs::read_to_string(dir.path().join("marker")).unwrap(), "ok");
-        run_dir.cleanup();
     });
 }
 

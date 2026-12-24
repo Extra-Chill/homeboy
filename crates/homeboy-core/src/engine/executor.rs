@@ -32,14 +32,13 @@
 //
 // ### Routing Logic
 // execute_for_project() -> routes to local or SSH based on server_id
-// execute_for_project_interactive() -> routes local/SSH with inherited stdio
 // execute_for_project_direct() -> tries direct first, falls back to shell
 
 use crate::context::resolve_project_ssh;
 use crate::engine::shell;
 use crate::error::{Error, Result};
 use crate::project::{self, Project};
-use crate::server::{execute_local_command, execute_local_command_interactive, CommandOutput};
+use crate::server::{execute_local_command, CommandOutput};
 use homeboy_extension_contract::CliConfig;
 use std::process::Command;
 
@@ -57,22 +56,6 @@ pub fn execute_for_project(project: &Project, command: &str) -> Result<CommandOu
         // SSH execution
         let ctx = resolve_project_ssh(&project.id)?;
         Ok(ctx.client.execute(command))
-    }
-}
-
-/// Execute an interactive command for a project (e.g., `tail -f`).
-/// Returns exit code.
-///
-/// When `server_id` is not configured: executes locally with inherited stdio
-/// When `server_id` is configured: executes via SSH interactive session
-pub fn execute_for_project_interactive(project: &Project, command: &str) -> Result<i32> {
-    if project.server_id.as_ref().is_none_or(|s| s.is_empty()) {
-        // Local interactive execution
-        Ok(execute_local_command_interactive(command, None, None))
-    } else {
-        // SSH interactive execution
-        let ctx = resolve_project_ssh(&project.id)?;
-        Ok(ctx.client.execute_interactive(Some(command)))
     }
 }
 

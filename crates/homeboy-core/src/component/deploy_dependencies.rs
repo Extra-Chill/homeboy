@@ -59,19 +59,6 @@ pub fn infer_with_reader(
     (found.into_iter().collect(), read_any)
 }
 
-/// Evaluate one rule against a component directory.
-pub fn evaluate_rule(
-    rule: &DeployDependencyInferenceRule,
-    local: &Path,
-    component_id: &str,
-    dir_name: &str,
-) -> Vec<String> {
-    rule_path(rule, component_id, dir_name)
-        .and_then(|path| std::fs::read_to_string(local.join(path)).ok())
-        .map(|content| parse_rule(rule, &content))
-        .unwrap_or_default()
-}
-
 fn rule_path(
     rule: &DeployDependencyInferenceRule,
     component_id: &str,
@@ -129,16 +116,12 @@ mod tests {
     }
 
     #[test]
-    fn missing_file_traversal_and_bad_pattern_yield_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(evaluate_rule(&rule("(.+)"), dir.path(), "x", "x").is_empty());
-
+    fn traversal_and_bad_pattern_yield_nothing() {
         let mut escaping = rule("(.+)");
         escaping.file = "../etc/passwd".to_string();
-        assert!(evaluate_rule(&escaping, dir.path(), "x", "x").is_empty());
+        assert!(rule_path(&escaping, "x", "x").is_none());
 
-        std::fs::write(dir.path().join("x.php"), "Requires Plugins: a").unwrap();
-        assert!(evaluate_rule(&rule("("), dir.path(), "x", "x").is_empty());
+        assert!(parse_rule(&rule("("), "Requires Plugins: a").is_empty());
     }
 
     /// The bundled WordPress extension orders plugins by their
@@ -163,7 +146,12 @@ mod tests {
 
         let mut slugs: Vec<String> = rules
             .iter()
-            .flat_map(|rule| evaluate_rule(rule, &plugin, "extrachill-events", "extrachill-events"))
+            .flat_map(|rule| {
+                let path =
+                    rule_path(rule, "extrachill-events", "extrachill-events").expect("rule path");
+                let content = std::fs::read_to_string(plugin.join(path)).expect("plugin header");
+                parse_rule(rule, &content)
+            })
             .collect();
         slugs.sort();
         slugs.dedup();

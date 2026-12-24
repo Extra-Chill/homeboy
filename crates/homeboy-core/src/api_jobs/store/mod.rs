@@ -2031,15 +2031,6 @@ impl JobStore {
         Ok(lease)
     }
 
-    /// Number of jobs retained in the process-local live mirror.
-    pub fn mirrored_job_count(&self) -> usize {
-        self.inner
-            .lock()
-            .expect("job store mutex poisoned")
-            .jobs
-            .len()
-    }
-
     /// One job from the live mirror, or its terminal row from SQL. Events are
     /// read from SQL only when `with_events` asks for them; mirror entries are
     /// borrowed, never cloned.

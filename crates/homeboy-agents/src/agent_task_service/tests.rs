@@ -109,9 +109,13 @@ fn execution_step_admission_exact_child_expands_verified_inputs_once_and_stale_i
         .unwrap();
         let intent = current_intent(&store, "step-inputs");
         assert!(
-            run_next(Arc::new(CountingExecutor {
-                calls: Arc::new(AtomicUsize::new(0))
-            }))
+            run_next_with_cook_dispatcher(
+                Arc::new(CountingExecutor {
+                    calls: Arc::new(AtomicUsize::new(0))
+                }),
+                |_| Ok(None),
+                None,
+            )
             .unwrap()
             .value
             .is_none(),
@@ -2674,9 +2678,13 @@ fn run_next_skips_each_older_ineligible_record_unclaimed_and_runs_later_work() {
         .expect("stale Cook identity persisted");
         let calls = Arc::new(AtomicUsize::new(0));
 
-        let result = run_next(Arc::new(CountingExecutor {
-            calls: Arc::clone(&calls),
-        }))
+        let result = run_next_with_cook_dispatcher(
+            Arc::new(CountingExecutor {
+                calls: Arc::clone(&calls),
+            }),
+            |_| Ok(None),
+            None,
+        )
         .expect("eligible work runs");
 
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -2738,7 +2746,8 @@ fn run_next_bounds_stale_global_admission_and_reports_skips() {
         agent_task_lifecycle::submit_plan(&test_plan(), Some("bounded-ready"))
             .expect("ready work submitted");
 
-        let first = run_next(Arc::new(SucceedingExecutor)).expect("bounded claim returns");
+        let first = run_next_with_cook_dispatcher(Arc::new(SucceedingExecutor), |_| Ok(None), None)
+            .expect("bounded claim returns");
         assert!(first.value.is_none());
         assert_eq!(
             first.queue_admission.inspected,
@@ -3261,9 +3270,10 @@ fn superseded_workflow_cook_step_settles_when_its_owner_mission_is_fenced() {
             "{pending:?}"
         );
 
-        assert!(agent_task_lifecycle::fence_cook_mission_in_store(
+        assert!(agent_task_lifecycle::persist_cook_cancellation_fence(
             &store,
             owner,
+            "controller",
             Some("workflow Cook step cancelled"),
         )
         .unwrap());
@@ -3682,7 +3692,7 @@ fn upgrade_admission_allows_unmaterialized_cook_blocked_on_runner_convergence() 
             controller_upgrade_admission_for_records(&records, health, chrono::Utc::now());
 
         assert!(
-            !admission.allows_controller_replacement(),
+            !admission.blockers.is_empty(),
             "the unrelated unavailable runner remains fail-closed: {admission:?}"
         );
         assert_eq!(admission.blockers.len(), 1);
@@ -3858,7 +3868,7 @@ fn upgrade_admission_repairs_ownerless_queued_runner_record_after_zero_live_reco
             agent_task_lifecycle::read_all_records_with_health().expect("records");
         let admitted =
             controller_upgrade_admission_for_records(&records, health, chrono::Utc::now());
-        assert!(admitted.allows_controller_replacement(), "{admitted:?}");
+        assert!(admitted.blockers.is_empty(), "{admitted:?}");
         assert!(admitted.blockers.is_empty());
     });
 }
@@ -4919,7 +4929,7 @@ fn upgrade_admission_ignores_a_stranded_runner_attempt_only_when_its_cook_is_ter
                 admission.blockers
             );
             if cook_terminal {
-                assert!(admission.allows_controller_replacement());
+                assert!(admission.blockers.is_empty());
             }
         });
     }
@@ -5160,11 +5170,7 @@ fn upgrade_admission_classifies_controller_owned_records_by_owner_evidence() {
                     .collect::<Vec<_>>(),
                 "{run_id}"
             );
-            assert_eq!(
-                admission.allows_controller_replacement(),
-                blocker.is_none(),
-                "{run_id}"
-            );
+            assert_eq!(admission.blockers.is_empty(), blocker.is_none(), "{run_id}");
         }
     });
 }

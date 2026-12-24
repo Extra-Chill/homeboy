@@ -1757,7 +1757,10 @@ mod tests {
 
         assert_eq!(run.status, "pass");
         assert_eq!(manifest.status.state, EvidenceManifestState::Blocked);
-        assert!(manifest.has_blocking_condition(BlockingSeverity::Critical));
+        assert!(manifest
+            .blocking_conditions
+            .iter()
+            .any(|condition| condition.severity == Some(BlockingSeverity::Critical)));
         assert!(manifest
             .interpretation
             .notes

@@ -151,8 +151,3 @@ pub fn runner_controller_session_file(id: &str, controller_id: &str) -> Result<P
 pub fn preview_ingress_routes_dir() -> Result<PathBuf> {
     Ok(homeboy()?.join("preview-ingress").join("routes"))
 }
-
-/// Preview ingress route declaration file.
-pub fn preview_ingress_route_file(id: &str) -> Result<PathBuf> {
-    Ok(preview_ingress_routes_dir()?.join(format!("{}.json", sanitize_path_segment(id))))
-}

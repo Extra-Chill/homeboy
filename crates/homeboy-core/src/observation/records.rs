@@ -7,16 +7,12 @@ pub use homeboy_lifecycle_contract::{ArtifactRecord, ArtifactViewerLink};
 mod finding_records;
 mod run_builder;
 mod run_status;
-mod trace_run_builder;
-mod trace_span_builder;
 
 pub use finding_records::*;
 pub use run_builder::NewRunRecordBuilder;
 pub use run_status::{
     RunStatus, OWNERLESS_RUNNING_STALE_THRESHOLD_MINUTES, RUNNING_HEARTBEAT_STALE_MINUTES,
 };
-pub use trace_run_builder::NewTraceRunRecordBuilder;
-pub use trace_span_builder::NewTraceSpanRecordBuilder;
 
 /// Shared CLI commands that retrieve a run's evidence and artifacts. Embedded
 /// via `#[serde(flatten)]` so the historical flat `evidence_command` /
@@ -52,13 +48,6 @@ pub struct NewRunRecord {
     pub metadata_json: serde_json::Value,
     #[serde(skip)]
     pub run_context: RunContext,
-}
-
-impl NewRunRecord {
-    pub fn with_run_context(mut self, run_context: RunContext) -> Self {
-        self.run_context = run_context;
-        self
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -176,40 +165,6 @@ pub struct ArtifactCleanupCandidateRecord {
     pub component_id: Option<String>,
     pub run_started_at: String,
     pub run_status: String,
-}
-
-/// One trace run, on both sides of the observation store.
-///
-/// The `New*Record` / `*Record` split here exists so a stored record can carry
-/// the columns its table assigns: [`RunRecord`] adds `id`/`started_at`/
-/// `finished_at`/`status`, [`TraceSpanRecord`] adds `trace_spans.id`.
-///
-/// `trace_runs` assigns nothing -- `run_id TEXT PRIMARY KEY` comes from the
-/// caller -- so the split had nothing to express here and was a verbatim copy.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct TraceRunRecord {
-    pub run_id: String,
-    pub component_id: String,
-    pub rig_id: Option<String>,
-    pub scenario_id: String,
-    pub status: String,
-    pub baseline_status: Option<String>,
-    pub metadata_json: serde_json::Value,
-}
-
-/// The insert-side name for [`TraceRunRecord`], kept so `record_trace_run` and
-/// `crate::observation::NewTraceRunRecordBuilder::new()` still read as the insert path.
-pub type NewTraceRunRecord = TraceRunRecord;
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct NewTraceSpanRecord {
-    pub run_id: String,
-    pub span_id: String,
-    pub status: String,
-    pub duration_ms: Option<f64>,
-    pub from_event: Option<String>,
-    pub to_event: Option<String>,
-    pub metadata_json: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

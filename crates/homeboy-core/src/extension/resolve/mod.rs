@@ -58,11 +58,6 @@ pub struct ExtensionExecutionContext {
     pub extension_path: PathBuf,
     pub script_path: String,
     pub settings: Vec<(String, serde_json::Value)>,
-    /// Setting keys the resolved extension declares it understands (from
-    /// the manifest `settings` block). Used to validate `--setting` /
-    /// `--setting-json` overrides before a run. Empty means the extension
-    /// declares no settings, in which case validation is skipped.
-    pub accepted_setting_keys: Vec<String>,
 }
 
 pub fn path_list_env_value(error_field: &str, paths: &[PathBuf]) -> Result<String> {
@@ -385,12 +380,8 @@ pub fn resolve_workload_execution_context(
             None,
         )
     })?;
-    let mut context = execution_context_for_extension(
-        component,
-        None,
-        ExtensionCapability::Workload,
-        extension_id,
-    )?;
+    let mut context =
+        execution_context_for_extension(component, ExtensionCapability::Workload, extension_id)?;
     context.script_path = config.script.clone().unwrap_or_default();
     Ok((context, config))
 }
@@ -651,7 +642,7 @@ pub fn resolve_execution_context(
     capability: ExtensionCapability,
 ) -> Result<ExtensionExecutionContext> {
     let extension_id = resolve_extension_for_capability(component, capability)?;
-    execution_context_for_extension(component, None, capability, extension_id)
+    execution_context_for_extension(component, capability, extension_id)
 }
 
 /// Resolve an execution context when a linked extension provides `capability`.
@@ -665,7 +656,7 @@ pub fn resolve_execution_context_if_available(
     else {
         return Ok(None);
     };
-    execution_context_for_extension(component, None, capability, extension_id).map(Some)
+    execution_context_for_extension(component, capability, extension_id).map(Some)
 }
 
 /// Resolve an execution context for one named linked extension.
@@ -715,24 +706,11 @@ pub fn resolve_execution_context_for_extension(
         ));
     }
 
-    execution_context_for_extension(component, None, capability, extension_id.to_string())
-}
-
-/// Resolve a capability against a project attachment, retaining the project
-/// settings and attachment path for the runner environment.
-pub fn resolve_execution_context_for_project(
-    project: &crate::project::Project,
-    component_id: &str,
-    capability: ExtensionCapability,
-) -> Result<ExtensionExecutionContext> {
-    let component = crate::project::resolve_project_component(project, component_id)?;
-    let extension_id = resolve_extension_for_capability(&component, capability)?;
-    execution_context_for_extension(&component, Some(project.clone()), capability, extension_id)
+    execution_context_for_extension(component, capability, extension_id.to_string())
 }
 
 fn execution_context_for_extension(
     component: &Component,
-    project: Option<crate::project::Project>,
     capability: ExtensionCapability,
     extension_id: String,
 ) -> Result<ExtensionExecutionContext> {
@@ -776,11 +754,8 @@ fn execution_context_for_extension(
         ));
     }
 
-    let invocation = ResolvedExtensionInvocationContext::for_component(
-        &extension_id,
-        project,
-        component.clone(),
-    )?;
+    let invocation =
+        ResolvedExtensionInvocationContext::for_component(&extension_id, component.clone())?;
 
     Ok(ExtensionExecutionContext {
         component: invocation
@@ -791,7 +766,6 @@ fn execution_context_for_extension(
         extension_path,
         script_path,
         settings: invocation.settings.into_iter().collect(),
-        accepted_setting_keys: manifest.accepted_setting_keys(),
     })
 }
 

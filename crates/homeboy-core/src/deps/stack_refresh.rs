@@ -68,11 +68,6 @@ impl DependencyStackBreakingVerdict {
             breaking_reasons: vec![reason],
         }
     }
-
-    /// Callers must treat a `null` verdict as breaking.
-    pub fn treated_as_breaking(&self) -> bool {
-        self.breaking != Some(false)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -818,7 +813,6 @@ mod tests {
                     policy,
                 );
                 assert_eq!(verdict.breaking, None);
-                assert!(verdict.treated_as_breaking());
             }
         }
     }

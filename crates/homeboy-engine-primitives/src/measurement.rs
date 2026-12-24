@@ -1,4 +1,4 @@
-//! `measurement_ok` — the shared precondition for rendering a green verdict
+//! [`Measurement`] — the shared precondition for rendering a green verdict
 //! (#10685).
 //!
 //! # The invariant
@@ -364,11 +364,6 @@ pub enum Verdict {
     Pass,
     Unknown,
     Fail,
-}
-
-/// Convenience form of the invariant for call sites that only need the boolean.
-pub fn measurement_ok(measurement: &Measurement) -> bool {
-    measurement.assess().permits_pass()
 }
 
 /// A verdict rendered by comparing a candidate measurement against a baseline.

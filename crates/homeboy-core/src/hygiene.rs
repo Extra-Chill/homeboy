@@ -108,37 +108,6 @@ pub fn validation_dependency_source_evidence(id: &str, source_path: &Path) -> Re
     Ok(format!("{content}\n"))
 }
 
-/// Write Lab source evidence for `source_path` into the runner state directory
-/// beside the local `destination_path` checkout.
-pub fn write_validation_dependency_source_evidence(
-    id: &str,
-    source_path: &Path,
-    destination_path: &Path,
-) -> Result<()> {
-    let content = validation_dependency_source_evidence(id, source_path)?;
-    let evidence_path = lab_source_evidence_path(destination_path);
-    if let Some(parent) = evidence_path.parent() {
-        fs::create_dir_all(parent).map_err(|err| {
-            Error::internal_io(
-                err.to_string(),
-                Some(format!(
-                    "create Lab source evidence directory {}",
-                    parent.display()
-                )),
-            )
-        })?;
-    }
-    fs::write(&evidence_path, content).map_err(|err| {
-        Error::internal_io(
-            err.to_string(),
-            Some(format!(
-                "write Lab source evidence {}",
-                evidence_path.display()
-            )),
-        )
-    })
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct DependencyHygieneOptions {
     pub allow_stale: bool,
@@ -1378,12 +1347,11 @@ mod tests {
         let _remote = init_repo_with_upstream(source.path());
         fs::write(dependency.path().join("README.md"), "snapshot\n").unwrap();
 
-        write_validation_dependency_source_evidence(
-            "snapshot-dep",
-            source.path(),
-            dependency.path(),
-        )
-        .expect("write Lab source evidence");
+        let evidence = validation_dependency_source_evidence("snapshot-dep", source.path())
+            .expect("Lab source evidence");
+        let evidence_path = lab_source_evidence_path(dependency.path());
+        fs::create_dir_all(evidence_path.parent().unwrap()).unwrap();
+        fs::write(&evidence_path, evidence).unwrap();
 
         let snapshots = require_checkout_hygiene_without_lifecycle(
             vec![DependencyCheckout {
@@ -1401,7 +1369,6 @@ mod tests {
         );
         assert_eq!(snapshots[0].upstream.as_deref(), Some("origin/main"));
         assert_eq!(snapshots[0].dirty, Some(false));
-        let evidence_path = lab_source_evidence_path(dependency.path());
         assert_eq!(
             evidence_path,
             PathBuf::from(format!(
@@ -1409,8 +1376,6 @@ mod tests {
                 dependency.path().display()
             ))
         );
-        assert!(evidence_path.is_file());
-        assert!(!dependency.path().join(".homeboy").exists());
         fs::remove_dir_all(evidence_path.parent().unwrap()).unwrap();
     }
 

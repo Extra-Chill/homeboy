@@ -1013,14 +1013,6 @@ impl ObservationStore {
         Ok(rows == 1)
     }
 
-    pub fn start_run_with_context(
-        &self,
-        run: NewRunRecord,
-        context: RunContext,
-    ) -> Result<RunRecord> {
-        self.start_run_with_context_id_and_mission(run, context, None, None)
-    }
-
     fn start_run_with_context_id_and_mission(
         &self,
         run: NewRunRecord,
@@ -2456,46 +2448,6 @@ impl ObservationStore {
         collect_rows(rows, "collect recent run records")
     }
 
-    /// Atomically mark a run's notification as delivered.
-    ///
-    /// Sets `notification_delivered` in the run's `metadata_json` **only if**
-    /// it is not already present. Returns `Ok(true)` if the marker was newly
-    /// set (this caller won the exactly-once race) or `Ok(false)` if the run
-    /// was already marked (another caller dispatched first).
-    ///
-    /// This is the single coordination point that prevents duplicate
-    /// notifications when both the runner-direct path and the controller
-    /// backstop observe a terminal run.
-    pub fn mark_notification_delivered(&self, run_id: &str, delivered_by: &str) -> Result<bool> {
-        validate_required("run_id", run_id)?;
-        let marker = serde_json::json!({
-            "at": chrono::Utc::now().to_rfc3339(),
-            "by": delivered_by,
-        });
-        let marker_str = serde_json::to_string(&marker).map_err(|e| {
-            Error::internal_json(
-                e.to_string(),
-                Some("serialize notification marker".to_string()),
-            )
-        })?;
-        let rows = execute_with_retry(&self.connection, "mark notification delivered", || {
-            self.connection.execute(
-                r#"
-                UPDATE runs
-                SET metadata_json = json_set(
-                    COALESCE(metadata_json, '{}'),
-                    '$.notification_delivered',
-                    json(?1)
-                )
-                WHERE id = ?2
-                  AND json_extract(COALESCE(metadata_json, '{}'), '$.notification_delivered') IS NULL
-                "#,
-                params![marker_str, run_id],
-            )
-        })?;
-        Ok(rows > 0)
-    }
-
     /// Claim ownership of delivery without claiming that a transport delivered it.
     pub fn claim_notification(&self, run_id: &str) -> Result<bool> {
         let rows = execute_with_retry(&self.connection, "claim notification", || {
@@ -2642,51 +2594,13 @@ impl ObservationStore {
     }
 
     pub fn upsert_imported_run(&self, run: &RunRecord) -> Result<()> {
-        self.upsert_imported_run_with_terminal_guard(run, false, None, None)
+        self.upsert_imported_run_with_events(run, false, None, None, &[])
     }
 
     /// Upsert an imported projection without allowing a stale in-flight writer
     /// to replace a settled observation.
     pub fn upsert_imported_run_preserving_terminal(&self, run: &RunRecord) -> Result<()> {
-        self.upsert_imported_run_with_terminal_guard(run, true, None, None)
-    }
-
-    pub fn upsert_imported_run_with_mission(
-        &self,
-        run: &RunRecord,
-        mission_id: &str,
-        preserve_terminal: bool,
-    ) -> Result<()> {
-        validate_required("mission_id", mission_id)?;
-        self.upsert_imported_run_with_terminal_guard(run, preserve_terminal, Some(mission_id), None)
-    }
-
-    /// Atomically replace a run projection and its domain-neutral action
-    /// authority. This is the only write path lifecycle adapters may use once
-    /// actions can target their resource.
-    pub fn upsert_imported_run_with_resource_projection(
-        &self,
-        run: &RunRecord,
-        projection: &ControlPlaneResourceProjection,
-        preserve_terminal: bool,
-    ) -> Result<()> {
-        self.upsert_imported_run_with_terminal_guard(run, preserve_terminal, None, Some(projection))
-    }
-
-    fn upsert_imported_run_with_terminal_guard(
-        &self,
-        run: &RunRecord,
-        preserve_terminal: bool,
-        mission_id: Option<&str>,
-        resource_projection: Option<&ControlPlaneResourceProjection>,
-    ) -> Result<()> {
-        self.upsert_imported_run_with_events(
-            run,
-            preserve_terminal,
-            mission_id,
-            resource_projection,
-            &[],
-        )
+        self.upsert_imported_run_with_events(run, true, None, None, &[])
     }
 
     /// Commit one run projection, optional resource authority, and prepared
@@ -3888,17 +3802,21 @@ mod tests {
                 ..Default::default()
             };
             store
-                .upsert_imported_run_with_mission(
+                .upsert_imported_run_with_events(
                     &run("run-old", "2026-01-01T00:00:00Z"),
-                    "mission-old",
                     false,
+                    Some("mission-old"),
+                    None,
+                    &[],
                 )
                 .expect("old mission");
             store
-                .upsert_imported_run_with_mission(
+                .upsert_imported_run_with_events(
                     &run("run-new", "2026-01-02T00:00:00Z"),
-                    "mission-new",
                     false,
+                    Some("mission-new"),
+                    None,
+                    &[],
                 )
                 .expect("new mission");
 
@@ -3906,10 +3824,12 @@ mod tests {
             assert_eq!(first.missions[0].id, "mission-new");
             assert!(first.truncated);
             store
-                .upsert_imported_run_with_mission(
+                .upsert_imported_run_with_events(
                     &run("run-late-old", "2025-12-01T00:00:00Z"),
-                    "mission-new",
                     false,
+                    Some("mission-new"),
+                    None,
+                    &[],
                 )
                 .expect("late older run preserves the mission page key");
             let second = store
@@ -3939,7 +3859,13 @@ mod tests {
             let mut conflicting = run("run-new", "2026-01-02T00:00:00Z");
             conflicting.status = "failed".to_string();
             store
-                .upsert_imported_run_with_mission(&conflicting, "mission-other", false)
+                .upsert_imported_run_with_events(
+                    &conflicting,
+                    false,
+                    Some("mission-other"),
+                    None,
+                    &[],
+                )
                 .expect_err("run cannot move missions");
             assert_eq!(
                 store

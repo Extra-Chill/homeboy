@@ -57,11 +57,11 @@ pub fn build_scenario_runner(options: ScenarioRunnerOptions<'_>) -> Result<Exten
 mod tests {
     use super::*;
     use crate::test_support::write_extension_manifest;
-    use homeboy_core::extension::resolve::resolve_execution_context_for_project;
+    use homeboy_core::extension::resolve::resolve_execution_context;
     use homeboy_extension_contract::ExtensionCapability;
 
     #[test]
-    fn project_capability_context_applies_project_component_and_cli_settings() {
+    fn cli_settings_override_an_attached_components_extension_settings() {
         homeboy_core::test_support::with_isolated_home(|home| {
             let component_dir = tempfile::tempdir().expect("component");
             std::fs::write(
@@ -81,16 +81,6 @@ mod tests {
 
             let project = homeboy_core::project::Project {
                 id: "site".to_string(),
-                extensions: Some(std::collections::HashMap::from([(
-                    "fixture".to_string(),
-                    homeboy_core::component::ScopedExtensionConfig {
-                        settings: std::collections::HashMap::from([(
-                            "winner".to_string(),
-                            serde_json::json!("project"),
-                        )]),
-                        ..Default::default()
-                    },
-                )])),
                 components: vec![homeboy_core::project::ProjectComponentAttachment {
                     id: "consumer".to_string(),
                     local_path: component_dir.path().to_string_lossy().to_string(),
@@ -99,12 +89,10 @@ mod tests {
                 ..Default::default()
             };
 
-            let context = resolve_execution_context_for_project(
-                &project,
-                "consumer",
-                ExtensionCapability::Test,
-            )
-            .expect("project capability context");
+            let component = homeboy_core::project::resolve_project_component(&project, "consumer")
+                .expect("attached component");
+            let context = resolve_execution_context(&component, ExtensionCapability::Test)
+                .expect("capability context");
             let output = ExtensionRunner::for_context(context)
                 .settings(&[("winner".to_string(), "cli".to_string())])
                 .passthrough(false)

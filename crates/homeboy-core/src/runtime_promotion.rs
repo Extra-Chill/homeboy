@@ -474,27 +474,6 @@ pub fn acquire_waiting_for_compatible(
     acquire_waiting_for_compatible_key(operation, target, "", timeout, progress)
 }
 
-/// Wait for a compatible owner while publishing this owner's durable status
-/// identity if the caller acquires the lease.
-pub fn acquire_waiting_for_compatible_with_status(
-    operation: &str,
-    target: impl Into<String>,
-    owner_status: RuntimePromotionOwnerStatus,
-    timeout: Duration,
-    progress: impl FnMut(RuntimePromotionWaitEvent),
-) -> Result<RuntimePromotionLease> {
-    acquire_waiting_for_compatible_key_and_status(
-        &paths::runtime_promotion_dir()?,
-        operation,
-        target,
-        "",
-        Some(owner_status),
-        CompatibleOwnerPolicy::SameGeneration,
-        timeout,
-        progress,
-    )
-}
-
 /// Wait for an owner mutating the same target, even when independently built
 /// controller candidates report different runtime generations.
 pub fn acquire_waiting_for_target_with_status(
@@ -1201,21 +1180,6 @@ fn open_admission_lock(root: &Path) -> Result<fs::File> {
         .write(true)
         .open(root.join(ADMISSION_LOCK_FILE))
         .map_err(io("open runtime promotion admission"))
-}
-
-/// Non-blocking check used by daemon reconciliation before it claims Cook
-/// destination materialization. This deliberately does not publish a Cook
-/// generation pin: the process that actually starts execution owns that pin.
-/// `Some(owner)` means a live promotion currently owns exclusive admission.
-pub fn probe_cook_generation_admission() -> Result<Option<RuntimePromotionLeaseRecord>> {
-    let root = paths::runtime_promotion_dir()?;
-    fs::create_dir_all(&root).map_err(io("create runtime promotion directory"))?;
-    let admission_lock = open_admission_lock(&root)?;
-    match FileExt::try_lock_shared(&admission_lock) {
-        Ok(true) => Ok(None),
-        Ok(false) => admission_lock_owner(&root.join(LEASE_DIR)).map(Some),
-        Err(error) => Err(io("probe runtime promotion admission")(error)),
-    }
 }
 
 fn register_cook_admission_wait(
@@ -2222,7 +2186,7 @@ mod tests {
     #[test]
     fn compatible_wait_timeout_leaves_no_queue_state() {
         crate::test_support::with_isolated_home(|_| {
-            let owner = acquire_waiting_for_compatible_with_status(
+            let owner = acquire_waiting_for_target_with_status(
                 "controller upgrade",
                 "lab",
                 RuntimePromotionOwnerStatus {
@@ -2521,23 +2485,6 @@ mod tests {
                 .join(PIN_DIR);
             assert_eq!(fs::read_dir(pins).expect("list dispatched pins").count(), 1);
             drop(pin);
-        });
-    }
-
-    #[test]
-    fn nonblocking_cook_admission_probe_reconciles_a_dead_upgrade_owner() {
-        crate::test_support::with_isolated_home(|_| {
-            let mut owner = duplicate_cook_admission_owner();
-            let blocked = probe_cook_generation_admission()
-                .expect("probe active upgrade")
-                .expect("active upgrade blocks Cook admission");
-            assert_eq!(blocked.operation, "duplicate-wait owner");
-
-            owner.kill().expect("kill upgrade owner");
-            owner.wait().expect("reap upgrade owner");
-            assert!(probe_cook_generation_admission()
-                .expect("probe after owner death")
-                .is_none());
         });
     }
 

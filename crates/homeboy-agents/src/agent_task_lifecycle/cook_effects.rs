@@ -306,19 +306,6 @@ pub fn complete_cook_operation_in_store(
         .ok_or_else(|| Error::internal_unexpected("operation has no outbox effect"))?;
     terminalize(store, &effect, status.lease_fence, result, false)
 }
-pub fn fail_cook_operation_in_store(
-    store: &AgentTaskLifecycleStore,
-    run: &str,
-    operation: &str,
-    result: Value,
-) -> Result<()> {
-    let effect = latest_effect(store, run, operation, false)?;
-    let status = store
-        .open_observation_initialized()?
-        .control_plane_effect_status(&effect)?
-        .ok_or_else(|| Error::internal_unexpected("operation has no outbox effect"))?;
-    terminalize(store, &effect, status.lease_fence, result, true)
-}
 #[cfg(test)]
 pub(crate) fn operation_claim(run: &str, operation: &str) -> Result<Option<OperationClaim>> {
     operation_claim_in_store(

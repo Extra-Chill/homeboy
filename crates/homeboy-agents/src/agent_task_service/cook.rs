@@ -21,8 +21,6 @@ pub(super) use crate::agent_task_cook_loop::{
     AgentTaskIntentionalNoChange, AgentTaskIntentionalNoChangeVerdict,
 };
 
-pub(super) use crate::agent_task_dispatch_plan::validate_single_cook_prompt_source;
-pub(super) use crate::agent_task_dispatch_service::{self, AgentTaskDispatchCommand};
 pub(super) use crate::agent_task_gate::VerifyGateOptions;
 pub(super) use crate::agent_task_lifecycle::{
     self, AgentTaskLifecycleStore, ProviderExecutionEntry,
@@ -36,7 +34,7 @@ pub(super) use crate::agent_task_scheduler::{
     AgentTaskProviderRotationPolicy, AgentTaskScheduleSupport, SharedAgentTaskExecutor,
 };
 pub(super) use crate::agent_task_timeout::{
-    capture_cook_deadline, current_cook_deadline, expired_cook_deadline, CookDeadline,
+    capture_cook_deadline, expired_cook_deadline, CookDeadline,
 };
 pub(super) use homeboy_core::command_invocation::CommandInvocation;
 pub(super) use homeboy_core::cook_status::{CookDisposition, CookStatus};
@@ -1169,110 +1167,6 @@ pub struct AgentTaskCookCompletion {
     pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_action: Option<AgentTaskCookRecoveryAction>,
-}
-
-/// Compile a Cook against one caller-supplied provider catalog. This keeps the
-/// preflight and plan construction on the same provider snapshot.
-pub fn compile_cook_attempt_with_catalog_and_readiness_cache(
-    options: CookRequest,
-    dispatch: AgentTaskDispatchCommand,
-    catalog: &crate::agent_task_provider::AgentTaskProviderCatalog,
-    readiness_cache: &mut crate::agent_task_provider::ProviderRuntimeReadinessCache,
-) -> Result<CookRequest> {
-    let mut options = compile_cook_attempt_static_with_catalog_and_readiness_cache(
-        options,
-        dispatch,
-        catalog,
-        readiness_cache,
-    )?;
-    // Admission receives the Cook's already-resolved absolute deadline. The
-    // provider readiness owner applies it to cache waits and its process tree.
-    if let Some(deadline) = current_cook_deadline() {
-        let deadline_unix_ms = options
-            .identity
-            .initial_plan
-            .options
-            .execution_budget
-            .deadline_unix_ms
-            .map_or(deadline.deadline_unix_ms(), |existing| {
-                existing.min(deadline.deadline_unix_ms())
-            });
-        options
-            .identity
-            .initial_plan
-            .options
-            .execution_budget
-            .deadline_unix_ms = Some(deadline_unix_ms);
-    }
-    // Lab placement proves provider readiness on the runner with the runner's
-    // credentials (#15198); only local placement is admitted live here.
-    match crate::agent_task_provider::admit_plan_provider_dispatchability(
-        &options.identity.initial_plan,
-        catalog,
-        readiness_cache,
-        homeboy_core::parsed_command_preflight::captured_result()
-            .as_ref()
-            .map(|result| &result.placement),
-    ) {
-        Ok(selected_plan) => {
-            super::execution::preflight_plan_secret_env(&selected_plan)?;
-            options.identity.initial_plan = selected_plan;
-        }
-        Err(error) if error.retryable == Some(true) => {}
-        Err(error) => return Err(error),
-    }
-    Ok(options)
-}
-
-/// Compile deterministic Cook inputs without invoking provider-owned live
-/// readiness. Preview callers use this inside their static planner before a
-/// separate provider-owned admission receives the Cook deadline.
-pub fn compile_cook_attempt_static_with_catalog_and_readiness_cache(
-    mut options: CookRequest,
-    dispatch: AgentTaskDispatchCommand,
-    catalog: &crate::agent_task_provider::AgentTaskProviderCatalog,
-    readiness_cache: &mut crate::agent_task_provider::ProviderRuntimeReadinessCache,
-) -> Result<CookRequest> {
-    validate_single_cook_prompt_source(
-        dispatch.prompt.as_deref(),
-        &dispatch.tasks,
-        dispatch.core.tasks_json.as_deref(),
-    )?;
-    let initial_route =
-        agent_task_dispatch_service::resolve_cook_initial_provider_route_with_catalog(
-            dispatch.clone(),
-            catalog,
-        )?;
-    let request = agent_task_dispatch_service::resolve_dispatch_request(dispatch)?;
-    // Preserve the early static rejection for a single route. Rotation plans
-    // are checked as complete effective plans below so an unavailable primary
-    // cannot hide a valid fallback. The in-tree test double is not a catalog
-    // provider; plan admission selects it through the same `is_fixture_backend`
-    // gate [`crate::agent_task_provider::admit_plan_provider_dispatchability`]
-    // applies, so the static preflight must not reject it ahead of that gate.
-    if initial_route
-        .rotation
-        .as_ref()
-        .is_none_or(|rotation| rotation.entries.is_empty())
-        && !crate::agent_task_provider::is_fixture_backend(&initial_route.backend)
-    {
-        crate::agent_task_provider::preflight_provider_dispatchability(
-            catalog,
-            &initial_route.backend,
-            initial_route.selector.as_deref(),
-            initial_route.model.as_deref(),
-            &serde_json::Value::Object(Default::default()),
-            false,
-            readiness_cache,
-        )?;
-    }
-    options.identity.initial_plan =
-        crate::agent_task_dispatch_plan::build_dispatch_plan_with_provider_requirements(
-            &request,
-            |backend, selector| catalog.provider_requires_cwd_git_checkout(backend, selector),
-        )?;
-    super::execution::preflight_plan_secret_env(&options.identity.initial_plan)?;
-    Ok(options)
 }
 
 pub(crate) fn apply_resource_guard_stop(

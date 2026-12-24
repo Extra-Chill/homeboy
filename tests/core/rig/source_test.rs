@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::rig_test_support::{
-    bare_source_path, clone_bare, commit_all, init_main, minimal_rig, push_main, run_git, write_rig,
+    bare_source_path, clone_bare, commit_all, init_main, minimal_rig, push_main, write_rig,
 };
 
 /// The isolated home each test below installs, named as a config root.
@@ -59,10 +59,10 @@ fn test_list_sources() {
 }
 
 #[test]
-fn linked_package_provenance_tracks_execution_time_content_and_dirty_state() {
+fn linked_install_records_clean_source_and_content_hash() {
     let _home = HomeGuard::new();
     let package = tempfile::tempdir().expect("package");
-    let rig = write_rig(package.path(), "alpha", &minimal_rig("alpha"));
+    write_rig(package.path(), "alpha", &minimal_rig("alpha"));
     init_main(package.path());
     commit_all(package.path(), "initial rig");
 
@@ -80,33 +80,6 @@ fn linked_package_provenance_tracks_execution_time_content_and_dirty_state() {
         .source_content_hash
         .expect("installed content hash");
     assert_eq!(installed_hash, installed.source_content_hash);
-
-    fs::write(
-        &rig,
-        minimal_rig("alpha").replace("alpha rig", "changed rig"),
-    )
-    .expect("modify tracked rig");
-    let tracked_change = crate::package_evidence("alpha").expect("execution evidence");
-    assert!(tracked_change.source_dirty);
-    assert_ne!(
-        tracked_change.source_content_hash.as_deref(),
-        Some(installed_hash.as_str())
-    );
-    assert!(!tracked_change.freshness_verified);
-
-    run_git(package.path(), &["checkout", "--", "."]);
-    fs::write(
-        package.path().join("runner.sh"),
-        "#!/bin/sh\necho changed\n",
-    )
-    .expect("add untracked runner");
-    let untracked_change = crate::package_evidence("alpha").expect("execution evidence");
-    assert!(untracked_change.source_dirty);
-    assert_ne!(
-        untracked_change.source_content_hash.as_deref(),
-        Some(installed_hash.as_str())
-    );
-    assert!(!untracked_change.freshness_verified);
 }
 
 #[test]

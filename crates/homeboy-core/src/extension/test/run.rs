@@ -5674,7 +5674,6 @@ print(hashlib.sha256(content.encode()).hexdigest())
             extension_path: extension_dir,
             script_path: "test.sh".to_string(),
             settings: Vec::new(),
-            accepted_setting_keys: Vec::new(),
         };
         let spec = ParseSpec {
             extension_script: Some(script.to_string()),

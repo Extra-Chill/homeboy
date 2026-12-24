@@ -914,7 +914,6 @@ mod tests {
     };
     use crate::lab_contract::{
         LabCommandContract, LabCommandPortability, LabRoutingPolicy, LabSourcePathMode,
-        LAB_CAPABILITY_PLAYWRIGHT,
     };
     use crate::plan::{HomeboyPlan, PlanKind};
 
@@ -926,7 +925,7 @@ mod tests {
             workspace_mode_policy: LabWorkspaceModePolicy::GitCheckoutRequired,
             capture_mutation_patch: true,
             mutation_flag: Some("--keep-overlay"),
-            extra_required_capabilities: vec![LAB_CAPABILITY_PLAYWRIGHT.to_string()],
+            extra_required_capabilities: vec!["playwright".to_string()],
             secret_env_sources: crate::lab_contract::LAB_NO_SECRET_ENV_SOURCES,
             routing_policy: LabRoutingPolicy {
                 default_lab_offload: true,
@@ -957,10 +956,7 @@ mod tests {
         assert!(command.routing_policy.requires_extension_parity);
         assert_eq!(command.required_extensions, vec!["wordpress", "playwright"]);
         assert_eq!(command.required_capabilities.len(), 1);
-        assert_eq!(
-            command.required_capabilities[0].name,
-            LAB_CAPABILITY_PLAYWRIGHT
-        );
+        assert_eq!(command.required_capabilities[0].name, "playwright");
         assert!(!command.routing_policy.infer_source_path_tools);
     }
 
@@ -990,10 +986,7 @@ mod tests {
         assert!(plan.routing_policy.requires_extension_parity);
         assert_eq!(plan.required_extensions, vec!["wordpress", "playwright"]);
         assert_eq!(plan.required_capabilities.len(), 1);
-        assert_eq!(
-            plan.required_capabilities[0].name,
-            LAB_CAPABILITY_PLAYWRIGHT
-        );
+        assert_eq!(plan.required_capabilities[0].name, "playwright");
 
         let mut contract = lab_contract();
         contract.portability = LabCommandPortability::LocalOnly("needs controller services");

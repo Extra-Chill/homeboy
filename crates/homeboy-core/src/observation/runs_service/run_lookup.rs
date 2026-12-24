@@ -351,15 +351,6 @@ fn daemon_job_status(data: &Value, runner_id: &str, job_id: &str) -> Result<Stri
         })
 }
 
-pub fn refresh_selected_mirrored_daemon_evidence(
-    store: &ObservationStore,
-    run: &RunRecord,
-) -> Option<Error> {
-    lab_run_lineage(run)?;
-
-    runner_evidence::with_runner_evidence(|p| p.refresh_run(store, run)).err()
-}
-
 /// Refresh and retain the selected bounded running set for completion tracking.
 pub(crate) fn refresh_mirrored_runs_until(
     store: &ObservationStore,
