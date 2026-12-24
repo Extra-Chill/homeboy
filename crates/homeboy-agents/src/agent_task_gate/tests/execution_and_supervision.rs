@@ -64,28 +64,31 @@ fn a_failed_gate_is_rerun_once_and_a_recovered_failure_is_recorded_as_flaky() {
         placement_override: Arc::new(|| None),
         is_cancelled: Arc::new(|| false),
     };
-    for (script, supervision, status, flaky, regated, expected_runs) in [
+    for (script, supervision, status, flaky, regated, verdict_final, expected_runs) in [
         (
             "[ \"$(wc -l < \"$RUNS\")\" -ge 2 ] || { echo first run lost a race; exit 1; }",
             None,
             AgentTaskGateStatus::Succeeded,
             true,
             false,
+            false,
             2,
         ),
-        ("exit 1", None, AgentTaskGateStatus::Failed, false, false, 2),
+        ("exit 1", None, AgentTaskGateStatus::Failed, false, false, false, 2),
         (
             "printf '%s' '{\"success\":false,\"diagnostics\":{\"code\":\"validation.invalid_argument\",\"message\":\"no Lab runner to wait for\"}}'; exit 2",
             None,
             AgentTaskGateStatus::Failed,
             false,
             true,
+            false,
             2,
         ),
         (
             "true",
             None,
             AgentTaskGateStatus::Succeeded,
+            false,
             false,
             false,
             1,
@@ -96,6 +99,7 @@ fn a_failed_gate_is_rerun_once_and_a_recovered_failure_is_recorded_as_flaky() {
             AgentTaskGateStatus::Unavailable,
             false,
             true,
+            false,
             2,
         ),
         (
@@ -104,6 +108,55 @@ fn a_failed_gate_is_rerun_once_and_a_recovered_failure_is_recorded_as_flaky() {
             AgentTaskGateStatus::Succeeded,
             false,
             true,
+            false,
+            2,
+        ),
+        // A wrapper captures its child and re-prints the output on stderr.
+        (
+            "out=$(echo '3 pages differ'; echo 'homeboy-gate-verdict final'); echo \"$out\" >&2; exit 1",
+            None,
+            AgentTaskGateStatus::Failed,
+            false,
+            false,
+            true,
+            1,
+        ),
+        // Only this run's own declaration counts: an undeclared first failure
+        // is still re-run.
+        (
+            "[ \"$(wc -l < \"$RUNS\")\" -ge 2 ] || exit 1; echo 'homeboy-gate-verdict final'; exit 1",
+            None,
+            AgentTaskGateStatus::Failed,
+            false,
+            false,
+            true,
+            2,
+        ),
+        (
+            "echo 'homeboy-gate-verdict final'",
+            None,
+            AgentTaskGateStatus::Succeeded,
+            false,
+            false,
+            false,
+            1,
+        ),
+        (
+            "echo 'homeboy-gate-verdict final'; sleep 5",
+            Some(&timeout),
+            AgentTaskGateStatus::Unavailable,
+            false,
+            true,
+            false,
+            2,
+        ),
+        (
+            "echo 'homeboy-gate-verdict final'; printf '%s' '{\"success\":false,\"diagnostics\":{\"code\":\"validation.invalid_argument\",\"message\":\"no Lab runner to wait for\"}}'; exit 2",
+            None,
+            AgentTaskGateStatus::Failed,
+            false,
+            true,
+            false,
             2,
         ),
     ] {
@@ -150,6 +203,16 @@ fn a_failed_gate_is_rerun_once_and_a_recovered_failure_is_recorded_as_flaky() {
         }
         let ran = std::fs::read_to_string(&runs).unwrap().lines().count();
         assert_eq!(ran, expected_runs, "{script}");
+        assert_eq!(report.verdict_final, verdict_final, "{script}");
+        let explained = report.failure_evidence.as_ref().is_some_and(|evidence| {
+            [&evidence.summary, &evidence.agent_feedback]
+                .iter()
+                .all(|text| text.contains("did not re-run it"))
+        });
+        assert_eq!(explained, verdict_final && ran == 1, "{script}");
+        if explained {
+            assert_eq!(report.stderr, "3 pages differ\n");
+        }
     }
 }
 

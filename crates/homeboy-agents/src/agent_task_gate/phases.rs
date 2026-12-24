@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 
 /// Line prefix a gate prints to report one of its phases.
 pub const GATE_PHASE_MARKER: &str = "homeboy-gate-phase";
+/// Whole line a failing gate prints, on stdout or stderr, to declare that this
+/// run's failure is its final verdict on the candidate (#21228).
+pub const GATE_FINAL_VERDICT_MARKER: &str = "homeboy-gate-verdict final";
 /// Most phases one gate report records.
 pub const MAX_GATE_PHASES: usize = 64;
 const MAX_PHASE_NAME_LEN: usize = 64;
@@ -109,6 +112,21 @@ fn seconds_to_ms(seconds: &str) -> Option<u64> {
     }
     let value: f64 = seconds.parse().ok()?;
     Some((value * 1000.0).round().min(u64::MAX as f64) as u64)
+}
+
+/// Remove [`GATE_FINAL_VERDICT_MARKER`] lines from `output` and report whether
+/// there were any. The declaration is kept as a report field, so the output
+/// still ends in the gate's own failure text and structured results still parse.
+pub(super) fn take_final_verdict(output: &mut String) -> bool {
+    let is_marker = |line: &str| line.trim() == GATE_FINAL_VERDICT_MARKER;
+    if !output.lines().any(is_marker) {
+        return false;
+    }
+    *output = output
+        .split_inclusive('\n')
+        .filter(|line| !is_marker(line))
+        .collect();
+    true
 }
 
 /// All phases in `stdout`, in order, capped at [`MAX_GATE_PHASES`].
