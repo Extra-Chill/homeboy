@@ -410,14 +410,36 @@ impl CookRecipeStore {
         self.recipe_path(cook_id).exists()
     }
 
-    /// The run that superseded attempt `run_id` of `cook_id`, if its recipe
-    /// records a replacement for it ([`super::cook_lineage::replacement_successor`]).
+    /// The run that superseded attempt `run_id` of `cook_id`: the replacement
+    /// its recipe records for it
+    /// ([`super::cook_lineage::replacement_successor`]), or the later attempt
+    /// the Cook now continues from, whatever its lineage (#21187). A later
+    /// attempt supersedes only once it carries the Cook, so one that never
+    /// started leaves this attempt responsible for the Cook and its alert.
     pub fn superseding_attempt(&self, cook_id: &str, run_id: &str) -> Option<String> {
         if !self.recipe_exists(cook_id) {
             return None;
         }
         let recipe = self.load_recipe(cook_id).ok()?;
-        super::cook_lineage::replacement_successor(&recipe.attempts, run_id).map(str::to_string)
+        if let Some(replacement) =
+            super::cook_lineage::replacement_successor(&recipe.attempts, run_id)
+        {
+            return Some(replacement.to_string());
+        }
+        let position = |run_id: &str| {
+            recipe
+                .attempts
+                .iter()
+                .position(|attempt| attempt.run_id == run_id)
+        };
+        let own = position(run_id)?;
+        if own + 1 == recipe.attempts.len() {
+            return None;
+        }
+        let subject =
+            resolve_cook_continuation_in_store(self, &self.lifecycle_store(), cook_id, &[]).ok()?;
+        (position(&subject.run_id)? > own && attempt_carries_cook(subject.record.as_ref()?))
+            .then_some(subject.run_id)
     }
 
     /// The recipe of the Cook that owns attempt `run_id`, read from that one
@@ -3216,6 +3238,19 @@ pub(crate) fn has_unambiguous_zero_execution(
         && !agent_task_lifecycle::CookRunState::accepted_lab_handoff(record)
 }
 
+/// Whether this attempt took the Cook over from the one before it: its
+/// execution started or is owned, and once it ended its own continuation or
+/// recorded Cook outcome answers for the Cook.
+fn attempt_carries_cook(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
+    if record.state().is_terminal() {
+        !has_unambiguous_zero_execution(record)
+            && (record.cook_continuation_work().is_some()
+                || record.cook_delivery().outcome().is_some())
+    } else {
+        !has_unambiguous_zero_execution(record) || record.has_live_execution_step_owner()
+    }
+}
+
 /// The run that speaks for a Cook or attempt id: what `agent-task status
 /// <id>` reports, a workflow `cook` item settles with, and `workflow status`
 /// lists for that item (#19703). A Cook with a recipe follows continuation
@@ -3706,7 +3741,7 @@ fn consume_claimed_with_dispatcher_policy(
         };
         // A superseded attempt runs no pass; its successor carries the Cook,
         // so it announces no terminal.
-        if super::cook_lineage::replacement_successor(&recipe.attempts, &run_id).is_some() {
+        if store.superseding_attempt(&cook_id, &run_id).is_some() {
             return Ok(Some(false));
         }
         if let Some(publication) = lifecycle_store
@@ -6387,19 +6422,48 @@ mod tests {
     /// #20238: an attempt a `-transport-retry` run replaced is superseded.
     /// However its continuation pass settles, it completes without spending
     /// the retry budget or sending a needs-attention alert, and its status
-    /// names the successor. An attempt nobody replaced still alerts.
+    /// names the successor. The same holds for a finished attempt whose
+    /// follow-up attempt is running (#21187). An attempt with no successor, or
+    /// whose follow-up never started, still alerts.
     #[test]
-    fn transport_retried_attempt_settles_superseded_without_alerting() {
+    fn superseded_attempt_settles_without_alerting() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Successor {
+            None,
+            TransportRetry,
+            FollowUpRunning,
+            FollowUpUnrecorded,
+            FollowUpQueued,
+            FollowUpFailedToStart,
+        }
         type Settle = fn(ClaimedCookContinuation);
-        let cases: [(&str, bool, Settle); 4] = [
-            ("retry", true, |claim| claim.retry().unwrap()),
-            ("fail", true, |claim| {
-                claim.fail("transport dropped").unwrap()
-            }),
-            ("abandoned", true, drop),
-            ("unreplaced", false, |claim| {
-                claim.fail("transport dropped").unwrap()
-            }),
+        let retry: Settle = |claim| claim.retry().unwrap();
+        let fail: Settle = |claim| claim.fail("transport dropped").unwrap();
+        // What a pass reports while the runner owns the Cook's next attempt.
+        let in_flight: Settle = |claim| {
+            CookRecipeStore::from_current_data_root()
+                .unwrap()
+                .lifecycle_store()
+                .read_record(&claim.continuation().run_id)
+                .map(|record| continuation_decision(&record, &Ok((0, CookDisposition::InFlight))))
+                .and_then(|decision| settle_continuation(claim, decision))
+                .unwrap()
+        };
+        let cases: [(&str, Successor, Settle); 10] = [
+            ("retry", Successor::TransportRetry, retry),
+            ("fail", Successor::TransportRetry, fail),
+            ("abandoned", Successor::TransportRetry, drop),
+            ("unreplaced", Successor::None, fail),
+            ("unreplaced-budget", Successor::None, retry),
+            ("follow-up-running", Successor::FollowUpRunning, in_flight),
+            ("follow-up-running-fail", Successor::FollowUpRunning, fail),
+            ("follow-up-unrecorded", Successor::FollowUpUnrecorded, retry),
+            ("follow-up-queued", Successor::FollowUpQueued, retry),
+            (
+                "follow-up-unstarted",
+                Successor::FollowUpFailedToStart,
+                fail,
+            ),
         ];
         homeboy_core::test_support::with_isolated_home(|_| {
             let mut manifest: homeboy_extension_contract::ExtensionManifest =
@@ -6420,7 +6484,7 @@ mod tests {
 
             let store = CookRecipeStore::from_current_data_root().unwrap();
             let lifecycle = store.lifecycle_store();
-            for (name, replaced, settle) in cases {
+            for (name, kind, settle) in cases {
                 let cook_id = format!("cook-{name}");
                 let run_id = format!("{cook_id}-attempt-1-48453768");
                 let mut recipe = recipe();
@@ -6437,33 +6501,105 @@ mod tests {
                     &lifecycle, &cook_id, 1, &run_id,
                 )
                 .unwrap();
-                // The attempt's transport drops while the Cook driver lives.
+                // The Cook driver lives while the attempt ends: its transport
+                // drops, or it finishes without a change.
                 let driver = store.try_acquire_cook_driver(&cook_id).unwrap();
-                agent_task_lifecycle::record_pre_execution_failure_in_store(
-                    &lifecycle,
-                    &run_id,
-                    &plan,
-                    "lab_handoff",
-                    &Error::internal_unexpected("transport dropped"),
-                )
-                .unwrap();
+                if matches!(kind, Successor::None | Successor::TransportRetry) {
+                    agent_task_lifecycle::record_pre_execution_failure_in_store(
+                        &lifecycle,
+                        &run_id,
+                        &plan,
+                        "lab_handoff",
+                        &Error::internal_unexpected("transport dropped"),
+                    )
+                    .unwrap();
+                } else {
+                    lifecycle
+                        .record_run_aggregate(&run_id, &plan, &succeeded_aggregate(&plan))
+                        .unwrap();
+                }
                 drop(driver);
                 store
                     .enqueue_terminal_continuation(&cook_id, &run_id)
                     .unwrap();
-                let successor = super::super::next_transport_retry_run_id(&run_id);
-                if replaced {
-                    store
-                        .record_recipe_attempt_replacement(&cook_id, &run_id, &successor)
+                let successor = match kind {
+                    Successor::TransportRetry => super::super::next_transport_retry_run_id(&run_id),
+                    _ => format!("{cook_id}-attempt-2-3635843e"),
+                };
+                match kind {
+                    Successor::None => {}
+                    Successor::TransportRetry => {
+                        store
+                            .record_recipe_attempt_replacement(&cook_id, &run_id, &successor)
+                            .unwrap();
+                    }
+                    _ => {
+                        record_recipe_attempt_with_lineage_in_store(
+                            &store,
+                            &cook_id,
+                            2,
+                            &successor,
+                            &plan,
+                            Some(super::super::cook_lineage::CookAttemptLineage {
+                                source_run_id: run_id.clone(),
+                                kind: super::super::cook_lineage::CookLineageKind::GateFix,
+                                source_patch_sha256: None,
+                            }),
+                        )
                         .unwrap();
+                    }
                 }
+                if matches!(
+                    kind,
+                    Successor::FollowUpRunning
+                        | Successor::FollowUpQueued
+                        | Successor::FollowUpFailedToStart
+                ) {
+                    lifecycle
+                        .submit_plan_with_runtime_admission(&plan, &successor, |_| {
+                            Ok(serde_json::json!({}))
+                        })
+                        .unwrap();
+                    agent_task_lifecycle::record_cook_attempt_in_store(
+                        &lifecycle, &cook_id, 2, &successor,
+                    )
+                    .unwrap();
+                }
+                if kind == Successor::FollowUpRunning {
+                    agent_task_lifecycle::record_detached_lab_run(
+                        agent_task_lifecycle::DetachedLabRunRecord {
+                            run_id: &successor,
+                            runner_id: "fixture-lab",
+                            runner_job_id: "accepted-daemon-job",
+                            remote_workspace: "/runner/workspace",
+                            remote_command: &["homeboy".to_string()],
+                        },
+                    )
+                    .unwrap();
+                }
+                if kind == Successor::FollowUpFailedToStart {
+                    // The pass that dispatched it still drives the Cook.
+                    let _driver = store.try_acquire_cook_driver(&cook_id).unwrap();
+                    agent_task_lifecycle::record_pre_execution_failure_in_store(
+                        &lifecycle,
+                        &successor,
+                        &plan,
+                        "lab_handoff",
+                        &Error::internal_unexpected("runner refused"),
+                    )
+                    .unwrap();
+                }
+                let superseded =
+                    matches!(kind, Successor::TransportRetry | Successor::FollowUpRunning);
 
-                settle(
-                    store
-                        .claim_continuation_for(&cook_id, &run_id)
-                        .unwrap()
-                        .unwrap(),
-                );
+                // Process the continuation until it settles or its budget ends.
+                for _ in 0..=MAX_CONTINUATION_RETRIES {
+                    let Some(claim) = store.claim_continuation_for(&cook_id, &run_id).unwrap()
+                    else {
+                        break;
+                    };
+                    settle(claim);
+                }
                 // The daemon's supervising work job is what announces a stop.
                 let _ = super::super::terminal_cook_supervision_step(&store, &cook_id, &run_id);
 
@@ -6476,7 +6612,7 @@ mod tests {
                     .blocker
                     .map(|blocker| blocker.message);
                 let superseded_by = format!("superseded by {successor}");
-                if replaced {
+                if superseded {
                     assert_eq!(work.stage, CookContinuationStage::Completed, "{name}");
                     assert_eq!(work.retries, 0, "{name}: no retry budget spent");
                     assert!(!announced, "{name}: no needs-attention alert");

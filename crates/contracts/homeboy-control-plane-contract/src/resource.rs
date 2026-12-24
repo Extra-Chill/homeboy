@@ -859,22 +859,6 @@ impl ControlPlaneState {
     }
 }
 
-impl From<homeboy_lifecycle_contract::RunExecutionState> for ControlPlaneState {
-    fn from(state: homeboy_lifecycle_contract::RunExecutionState) -> Self {
-        use homeboy_lifecycle_contract::RunExecutionState;
-        match state {
-            RunExecutionState::Unknown => Self::Unknown,
-            RunExecutionState::Queued => Self::Queued,
-            RunExecutionState::Running => Self::Running,
-            RunExecutionState::Succeeded => Self::Succeeded,
-            RunExecutionState::CandidateRecoverable => Self::CandidateRecoverable,
-            RunExecutionState::PartialFailure => Self::PartialFailure,
-            RunExecutionState::Failed => Self::Failed,
-            RunExecutionState::Cancelled => Self::Cancelled,
-        }
-    }
-}
-
 /// The one projection of the open Cook report vocabulary onto canonical run
 /// lifecycle state (`homeboy_core::run_lifecycle_status::RunLifecycleStatus`).
 /// Unknown labels carry no verdict; terminality inside Cook remains the
@@ -1133,40 +1117,30 @@ mod tests {
             .expect_err("unsafe reference identity");
     }
 
-    /// Every state label round-trips unchanged, carries its classification,
-    /// and every stored run state projects onto the same label.
+    /// Every state label round-trips unchanged and carries its classification.
     #[test]
     fn state_labels_round_trip_and_classify() {
-        use homeboy_lifecycle_contract::RunExecutionState;
-        // (label, terminal, success, retryable, stored run state label)
+        // (label, terminal, success, retryable)
         let table = [
-            ("queued", false, false, false, true),
-            ("blocked", false, false, false, false),
-            ("skipped", true, false, false, false),
-            ("running", false, false, false, true),
-            ("succeeded", true, true, false, true),
-            ("candidate_recoverable", true, false, false, true),
-            ("partial_failure", true, false, false, true),
-            ("failed", true, false, true, true),
-            ("cancelled", true, false, false, true),
-            ("timed_out", true, false, true, false),
-            ("stale", true, false, true, false),
-            ("unknown", false, false, false, true),
+            ("queued", false, false, false),
+            ("blocked", false, false, false),
+            ("skipped", true, false, false),
+            ("running", false, false, false),
+            ("succeeded", true, true, false),
+            ("candidate_recoverable", true, false, false),
+            ("partial_failure", true, false, false),
+            ("failed", true, false, true),
+            ("cancelled", true, false, false),
+            ("timed_out", true, false, true),
+            ("stale", true, false, true),
+            ("unknown", false, false, false),
         ];
-        for (label, terminal, success, retryable, stored) in table {
+        for (label, terminal, success, retryable) in table {
             let state: ControlPlaneState = serde_json::from_value(label.into()).expect(label);
             assert_eq!(serde_json::to_value(state).expect(label), label);
             assert_eq!(state.is_terminal(), terminal, "{label} terminal");
             assert_eq!(state.is_success(), success, "{label} success");
             assert_eq!(state.is_retryable(), retryable, "{label} retryable");
-            let run_state = serde_json::from_value::<RunExecutionState>(label.into());
-            if stored {
-                let run_state = run_state.expect(label);
-                assert_eq!(serde_json::to_value(run_state).expect(label), label);
-                assert_eq!(ControlPlaneState::from(run_state), state, "{label}");
-            } else {
-                assert_eq!(run_state.ok(), Some(RunExecutionState::Unknown), "{label}");
-            }
         }
         let newer: ControlPlaneState = serde_json::from_value("from_newer_binary".into()).unwrap();
         assert_eq!(newer, ControlPlaneState::Unknown);

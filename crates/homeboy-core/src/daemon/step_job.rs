@@ -1579,12 +1579,23 @@ fn await_wait(request: &StepJobRequest, job: &ControllerJobHandle) -> Result<boo
         job,
         probe,
         || started.elapsed(),
-        std::thread::sleep,
+        |delay| sleep_unless_cancelled(delay, || job.is_cancelled(), std::thread::sleep),
         |run_id| {
             crate::api_jobs::agent_task_terminal_recovery::linked_durable_run_state(run_id)
                 == Some(crate::api_jobs::DaemonLinkedDurableRunState::Terminal)
         },
     )
+}
+
+/// Sleep out one wait delay, ending within `WAIT_POLL` of a cancellation: a
+/// cancelled step must not hold its job open for the rest of a runner backoff.
+fn sleep_unless_cancelled(delay: Duration, cancelled: impl Fn() -> bool, sleep: impl Fn(Duration)) {
+    let mut remaining = delay;
+    while !remaining.is_zero() && !cancelled() {
+        let slice = remaining.min(WAIT_POLL);
+        sleep(slice);
+        remaining -= slice;
+    }
 }
 
 pub(super) fn await_wait_with(
@@ -2301,6 +2312,23 @@ mod tests {
             ));
             assert_eq!(elapsed.get(), RUNNER_WAIT_DEADLINE);
         });
+    }
+
+    #[test]
+    fn cancellation_ends_a_runner_backoff_sleep_early() {
+        for (case, cancel_after, expected) in [
+            ("never cancelled", None, RUNNER_WAIT_CAP),
+            ("cancelled mid-backoff", Some(WAIT_POLL), WAIT_POLL),
+            ("already cancelled", Some(Duration::ZERO), Duration::ZERO),
+        ] {
+            let slept = std::cell::Cell::new(Duration::ZERO);
+            sleep_unless_cancelled(
+                RUNNER_WAIT_CAP,
+                || cancel_after.is_some_and(|after| slept.get() >= after),
+                |slice| slept.set(slept.get() + slice),
+            );
+            assert_eq!(slept.get(), expected, "{case}");
+        }
     }
 
     /// #20380: a busy or pressured runner is never a bounded wait; the step

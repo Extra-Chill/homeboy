@@ -2815,16 +2815,16 @@ pub(super) fn cook_retry_plans_match(expected: &AgentTaskPlan, observed: &AgentT
 /// The recipe keeps the pre-dispatch root, so without this every queued
 /// follow-up looked like different work and retry admission refused it with
 /// "pending Cook retry run does not match its durable plan" (homeboy#17676).
+/// A follow-up's recipe plan inherits its source attempt's attestation, which
+/// the dispatch keeps as the predecessor of the new one (#21187).
 /// Only an attestation of the observed root itself is accepted as rebinding
 /// evidence; every other workspace and task field must still match.
 fn normalize_dispatch_workspace_rebinding(
     expected: &AgentTaskRequest,
     observed: &mut AgentTaskRequest,
 ) {
-    if WorkspaceEvidence::Identity
-        .get(&expected.metadata)
-        .is_some()
-    {
+    let inherited = WorkspaceEvidence::Identity.get(&expected.metadata);
+    if inherited.is_some() && WorkspaceEvidence::Predecessor.get(&observed.metadata) != inherited {
         return;
     }
     let attests_observed_root = WorkspaceEvidence::Identity
@@ -2835,7 +2835,11 @@ fn normalize_dispatch_workspace_rebinding(
     if !attests_observed_root {
         return;
     }
-    if let Some(continuation) = WorkspaceEvidence::Continuation.get(&observed.metadata) {
+    let continuation = WorkspaceEvidence::Continuation.get(&observed.metadata);
+    // A continuation inherited with the recipe plan describes the source.
+    if let Some(continuation) = continuation
+        .filter(|value| Some(*value) != WorkspaceEvidence::Continuation.get(&expected.metadata))
+    {
         if continuation
             .pointer("/task_workspace/root")
             .and_then(Value::as_str)
@@ -2845,10 +2849,23 @@ fn normalize_dispatch_workspace_rebinding(
         }
     }
     observed.workspace.root = expected.workspace.root.clone();
+    if let Some(inherited) = inherited {
+        WorkspaceEvidence::Identity.set(&mut observed.metadata, inherited.clone());
+        if let Some(predecessor) = WorkspaceEvidence::Predecessor.get(&expected.metadata) {
+            WorkspaceEvidence::Predecessor.set(&mut observed.metadata, predecessor.clone());
+        }
+    }
     let Some(metadata) = observed.metadata.as_object_mut() else {
         return;
     };
-    WorkspaceEvidence::Identity.remove(metadata);
+    if inherited.is_none() {
+        WorkspaceEvidence::Identity.remove(metadata);
+    } else if WorkspaceEvidence::Predecessor
+        .get(&expected.metadata)
+        .is_none()
+    {
+        WorkspaceEvidence::Predecessor.remove(metadata);
+    }
     for evidence in [
         WorkspaceEvidence::Continuation,
         WorkspaceEvidence::BaseSnapshot,
@@ -4316,6 +4333,33 @@ mod tests {
             json!({"task_workspace": {"root": "/another/source"}}),
         );
         assert!(!cook_retry_plans_match(&recipe_plan, &continued_elsewhere));
+
+        // A follow-up's recipe plan already carries the attestation of its
+        // source attempt's workspace; dispatch keeps it as the predecessor
+        // (#21187).
+        let mut follow_up_recipe = first_attempt_style.clone();
+        follow_up_recipe.execution_placement_invalidation = None;
+        let next_baseline = tempfile::tempdir().unwrap();
+        for root in [&baseline, &next_baseline] {
+            std::fs::create_dir(root.path().join(".git")).unwrap();
+        }
+        follow_up_recipe.tasks[0].workspace.root = recipe_plan.tasks[0].workspace.root.clone();
+        let mut follow_up = follow_up_recipe.clone();
+        follow_up.tasks[0].workspace.root = Some(next_baseline.path().display().to_string());
+        super::super::cook_workspace::bind_dispatch_workspace_attestations(&mut follow_up).unwrap();
+        assert!(cook_retry_plans_match(&follow_up_recipe, &follow_up));
+        // The next follow-up inherits that predecessor as well.
+        let mut third = follow_up.clone();
+        third.tasks[0].workspace.root = Some(baseline_root.clone());
+        super::super::cook_workspace::bind_dispatch_workspace_attestations(&mut third).unwrap();
+        assert!(cook_retry_plans_match(&follow_up, &third));
+        assert!(!cook_retry_plans_match(&follow_up_recipe, &third));
+        let mut unattested_follow_up = follow_up;
+        unattested_follow_up.tasks[0].workspace.root = Some("/somewhere/else".to_string());
+        assert!(!cook_retry_plans_match(
+            &follow_up_recipe,
+            &unattested_follow_up
+        ));
 
         // Real work changes are still detected underneath the evidence.
         let mut different_work = dispatched.clone();

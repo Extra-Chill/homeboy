@@ -345,7 +345,7 @@ fn pressured_runner_admission_reports_wait_and_outlives_the_budget() {
             runner_pressure::SAMPLE_ENV,
             r#"{"cpu":7,"io":1905,"observed_load_per_cpu":4700}"#,
         );
-        let _budget = EnvVarGuard::set("HOMEBOY_RUNNER_WAIT_BUDGET_SECONDS", "1");
+        let _budget = EnvVarGuard::set("HOMEBOY_RUNNER_WAIT_BUDGET_SECONDS", "0");
         let limits = PressureThresholds {
             io: 10,
             ..Default::default()
@@ -360,8 +360,11 @@ fn pressured_runner_admission_reports_wait_and_outlives_the_budget() {
                 Value::Null
             }
         }));
+        let probes = Arc::new(AtomicUsize::new(0));
+        let probed = probes.clone();
         step_job::register_step_runner_eligibility(Arc::new(move |runner| {
             assert_eq!(runner, "pressured-fixture");
+            probed.fetch_add(1, Ordering::SeqCst);
             Err(reason.clone())
         }));
         register_execution_step_hooks();
@@ -407,9 +410,18 @@ fn pressured_runner_admission_reports_wait_and_outlives_the_budget() {
         assert!(headline.ends_with('s'));
         println!("{headline}");
 
-        // #20380: pressure is never a bounded wait. Past the budget the step
-        // is still waiting, has not spawned, and was not timed out.
-        std::thread::sleep(Duration::from_secs(3));
+        // #20380: pressure is never a bounded wait. The budget is checked
+        // before each new probe, so a second probe proves the step outlived
+        // its zero budget: still waiting, not spawned, not timed out.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while probes.load(Ordering::SeqCst) < 2 {
+            assert!(
+                !harness.job().unwrap().status.is_terminal(),
+                "the wait budget ended a pressured step"
+            );
+            assert!(Instant::now() < deadline, "runner was not probed again");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(!harness.job().unwrap().status.is_terminal());
         assert!(execution_step_wait(&store.read_record(subject).unwrap()).is_some());
         assert!(!marker.exists());
