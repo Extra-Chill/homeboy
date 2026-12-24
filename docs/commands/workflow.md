@@ -170,6 +170,7 @@ A step runs with `env_clear()` plus its admitted environment:
 - `env.public` names are captured from the environment that runs `workflow run`. A declared name that is unset there is refused.
 - `env.secrets` are agent-task secret references, resolved when each step spawns. The daemon's own environment is never a source.
 - `homeboy` and `cook` steps also get the runtime environment a detached Cook gets (provider process variables and Homeboy's `HOMEBOY_*` configuration).
+- Every step also gets `HOMEBOY_DAEMON_STATE_DIR`, the state directory of the daemon that spawned it, so its own `homeboy` calls reach that daemon. It replaces any value captured by `env.public`.
 - Every step also gets `HOMEBOY_WORKFLOW_INSTANCE`, the id of the instance whose step is running. `workflow run` reads it and records the admitting instance as the new instance's `parent`.
 
 ### Process lifetime

@@ -75,6 +75,11 @@ fn require_absolute_daemon_dir(state_dir: &Path, field: &str) -> Result<()> {
     ))
 }
 
+/// The state directory of the daemon this process is, or would talk to.
+pub fn daemon_state_dir() -> Result<PathBuf> {
+    Ok(daemon_state_dir_in_root(&ambient_daemon_config_root()?))
+}
+
 /// Daemon runtime state file below an already-resolved config root.
 pub fn daemon_state_file_in_root(config_root: &Path) -> PathBuf {
     daemon_state_dir_in_root(config_root).join("state.json")
@@ -98,9 +103,7 @@ pub fn runtime_promotion_dir() -> Result<PathBuf> {
 
 /// Latest bounded launcher-owned termination evidence for this daemon store.
 pub fn daemon_termination_file() -> Result<PathBuf> {
-    Ok(daemon_termination_file_in_dir(&daemon_state_dir_in_root(
-        &ambient_daemon_config_root()?,
-    )))
+    Ok(daemon_termination_file_in_dir(&daemon_state_dir()?))
 }
 
 /// Termination evidence of the daemon store in `state_dir`, beside its lease.
