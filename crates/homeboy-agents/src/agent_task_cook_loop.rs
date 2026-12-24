@@ -126,9 +126,14 @@ pub enum AgentTaskCookLoopQualityClassification {
     Stagnating,
 }
 
-/// Provider-declared disposition for a review that intentionally produced no
-/// patch. The declaration is accepted only after provider normalization binds
-/// it to a clean, inspected workspace revision.
+/// Outcome metadata key of the [`AgentTaskIntentionalNoChange`] record. Homeboy
+/// owns it: provider payloads that set it are stripped.
+pub(crate) const INTENTIONAL_NO_CHANGE_KEY: &str = "intentional_no_change";
+pub(crate) const INTENTIONAL_NO_CHANGE_SCHEMA: &str = "homeboy/intentional-no-change/v1";
+
+/// A verified no-change disposition. The agent declares the verdict and next
+/// action in its review form; Homeboy records them here with the revision it
+/// verified the clean checkout against.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentTaskIntentionalNoChange {
     pub schema: String,
@@ -136,8 +141,6 @@ pub struct AgentTaskIntentionalNoChange {
     pub inspected_revision: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub next_action: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub source_evidence: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -654,6 +657,17 @@ fn source_gate_guided_candidate(request: &AgentTaskRequest) -> Option<Value> {
                 .is_some_and(|sha| !sha.trim().is_empty())
         })
         .cloned()
+}
+
+/// Whether the attempt's workspace already holds an earlier candidate. Leaving
+/// that workspace unchanged says nothing about the task itself, so it can not
+/// end the Cook as an intentional no-change and drop the candidate.
+pub(crate) fn starts_from_candidate(request: &AgentTaskRequest) -> bool {
+    source_gate_guided_candidate(request).is_some()
+        || request
+            .inputs
+            .pointer("/cook_loop/candidate")
+            .is_some_and(|candidate| !candidate.is_null())
 }
 
 /// Files a remediation attempt may change: the original candidate's files
@@ -2174,7 +2188,6 @@ mod tests {
                     "verdict": "blocked",
                     "inspected_revision": "abc123",
                     "next_action": "Add the missing owning-layer contract.",
-                    "source_evidence": ["homeboy://evidence/provider-review"],
                 }
             }),
             previous_failure_set: None,
@@ -2195,10 +2208,6 @@ mod tests {
         assert_eq!(
             declaration.next_action,
             "Add the missing owning-layer contract."
-        );
-        assert_eq!(
-            declaration.source_evidence,
-            vec!["homeboy://evidence/provider-review"]
         );
         assert!(intentional.follow_up_request.is_none());
 
@@ -2763,6 +2772,7 @@ mod tests {
             completion: Some(crate::agent_task_review_dossier::AiReviewCompletion::Complete),
             incomplete_reason: String::new(),
             delivery: Vec::new(),
+            no_change: None,
         }
     }
 

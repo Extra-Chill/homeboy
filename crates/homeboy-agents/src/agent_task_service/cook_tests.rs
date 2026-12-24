@@ -455,6 +455,7 @@ fn test_review_form() -> crate::agent_task_review_dossier::AiFilledReviewForm {
         completion: Some(crate::agent_task_review_dossier::AiReviewCompletion::Complete),
         incomplete_reason: String::new(),
         delivery: Vec::new(),
+        no_change: None,
     }
 }
 
@@ -1443,8 +1444,7 @@ fn finalizing_cook_applies_intentional_no_change_policy() {
             if expected.0 == 0 {
                 let evidence = result.value.intentional_no_change.expect(case);
                 assert_eq!(
-                    evidence.declaration.source_evidence,
-                    ["provider://review/transcript"],
+                    evidence.declaration.next_action, "Retain the review evidence.",
                     "{case}"
                 );
                 assert!(evidence.review_form.is_some(), "{case}");
@@ -19335,6 +19335,129 @@ fn repro_cook_fixture(
     options.identity.initial_plan.tasks[0].workspace.root = Some(path.display().to_string());
     options.gates.repro = vec![repro.to_string()];
     (repository, options, dispatches)
+}
+
+/// #21207: an agent ends a task that needs no change from its review form.
+/// Homeboy binds the declaration to the checkout it verifies; without one, or
+/// when the checkout already holds an earlier candidate, the attempt retries.
+#[cfg(unix)]
+#[test]
+fn review_form_no_change_ends_the_cook_only_for_a_verified_unchanged_checkout() {
+    use crate::agent_task_provider::{test_pi::FakePi, ExtensionProviderAgentTaskExecutor};
+
+    const SUMMARY: &str = "The base already guards the reload path.";
+    for (case, edit, declares, status, attempts, refused) in [
+        ("unchanged", "", true, "intentional_no_change", 1, false),
+        ("undeclared", "", false, "no_changes", 2, false),
+        (
+            "dirty",
+            "echo edited > tracked.txt",
+            true,
+            "retries_exhausted",
+            2,
+            true,
+        ),
+        (
+            "moved",
+            "git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m moved",
+            true,
+            "durable_failure",
+            1,
+            true,
+        ),
+        (
+            "earlier candidate",
+            "[ \"$attempt\" != 1 ] || echo broken > tracked.txt",
+            true,
+            "retries_exhausted",
+            2,
+            false,
+        ),
+    ] {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let cook_id = "cook-21207";
+            let (repository, mut options, _) =
+                repro_cook_fixture(cook_id, "grep -q '^fixed$' tracked.txt");
+            let base =
+                homeboy_core::git::run_git(repository.path(), &["rev-parse", "HEAD"], "test base")
+                    .unwrap();
+            let base = base.trim();
+            let run_id = options.identity.initial_run_id.clone();
+            let mut form = serde_json::to_value(test_review_form()).unwrap();
+            form["summary"] = SUMMARY.into();
+            if declares {
+                form["no_change"] = serde_json::json!({
+                    "verdict": "already_satisfied",
+                    "next_action": "Close the issue."
+                });
+            }
+            let mut first_form = form.clone();
+            if case == "earlier candidate" {
+                first_form.as_object_mut().unwrap().remove("no_change");
+            }
+            let answer = |form: &Value| {
+                FakePi::answer(&serde_json::json!({"outputs": {"review_form": form}}).to_string())
+            };
+            let runs = home.path().join("runs");
+            let fake = FakePi::new(&format!(
+                "echo run >> '{}'\nattempt=$(wc -l < '{0}' | tr -d ' ')\n{edit}\nif [ \"$attempt\" = 1 ]; then\n{}\nelse\n{}\nfi",
+                runs.display(),
+                answer(&first_form),
+                answer(&form),
+            ));
+            options.provider_transport.attempt_dispatcher = None;
+            options.gates.hydrate_dependencies = false;
+            options.retry_policy.max_attempts = 2;
+            let task = &mut options.identity.initial_plan.tasks[0];
+            task.executor = fake.request("provider").executor;
+            task.policy.write = "patch".to_string();
+            task.expected_artifacts = vec!["patch".to_string()];
+            task.output_declarations = vec![
+                crate::agent_task_review_dossier::review_form_output_declaration(
+                    crate::agent_task_review_dossier::PrTitlePolicy::ConventionalCommit,
+                ),
+            ];
+
+            let result = run_cook(CookContext::new(
+                options,
+                Arc::new(ExtensionProviderAgentTaskExecutor::from_catalog(
+                    crate::agent_task_provider::AgentTaskProviderCatalog {
+                        providers: vec![fake.provider()],
+                        version: None,
+                    },
+                )),
+            ))
+            .expect(case);
+
+            let ran = std::fs::read_to_string(&runs).expect(case).lines().count();
+            assert_eq!(
+                (result.value.status.as_str(), ran),
+                (status, attempts),
+                "{case}: {:?}",
+                result.value.stop_reason
+            );
+            let aggregate = agent_task_lifecycle::read_attempt_aggregate(&run_id).expect(case);
+            let outcome = serde_json::to_string(&aggregate.outcomes[0]).unwrap();
+            assert_eq!(
+                outcome.contains("could not verify that the workspace checkout is clean"),
+                refused,
+                "{case}: {outcome}"
+            );
+            if status == "intentional_no_change" {
+                assert_eq!(result.exit_code, 0, "{case}");
+                let recorded = result.value.intentional_no_change.expect(case).declaration;
+                assert_eq!(recorded.next_action, "Close the issue.", "{case}");
+                assert_eq!(recorded.inspected_revision, base, "{case}");
+                let review = crate::orchestration::review_from_current_environment(
+                    &run_id,
+                    &Default::default(),
+                )
+                .expect(case);
+                let review = serde_json::to_value(review).unwrap();
+                assert_eq!(review["evidence"]["review_form"]["summary"], SUMMARY);
+            }
+        });
+    }
 }
 
 #[test]

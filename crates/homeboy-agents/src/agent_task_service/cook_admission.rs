@@ -319,15 +319,13 @@ pub(crate) fn intentional_no_change_from_aggregate(
             .flatten()
     })?;
     (outcome.status == crate::agent_task::AgentTaskOutcomeStatus::Succeeded).then_some(())?;
-    (outcome.metadata["intentional_no_change_verified"] == Value::Bool(true)).then_some(())?;
-    let declaration = outcome
-        .outputs
-        .get("provider_run_result")?
-        .get("intentional_no_change")?
-        .clone();
-    serde_json::from_value::<AgentTaskIntentionalNoChange>(declaration)
-        .ok()
-        .filter(|declaration| declaration.schema == "homeboy/intentional-no-change/v1")
+    serde_json::from_value(
+        outcome
+            .metadata
+            .get(crate::agent_task_cook_loop::INTENTIONAL_NO_CHANGE_KEY)?
+            .clone(),
+    )
+    .ok()
 }
 
 pub(super) fn no_change_requires_substantive_candidate(

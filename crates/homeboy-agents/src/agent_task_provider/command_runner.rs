@@ -1888,7 +1888,10 @@ pub(super) fn run_materialized_provider_command_once(
                 &mut outcome,
                 &request.artifacts_path,
                 &request.artifacts_path_provenance,
-                workspace_root,
+            );
+            super::outcome_normalization::classify_empty_change_outcome(
+                &mut outcome,
+                &request.request,
             );
             super::outcome_normalization::accept_verified_unchanged_empty_attempt(
                 &mut outcome,

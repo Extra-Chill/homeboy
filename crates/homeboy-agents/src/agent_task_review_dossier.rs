@@ -360,6 +360,15 @@ pub fn review_form_output_declaration(
                         "reason": { "type": "string" }
                     }
                 } },
+                "no_change": {
+                    "type": "object",
+                    "description": "Only when the task needs no change and you left the checkout unchanged: declares that instead of a candidate. Omit it otherwise.",
+                    "required": ["verdict"],
+                    "properties": {
+                        "verdict": { "type": "string", "enum": ["blocked", "already_satisfied", "investigation_only"] },
+                        "next_action": { "type": "string", "description": "What should happen next, and who does it." }
+                    }
+                },
                 "used_for": { "type": "string", "description": "Describe the AI's contribution, not the expected result of controller gates." },
                 "evidence": { "type": "array", "description": "Describe observed evidence and its limits. An exit-zero command does not establish that tests ran; report skips or deferrals as such and leave controller gate results to Homeboy. Do not commit per-task evidence notes under evidence/ or docs/evidence/ (or elsewhere in the repository). Durable documentation belongs in the relevant docs page.", "items": {
                     "type": "object", "required": ["summary"], "properties": {
@@ -527,6 +536,22 @@ pub struct AiFilledReviewForm {
     /// checklist; a `not_delivered` item names its reason (#18884).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delivery: Vec<homeboy_control_plane_contract::CookDeliveryItem>,
+    /// Declares that the task needs no change. Homeboy accepts it only for a
+    /// checkout it verifies is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_change: Option<AiReviewNoChange>,
+}
+
+/// Agent-declared reason an attempt intentionally changed nothing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiReviewNoChange {
+    pub verdict: crate::agent_task_cook_loop::AgentTaskIntentionalNoChangeVerdict,
+    #[serde(
+        default,
+        deserialize_with = "prose_field",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub next_action: String,
 }
 
 /// Agent-declared completion of the requested task.
@@ -662,7 +687,7 @@ impl AiFilledReviewForm {
         "A valid `review_form` has non-empty `pr_title` (single line, at most 256 characters, specific to the change), \
 `summary`, `what_changed` (a non-empty list), and `completion` \
 (`complete` or `incomplete`; `incomplete` requires a non-empty `incomplete_reason`). Each optional `delivery` entry names a non-empty `item` \
-and a `status` of `delivered` or `not_delivered`; `not_delivered` requires a non-empty `reason`. `pr_title` follows the declared `review_form` schema for the repository."
+and a `status` of `delivered` or `not_delivered`; `not_delivered` requires a non-empty `reason`. An optional `no_change` has a `verdict` of `blocked`, `already_satisfied` or `investigation_only`. `pr_title` follows the declared `review_form` schema for the repository."
     }
 
     /// The agent's title when it is a specific, bounded, single line, whether
@@ -3159,6 +3184,7 @@ mod tests {
             completion: Some(crate::agent_task_review_dossier::AiReviewCompletion::Complete),
             incomplete_reason: String::new(),
             delivery: Vec::new(),
+            no_change: None,
         }
     }
 
