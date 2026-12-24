@@ -313,11 +313,14 @@ fn summary_carries_the_cooks_terminal_notification_outcome() {
 /// `record` registered with a Cook that declared one gate and requested
 /// publication.
 fn declaring(mut record: AgentTaskRunRecord) -> AgentTaskRunRecord {
-    record.set_cook_declaration(Some(crate::agent_task_lifecycle::CookDeclaration {
-        gates: 1,
-        publication_requested: true,
-        ship: false,
-    }));
+    record.set_cook_declaration(
+        &crate::agent_task_lifecycle::SealedWrite::for_test(),
+        Some(crate::agent_task_lifecycle::CookDeclaration {
+            gates: 1,
+            publication_requested: true,
+            ship: false,
+        }),
+    );
     record.set_cook_id_for_test("cook-gated");
     record
 }

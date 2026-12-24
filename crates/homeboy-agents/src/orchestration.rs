@@ -7411,7 +7411,10 @@ mod tests {
         );
         record.plan_path = "/secret/workspace".to_string();
         record.set_runner_binding_for_test(Some("homeboy-lab"), Some("job-1"));
-        record.set_remote_run_id("remote-1");
+        record.set_remote_run_id(
+            &crate::agent_task_lifecycle::SealedWrite::for_test(),
+            "remote-1",
+        );
         record
     }
 

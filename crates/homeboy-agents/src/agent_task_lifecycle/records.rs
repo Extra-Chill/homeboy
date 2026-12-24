@@ -1572,7 +1572,7 @@ impl AgentTaskRunRecord {
         self.cook_declaration
     }
 
-    pub(crate) fn set_cook_continuation_deadline_seconds(&mut self, seconds: u64) {
+    pub(crate) fn set_cook_continuation_deadline_seconds(&mut self, _: &SealedWrite, seconds: u64) {
         self.cook_continuation_deadline_seconds = Some(seconds);
     }
 
@@ -1582,7 +1582,11 @@ impl AgentTaskRunRecord {
             .unwrap_or(super::DEFAULT_COOK_CONTINUATION_DEADLINE_SECONDS)
     }
 
-    pub(crate) fn set_cook_declaration(&mut self, declaration: Option<CookDeclaration>) {
+    pub(crate) fn set_cook_declaration(
+        &mut self,
+        _: &SealedWrite,
+        declaration: Option<CookDeclaration>,
+    ) {
         self.cook_declaration = declaration;
     }
 
@@ -2033,6 +2037,7 @@ impl AgentTaskRunRecord {
         if existing.cook_membership.is_some() {
             self.cook_membership = existing.cook_membership.clone();
         }
+        self.cook_declaration = existing.cook_declaration;
         if existing.retry_lineage.is_some() {
             self.retry_lineage = existing.retry_lineage.clone();
         }
@@ -2374,7 +2379,7 @@ impl AgentTaskRunRecord {
         self.remote_run_id.as_deref()
     }
 
-    pub(crate) fn clear_runner_transport(&mut self) {
+    pub(crate) fn clear_runner_transport(&mut self, _: &SealedWrite) {
         self.remote_workspace = None;
         // What was recorded about the provider outlives the transport.
         self.runner_observation = self
@@ -2438,11 +2443,11 @@ impl AgentTaskRunRecord {
             .is_some_and(|queue| queue.state == super::RunnerQueueState::WaitingForCapacity)
     }
 
-    pub(crate) fn set_remote_workspace(&mut self, workspace: &str) {
+    pub(crate) fn set_remote_workspace(&mut self, _: &SealedWrite, workspace: &str) {
         self.remote_workspace = Some(workspace.to_owned());
     }
 
-    pub(crate) fn set_remote_run_id(&mut self, run_id: &str) {
+    pub(crate) fn set_remote_run_id(&mut self, _: &SealedWrite, run_id: &str) {
         self.remote_run_id = Some(run_id.to_owned());
     }
 

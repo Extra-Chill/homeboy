@@ -609,11 +609,11 @@ fn snapshot_promotion_deadline(
     store.advance_when(
         run_id,
         agent_task_lifecycle::AgentTaskAdvance::PromotionProgress,
-        |record, _| {
+        |record, write| {
             if super::cook_recipe::live_cook_continuation(record).is_some() {
                 return false;
             }
-            record.set_cook_continuation_deadline_seconds(deadline);
+            record.set_cook_continuation_deadline_seconds(write, deadline);
             true
         },
     )?;

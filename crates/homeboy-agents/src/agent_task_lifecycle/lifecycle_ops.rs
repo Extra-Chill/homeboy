@@ -2516,7 +2516,6 @@ where
                 existing,
             );
         controller_pre_execution_recovery = execution_runner_id.is_none() && pre_execution_recovery;
-        record.set_cook_declaration(existing.cook_declaration());
         keep_placement = KeptPlacementEvidence {
             // Local dispatch re-submits the plan, but cannot undo the Cook's
             // durable placement outcome selected before provisioning.
@@ -6445,7 +6444,7 @@ pub(crate) fn record_cook_attempt_locked_in_store(
             return false;
         }
         record.set_cook_membership(write, Some(membership.clone()));
-        record.set_cook_declaration(declaration);
+        record.set_cook_declaration(write, declaration);
         true
     };
     let inherited_job = if record.execution_supervisor().is_none() {

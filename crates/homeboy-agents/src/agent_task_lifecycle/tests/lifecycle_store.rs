@@ -894,7 +894,10 @@ fn terminal_record_publishes_workspace_authority() {
             expired_at: None,
         }),
     );
-    terminal.set_remote_workspace("/runner/workspace");
+    terminal.set_remote_workspace(
+        &crate::agent_task_lifecycle::SealedWrite::for_test(),
+        "/runner/workspace",
+    );
 
     left.write_record(&terminal).expect("terminal record");
 

@@ -1077,7 +1077,9 @@ fn cook_recovery_replays_compacted_runner_result_or_falls_back() {
             )
             .unwrap();
             let before = agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.compact_runner_job_result();
+                record.compact_runner_job_result(
+                    &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                );
                 record.controller_record_for_test().result_projection = None;
             })
             .unwrap();

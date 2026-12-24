@@ -397,6 +397,36 @@ static SEALED_FIELDS: &[SealedField] = &[
         "the self-review",
         [CookDelivery]
     ),
+    settled!(
+        runner_job_terminal,
+        |r| r.runner_job_terminal(),
+        "the runner job's terminal projection",
+        [Start, RunnerPhase]
+    ),
+    kept!(
+        remote_workspace,
+        |r| r.remote_workspace(),
+        "the remote workspace",
+        [BindLabHandoff, BindRunnerExecution, ReleaseLabHandoff]
+    ),
+    kept!(
+        remote_run_id,
+        |r| r.remote_run_id(),
+        "the remote run id",
+        [BindRunnerExecution]
+    ),
+    kept!(
+        cook_declaration,
+        |r| r.cook_declaration(),
+        "the Cook declaration",
+        [CookMembership, InheritExecutionSupervisor]
+    ),
+    kept!(
+        cook_continuation_deadline_seconds,
+        |r| r.cook_continuation_deadline_seconds,
+        "the Cook continuation deadline",
+        [CookContinuation, PromotionProgress]
+    ),
     row!(
         NOTIFICATION_ROUTE_METADATA_KEY,
         |r| r.metadata().get(NOTIFICATION_ROUTE_METADATA_KEY),
