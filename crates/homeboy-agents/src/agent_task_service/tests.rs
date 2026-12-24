@@ -940,6 +940,25 @@ fn unobserved_readiness_admission_tick(
     )
 }
 
+/// Move a step's durable counters next to a limit instead of replaying every
+/// observation that leads there.
+fn seed_execution_scheduling(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    subject: &str,
+    seed: impl Fn(&mut agent_task_lifecycle::ExecutionScheduling),
+) {
+    store
+        .rewrite_record_for_test(subject, |record| {
+            seed(
+                record
+                    .execution_step_for_test()
+                    .scheduling
+                    .get_or_insert_with(Default::default),
+            );
+        })
+        .unwrap();
+}
+
 fn record_queued_admission(
     store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     root: &Path,
@@ -1145,13 +1164,14 @@ fn unobserved_readiness_requeues_until_the_bound_then_fails_with_evidence() {
 
         // The first observation above started the wait. Only the twentieth
         // may exhaust it, and the terminal failure must retain the evidence.
-        for observation in 2..=20 {
+        let (receipt, _) = unobserved_readiness_admission_tick(&store, subject);
+        assert_eq!(receipt["disposition"], "runner_wait");
+        seed_execution_scheduling(&store, subject, |scheduling| {
+            assert_eq!(scheduling.readiness_unobserved_observations, 2);
+            scheduling.readiness_unobserved_observations = 18;
+        });
+        for (observation, expected) in [(19, "runner_wait"), (20, "exhausted")] {
             let (receipt, _) = unobserved_readiness_admission_tick(&store, subject);
-            let expected = if observation < 20 {
-                "runner_wait"
-            } else {
-                "exhausted"
-            };
             assert_eq!(
                 receipt["disposition"], expected,
                 "observation {observation}"
@@ -1261,7 +1281,12 @@ fn execution_step_runner_ineligible_deferrals_never_consume_recovery_budget() {
     with_isolated_home(|_| {
         let store = test_lifecycle_store();
         prepare_empty_admission("runner-wait-budget");
-        for epoch in 1..=25 {
+        // One failure short of the limit, so a deferral that spent any of the
+        // recovery budget would exhaust it.
+        seed_execution_scheduling(&store, "runner-wait-budget", |scheduling| {
+            scheduling.recovery_failures = 19;
+        });
+        for epoch in 1..=3 {
             let intent = current_intent(&store, "runner-wait-budget");
             let mut delivery = terminal_delivery(&intent);
             delivery.outcome = homeboy_core::daemon::step_job::StepTerminalOutcome::Failed;
@@ -1275,7 +1300,7 @@ fn execution_step_runner_ineligible_deferrals_never_consume_recovery_budget() {
             assert_eq!(record.state(), RunExecutionState::Queued);
             assert_eq!(
                 serde_json::to_value(record.execution_scheduling()).unwrap()["recovery_failures"],
-                0
+                19
             );
             let next = current_intent(&store, "runner-wait-budget");
             assert_eq!(next.epoch, epoch + 1);
@@ -2338,32 +2363,6 @@ fn cancelled_terminal_run_is_not_reexecuted_without_durable_aggregate() {
 }
 
 #[test]
-fn submitted_incomplete_run_still_executes_for_recovery() {
-    with_isolated_home(|_| {
-        agent_task_lifecycle::submit_plan(&test_plan(), Some("incomplete-queued"))
-            .expect("run submitted");
-
-        let observed_request = Arc::new(Mutex::new(None));
-        let result = run_submitted(
-            "incomplete-queued".to_string(),
-            Arc::new(CapturingExecutor {
-                observed_request: Arc::clone(&observed_request),
-            }),
-        )
-        .expect("queued run recovers through normal execution");
-
-        assert_eq!(result.exit_code, 0);
-        assert!(observed_request.lock().expect("executor lock").is_some());
-        assert_eq!(
-            lifecycle_status("incomplete-queued")
-                .expect("status")
-                .state(),
-            RunExecutionState::Succeeded
-        );
-    });
-}
-
-#[test]
 fn submitted_run_persists_and_executes_its_admitted_fallback_route() {
     with_isolated_home(|_| {
         let fake = crate::agent_task_provider::test_pi::FakePi::with_probes(
@@ -2637,9 +2636,25 @@ fn run_plan_record_run_id_preparation_preserves_component_worktree_branch_for_di
     });
 }
 
+/// Give a submitted run a stored plan whose execution budget no longer parses.
+fn persist_malformed_plan(run_id: &str) {
+    let plan_path = homeboy_core::paths::homeboy_data()
+        .expect("data path")
+        .join("agent-task-runs")
+        .join(run_id)
+        .join("plan.json");
+    let mut plan: Value =
+        serde_json::from_slice(&std::fs::read(&plan_path).expect("plan")).expect("plan JSON");
+    plan["options"]["execution_budget"]["version"] = serde_json::json!(999);
+    std::fs::write(&plan_path, serde_json::to_vec(&plan).expect("encode plan"))
+        .expect("persist malformed plan");
+}
+
 #[test]
-fn run_next_skips_missing_required_secret_before_claiming_and_runs_later_work() {
+fn run_next_skips_each_older_ineligible_record_unclaimed_and_runs_later_work() {
     with_isolated_home(|_| {
+        const MISSING_SECRET: &str = "__HOMEBOY_TEST_MISSING_SECRET_ENV_RUN_NEXT__";
+        std::env::remove_var(MISSING_SECRET);
         let mut plan = test_plan();
         plan.metadata = serde_json::json!({
             "attempt_dispatch": { "kind": "test-detached" }
@@ -2647,98 +2662,67 @@ fn run_next_skips_missing_required_secret_before_claiming_and_runs_later_work() 
         plan.tasks[0]
             .executor
             .secret_env
-            .push("__HOMEBOY_TEST_MISSING_SECRET_ENV_RUN_NEXT__".to_string());
-        std::env::remove_var("__HOMEBOY_TEST_MISSING_SECRET_ENV_RUN_NEXT__");
-        agent_task_lifecycle::submit_plan(&plan, Some("run-next-a-missing-secret"))
-            .expect("submitted");
-        agent_task_lifecycle::submit_plan(&test_plan(), Some("run-next-b-eligible"))
-            .expect("eligible work submitted");
-
-        let result = run_next(Arc::new(SucceedingExecutor)).expect("eligible work runs");
-        let record =
-            lifecycle_status("run-next-a-missing-secret").expect("skipped record persisted");
-
-        assert_eq!(
-            result.value.expect("eligible aggregate").plan_id,
-            "service-plan"
-        );
-        assert_eq!(result.skipped.len(), 1);
-        assert_eq!(result.skipped[0].run_id, "run-next-a-missing-secret");
-        assert_eq!(
-            result.skipped[0].dispatcher_kind.as_deref(),
-            Some("test-detached")
-        );
-        assert_eq!(
-            result.skipped[0].category,
-            "required_environment_preflight_failed"
-        );
-        assert_eq!(result.skipped[0].error_code, "validation.invalid_argument");
-        assert_eq!(
-            result.skipped[0].summary,
-            "required environment is unavailable for queued execution"
-        );
-        assert_eq!(result.skipped[0].provider_id.as_deref(), Some("service"));
-        assert_eq!(
-            result.skipped[0].required_environment_variables,
-            vec!["__HOMEBOY_TEST_MISSING_SECRET_ENV_RUN_NEXT__"]
-        );
-        assert_eq!(record.state(), RunExecutionState::Queued);
-        assert_eq!(record.tasks[0].state(), ControlPlaneState::Queued);
-        assert_eq!(record.lifecycle.execution.state, RunExecutionState::Queued);
-        assert!(record.totals.is_none());
-        assert_eq!(
-            lifecycle_status("run-next-b-eligible")
-                .expect("eligible record")
-                .state(),
-            RunExecutionState::Succeeded
-        );
-    });
-}
-
-#[test]
-fn run_next_skips_an_older_ineligible_record_and_executes_the_next_record() {
-    with_isolated_home(|_| {
-        agent_task_lifecycle::submit_plan(&test_plan(), Some("run-next-test-detached"))
-            .expect("older record submitted");
-        let plan_path = homeboy_core::paths::homeboy_data()
-            .expect("data path")
-            .join("agent-task-runs/run-next-test-detached/plan.json");
-        let mut malformed: Value =
-            serde_json::from_slice(&std::fs::read(&plan_path).expect("older plan"))
-                .expect("plan JSON");
-        malformed["options"]["execution_budget"]["version"] = serde_json::json!(999);
-        std::fs::write(
-            &plan_path,
-            serde_json::to_vec(&malformed).expect("encode plan"),
-        )
-        .expect("persist malformed plan");
-
-        agent_task_lifecycle::submit_plan(&test_plan(), Some("run-next-eligible"))
-            .expect("eligible record submitted");
+            .push(MISSING_SECRET.to_string());
+        agent_task_lifecycle::submit_plan(&plan, Some("missing-secret")).expect("submitted");
+        for run_id in ["malformed-plan", "stale-identity", "eligible"] {
+            agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("submitted");
+        }
+        persist_malformed_plan("malformed-plan");
+        agent_task_lifecycle::rewrite_record_for_test("stale-identity", |record| {
+            record.set_cook_id_for_test("missing-cook-recipe");
+        })
+        .expect("stale Cook identity persisted");
         let calls = Arc::new(AtomicUsize::new(0));
 
         let result = run_next(Arc::new(CountingExecutor {
             calls: Arc::clone(&calls),
         }))
-        .expect("next eligible record executes");
-        let skipped =
-            agent_task_lifecycle::exact_record("run-next-test-detached").expect("skipped record");
+        .expect("eligible work runs");
 
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(result.value.expect("aggregate").plan_id, "service-plan");
-        assert_eq!(result.skipped.len(), 1);
-        assert_eq!(result.skipped[0].run_id, "run-next-test-detached");
-        assert_eq!(skipped.state(), RunExecutionState::Queued);
         assert_eq!(
-            result.skipped[0].category,
-            "queue_admission_preflight_failed"
+            result.value.expect("eligible aggregate").plan_id,
+            "service-plan"
         );
         assert_eq!(
-            lifecycle_status("run-next-eligible")
-                .expect("eligible record")
-                .state(),
+            lifecycle_status("eligible").expect("eligible").state(),
             RunExecutionState::Succeeded
         );
+        assert_eq!(result.skipped.len(), 3, "{:?}", result.skipped);
+        for (run_id, category) in [
+            ("missing-secret", "required_environment_preflight_failed"),
+            ("malformed-plan", "queue_admission_preflight_failed"),
+            ("stale-identity", "queue_admission_preflight_failed"),
+        ] {
+            let skip = result
+                .skipped
+                .iter()
+                .find(|skip| skip.run_id == run_id)
+                .unwrap_or_else(|| panic!("{run_id} was not reported as skipped"));
+            assert_eq!(skip.category, category, "{run_id}");
+            let record = agent_task_lifecycle::exact_record(run_id).expect("skipped record");
+            assert_eq!(record.state(), RunExecutionState::Queued, "{run_id}");
+            assert_eq!(
+                record.tasks[0].state(),
+                ControlPlaneState::Queued,
+                "{run_id}"
+            );
+            assert!(record.totals.is_none(), "{run_id}");
+        }
+
+        let secret = result
+            .skipped
+            .iter()
+            .find(|skip| skip.run_id == "missing-secret")
+            .expect("missing secret skip");
+        assert_eq!(secret.dispatcher_kind.as_deref(), Some("test-detached"));
+        assert_eq!(secret.error_code, "validation.invalid_argument");
+        assert_eq!(
+            secret.summary,
+            "required environment is unavailable for queued execution"
+        );
+        assert_eq!(secret.provider_id.as_deref(), Some("service"));
+        assert_eq!(secret.required_environment_variables, vec![MISSING_SECRET]);
     });
 }
 
@@ -2747,18 +2731,9 @@ fn run_next_bounds_stale_global_admission_and_reports_skips() {
     with_isolated_home(|_| {
         for index in 0..agent_task_lifecycle::MAX_QUEUE_ADMISSION_RECORDS {
             let run_id = format!("bounded-stale-{index:03}");
-            agent_task_lifecycle::submit_plan(&test_plan(), Some(&run_id))
+            agent_task_lifecycle::seed_queued_run_for_tests(&test_plan(), Some(&run_id))
                 .expect("stale submitted");
-            let plan_path = homeboy_core::paths::homeboy_data()
-                .expect("data path")
-                .join("agent-task-runs")
-                .join(&run_id)
-                .join("plan.json");
-            let mut plan: Value = serde_json::from_slice(&std::fs::read(&plan_path).expect("plan"))
-                .expect("plan JSON");
-            plan["options"]["execution_budget"]["version"] = serde_json::json!(999);
-            std::fs::write(&plan_path, serde_json::to_vec(&plan).expect("encode plan"))
-                .expect("persist stale plan");
+            persist_malformed_plan(&run_id);
         }
         agent_task_lifecycle::submit_plan(&test_plan(), Some("bounded-ready"))
             .expect("ready work submitted");
@@ -2781,37 +2756,6 @@ fn run_next_bounds_stale_global_admission_and_reports_skips() {
                 .state(),
             RunExecutionState::Queued,
             "work past the admission budget is not claimed by this call"
-        );
-    });
-}
-
-#[test]
-fn run_next_skips_stale_cook_identity_and_runs_later_work() {
-    with_isolated_home(|_| {
-        agent_task_lifecycle::submit_plan(&test_plan(), Some("stale-identity"))
-            .expect("stale Cook record submitted");
-        agent_task_lifecycle::rewrite_record_for_test("stale-identity", |record| {
-            record.set_cook_id_for_test("missing-cook-recipe");
-        })
-        .expect("stale Cook identity persisted");
-        agent_task_lifecycle::submit_plan(&test_plan(), Some("identity-ready"))
-            .expect("ready work submitted");
-
-        let result = run_next(Arc::new(SucceedingExecutor)).expect("ready work runs");
-        let stale = agent_task_lifecycle::exact_record("stale-identity").expect("stale record");
-
-        assert_eq!(
-            result.value.expect("ready aggregate").plan_id,
-            "service-plan"
-        );
-        assert_eq!(result.skipped.len(), 1);
-        assert_eq!(result.skipped[0].run_id, "stale-identity");
-        assert_eq!(stale.state(), RunExecutionState::Queued);
-        assert_eq!(
-            lifecycle_status("identity-ready")
-                .expect("ready status")
-                .state(),
-            RunExecutionState::Succeeded
         );
     });
 }
@@ -2911,6 +2855,7 @@ fn run_submitted_selects_an_exact_run_id_without_claiming_older_queued_work() {
         .expect("exact run executes");
 
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(result.exit_code, 0);
         assert_eq!(result.value.plan_id, "service-plan");
         assert_eq!(
             lifecycle_status("run-exact-older")
@@ -3482,7 +3427,14 @@ fn cook_step_reconciliation_failure_retains_delivery_until_lifecycle_is_availabl
         .unwrap();
         let restarted =
             homeboy_core::api_jobs::JobStore::open_without_reconciliation(&path).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // The failed delivery is backing off; bring its retry due.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE step_terminal_deliveries SET next_attempt_ms = 0",
+                [],
+            )
+            .unwrap();
         restarted.deliver_pending_step_terminals().unwrap();
         assert!(restarted
             .pending_step_terminal_deliveries()
@@ -4927,31 +4879,6 @@ fn discovery_keeps_cancelled_unmaterialized_admissions_in_filtered_history() {
 }
 
 #[test]
-fn upgrade_admission_ignores_terminal_records_with_stale_owner_metadata() {
-    with_isolated_home(|_| {
-        for (run_id, state) in [
-            ("terminal-succeeded", RunExecutionState::Succeeded),
-            ("terminal-failed", RunExecutionState::Failed),
-        ] {
-            agent_task_lifecycle::submit_plan(&discovery_plan(), Some(run_id)).expect("submitted");
-            agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                agent_task_lifecycle::set_run_state(record, state);
-                *record.metadata_for_test() = serde_json::json!({});
-                record.set_runner_pid_for_test(u32::MAX);
-            })
-            .expect("terminal record stored");
-        }
-
-        let (records, health) =
-            agent_task_lifecycle::read_all_records_with_health().expect("records");
-        let admission =
-            controller_upgrade_admission_for_records(&records, health, chrono::Utc::now());
-        assert!(admission.allows_controller_replacement());
-        assert!(admission.blockers.is_empty());
-    });
-}
-
-#[test]
 fn upgrade_admission_ignores_a_stranded_runner_attempt_only_when_its_cook_is_terminal() {
     // A runner daemon restart can strand an attempt in `running`: runner
     // reconcile retires generations without touching it and the durable
@@ -5100,46 +5027,6 @@ fn stale_runner_blocker_clears_only_with_direct_zero_job_evidence() {
     assert_eq!(unknown.blockers.len(), 1, "unverified work still blocks");
 }
 
-#[test]
-fn upgrade_admission_keeps_a_live_provider_owner_active_despite_heartbeat_lag() {
-    with_isolated_home(|_| {
-        let run_id = "lagging-heartbeat-advancing-provider";
-        let plan = discovery_plan();
-        agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submitted");
-        agent_task_lifecycle::mark_running(run_id).expect("running");
-        agent_task_lifecycle::reserve_provider_execution_in_store(
-            &test_lifecycle_store(),
-            run_id,
-            &plan.tasks[0],
-            1,
-        )
-        .expect("provider reserved");
-        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            // Simulate a lagging lifecycle heartbeat after the provider owner
-            // refreshed its durable execution ownership.
-            record.updated_at = Some("2000-01-01T00:00:00+00:00".to_string());
-            // A legacy persisted latch is ignored; liveness is derived.
-            record.metadata_for_test()["stale_running"] = serde_json::json!(true);
-        })
-        .expect("lagging heartbeat fixture");
-
-        let (records, health) =
-            agent_task_lifecycle::read_all_records_with_health().expect("records");
-        let admission =
-            controller_upgrade_admission_for_records(&records, health, chrono::Utc::now());
-
-        assert_eq!(admission.active, 1);
-        assert_eq!(admission.stale, 0);
-        assert_eq!(admission.blockers.len(), 1);
-        assert_eq!(admission.blockers[0].liveness, "active");
-        assert_eq!(
-            admission.blockers[0].action,
-            format!("homeboy --placement local agent-task status {run_id}")
-        );
-        assert!(!admission.blockers[0].action.contains("cancel"));
-    });
-}
-
 /// Every kind of live owner blocks as active: this process, and a queued run
 /// whose daemon step holds custody without any recorded process.
 #[test]
@@ -5167,81 +5054,118 @@ fn an_active_run_blocking_an_upgrade_is_not_called_stale() {
     });
 }
 
-#[test]
-fn upgrade_admission_keeps_ambiguous_controller_evidence_fail_closed_and_read_only() {
-    with_isolated_home(|_| {
-        let run_id = "ambiguous-provider-owner";
-        let plan = discovery_plan();
-        agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submitted");
-        agent_task_lifecycle::mark_running(run_id).expect("running");
-        agent_task_lifecycle::reserve_provider_execution_in_store(
-            &test_lifecycle_store(),
-            run_id,
-            &plan.tasks[0],
-            1,
-        )
-        .expect("provider reserved");
-        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.updated_at = Some("2000-01-01T00:00:00+00:00".to_string());
-            // Zero is not a process identity and must not be treated as a dead
-            // owner merely because the heartbeat is old.
-            record.set_runner_pid_for_test(0);
-            // A legacy persisted latch is ignored; liveness is derived.
-            record.metadata_for_test()["stale_running"] = serde_json::json!(true);
-        })
-        .expect("ambiguous owner fixture");
-
-        let (records, health) =
-            agent_task_lifecycle::read_all_records_with_health().expect("records");
-        let admission =
-            controller_upgrade_admission_for_records(&records, health, chrono::Utc::now());
-
-        assert_eq!(admission.unreconciled, 1);
-        assert_eq!(admission.blockers.len(), 1);
-        assert_eq!(admission.blockers[0].liveness, "unreconciled");
-        assert_eq!(
-            admission.blockers[0].action,
-            format!("homeboy --placement local agent-task reconcile {run_id} --dry-run")
-        );
-        assert!(!admission.blockers[0].action.contains("cancel"));
-    });
-}
-
 #[cfg(unix)]
 #[test]
-fn upgrade_admission_classifies_a_proven_dead_controller_owner_as_stale() {
+fn upgrade_admission_classifies_controller_owned_records_by_owner_evidence() {
     with_isolated_home(|_| {
-        let run_id = "dead-provider-owner";
         let plan = discovery_plan();
-        agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submitted");
-        agent_task_lifecycle::mark_running(run_id).expect("running");
-        agent_task_lifecycle::reserve_provider_execution_in_store(
-            &test_lifecycle_store(),
-            run_id,
-            &plan.tasks[0],
-            1,
-        )
-        .expect("provider reserved");
-        let mut owner = std::process::Command::new("sleep")
+        let mut exited = std::process::Command::new("sleep")
             .arg("60")
             .spawn()
             .expect("owner process");
-        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.updated_at = Some("2000-01-01T00:00:00+00:00".to_string());
-            record.set_runner_pid_for_test(owner.id());
-        })
-        .expect("dead owner fixture");
-        owner.kill().expect("stop owner");
-        owner.wait().expect("reap owner");
+        for (run_id, owner_pid) in [
+            // The provider reservation below records this live process.
+            ("live-owner", None),
+            // Zero is not a process identity and must not be treated as a dead
+            // owner merely because the heartbeat is old.
+            ("ambiguous-owner", Some(0)),
+            ("dead-owner", Some(exited.id())),
+        ] {
+            agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submitted");
+            agent_task_lifecycle::mark_running(run_id).expect("running");
+            agent_task_lifecycle::reserve_provider_execution_in_store(
+                &test_lifecycle_store(),
+                run_id,
+                &plan.tasks[0],
+                1,
+            )
+            .expect("provider reserved");
+            agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+                // The lifecycle heartbeat lags in every case; only the owner
+                // evidence may decide.
+                record.updated_at = Some("2000-01-01T00:00:00+00:00".to_string());
+                if let Some(pid) = owner_pid {
+                    record.set_runner_pid_for_test(pid);
+                }
+                // A legacy persisted latch is ignored; liveness is derived.
+                record.metadata_for_test()["stale_running"] = serde_json::json!(true);
+            })
+            .expect("owner fixture");
+        }
+        exited.kill().expect("stop owner");
+        exited.wait().expect("reap owner");
+        for (run_id, state) in [
+            ("terminal-succeeded", RunExecutionState::Succeeded),
+            ("terminal-failed", RunExecutionState::Failed),
+        ] {
+            agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submitted");
+            agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+                agent_task_lifecycle::set_run_state(record, state);
+                *record.metadata_for_test() = serde_json::json!({});
+                // A reused PID reads live; only the terminal state clears it.
+                record.set_runner_pid_for_test(std::process::id());
+            })
+            .expect("terminal record stored");
+        }
 
         let (records, health) =
             agent_task_lifecycle::read_all_records_with_health().expect("records");
-        let admission =
-            controller_upgrade_admission_for_records(&records, health, chrono::Utc::now());
-
-        assert_eq!(admission.stale, 1);
-        assert!(admission.blockers.is_empty());
-        assert!(admission.allows_controller_replacement());
+        assert_eq!(records.len(), 5);
+        // (active, stale, unreconciled) for a nonterminal record, and the
+        // blocker, if any. No remediation may cancel work whose owner is alive
+        // or unproven.
+        for (run_id, counts, blocker) in [
+            (
+                "live-owner",
+                Some((1, 0, 0)),
+                Some(("active", "status live-owner")),
+            ),
+            (
+                "ambiguous-owner",
+                Some((0, 0, 1)),
+                Some(("unreconciled", "reconcile ambiguous-owner --dry-run")),
+            ),
+            ("dead-owner", Some((0, 1, 0)), None),
+            ("terminal-succeeded", None, None),
+            ("terminal-failed", None, None),
+        ] {
+            let record = records
+                .iter()
+                .find(|record| record.run_id == run_id)
+                .expect("record");
+            let admission = controller_upgrade_admission_for_records(
+                std::slice::from_ref(record),
+                health.clone(),
+                chrono::Utc::now(),
+            );
+            if let Some(counts) = counts {
+                assert_eq!(
+                    (admission.active, admission.stale, admission.unreconciled),
+                    counts,
+                    "{run_id}"
+                );
+            }
+            assert_eq!(
+                admission
+                    .blockers
+                    .iter()
+                    .map(|blocker| (blocker.liveness, blocker.action.clone()))
+                    .collect::<Vec<_>>(),
+                blocker
+                    .map(|(liveness, action)| (
+                        liveness,
+                        format!("homeboy --placement local agent-task {action}")
+                    ))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                "{run_id}"
+            );
+            assert_eq!(
+                admission.allows_controller_replacement(),
+                blocker.is_none(),
+                "{run_id}"
+            );
+        }
     });
 }
 
