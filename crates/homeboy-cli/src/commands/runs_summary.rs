@@ -166,7 +166,6 @@ pub(crate) fn project_runs_show_output(payload: &Value) -> Value {
         metadata,
         &[
             "/phase",
-            "/cook_progress/phase",
             "/runner_execution_record/phase",
             "/runner_terminal_projection/state",
         ],

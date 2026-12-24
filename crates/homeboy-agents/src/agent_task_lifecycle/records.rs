@@ -465,6 +465,12 @@ pub struct AgentTaskRunRecord {
         deserialize_with = "crate::agent_task_service::inline_only"
     )]
     materialization: Option<Box<super::Materialization>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent_task_service::inline_only"
+    )]
+    cook_progress: Option<Box<super::cook_progress::RecordedCookProgress>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_identity: Option<WorkspaceIdentity>,
     #[serde(default)]
@@ -1009,6 +1015,7 @@ impl AgentTaskRunRecord {
             candidate_acceptance: None,
             terminal_evidence: None,
             materialization: None,
+            cook_progress: None,
             workspace_identity: None,
             workspace_lifecycle_revision: 0,
             workspace_owner_lease: None,
@@ -1425,6 +1432,43 @@ impl AgentTaskRunRecord {
 
     pub(crate) fn has_materialization(&self) -> bool {
         self.materialization.is_some()
+    }
+
+    /// What the Cook's controller last reported, if it still applies.
+    pub fn cook_progress(&self) -> Option<&super::CookProgress> {
+        self.cook_progress.as_deref()?.current.as_ref()
+    }
+
+    pub fn cook_progress_phase(&self) -> Option<&str> {
+        self.cook_progress().map(|progress| progress.phase.as_str())
+    }
+
+    pub(crate) fn set_cook_progress(
+        &mut self,
+        _: &SealedWrite,
+        progress: Option<super::CookProgress>,
+    ) {
+        self.cook_progress.get_or_insert_with(Box::default).current = progress;
+    }
+
+    /// The recorded progress, starting an empty one that was just updated.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn cook_progress_for_test(&mut self) -> &mut super::CookProgress {
+        self.cook_progress
+            .get_or_insert_with(Box::default)
+            .current
+            .get_or_insert_with(|| super::CookProgress::at_phase(""))
+    }
+
+    /// Keep `stored`'s Cook progress where this record reports none.
+    pub(crate) fn keep_cook_progress_from(&mut self, _: &SealedWrite, stored: Option<&Self>) {
+        if self.cook_progress().is_none() {
+            self.cook_progress = stored.and_then(|stored| stored.cook_progress.clone());
+        }
+    }
+
+    pub(crate) fn has_cook_progress(&self) -> bool {
+        self.cook_progress.is_some()
     }
 
     pub(crate) fn has_cook_delivery(&self) -> bool {
@@ -2548,9 +2592,7 @@ impl AgentTaskRunRecord {
             && self.provider_handles.is_empty()
             && (self.is_materializing_source()
                 || self
-                    .metadata
-                    .pointer("/cook_progress/phase")
-                    .and_then(Value::as_str)
+                    .cook_progress_phase()
                     .is_some_and(|phase| CONTROLLER_PRE_PROVIDER_PHASES.contains(&phase)))
     }
 
@@ -2567,14 +2609,10 @@ impl AgentTaskRunRecord {
         // Once a Lab target is selected, progress heartbeats may advance
         // without bumping the run-level timestamp. The controller still owns
         // this phase until the runner job identity is durably bound.
-        let Some(progress_updated_at) = self
-            .metadata
-            .pointer("/cook_progress/updated_at")
-            .and_then(Value::as_str)
-        else {
+        let Some(progress) = self.cook_progress() else {
             return self.has_fresh_update();
         };
-        chrono::DateTime::parse_from_rfc3339(progress_updated_at)
+        chrono::DateTime::parse_from_rfc3339(&progress.updated_at)
             .ok()
             .is_some_and(|updated_at| {
                 chrono::Utc::now()

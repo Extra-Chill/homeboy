@@ -2741,7 +2741,7 @@ fn planned_lab_retry_uses_only_fresh_pre_provider_heartbeats() {
                 ))
             .to_rfc3339();
             record.updated_at = Some(expired.clone());
-            record.metadata["cook_progress"]["updated_at"] = json!(expired);
+            record.cook_progress_for_test().updated_at = expired;
         })
         .unwrap();
         let stale = reconcile_status(run_id).unwrap();
@@ -2787,7 +2787,7 @@ fn planned_lab_proxy_stamps_heartbeat_without_a_runner_pid() {
             loaded.runner_execution_status().unwrap_or_default(),
             "planned"
         );
-        assert_eq!(loaded.metadata["cook_progress"]["phase"], "provider_start");
+        assert_eq!(loaded.cook_progress_phase(), Some("provider_start"));
     });
 }
 

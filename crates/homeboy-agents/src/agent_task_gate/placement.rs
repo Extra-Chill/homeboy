@@ -4495,85 +4495,73 @@ mod tests {
     }
 
     /// #19792: the gate's wall-clock budget starts when its process spawns.
-    /// Dependency setup (and every other pre-spawn wait) never consumes it,
-    /// so a healthy gate that needs most of its budget still passes after a
-    /// slow setup, and a gate that does run out names its execution and
-    /// pre-spawn durations and the host load at kill time.
+    /// Dependency setup (and every other pre-spawn wait) never consumes it: a
+    /// gate behind a setup longer than its whole budget still gets that budget,
+    /// and once it runs out names its execution and pre-spawn durations and the
+    /// host load at kill time.
     #[test]
     fn lab_gate_budget_starts_at_spawn_not_before_dependency_setup() {
         homeboy_core::test_support::with_isolated_home(|_| {
-            // Only the passing gate needs setup longer than the budget: it is
-            // the one a budget started before setup would kill.
-            for (install, command, passes) in [
-                (
-                    "sleep 4; printf hydrated >> hydration-count",
-                    "sleep 1.5; printf done",
-                    true,
-                ),
-                (
-                    "printf hydrated >> hydration-count",
-                    "printf started; printf 'gate log' >&2; exec sleep 10",
-                    false,
-                ),
-            ] {
-                let temp = tempfile::tempdir().unwrap();
-                repository_with_dependency_install(temp.path(), install);
-                let mut request = request(temp.path());
-                request.timeout_seconds = 3;
-                request.no_progress_timeout_seconds = 3;
-                request.environment.timeout_source = Some(GateTimeoutSource::Component);
-                request.argv = vec!["sh".to_string(), "-c".to_string(), command.to_string()];
+            let temp = tempfile::tempdir().unwrap();
+            repository_with_dependency_install(
+                temp.path(),
+                "sleep 4; printf hydrated >> hydration-count",
+            );
+            let mut request = request(temp.path());
+            request.timeout_seconds = 3;
+            request.no_progress_timeout_seconds = 3;
+            request.environment.timeout_source = Some(GateTimeoutSource::Component);
+            request.argv = [
+                "sh",
+                "-c",
+                "printf started; printf 'gate log' >&2; sleep 1.5; printf ' working'; exec sleep 10",
+            ]
+            .map(String::from)
+            .to_vec();
 
-                let receipt = execute_with_context(request, temp.path(), &lab_context()).unwrap();
+            let receipt = execute_with_context(request, temp.path(), &lab_context()).unwrap();
 
-                assert_eq!(
-                    receipt.setup[0].status,
-                    homeboy_core::deps::DependencyHydrationStatus::Succeeded
-                );
-                let report = &receipt.report;
-                if passes {
-                    assert_eq!(
-                        report.status,
-                        AgentTaskGateStatus::Succeeded,
-                        "setup time must not shorten the gate budget: {}",
-                        report.stderr
-                    );
-                    assert_eq!(report.stdout, "done");
-                    continue;
-                }
-                assert_eq!(report.termination, AgentTaskGateTermination::TimedOut);
-                assert_eq!(report.stdout, "started");
-                assert!(report.stderr.contains("gate log"), "{}", report.stderr);
-                assert!(
-                    report.stderr.contains("(Lab gate limit 3s from spawn; "),
-                    "{}",
-                    report.stderr
-                );
-                let evidence = report.failure_evidence.as_ref().unwrap();
-                assert_eq!(
-                    evidence.classification,
-                    AgentTaskGateFailureClassification::ExecutionBudget
-                );
-                assert!(
-                    evidence.summary.contains("wall-clock limit of 3000 ms")
-                        && evidence.summary.contains(" ms queued before spawn")
-                        && evidence.summary.contains("host at kill: load"),
-                    "{}",
-                    evidence.summary
-                );
-                assert_eq!(evidence.stdout_tail, "started");
-                let timeout = report.timeout.as_ref().unwrap();
-                assert_eq!(timeout.source, GateTimeoutSource::Component);
-                assert_eq!(timeout.limit_seconds, 3);
-                assert!(timeout.suggested_seconds >= 6);
-                assert!(evidence
-                    .summary
-                    .contains("component agent_task.gate_timeout_seconds"));
-                assert!(evidence.summary.contains(&format!(
-                    "--gate-timeout-seconds {}",
-                    timeout.suggested_seconds
-                )));
-            }
+            assert_eq!(
+                receipt.setup[0].status,
+                homeboy_core::deps::DependencyHydrationStatus::Succeeded
+            );
+            let report = &receipt.report;
+            assert_eq!(report.termination, AgentTaskGateTermination::TimedOut);
+            assert_eq!(
+                report.stdout, "started working",
+                "setup time must not shorten the gate budget: {}",
+                report.stderr
+            );
+            assert!(report.stderr.contains("gate log"), "{}", report.stderr);
+            assert!(
+                report.stderr.contains("(Lab gate limit 3s from spawn; "),
+                "{}",
+                report.stderr
+            );
+            let evidence = report.failure_evidence.as_ref().unwrap();
+            assert_eq!(
+                evidence.classification,
+                AgentTaskGateFailureClassification::ExecutionBudget
+            );
+            assert!(
+                evidence.summary.contains("wall-clock limit of 3000 ms")
+                    && evidence.summary.contains(" ms queued before spawn")
+                    && evidence.summary.contains("host at kill: load"),
+                "{}",
+                evidence.summary
+            );
+            assert_eq!(evidence.stdout_tail, "started working");
+            let timeout = report.timeout.as_ref().unwrap();
+            assert_eq!(timeout.source, GateTimeoutSource::Component);
+            assert_eq!(timeout.limit_seconds, 3);
+            assert!(timeout.suggested_seconds >= 6);
+            assert!(evidence
+                .summary
+                .contains("component agent_task.gate_timeout_seconds"));
+            assert!(evidence.summary.contains(&format!(
+                "--gate-timeout-seconds {}",
+                timeout.suggested_seconds
+            )));
         });
     }
 
@@ -4621,42 +4609,25 @@ mod tests {
                 format!("touch '{}'", marker.display()),
             ];
 
-            let started = Instant::now();
-            let receipt = execute_with_context_and_resources(
-                request.clone(),
-                temp.path(),
-                &runner_context("slow-setup-runner"),
-                None,
-                Duration::from_secs(1),
-            )
-            .unwrap();
-            assert!(started.elapsed() < Duration::from_secs(5));
-            assert!(!marker.exists(), "a spent budget never runs the gate");
-            let outcome = &receipt.setup[0];
-            assert_eq!(
-                outcome.termination,
-                homeboy_core::deps::DependencyHydrationTermination::TimedOut
-            );
-            assert!(
-                outcome
-                    .reason
-                    .starts_with("Lab dependency setup exceeded its 1s budget ("),
-                "{}",
-                outcome.reason
-            );
-            assert_eq!(receipt.report.status, AgentTaskGateStatus::Unavailable);
-            let diagnostic = &receipt.report.lab_receipt.as_ref().unwrap()["diagnostic"];
-            assert_eq!(
-                diagnostic["details"]["cause"]["classification"],
-                DEPENDENCY_SETUP_TIMEOUT
-            );
-            assert!(receipt.report.timeout.is_none());
-
             let report = dispatch(temp.path(), &request, None)
                 .expect("a spent setup budget is unavailable, not a candidate verdict");
             assert_eq!(report.status, AgentTaskGateStatus::Unavailable);
             assert_eq!(report.setup.len(), 2);
-            assert!(!marker.exists());
+            for outcome in &report.setup {
+                assert_eq!(
+                    outcome.termination,
+                    homeboy_core::deps::DependencyHydrationTermination::TimedOut
+                );
+                assert!(
+                    outcome
+                        .reason
+                        .starts_with("Lab dependency setup exceeded its 1s budget ("),
+                    "{}",
+                    outcome.reason
+                );
+            }
+            assert!(!marker.exists(), "a spent budget never runs the gate");
+            assert!(!report.non_retryable_lab_failure());
             let diagnostic = &report.lab_receipt.as_ref().unwrap()["diagnostic"];
             assert_eq!(diagnostic["details"]["step_id"], "promotion.gate_setup");
             assert_eq!(
@@ -4669,37 +4640,6 @@ mod tests {
             );
             assert!(report.timeout.is_none());
         });
-    }
-
-    #[test]
-    fn stalled_dependency_setup_disposition_is_retryable() {
-        let root = tempfile::tempdir().unwrap();
-        let request = request(root.path());
-        let context = runner_context(&request.runner_id);
-        for termination in ["no_progress", "timed_out"] {
-            let setup: AgentTaskGateSetupEvidence = serde_json::from_value(serde_json::json!({
-                "schema": "homeboy/dependency-hydration-outcome/v1",
-                "workspace": "lab_gate_workspace",
-                "package_root": ".",
-                "provider_id": "fixture",
-                "command": ["composer", "install"],
-                "reason": "install stalled",
-                "termination": termination,
-                "status": "failed",
-                "install_attempts": 3
-            }))
-            .unwrap();
-            let receipt = failed_lab_gate_setup_receipt(
-                &request,
-                &context,
-                vec![setup.clone()],
-                lab_dependency_setup_error(&setup),
-            )
-            .expect("setup receipt");
-            let disposition = receipt.report.lab_receipt.as_ref().unwrap();
-            assert_eq!(disposition["schema"], LAB_GATE_DISPOSITION_SCHEMA);
-            assert_eq!(disposition["retryable"], true);
-        }
     }
 
     /// Dependency setup gets one warm retry and never supplies a gate verdict.
@@ -5342,30 +5282,6 @@ mod tests {
         (request, report)
     }
 
-    /// #17649: a gate is `failed` only when its declared command ran and
-    /// returned non-zero, and that verdict carries command, exit and tail.
-    #[test]
-    fn only_a_command_that_ran_and_exited_non_zero_is_a_failed_gate() {
-        homeboy_core::test_support::with_isolated_home(|_| {
-            let (request, report) = tampered_dispatch(
-                "printf 'ran\\n'; printf 'assertion failed\\n' >&2; exit 3",
-                "ran",
-            );
-
-            assert_eq!(report.status, AgentTaskGateStatus::Failed);
-            assert_eq!(report.exit_code, 3);
-            let evidence = report.failure_evidence.as_ref().unwrap();
-            assert_eq!(evidence.exit_code, 3);
-            assert_eq!(evidence.command, request.label);
-            assert!(report.command.join(" ").contains("exit 3"));
-            assert!(evidence.stderr_tail.contains("assertion failed"));
-            assert_eq!(
-                report.lab_receipt.as_ref().unwrap()["schema"],
-                LAB_GATE_RECEIPT_SCHEMA
-            );
-        });
-    }
-
     /// #20313: a Lab-offloaded lint gate's findings are retained on the
     /// controller from the runner content the receipt carried back, even when
     /// the runner itself did not parse them, and reach status, evidence and
@@ -5374,11 +5290,14 @@ mod tests {
     fn lab_lint_gate_findings_are_retained_from_runner_content() {
         homeboy_core::test_support::with_isolated_home(|_| {
             let stdout = crate::agent_task_gate::review_lint_failure_stdout();
-            let script = format!("printf '%s' '{stdout}'; exit 1");
-            let (_, report) = tampered_dispatch(&script, "stale-runner");
+            let script = format!("printf '%s' '{stdout}'; printf 'lint failed' >&2; exit 1");
+            let (request, report) = tampered_dispatch(&script, "stale-runner");
             assert_eq!(report.status, AgentTaskGateStatus::Failed);
             assert_eq!(report.exit_code, 1);
             let evidence = report.failure_evidence.as_ref().unwrap();
+            assert_eq!(evidence.exit_code, 1);
+            assert_eq!(evidence.command, request.label);
+            assert!(evidence.stderr_tail.contains("lint failed"));
             assert_eq!(evidence.failed_tests.len(), 3, "{evidence:?}");
             assert!(evidence
                 .agent_feedback

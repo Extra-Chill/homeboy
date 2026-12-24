@@ -788,11 +788,7 @@ impl LivePublication {
         {
             return None;
         }
-        let finalizing = record
-            .metadata
-            .pointer("/cook_progress/phase")
-            .and_then(Value::as_str)
-            == Some("finalization")
+        let finalizing = record.cook_progress_phase() == Some("finalization")
             || record
                 .active_promotion_progress()
                 .is_some_and(|progress| progress.phase == "finalization");

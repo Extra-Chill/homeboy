@@ -664,27 +664,11 @@ pub(super) fn runner_job_logs_command(record: &AgentTaskRunRecord) -> Option<Str
 pub(super) fn persisted_cook_failure_diagnostic(
     record: &AgentTaskRunRecord,
 ) -> Option<CollectedDiagnostic> {
-    let terminal = record
-        .metadata
-        .get("cook_operation_claims")
-        .and_then(Value::as_array)
-        .and_then(|claims| {
-            claims.iter().rev().find(|claim| {
-                claim.get("state").and_then(Value::as_str) == Some("failed")
-                    && claim
-                        .get("operation_key")
-                        .and_then(Value::as_str)
-                        .is_some_and(|key| {
-                            key.starts_with("promote:") || key.starts_with("finalize:")
-                        })
-            })
-        })
-        .and_then(|claim| claim.get("result"));
-    if let Some(diagnostic) = terminal {
+    if let Some(diagnostic) = agent_task_service::failed_cook_operation(record) {
         let cause = diagnostic
             .get("deepest_cause")
             .filter(|value| value.is_object())
-            .unwrap_or(diagnostic);
+            .unwrap_or(&diagnostic);
         return Some(CollectedDiagnostic {
             task_id: "controller".to_string(),
             class: cause.get("code")?.as_str()?.to_string(),
@@ -860,18 +844,12 @@ pub(super) fn runner_cancellation_diagnostic(
 /// Admission is queueing, not a stalled provider execution. Preserve the same
 /// driver-lock observation used by the recovery planner.
 pub(super) fn attach_local_dispatch_wait(value: &mut Value, record: &AgentTaskRunRecord) {
-    if record.state().is_terminal()
-        || record
-            .metadata
-            .pointer("/cook_progress/phase")
-            .and_then(Value::as_str)
-            != Some("queued_local_pressure")
-    {
+    if record.state().is_terminal() {
         return;
     }
     if let Some(wait) = record
-        .metadata
-        .pointer("/cook_progress/activity/local_dispatch_wait")
+        .cook_progress()
+        .and_then(|progress| progress.local_dispatch_wait())
     {
         value["local_dispatch_wait"] = wait.clone();
         value["blocker"] = json!({
@@ -1022,7 +1000,7 @@ pub(super) fn queued_runner_ownership_diagnostic(
     if record.state() != homeboy_lifecycle_contract::RunExecutionState::Queued {
         return None;
     }
-    let phase = record.metadata.pointer("/cook_progress/phase");
+    let phase = record.cook_progress_phase();
     if record.runner_id().is_none() {
         // Before runner selection the Cook driver is the only owner.
         return Some(CollectedDiagnostic {
@@ -1030,7 +1008,7 @@ pub(super) fn queued_runner_ownership_diagnostic(
             class: "agent_task.queued_driver_missing".to_string(),
             message: format!(
                 "The Cook is queued at {} but no live driver owns it.",
-                phase.and_then(Value::as_str).unwrap_or("admission")
+                phase.unwrap_or("admission")
             ),
             source: "controller_ownership".to_string(),
             data: json!({

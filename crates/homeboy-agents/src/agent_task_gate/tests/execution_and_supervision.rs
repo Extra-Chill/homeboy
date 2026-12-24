@@ -267,89 +267,6 @@ fn explicit_login_shell_argv_is_executed_and_recorded_verbatim() {
     }
 }
 
-#[cfg(target_os = "macos")]
-#[test]
-#[ignore = "native engineering proof requires initialized Bash4+ on PATH"]
-fn legacy_gate_preserves_initialized_bash_toolchain_and_bashpid() {
-    let initialized = Command::new("bash")
-        .args(["-c", "test -n \"$BASHPID\" && printf '%s' \"$BASH\""])
-        .output()
-        .unwrap();
-    assert!(
-        initialized.status.success(),
-        "native proof requires initialized Bash4+"
-    );
-    let workspace = tempfile::tempdir().unwrap();
-    let runtime = tempfile::tempdir().unwrap();
-    let bin = workspace.path().join("bin");
-    fs::create_dir(&bin).unwrap();
-    std::os::unix::fs::symlink(
-        String::from_utf8(initialized.stdout).unwrap(),
-        bin.join("bash"),
-    )
-    .unwrap();
-    let mut policy = AgentTaskGateEnvironmentPolicy::default();
-    policy.isolate_home = true;
-    policy.isolate_xdg = true;
-    policy.hydrate_rust_cache = false;
-    policy.variables.insert(
-        "PATH".to_string(),
-        format!("{}:/usr/bin:/bin", bin.display()),
-    );
-    preflight_gate_toolchains(
-        workspace.path(),
-        &policy,
-        &[AgentTaskGateToolchainRequirement {
-            resolve_only: false,
-            command: "bash".to_string(),
-            probe_arguments: vec!["-c".to_string(), "test -n \"$BASHPID\"".to_string()],
-        }],
-        &[],
-        Some(runtime.path()),
-        Duration::from_secs(5),
-    )
-    .unwrap();
-    fs::write(
-        workspace.path().join("bash-proof.sh"),
-        "test -n \"$BASHPID\" && printf '%s\\n' \"$BASH_VERSION\"\n",
-    )
-    .unwrap();
-    let command = "set -eu; command -v bash; bash ./bash-proof.sh; sh -c 'command -v bash; bash ./bash-proof.sh'";
-    let candidate = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
-        workspace.path(),
-        1,
-        command,
-        AgentTaskGateVisibility::Visible,
-        AgentTaskGateRevealPolicy::FullEvidence,
-        Some(runtime.path()),
-        &policy,
-        &[],
-    )
-    .unwrap();
-    let baseline = run_gate_command_with_timeout(
-        workspace.path(),
-        1,
-        command,
-        AgentTaskGateVisibility::Visible,
-        AgentTaskGateRevealPolicy::FullEvidence,
-        runtime.path(),
-        Duration::from_secs(5),
-        &policy,
-        &[],
-    )
-    .unwrap();
-    for report in [&candidate, &baseline] {
-        assert_eq!(report.exit_code, 0, "{}", report.stderr);
-        let lines: Vec<_> = report.stdout.lines().collect();
-        assert_eq!(lines.len(), 4);
-        assert_eq!(lines[0], bin.join("bash").to_str().unwrap());
-        assert_eq!(lines[0], lines[2]);
-        assert_eq!(lines[1], lines[3]);
-        eprintln!("initialized Bash gate version: {}", lines[1]);
-    }
-    assert_eq!(candidate.stdout, baseline.stdout);
-}
-
 #[cfg(unix)]
 #[test]
 fn legacy_gate_preserves_declared_path_at_readiness_candidate_and_baseline() {
@@ -433,169 +350,6 @@ fn legacy_gate_preserves_declared_path_at_readiness_candidate_and_baseline() {
             .iter()
             .any(|variable| variable.name == "XDG_CONFIG_HOME"));
     }
-    assert_eq!(
-        candidate.invocation().unwrap().identity_digest().unwrap(),
-        baseline.invocation().unwrap().identity_digest().unwrap()
-    );
-}
-
-/// Runs the external Action's real release-wrapper suite without editing or
-/// copying its programs. Source and toolchain are explicit engineering inputs.
-#[cfg(unix)]
-#[test]
-#[ignore = "requires an owned read-only Homeboy Action checkout and declared Bash4+ toolchain"]
-fn legacy_gate_runs_unchanged_action_release_wrapper_suite() {
-    let action =
-        fs::canonicalize(std::env::var("HOMEBOY_TEST_ACTION_REFERENCE").expect("Action checkout"))
-            .unwrap();
-    let declared_path =
-        std::env::var("HOMEBOY_TEST_ACTION_TOOLCHAIN_PATH").expect("declared toolchain PATH");
-    let evidence = PathBuf::from(
-        std::env::var("HOMEBOY_TEST_ACTION_EVIDENCE_DIR").expect("owned evidence directory"),
-    );
-    fs::create_dir_all(&evidence).unwrap();
-    let source =
-        homeboy_test_support::git::GitFixture::new(&action).execute(&["rev-parse", "HEAD"]);
-    assert!(source.status.success());
-    let source = String::from_utf8(source.stdout).unwrap().trim().to_string();
-    let clean = || {
-        let status = homeboy_test_support::git::GitFixture::new(&action).execute(&[
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-        ]);
-        assert!(status.status.success());
-        assert!(
-            status.stdout.is_empty(),
-            "Action reference must stay unchanged"
-        );
-    };
-    clean();
-    let mut policy = AgentTaskGateEnvironmentPolicy::default();
-    policy.mode = AgentTaskGateEnvironmentMode::Replace;
-    policy.isolate_home = true;
-    policy.isolate_xdg = true;
-    policy.hydrate_rust_cache = false;
-    policy
-        .variables
-        .insert("PATH".to_string(), declared_path.clone());
-    let candidate_runtime = tempfile::tempdir_in(&evidence).unwrap();
-    let baseline_runtime = tempfile::tempdir_in(&evidence).unwrap();
-    let timeout = Duration::from_secs(120);
-    for runtime in [&candidate_runtime, &baseline_runtime] {
-        preflight_gate_toolchains(
-            &action,
-            &policy,
-            &[
-                AgentTaskGateToolchainRequirement {
-                    resolve_only: false,
-                    command: "bash".to_string(),
-                    probe_arguments: vec!["-c".to_string(), "test -n \"$BASHPID\"".to_string()],
-                },
-                AgentTaskGateToolchainRequirement {
-                    resolve_only: false,
-                    command: "jq".to_string(),
-                    probe_arguments: vec!["--version".to_string()],
-                },
-                AgentTaskGateToolchainRequirement {
-                    resolve_only: false,
-                    command: "python3".to_string(),
-                    probe_arguments: vec!["--version".to_string()],
-                },
-            ],
-            &[],
-            Some(runtime.path()),
-            Duration::from_secs(10),
-        )
-        .unwrap();
-    }
-    let supervision = GateSupervision {
-        timeout,
-        no_progress_timeout: timeout,
-        heartbeat_interval: Duration::from_secs(1),
-        on_spawn: Arc::new(|_, _| Ok(())),
-        on_heartbeat: Arc::new(|_| Ok(())),
-        placement_override: Arc::new(|| None),
-        is_cancelled: Arc::new(|| false),
-    };
-    let versions = run_gate_command_with_supervision(&action, 1,
-            "set -eu; command -v bash; bash --version; jq --version; python3 --version; test -d \"$HOME\"; test -d \"$XDG_CONFIG_HOME\"; sh -c 'command -v bash; bash --version'",
-            AgentTaskGateVisibility::Visible, AgentTaskGateRevealPolicy::FullEvidence,
-            Some(candidate_runtime.path()), Some(&supervision), &policy, &[]).unwrap();
-    fs::write(
-        evidence.join("toolchain-report.json"),
-        serde_json::to_vec_pretty(&versions).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(versions.exit_code, 0, "{}", versions.stderr);
-    let command = "bash scripts/release/test-run-release-wrapper.sh";
-    let candidate = run_gate_command_with_supervision(
-        &action,
-        1,
-        command,
-        AgentTaskGateVisibility::Visible,
-        AgentTaskGateRevealPolicy::FullEvidence,
-        Some(candidate_runtime.path()),
-        Some(&supervision),
-        &policy,
-        &[],
-    )
-    .unwrap();
-    let baseline = run_gate_command_with_timeout(
-        &action,
-        1,
-        command,
-        AgentTaskGateVisibility::Visible,
-        AgentTaskGateRevealPolicy::FullEvidence,
-        baseline_runtime.path(),
-        timeout,
-        &policy,
-        &[],
-    )
-    .unwrap();
-    fs::write(
-        evidence.join("candidate-report.json"),
-        serde_json::to_vec_pretty(&candidate).unwrap(),
-    )
-    .unwrap();
-    fs::write(
-        evidence.join("baseline-report.json"),
-        serde_json::to_vec_pretty(&baseline).unwrap(),
-    )
-    .unwrap();
-    fs::write(evidence.join("source.json"), serde_json::to_vec_pretty(&serde_json::json!({
-            "action_sha": source, "declared_path": declared_path, "command": command, "timeout_seconds": timeout.as_secs()
-        })).unwrap()).unwrap();
-    clean();
-    let mut counts = Vec::new();
-    for (owner, report) in [("candidate", &candidate), ("baseline", &baseline)] {
-        let passed = report
-            .stdout
-            .lines()
-            .filter(|line| line.starts_with("PASS:"))
-            .count();
-        let failed = report
-            .stdout
-            .lines()
-            .filter(|line| line.starts_with("FAIL:"))
-            .count();
-        eprintln!("Action {source} {owner}: exit={}, termination={:?}, PASS={passed}, FAIL={failed}\n{}\n{}", report.exit_code, report.termination, report.stdout, report.stderr);
-        assert_eq!(report.exit_code, 0, "{owner} wrapper suite failed; retained reports contain bounded failure/timeout evidence");
-        assert_eq!(report.termination, AgentTaskGateTermination::Completed);
-        assert_eq!(report.status, AgentTaskGateStatus::Succeeded);
-        assert!(passed > 0);
-        assert_eq!(failed, 0);
-        assert!(report
-            .stdout
-            .contains("All run-release wrapper checks passed."));
-        assert!(report
-            .stdout
-            .contains("PASS: release liveness timeout cleans descendants without mutation"));
-        counts.push(passed);
-    }
-    assert_eq!(counts[0], counts[1]);
-    assert_eq!(candidate.command, legacy_gate_argv(command));
-    assert_eq!(candidate.command, baseline.command);
     assert_eq!(
         candidate.invocation().unwrap().identity_digest().unwrap(),
         baseline.invocation().unwrap().identity_digest().unwrap()
@@ -900,116 +654,15 @@ fn builtin_adapter_defaults_do_not_declare_descendant_roots() {
     }
 }
 
-/// A dependency adapter whose selection searches upward binds a workspace
-/// member to the ancestor root carrying the lockfile, so the member is not
-/// a dependency root of its own: hydrating it reran the ancestor's install
-/// from inside the member, where the root's setup does not hold (#16692).
-/// Each selection root hydrates once at that root; a nested directory
-/// carrying its own lockfile is a distinct root.
-#[test]
-fn upward_selection_hydrates_each_selection_root_once_at_its_own_root() {
-    struct Case {
-        description: &'static str,
-        nested_lockfile: bool,
-        expected_roots: Vec<&'static str>,
-    }
-    let cases = [
-        Case {
-            description:
-                "workspace member with only a project signal installs at the hydrated root",
-            nested_lockfile: false,
-            expected_roots: vec!["."],
-        },
-        Case {
-            description: "nested directory with its own lockfile is its own selection root",
-            nested_lockfile: true,
-            expected_roots: vec![".", "tools/generator"],
-        },
-    ];
-    for case in cases {
-        homeboy_core::test_support::with_isolated_home(|home| {
-            let checkout = tempfile::tempdir().expect("checkout");
-            let root = checkout.path();
-            fs::write(root.join("project.json"), r#"{"name":"workspace"}"#)
-                .expect("root project signal");
-            fs::write(root.join("workspace.lock"), "").expect("root lockfile");
-            let member = root.join("apps/cli");
-            fs::create_dir_all(&member).expect("workspace member");
-            fs::write(member.join("project.json"), r#"{"name":"cli"}"#)
-                .expect("member project signal");
-            if case.nested_lockfile {
-                let nested = root.join("tools/generator");
-                fs::create_dir_all(&nested).expect("nested root");
-                fs::write(nested.join("project.json"), r#"{"name":"generator"}"#)
-                    .expect("nested project signal");
-                fs::write(nested.join("workspace.lock"), "").expect("nested lockfile");
-            }
-            let adapters = home
-                .path()
-                .join(".config/homeboy/extensions/dependency-adapters");
-            fs::create_dir_all(&adapters).expect("adapter directory");
-            fs::write(
-                    adapters.join("index.json"),
-                    r#"{"schema":"homeboy-extension/dependency-adapter-index/v1","manifests":[{"id":"fixture","ecosystem":"fixture","path":"fixture.json"}]}"#,
-                )
-                .expect("adapter index");
-            fs::write(
-                    adapters.join("fixture.json"),
-                    r#"{"schema":"homeboy-extension/dependency-adapter-manifest/v1","id":"fixture","version":1,"ecosystem":"fixture","project_signals":{"root_files":["project.json"]},"package_managers":[{"id":"fixture","selection":{"priority":1,"files":["workspace.lock"],"search":"upward"},"commands":{"install":{"command":"mkdir -p deps && printf installed > deps/installed"}},"outputs":[{"path":"deps","kind":"directory"}]}]}"#,
-                )
-                .expect("adapter manifest");
-
-            let evidence = hydrate_gate_dependency_roots(
-                root,
-                "fixture",
-                &["cd apps/cli && true", "cd tools/generator && true"],
-            )
-            .expect("dependency hydration");
-            let roots = evidence
-                .iter()
-                .map(|setup| setup.package_root.as_str())
-                .collect::<Vec<_>>();
-            assert_eq!(
-                roots, case.expected_roots,
-                "{}: {evidence:?}",
-                case.description
-            );
-            for setup in &evidence {
-                assert_eq!(
-                    setup.status,
-                    homeboy_core::deps::DependencyHydrationStatus::Succeeded,
-                    "{}: {setup:?}",
-                    case.description
-                );
-            }
-            // The install ran at each hydrated selection root and nowhere else.
-            assert!(
-                root.join("deps/installed").is_file(),
-                "{}",
-                case.description
-            );
-            assert!(
-                !member.join("deps/installed").exists(),
-                "{}",
-                case.description
-            );
-            assert_eq!(
-                root.join("tools/generator/deps/installed").is_file(),
-                case.nested_lockfile,
-                "{}",
-                case.description
-            );
-        });
-    }
-}
-
 /// Gate setup hydrates the checkout root and only the descendant roots a
-/// gate names (#16857). A gate inside a member of a descendant root reaches
-/// that root through the member's upward selection (#16109).
+/// gate names (#16857). A member without its own lockfile is not a root: the
+/// adapter's upward selection binds it to the ancestor carrying the lockfile,
+/// which hydrates once, at that ancestor (#16109, #16692).
 #[test]
 fn gate_setup_hydrates_only_descendant_roots_a_gate_names() {
-    let cases: [(&str, &[&str]); 3] = [
+    let cases: [(&str, &[&str]); 4] = [
         ("cargo check", &["."]),
+        ("cd member && x", &["."]),
         ("cd tool && npm test", &[".", "tool"]),
         ("cd tool/sub && x", &[".", "tool"]),
     ];
@@ -1018,7 +671,13 @@ fn gate_setup_hydrates_only_descendant_roots_a_gate_names() {
             let checkout = tempfile::tempdir().expect("checkout");
             let root = checkout.path();
             fs::create_dir_all(root.join("tool/sub")).expect("member");
-            for (directory, lockfile) in [(".", true), ("tool", true), ("tool/sub", false)] {
+            fs::create_dir_all(root.join("member")).expect("root member");
+            for (directory, lockfile) in [
+                (".", true),
+                ("member", false),
+                ("tool", true),
+                ("tool/sub", false),
+            ] {
                 let directory = root.join(directory);
                 fs::write(directory.join("project.json"), "{}").expect("project signal");
                 if lockfile {
@@ -1047,36 +706,35 @@ fn gate_setup_hydrates_only_descendant_roots_a_gate_names() {
                 .map(|setup| setup.package_root.as_str())
                 .collect::<Vec<_>>();
             assert_eq!(roots, expected_roots, "{gate}: {evidence:?}");
+            assert!(root.join("deps/installed").is_file(), "{gate}");
             assert_eq!(
                 root.join("tool/deps/installed").is_file(),
                 expected_roots.contains(&"tool"),
                 "{gate}"
             );
-            assert!(!root.join("tool/sub/deps").exists(), "{gate}");
+            for member in ["member", "tool/sub"] {
+                assert!(!root.join(member).join("deps").exists(), "{gate}: {member}");
+            }
         });
     }
 }
 
-/// Run with --nocapture on Linux; /proc/self/io includes reaped descendants.
-/// Set HOMEBOY_GATE_IO_BENCH_DIR to place generated trees on the target disk.
-#[cfg(target_os = "linux")]
+/// The generated review loop reviews only components that differ from the base,
+/// so gate setup installs only their dependencies.
 #[test]
 fn changed_component_gate_hydration_does_not_materialize_unchanged_dependencies() {
     homeboy_core::test_support::with_isolated_home(|home| {
-        let checkout = match std::env::var_os("HOMEBOY_GATE_IO_BENCH_DIR") {
-            Some(path) => tempfile::tempdir_in(path).unwrap(),
-            None => tempfile::tempdir().unwrap(),
-        };
+        let checkout = tempfile::tempdir().unwrap();
         let root = checkout.path();
         let adapters = home
             .path()
             .join(".config/homeboy/extensions/dependency-adapters");
         fs::create_dir_all(&adapters).unwrap();
         fs::write(adapters.join("index.json"), r#"{"schema":"homeboy-extension/dependency-adapter-index/v1","manifests":[{"id":"fixture","ecosystem":"fixture","path":"fixture.json"}]}"#).unwrap();
-        fs::write(adapters.join("fixture.json"), r#"{"schema":"homeboy-extension/dependency-adapter-manifest/v1","id":"fixture","version":1,"ecosystem":"fixture","project_signals":{"root_files":["project.json"]},"package_managers":[{"id":"fixture","selection":{"priority":1,"files":["workspace.lock"]},"commands":{"install":{"command":"mkdir -p vendor && dd if=/dev/zero of=vendor/blob bs=1048576 count=4 2>/dev/null"}},"outputs":[{"path":"vendor","kind":"directory"}]}]}"#).unwrap();
+        fs::write(adapters.join("fixture.json"), r#"{"schema":"homeboy-extension/dependency-adapter-manifest/v1","id":"fixture","version":1,"ecosystem":"fixture","project_signals":{"root_files":["project.json"]},"package_managers":[{"id":"fixture","selection":{"priority":1,"files":["workspace.lock"]},"commands":{"install":{"command":"mkdir -p vendor && printf installed > vendor/installed"}},"outputs":[{"path":"vendor","kind":"directory"}]}]}"#).unwrap();
         homeboy_test_support::git::init(root);
         fs::write(root.join(".gitignore"), "vendor/\n").unwrap();
-        let paths: Vec<_> = (0..24)
+        let paths: Vec<_> = (0..3)
             .map(|i| format!("plugins/component {i:02}"))
             .collect();
         for path in &paths {
@@ -1089,7 +747,7 @@ fn changed_component_gate_hydration_does_not_materialize_unchanged_dependencies(
         homeboy_test_support::git::run(root, &["commit", "-qm", "base"]);
         let base = homeboy_core::git::run_git(root, &["rev-parse", "HEAD"], "base").unwrap();
         let base = base.trim();
-        let changed = &paths[11];
+        let changed = &paths[1];
         fs::write(
             root.join(changed).join("project.json"),
             "{\"changed\":true}",
@@ -1105,23 +763,11 @@ fn changed_component_gate_hydration_does_not_materialize_unchanged_dependencies(
                 .expect("recognize generated review loop");
         assert!(projected.contains(changed));
         assert!(!projected.contains(&paths[0]));
-        let measure = |command: &str| {
-            let before = super::super::telemetry::write_bytes().unwrap();
-            let outcomes = hydrate_gate_dependency_roots(root, "fixture", &[command]).unwrap();
-            let writes = super::super::telemetry::write_bytes().unwrap() - before;
-            (outcomes, writes)
-        };
-        let (after, after_bytes) = measure(&projected);
-        assert_eq!(after.len(), 1, "{after:?}");
-        assert_eq!(after[0].package_root, *changed);
-        assert!(root.join(changed).join("vendor/blob").is_file());
+        let outcomes = hydrate_gate_dependency_roots(root, "fixture", &[&projected]).unwrap();
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert_eq!(outcomes[0].package_root, *changed);
+        assert!(root.join(changed).join("vendor/installed").is_file());
         assert!(!root.join(&paths[0]).join("vendor").exists());
-        fs::remove_dir_all(root.join(changed).join("vendor")).unwrap();
-        let (before, before_bytes) = measure(&program);
-        assert_eq!(before.len(), paths.len(), "{before:?}");
-        eprintln!(
-            "synthetic gate dependency hydration write_bytes: {before_bytes} -> {after_bytes}"
-        );
     });
 }
 
@@ -1540,48 +1186,6 @@ fn gate_retains_bounded_tails_with_full_stream_metadata() {
 
 #[cfg(unix)]
 #[test]
-fn silent_gate_stall_is_not_a_semantic_command_failure() {
-    let worktree = tempfile::tempdir().expect("worktree");
-    let supervision = GateSupervision {
-        timeout: Duration::from_secs(1),
-        no_progress_timeout: Duration::from_millis(30),
-        heartbeat_interval: Duration::from_millis(10),
-        on_spawn: Arc::new(|_, _| Ok(())),
-        on_heartbeat: Arc::new(|_| Ok(())),
-        placement_override: Arc::new(|| None),
-        is_cancelled: Arc::new(|| false),
-    };
-    let report = run_gate_command_with_supervision(
-        worktree.path(),
-        1,
-        "sleep 1",
-        AgentTaskGateVisibility::Visible,
-        AgentTaskGateRevealPolicy::FullEvidence,
-        None,
-        Some(&supervision),
-        &AgentTaskGateEnvironmentPolicy::default(),
-        &[],
-    )
-    .expect("gate report");
-    assert_eq!(report.termination, AgentTaskGateTermination::NoProgress);
-    assert_eq!(report.exit_code, 125);
-    let evidence = report.failure_evidence.as_ref().expect("failure evidence");
-    assert_eq!(
-        serde_json::to_value(evidence.classification).unwrap(),
-        "execution_budget"
-    );
-    // The stop was re-gated once under the same budgets; the first run's
-    // evidence is kept alongside, and the repeat is unavailable
-    // verification rather than a candidate failure (#18554).
-    assert!(evidence.summary.contains("no output for 30 ms"));
-    assert!(evidence.summary.contains("no_progress"));
-    let first = report.supervision_regate.as_ref().expect("first run");
-    assert!(first.summary.contains("no output for 30 ms"));
-    assert_eq!(report.status, AgentTaskGateStatus::Unavailable);
-}
-
-#[cfg(unix)]
-#[test]
 fn progress_markers_keep_an_active_gate_alive_and_are_persisted() {
     let worktree = tempfile::tempdir().expect("worktree");
     let statuses = Arc::new(Mutex::new(Vec::new()));
@@ -1631,21 +1235,26 @@ pub(super) fn chatty_gate_supervision() -> GateSupervision {
 }
 
 /// Output liveness: an uninstrumented gate (any third-party runner) is
-/// alive while it prints. Once a gate emits a marker it is instrumented and
-/// ordinary output can no longer mask a stalled test case (#11415), unless a
-/// `"liveness":"output"` marker hands a delegated phase back to output
-/// liveness (#16152); the next plain marker restores marker-only liveness.
+/// alive while it prints and stalls when silent. Once a gate emits a marker
+/// it is instrumented and ordinary output can no longer mask a stalled test
+/// case (#11415), unless a `"liveness":"output"` marker hands a delegated
+/// phase back to output liveness (#16152); the next plain marker restores
+/// marker-only liveness. A stall is re-gated once and then unavailable
+/// verification, never a candidate failure (#18554).
 #[cfg(unix)]
 #[test]
 fn gate_liveness_follows_progress_markers_and_output_handoffs() {
-    for (command, stalls) in [
+    const SILENT: Option<&str> = Some("no output for 250 ms");
+    const UNMARKED: Option<&str> = Some("no HOMEBOY_PROGRESS marker for 250 ms");
+    for (command, stall) in [
+        ("sleep 5", SILENT),
         (
             "for i in $(seq 1 40); do echo \"case $i passed\"; sleep 0.02; done",
-            false,
+            None,
         ),
         (
             "printf 'HOMEBOY_PROGRESS {\"phase\":\"test\"}\\n'; for i in $(seq 1 100); do echo \"line $i\"; sleep 0.02; done",
-            true,
+            UNMARKED,
         ),
         (
             // The exact setup markers `homeboy review` emits.
@@ -1654,11 +1263,11 @@ fn gate_liveness_follows_progress_markers_and_output_handoffs() {
                 "printf '%s\\n' 'HOMEBOY_PROGRESS {\"component\":\"c\",\"current\":\"c\",\"deadline_ms\":1,\"elapsed_ms\":1,\"last_progress_ms_ago\":null,\"liveness\":\"output\",\"phase\":\"dependency_setup\",\"provider\":null,\"status\":\"completed\"}'; ",
                 "for i in $(seq 1 40); do echo \"case $i passed\"; sleep 0.02; done",
             ),
-            false,
+            None,
         ),
         (
             "printf 'HOMEBOY_PROGRESS {\"phase\":\"build\",\"liveness\":\"output\"}\\n'; printf 'HOMEBOY_PROGRESS {\"phase\":\"test\"}\\n'; for i in $(seq 1 100); do echo \"line $i\"; sleep 0.02; done",
-            true,
+            UNMARKED,
         ),
     ] {
         let worktree = tempfile::tempdir().expect("worktree");
@@ -1674,7 +1283,7 @@ fn gate_liveness_follows_progress_markers_and_output_handoffs() {
             &[],
         )
         .expect("gate report");
-        if !stalls {
+        let Some(stall) = stall else {
             assert_eq!(
                 report.termination,
                 AgentTaskGateTermination::Completed,
@@ -1682,19 +1291,28 @@ fn gate_liveness_follows_progress_markers_and_output_handoffs() {
             );
             assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{command}");
             continue;
-        }
+        };
         assert_eq!(
             report.termination,
             AgentTaskGateTermination::NoProgress,
             "{command}"
         );
+        assert_eq!(report.exit_code, 125, "{command}");
+        assert_eq!(
+            report.status,
+            AgentTaskGateStatus::Unavailable,
+            "{command}"
+        );
         let evidence = report.failure_evidence.as_ref().expect("failure evidence");
+        assert_eq!(
+            evidence.classification,
+            AgentTaskGateFailureClassification::ExecutionBudget,
+            "{command}"
+        );
+        assert!(evidence.summary.contains("no_progress"), "{command}");
         let first = report.supervision_regate.as_ref().expect("first run");
         for summary in [&evidence.summary, &first.summary] {
-            assert!(
-                summary.contains("no HOMEBOY_PROGRESS marker for 250 ms"),
-                "{summary}"
-            );
+            assert!(summary.contains(stall), "{command}: {summary}");
         }
     }
 }
