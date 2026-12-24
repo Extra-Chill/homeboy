@@ -423,9 +423,8 @@ fn submit_prepared_plan_locked(
         // must agree, or a controller recovering a stale child's `run_plan`
         // dispatch (`refresh_stale_running_child_actions` resets the action
         // for redispatch) can never get far enough to reach that reclaim.
-        if existing.state() == RunExecutionState::Running
+        if existing.running_owner_is_live() == Some(true)
             && !accepted_runner_handoff_can_materialize(&existing)
-            && existing.owner_process_is_running()
         {
             return Err(Error::validation_invalid_argument(
                 "run",
@@ -770,7 +769,7 @@ fn submission_identity(
 /// (the same stale-running reclaim `mark_running` performs).
 fn attempt_owner_died(existing: &AgentTaskRunRecord) -> bool {
     crate::agent_task_service::cook_pre_execution::retryable_pre_execution_failure(existing)
-        || (existing.state() == RunExecutionState::Running && !existing.owner_process_is_running())
+        || existing.running_owner_is_live() == Some(false)
 }
 
 fn submission_binding(

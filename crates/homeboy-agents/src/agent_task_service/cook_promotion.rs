@@ -5836,11 +5836,14 @@ pub(crate) fn cook_failure_context_with_probe_policy(
             let pending_operator_feedback =
                 crate::agent_task_feedback::has_pending(lifecycle_store, cook_id);
             use agent_task_lifecycle::cook_run_state::cook_settlement;
+            let recovery_status = run_state
+                .as_ref()
+                .and_then(|state| state.status.cook_status());
             let settlement = record
                 .as_ref()
                 .and_then(|record| cook_settlement(record, cook_id).ok());
             let continuation_admitted = retry_admitted
-                || (cook_status.is_some_and(|status| status.is_gate_failure())
+                || (recovery_status.is_some_and(|status| status.is_gate_failure())
                     && settlement.as_ref().is_some_and(|s| s.pending()));
             let involuntary_cancellation_retry_admitted = retry_admitted
                 && record
@@ -5879,9 +5882,10 @@ pub(crate) fn cook_failure_context_with_probe_policy(
             }
             // The adopt observation only matters for a terminal `no_changes`
             // attempt; skip the worktree inspection for every other state.
-            let adoptable_candidate_ref = (live_probes && status == "no_changes")
-                .then(|| no_changes_adoption_candidate(&recipe))
-                .flatten();
+            let adoptable_candidate_ref = (live_probes
+                && recovery_status == Some(CookStatus::Gate(GateVerdict::NoChanges)))
+            .then(|| no_changes_adoption_candidate(&recipe))
+            .flatten();
             // The kernel driver lock is the one liveness fact: a live driver
             // owns every transition, so recovery has no step to take, which
             // is what diagnose reports for the same Cook (#17494).
@@ -5911,8 +5915,8 @@ pub(crate) fn cook_failure_context_with_probe_policy(
             let continuation_refusal = record
                 .as_ref()
                 .and_then(|record| continuation_candidate_refusal(lifecycle_store, record));
-            // Whether recovery may act is the record's run state, whatever
-            // label the caller rendered: `status` and `recover` therefore
+            // What recovery does is the record's run state, whatever label the
+            // caller rendered: `status` and `recover` therefore
             // project one classification (#17976, #17384).
             let feedback_handoff = (pending_operator_feedback
                 && !retry_admitted
@@ -5920,7 +5924,6 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 .then(|| super::cook_recovery::feedback_budget_handoff(lifecycle_store, &recipe))
                 .flatten();
             cook_recovery_actions_with_prefix(
-                status,
                 record.as_ref(),
                 run_state.clone(),
                 &chronological_latest_run_id,
@@ -6713,9 +6716,10 @@ fn cook_recovery_actions(
 ) -> CookRecoveryActions {
     let record = agent_task_lifecycle::exact_record(run_id).ok();
     cook_recovery_actions_with_prefix(
-        status,
         record.as_ref(),
-        record.as_ref().map(agent_task_lifecycle::CookRunState::of),
+        Some(agent_task_lifecycle::CookRunState::settled_as_for_test(
+            status,
+        )),
         run_id,
         record
             .as_ref()
@@ -6744,7 +6748,6 @@ fn cook_recovery_actions(
 }
 
 fn cook_recovery_actions_with_prefix(
-    status: &str,
     record: Option<&agent_task_lifecycle::AgentTaskRunRecord>,
     run_state: Option<agent_task_lifecycle::CookRunState>,
     run_id: &str,
@@ -6775,7 +6778,6 @@ fn cook_recovery_actions_with_prefix(
     let delivery_blocker = record.and_then(super::cook_recovery::recorded_delivery_blocker);
     let step =
         super::cook_recovery::cook_recovery_step(&super::cook_recovery::CookRecoveryInputs {
-            status,
             run_state,
             input_error: record.and_then(super::cook_input_error::recorded_cook_input_error),
             recovery_legal,
@@ -7133,9 +7135,10 @@ mod recovery_action_tests {
                        candidate: DeliveredCandidateFacts,
                        incomplete: Option<&str>| {
             let recovery = cook_recovery_actions_with_prefix(
-                status,
                 None,
-                None,
+                Some(agent_task_lifecycle::CookRunState::settled_as_for_test(
+                    status,
+                )),
                 run_id,
                 false,
                 live_driver,

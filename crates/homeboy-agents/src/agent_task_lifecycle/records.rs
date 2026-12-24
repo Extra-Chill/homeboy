@@ -1128,7 +1128,6 @@ impl AgentTaskRunRecord {
     /// ownership once the runner's live-job view is authoritatively idle.
     pub(crate) fn is_ownerless_zero_artifact_queued_runner_record(&self) -> bool {
         self.lifecycle.execution.state == RunExecutionState::Queued
-            && self.runner_id().is_some()
             && self.runner_job_id().is_some()
             && self.lab_handoff.is_none()
             && self.run_owner(RunOwnerRole::Runner).is_none()
@@ -1482,6 +1481,12 @@ impl AgentTaskRunRecord {
     pub(crate) fn owner_process_is_running(&self) -> bool {
         self.run_owner(RunOwnerRole::Runner)
             .is_some_and(|owner| owner.liveness() == OwnerLiveness::Live)
+    }
+
+    /// Whether this `Running` record's owner process still lives; `None` when
+    /// the record is not running. A dead owner makes the run reclaimable.
+    pub(crate) fn running_owner_is_live(&self) -> Option<bool> {
+        (self.state() == RunExecutionState::Running).then(|| self.owner_process_is_running())
     }
 
     /// Durable step custody replaces the caller's expiring retry lease.
@@ -2331,13 +2336,30 @@ impl AgentTaskRunRecord {
         if !super::cook_run_state::reads_stale(self) {
             return None;
         }
-        Some(if self.runner_job_id().is_some() {
-            RunnerJobObservation::HeartbeatStale.reason()
+        Some(self.missing_owner_reason())
+    }
+
+    /// Why a record no live owner is proven for reads as stale, whatever its
+    /// execution state.
+    pub(crate) fn stale_reason(&self) -> &'static str {
+        self.stale_running_reason()
+            .unwrap_or_else(|| self.missing_owner_reason())
+    }
+
+    /// A read does not consult the runner's job state, so for a runner job it
+    /// names only an aged heartbeat or that nothing was verified.
+    fn missing_owner_reason(&self) -> &'static str {
+        if self.runner_job_id().is_some() {
+            if self.has_fresh_update() {
+                RunnerJobObservation::Unverifiable.reason()
+            } else {
+                RunnerJobObservation::HeartbeatStale.reason()
+            }
         } else if self.owner_pid().is_some() {
             "owner_process_not_running"
         } else {
             "missing_runner_pid"
-        })
+        }
     }
 
     /// Whether the last runner probe recorded the runner as disconnected.

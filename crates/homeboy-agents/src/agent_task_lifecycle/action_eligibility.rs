@@ -246,11 +246,7 @@ fn resume_availability(
     record: &AgentTaskRunRecord,
     state: &CookRunState,
 ) -> (ControlPlaneActionAvailability, String) {
-    if state.recoverable
-        && record.runner_id().is_some()
-        && record.runner_job_id().is_some()
-        && record.cook_id().is_some()
-    {
+    if state.recoverable && record.runner_job_id().is_some() && record.cook_id().is_some() {
         let cook_id = record.cook_id().expect("checked cook_id");
         return unavailable(format!(
             "candidate_recoverable holds an unpromoted candidate; resume only re-reads terminal evidence and cannot verify it: recover the cook with `homeboy agent-task recover {cook_id}`"
@@ -271,7 +267,7 @@ fn resume_availability(
             "pre-supervisor Cook admission has no replayable request; rerun the original Cook invocation to reclaim a dead or expired launcher",
         );
     }
-    if state.terminal && record.runner_id().is_some() && record.runner_job_id().is_some() {
+    if state.terminal && record.runner_job_id().is_some() {
         return available(
             "terminal runner evidence may be reprojected idempotently without reopening execution",
         );

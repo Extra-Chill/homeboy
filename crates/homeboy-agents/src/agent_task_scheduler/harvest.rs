@@ -3098,7 +3098,11 @@ mod committed_harvest_tests {
             (true, crate::agent_task_service::CookRecoveryStep::Publish),
         ] {
             let mut inputs = crate::agent_task_service::CookRecoveryInputs {
-                status: "candidate_recoverable",
+                run_state: Some(
+                    crate::agent_task_lifecycle::CookRunState::settled_as_for_test(
+                        "candidate_recoverable",
+                    ),
+                ),
                 recovery_legal: true,
                 run_id: &run_id,
                 verified_unpublished,
