@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.566.6] - 2026-12-24
+
+### Changed
+- resolve the component once per gate environment
+
+### Fixed
+- give step children the state directory of the daemon that spawned them
+
 ## [0.566.5] - 2026-12-24
 
 ### Changed
