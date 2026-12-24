@@ -310,6 +310,102 @@ fn no_op_without_change_artifact_is_verified_only_when_the_attempt_checkout_is_u
     assert_unaudited(&normalize(Some(&base)));
 }
 
+/// #21207: a review form's `no_change` is bound to the attempt base only on a
+/// checkout Homeboy verifies there. Dirty or committed work is kept for
+/// recovery review, and an attempt that starts from an earlier candidate or
+/// declares nothing is left for Cook's feedback loop.
+#[test]
+fn review_form_no_change_is_bound_only_to_a_verified_unchanged_checkout() {
+    use homeboy_test_support::git::output as git;
+    let (dirty, dirty_base) = base_checkout();
+    fs::write(dirty.path().join("lib.rs"), "changed\n").expect("dirty");
+    let (moved, moved_base) = base_checkout();
+    git(
+        moved.path(),
+        &["commit", "--quiet", "--allow-empty", "-m", "moved"],
+    );
+    let (clean, clean_base) = base_checkout();
+    let candidate = json!({"cook_loop": {"candidate": {"candidate_sha": clean_base}}});
+    for (case, checkout, base, declares, inputs, status, bound) in [
+        (
+            "unchanged",
+            &clean,
+            &clean_base,
+            true,
+            Value::Null,
+            AgentTaskOutcomeStatus::Succeeded,
+            true,
+        ),
+        (
+            "undeclared",
+            &clean,
+            &clean_base,
+            false,
+            Value::Null,
+            AgentTaskOutcomeStatus::Succeeded,
+            false,
+        ),
+        (
+            "earlier candidate",
+            &clean,
+            &clean_base,
+            true,
+            candidate,
+            AgentTaskOutcomeStatus::Succeeded,
+            false,
+        ),
+        (
+            "dirty",
+            &dirty,
+            &dirty_base,
+            true,
+            Value::Null,
+            AgentTaskOutcomeStatus::CandidateRecoverable,
+            false,
+        ),
+        (
+            "moved",
+            &moved,
+            &moved_base,
+            true,
+            Value::Null,
+            AgentTaskOutcomeStatus::CandidateRecoverable,
+            false,
+        ),
+    ] {
+        let (mut request, _) = request(case, String::new());
+        request.inputs = inputs;
+        request.workspace.root = Some(checkout.path().display().to_string());
+        request.workspace.attempt = Some(crate::agent_task::AgentTaskAttemptWorkspace {
+            identity: case.to_string(),
+            base_ref: base.clone(),
+            base_fingerprint: base.clone(),
+            adoption: None,
+        });
+        let mut outcome = AgentTaskOutcome {
+            status: AgentTaskOutcomeStatus::Succeeded,
+            ..Default::default()
+        };
+        if declares {
+            outcome.outputs = json!({"review_form": {"no_change": {
+                "verdict": "already_satisfied",
+                "next_action": "Close the issue.",
+            }}});
+        }
+
+        super::super::outcome_normalization::classify_empty_change_outcome(&mut outcome, &request);
+
+        assert_eq!(outcome.status, status, "{case}: {:?}", outcome.summary);
+        let recorded = &outcome.metadata["intentional_no_change"];
+        if bound {
+            assert_eq!(recorded["inspected_revision"], json!(base), "{case}");
+            assert_eq!(recorded["next_action"], "Close the issue.", "{case}");
+        } else {
+            assert!(recorded.is_null(), "{case}: {recorded}");
+        }
+    }
+}
+
 /// A provider that ends a clean turn as `succeeded` without editing anything
 /// (e.g. a CLI runtime whose patch Homeboy captures from the workspace) on an
 /// attempt that must produce a patch is a no-change attempt, not a provider
