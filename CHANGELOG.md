@@ -4,6 +4,17 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.566.0] - 2026-12-24
+
+### Added
+- let a gate declare its failure final
+
+### Changed
+- run metadata accepts only a closed set of annotations
+
+### Fixed
+- do not re-run the gates of a red candidate on a moved target
+
 ## [0.565.37] - 2026-12-24
 
 ### Changed
