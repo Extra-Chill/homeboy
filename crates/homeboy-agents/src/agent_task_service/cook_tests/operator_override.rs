@@ -54,8 +54,9 @@ fn candidate_recoverable_verbs_do_not_cycle() {
     use crate::agent_task_finalization::{PublicationTarget, PublicationTargetKind, TargetMove};
     use homeboy_core::gate::{HomeboyGateKind, HomeboyGateResult, HomeboyGateStatus};
 
-    with_corrected_gate_candidate(|options, _, promotion| {
+    super::candidate_continuation::with_own_green_gates(|options, _| {
         let run = options.identity.initial_run_id.as_str();
+        let promotion = persisted_promotion_for_attempt(run).unwrap().unwrap();
         let store = test_lifecycle_store();
         let candidate = promotion.candidate.as_ref().unwrap();
         let target = PublicationTarget {
