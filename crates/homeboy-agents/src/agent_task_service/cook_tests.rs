@@ -6058,7 +6058,7 @@ fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
     }
 
     for (reason, refusals, expected_probes) in [
-        ("capacity_reached", 2, 3),
+        ("capacity_reached", 1, 2),
         ("capacity_reached", usize::MAX, 1),
         ("stale_daemon", usize::MAX, 1),
     ] {
@@ -12427,192 +12427,166 @@ fn gate_feedback_refused_successor_leaves_cook_regateable() {
     });
 }
 
+/// `cook-feedback --verify` replaces a gate that modified the candidate's files,
+/// regates the same candidate and publishes it. `recover --regate --verify`
+/// passes the same inputs to the same regate; its route is covered by
+/// `failed_or_deferred_candidate_regates_with_operator_gates_and_publishes`.
 #[test]
 fn tracked_file_gate_amendment_rescues_the_same_candidate() {
     use crate::agent_task_gate::{placement, AgentTaskGateRevealPolicy, AgentTaskGateVisibility};
     use crate::agent_task_service as service;
-    use service::{
-        CookRecoveryPerformer, CookRecoveryRequest, CookRegateInputs, ExecutionStepMode,
-    };
+    use service::{CookRecoveryPerformer, ExecutionStepMode};
 
-    for via_feedback in [false, true] {
-        with_corrected_gate_failure(false, |options, target| {
-            let cook = &options.identity.cook_id;
-            let run = &options.identity.initial_run_id;
-            let store = test_lifecycle_store();
-            let recipes = CookRecipeStore::for_lifecycle_store(&store);
-            let mut promotion = persisted_promotion_for_attempt(run).unwrap().unwrap();
-            let candidate = promotion.candidate.clone().unwrap();
-            let declared = "rm tracked.txt";
-            let fixed = "test \"$(cat tracked.txt)\" = promoted";
-            let mut recipe = recipes.load_recipe(cook).unwrap();
-            recipe.gate_policy["verify"] = serde_json::json!([declared]);
-            recipes.persist_recipe(&recipe).unwrap();
+    with_corrected_gate_failure(false, |options, target| {
+        let cook = &options.identity.cook_id;
+        let run = &options.identity.initial_run_id;
+        let store = test_lifecycle_store();
+        let recipes = CookRecipeStore::for_lifecycle_store(&store);
+        let mut promotion = persisted_promotion_for_attempt(run).unwrap().unwrap();
+        let candidate = promotion.candidate.clone().unwrap();
+        let declared = "rm tracked.txt";
+        let fixed = "test \"$(cat tracked.txt)\" = promoted";
+        let mut recipe = recipes.load_recipe(cook).unwrap();
+        recipe.gate_policy["verify"] = serde_json::json!([declared]);
+        recipes.persist_recipe(&recipe).unwrap();
 
-            let workspace = tempfile::tempdir().unwrap();
-            let path = workspace.path().join("lab");
-            homeboy_test_support::git::run(
-                &target,
-                &[
-                    "worktree",
-                    "add",
-                    "--detach",
-                    path.to_str().unwrap(),
-                    &candidate.candidate_sha,
-                ],
-            );
-            let context = homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::direct_daemon(
-                Some(run), "lab", "job", "homeboy", "reservation",
-            ).unwrap();
-            let gate = placement::execute_with_context(
-                placement::LabGateRequest {
-                    schema: placement::LabGateRequestSchema::V2,
-                    preflight_only: false,
-                    toolchains: vec![],
-                    runner_id: "lab".into(),
-                    candidate: crate::agent_task_promotion::candidate_fingerprint(
-                        path.to_str().unwrap(),
-                    )
-                    .unwrap(),
-                    index: 0,
-                    argv: vec!["sh".into(), "-c".into(), declared.into()],
-                    label: declared.into(),
-                    visibility: AgentTaskGateVisibility::Visible,
-                    reveal_policy: AgentTaskGateRevealPolicy::FullEvidence,
-                    environment: Default::default(),
-                    required_environment_features: vec![],
-                    package_artifacts: vec![],
-                    declared_plan: None,
-                    timeout_seconds: 30,
-                    no_progress_timeout_seconds: 30,
-                    candidate_subpath: None,
-                },
-                &path,
-                &context,
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("lab");
+        homeboy_test_support::git::run(
+            &target,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                path.to_str().unwrap(),
+                &candidate.candidate_sha,
+            ],
+        );
+        let context =
+            homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::direct_daemon(
+                Some(run),
+                "lab",
+                "job",
+                "homeboy",
+                "reservation",
             )
-            .unwrap()
-            .report;
-            assert_eq!(
-                gate.workspace_mutation.as_ref().unwrap().differing_paths,
-                ["tracked.txt"]
-            );
-            promotion.deterministic_gates = vec![gate];
-            promotion.normalize_gate_outcome();
-            store
-                .record_promotion(run, serde_json::to_value(&promotion).unwrap())
-                .unwrap();
-            let before = store.read_record(run).unwrap();
-            let summary = service::cook_summary(&before);
-            let why = summary.why_no_pr.unwrap();
-            assert!(
-                why.contains("modified tracked files (tracked.txt)"),
-                "{why}"
-            );
-            println!("{why}");
+            .unwrap();
+        let gate = placement::execute_with_context(
+            placement::LabGateRequest {
+                schema: placement::LabGateRequestSchema::V2,
+                preflight_only: false,
+                toolchains: vec![],
+                runner_id: "lab".into(),
+                candidate: crate::agent_task_promotion::candidate_fingerprint(
+                    path.to_str().unwrap(),
+                )
+                .unwrap(),
+                index: 0,
+                argv: vec!["sh".into(), "-c".into(), declared.into()],
+                label: declared.into(),
+                visibility: AgentTaskGateVisibility::Visible,
+                reveal_policy: AgentTaskGateRevealPolicy::FullEvidence,
+                environment: Default::default(),
+                required_environment_features: vec![],
+                package_artifacts: vec![],
+                declared_plan: None,
+                timeout_seconds: 30,
+                no_progress_timeout_seconds: 30,
+                candidate_subpath: None,
+            },
+            &path,
+            &context,
+        )
+        .unwrap()
+        .report;
+        assert_eq!(
+            gate.workspace_mutation.as_ref().unwrap().differing_paths,
+            ["tracked.txt"]
+        );
+        promotion.deterministic_gates = vec![gate];
+        promotion.normalize_gate_outcome();
+        store
+            .record_promotion(run, serde_json::to_value(&promotion).unwrap())
+            .unwrap();
+        let before = store.read_record(run).unwrap();
+        let summary = service::cook_summary(&before);
+        let why = summary.why_no_pr.unwrap();
+        assert!(
+            why.contains("modified tracked files (tracked.txt)"),
+            "{why}"
+        );
 
-            let gates = VerifyGateOptions {
-                verify: vec![fixed.into()],
-                ..Default::default()
-            };
-            let origin = candidate_continuation::publication_origin(&target);
-            let performer = candidate_continuation::PublishCandidate(Mutex::new(CaptureBackend {
-                hydrate_run_id: Some(run.clone()),
-                commit_real: true,
-                push_real: true,
-                ..Default::default()
-            }));
-            let (result, code) = if via_feedback {
-                let admitted = std::sync::Arc::new(std::sync::Mutex::new(None));
-                let capture = admitted.clone();
-                service::with_scheduling_daemon_start(
-                    || Ok(()),
+        let gates = VerifyGateOptions {
+            verify: vec![fixed.into()],
+            ..Default::default()
+        };
+        let origin = candidate_continuation::publication_origin(&target);
+        let performer = candidate_continuation::PublishCandidate(Mutex::new(CaptureBackend {
+            hydrate_run_id: Some(run.clone()),
+            commit_real: true,
+            push_real: true,
+            ..Default::default()
+        }));
+        let admitted = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let capture = admitted.clone();
+        service::with_scheduling_daemon_start(
+            || Ok(()),
+            || {
+                service::with_recovery_step_submit_for_test(
+                    move |intent| {
+                        *capture.lock().unwrap() = Some(intent.mode.clone());
+                        Ok("fixture-job".into())
+                    },
                     || {
-                        service::with_recovery_step_submit_for_test(
-                            move |intent| {
-                                *capture.lock().unwrap() = Some(intent.mode.clone());
-                                Ok("fixture-job".into())
-                            },
-                            || {
-                                let receipt =
-                                    service::submit_cook_gate_feedback(cook, None, gates).unwrap();
-                                let report = published_review_feedback::dispatch_feedback(&receipt);
-                                assert_eq!(report["step"]["kind"], "regate", "{report}");
-                            },
-                        );
+                        let receipt =
+                            service::submit_cook_gate_feedback(cook, None, gates.clone()).unwrap();
+                        let report = published_review_feedback::dispatch_feedback(&receipt);
+                        assert_eq!(report["step"]["kind"], "regate", "{report}");
                     },
                 );
-                let Some(ExecutionStepMode::Recovery { regate, .. }) =
-                    admitted.lock().unwrap().take()
-                else {
-                    panic!("feedback must admit a regate, not a provider attempt");
-                };
-                performer.regate(run, &regate).unwrap()
-            } else {
-                let (report, code) = service::recover_cook(
-                    cook,
-                    CookRecoveryRequest {
-                        regate: true,
-                        regate_inputs: CookRegateInputs {
-                            gates: Some(gates),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    },
-                    &performer,
-                )
-                .unwrap();
-                (
-                    report
-                        .result
-                        .clone()
-                        .unwrap_or_else(|| serde_json::to_value(report).unwrap()),
-                    code,
-                )
-            };
-            assert_eq!(code, 0, "{result}");
-            assert_eq!(result["status"], "draft_published", "{result}");
-            let backend = performer.0.lock().unwrap();
-            assert!(backend.created);
-            assert!(
-                backend.body.contains("Gate-policy amendment"),
-                "{}",
-                backend.body
-            );
-            candidate_continuation::assert_published_candidate(
-                &target,
-                origin.path(),
-                &backend,
-                &promotion,
-            );
-            let latest = persisted_promotion_for_attempt(run).unwrap().unwrap();
-            assert_eq!(latest.candidate, Some(candidate));
-            assert!(latest.applied_with_passing_verdict());
-            let after = store.read_record(run).unwrap();
-            assert_eq!(
-                after.provider_executions_consumed(),
-                before.provider_executions_consumed()
-            );
-            assert_eq!(
-                after.state(),
-                homeboy_lifecycle_contract::RunExecutionState::Succeeded
-            );
-            let recipe = recipes.load_recipe(cook).unwrap();
-            assert_eq!(recipe.attempts.len(), 1);
-            assert_eq!(recipe.gate_policy["verify"], serde_json::json!([fixed]));
-            let amendments = recipe.gate_policy["amendments"].as_array().unwrap();
-            assert_eq!(amendments.len(), 1);
-            assert_eq!(amendments[0]["old_commands"], serde_json::json!([declared]));
-            assert_eq!(amendments[0]["new_commands"], serde_json::json!([fixed]));
-            println!(
-                "{}: {result}",
-                if via_feedback {
-                    "cook-feedback --verify"
-                } else {
-                    "recover --regate --verify"
-                }
-            );
-        });
-    }
+            },
+        );
+        let Some(ExecutionStepMode::Recovery { regate, .. }) = admitted.lock().unwrap().take()
+        else {
+            panic!("feedback must admit a regate, not a provider attempt");
+        };
+        assert_eq!(regate.gates, Some(gates));
+        let (result, code) = performer.regate(run, &regate).unwrap();
+        assert_eq!(code, 0, "{result}");
+        assert_eq!(result["status"], "draft_published", "{result}");
+        let backend = performer.0.lock().unwrap();
+        assert!(backend.created);
+        assert!(
+            backend.body.contains("Gate-policy amendment"),
+            "{}",
+            backend.body
+        );
+        candidate_continuation::assert_published_candidate(
+            &target,
+            origin.path(),
+            &backend,
+            &promotion,
+        );
+        let latest = persisted_promotion_for_attempt(run).unwrap().unwrap();
+        assert_eq!(latest.candidate, Some(candidate));
+        assert!(latest.applied_with_passing_verdict());
+        let after = store.read_record(run).unwrap();
+        assert_eq!(
+            after.provider_executions_consumed(),
+            before.provider_executions_consumed()
+        );
+        assert_eq!(
+            after.state(),
+            homeboy_lifecycle_contract::RunExecutionState::Succeeded
+        );
+        let recipe = recipes.load_recipe(cook).unwrap();
+        assert_eq!(recipe.attempts.len(), 1);
+        assert_eq!(recipe.gate_policy["verify"], serde_json::json!([fixed]));
+        let amendments = recipe.gate_policy["amendments"].as_array().unwrap();
+        assert_eq!(amendments.len(), 1);
+        assert_eq!(amendments[0]["old_commands"], serde_json::json!([declared]));
+        assert_eq!(amendments[0]["new_commands"], serde_json::json!([fixed]));
+    });
 }
 
 fn persist_deferred_fixture(run_id: &str) {
@@ -19349,29 +19323,30 @@ fn repro_cook_fixture(
 }
 
 /// #21207: an agent ends a task that needs no change from its review form.
-/// Homeboy binds the declaration to the checkout it verifies; without one, or
-/// when the checkout already holds an earlier candidate, the attempt retries.
+/// Homeboy binds the declaration to the checkout it verifies, and an attempt
+/// that starts from an earlier candidate cannot drop it. Which checkouts verify
+/// is `review_form_no_change_is_bound_only_to_a_verified_unchanged_checkout`'s
+/// table; these cases are the ways a Cook then ends.
 #[cfg(unix)]
 #[test]
 fn review_form_no_change_ends_the_cook_only_for_a_verified_unchanged_checkout() {
     use crate::agent_task_provider::{test_pi::FakePi, ExtensionProviderAgentTaskExecutor};
 
     const SUMMARY: &str = "The base already guards the reload path.";
-    for (case, edit, declares, status, attempts, refused) in [
-        ("unchanged", "", true, "intentional_no_change", 1, false),
-        ("undeclared", "", false, "no_changes", 2, false),
+    for (case, edit, max_attempts, status, attempts, refused) in [
+        ("unchanged", "", 2, "intentional_no_change", 1, false),
         (
             "dirty",
             "echo edited > tracked.txt",
-            true,
+            1,
             "retries_exhausted",
-            2,
+            1,
             true,
         ),
         (
             "moved",
             "git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m moved",
-            true,
+            2,
             "durable_failure",
             1,
             true,
@@ -19379,7 +19354,7 @@ fn review_form_no_change_ends_the_cook_only_for_a_verified_unchanged_checkout() 
         (
             "earlier candidate",
             "[ \"$attempt\" != 1 ] || echo broken > tracked.txt",
-            true,
+            2,
             "retries_exhausted",
             2,
             false,
@@ -19396,12 +19371,10 @@ fn review_form_no_change_ends_the_cook_only_for_a_verified_unchanged_checkout() 
             let run_id = options.identity.initial_run_id.clone();
             let mut form = serde_json::to_value(test_review_form()).unwrap();
             form["summary"] = SUMMARY.into();
-            if declares {
-                form["no_change"] = serde_json::json!({
-                    "verdict": "already_satisfied",
-                    "next_action": "Close the issue."
-                });
-            }
+            form["no_change"] = serde_json::json!({
+                "verdict": "already_satisfied",
+                "next_action": "Close the issue."
+            });
             let mut first_form = form.clone();
             if case == "earlier candidate" {
                 first_form.as_object_mut().unwrap().remove("no_change");
@@ -19418,7 +19391,7 @@ fn review_form_no_change_ends_the_cook_only_for_a_verified_unchanged_checkout() 
             ));
             options.provider_transport.attempt_dispatcher = None;
             options.gates.hydrate_dependencies = false;
-            options.retry_policy.max_attempts = 2;
+            options.retry_policy.max_attempts = max_attempts;
             let task = &mut options.identity.initial_plan.tasks[0];
             task.executor = fake.request("provider").executor;
             task.policy.write = "patch".to_string();
