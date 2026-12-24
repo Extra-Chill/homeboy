@@ -343,9 +343,11 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
         _path: &str,
         commit_sha: &str,
         head: &str,
+        expected: Option<&str>,
     ) -> Result<AgentTaskPublicationGitTracking> {
         if self.real_git {
-            return RealAgentTaskPrFinalizationBackend.push_branch(_path, commit_sha, head);
+            return RealAgentTaskPrFinalizationBackend
+                .push_branch(_path, commit_sha, head, expected);
         }
         if self.push_error {
             return Err(Error::git_command_failed("git push failed"));
@@ -1722,6 +1724,7 @@ fn pr_head_candidate_fast_forwards_when_only_the_base_branch_moved() {
 
     // Once the PR head itself moved, the target moved: re-verification runs.
     let mut backend = moved_target_backend(HomeboyGateStatus::Failed, "tests failed");
+    backend.existing_pr = Some(open_pr());
     backend.publication_head_sha = Some("someone-else-pushed".to_string());
     backend.publication_base_behind_by = Some(1);
     let mut options = durable_options();
@@ -2856,6 +2859,14 @@ fn validates_publication_intent_contract() {
     assert!(error.message.contains("target head ref"));
 }
 
+pub(super) fn open_pr() -> AgentTaskPrRef {
+    AgentTaskPrRef {
+        number: 77,
+        url: "https://github.com/Extra-Chill/homeboy/pull/77".into(),
+        is_draft: false,
+    }
+}
+
 pub(super) fn options() -> AgentTaskPrFinalizationOptions {
     let gate_results = vec![AgentTaskGateResult {
         name: "focused project check".to_string(),
@@ -2877,6 +2888,7 @@ pub(super) fn options() -> AgentTaskPrFinalizationOptions {
         verified_base_sha: Some("verified-base".to_string()),
         head: None,
         published_head_sha: None,
+        pushed: None,
         title: "Cook issue #3678".to_string(),
         cook_form_title: None,
         commit_message: "finalize cook loop PR plumbing".to_string(),

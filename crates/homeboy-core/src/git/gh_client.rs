@@ -176,6 +176,11 @@ impl GhClient {
         })
     }
 
+    /// Prove `gh` is installed and logged in to this host.
+    ///
+    /// `gh auth status` reports a network fault as an invalid token, so any
+    /// failure other than having no login is decided by one API request, which
+    /// reports what actually failed and retries transient faults (#21251).
     pub fn ensure_ready(&self) -> Result<()> {
         if !self.probe(&["--version"]) {
             return Err(Error::internal_io(
@@ -185,15 +190,35 @@ impl GhClient {
             .with_hint("Install the GitHub CLI: https://cli.github.com"));
         }
 
-        if !self.probe(&["auth", "status", "--hostname", &self.host]) {
+        const LOGIN_HINT: &str = "Authenticate with: gh auth login";
+        let status = self.output(&["auth", "status", "--hostname", &self.host])?;
+        if status.status.success() {
+            return Ok(());
+        }
+        if String::from_utf8_lossy(&status.stderr).contains("not logged into any") {
             return Err(Error::internal_io(
                 format!("`gh` is not authenticated for {}", self.host),
                 Some(format!("gh auth status --hostname {}", self.host)),
             )
-            .with_hint("Authenticate with: gh auth login"));
+            .with_hint(LOGIN_HINT));
         }
-
-        Ok(())
+        let probe = self.output(&["api", "--hostname", &self.host, "meta"])?;
+        if probe.status.success() {
+            return Ok(());
+        }
+        let rejected = String::from_utf8_lossy(&probe.stderr).contains("HTTP 401");
+        let error = self.command_failed(
+            &format!("`gh` login check for {}", self.host),
+            Output {
+                stdout: Vec::new(),
+                ..probe
+            },
+        );
+        Err(if rejected {
+            error.with_hint(LOGIN_HINT)
+        } else {
+            error
+        })
     }
 
     pub fn probe(&self, args: &[&str]) -> bool {
@@ -945,6 +970,71 @@ mod tests {
         let error = client.run(&["offline".into()]).unwrap_err();
         assert_eq!(error.retryable, Some(true), "{error:?}");
         assert_eq!(count(), 4);
+    }
+
+    /// (#21251) Only a missing login is reported as logged out.
+    #[test]
+    fn ensure_ready_reports_why_the_login_check_failed() {
+        let invalid = "X Failed to log in to github.com\n- The token in GH_TOKEN is invalid.";
+        let offline = "error connecting to api.github.com";
+        // (auth status, api stderr, API calls, error text, retryable, login hint)
+        for (status, api, api_calls, expected, retryable, hint) in [
+            ("", "", 0, None, None, false),
+            (
+                "You are not logged into any GitHub hosts. To log in, run: gh auth login",
+                "",
+                0,
+                Some("`gh` is not authenticated for github.com"),
+                None,
+                true,
+            ),
+            (invalid, "", 1, None, None, false),
+            (invalid, offline, 4, Some(offline), Some(true), false),
+            (
+                "X Timeout trying to log in to github.com account me",
+                "minted-secret: i/o timeout",
+                4,
+                Some("[REDACTED]: i/o timeout"),
+                Some(true),
+                false,
+            ),
+            (
+                invalid,
+                "gh: Bad credentials (HTTP 401)",
+                1,
+                Some("Bad credentials (HTTP 401)"),
+                None,
+                true,
+            ),
+        ] {
+            let fixture = tempfile::tempdir().unwrap();
+            let calls = fixture.path().join("calls");
+            homeboy_test_support::write_executable(
+                &fixture.path().join("gh"),
+                format!(
+                    "#!/bin/sh\ncase \"$1\" in\n  auth) reason='{status}';;\n  api) echo x >> {calls}; reason='{api}';;\n  *) exit 0;;\nesac\n[ -z \"$reason\" ] && exit 0\nprintf '%s\\n' \"$reason\" >&2\nexit 1\n",
+                    calls = homeboy_engine_primitives::shell::quote_path(&calls.to_string_lossy()),
+                ),
+                0o755,
+            )
+            .unwrap();
+            let result = GhClient::for_host("github.com")
+                .with_token("minted-secret")
+                .with_test_path(fixture.path())
+                .ensure_ready();
+            let count = std::fs::read_to_string(&calls).map_or(0, |log| log.lines().count());
+            assert_eq!(count, api_calls, "{status}: {result:?}");
+            let Some(expected) = expected else {
+                result.unwrap();
+                continue;
+            };
+            let error = result.unwrap_err();
+            let shown = format!("{error:?}");
+            assert!(shown.contains(expected), "{shown}");
+            assert!(!shown.contains("minted-secret"), "{shown}");
+            assert_eq!(error.retryable, retryable, "{shown}");
+            assert_eq!(shown.contains("gh auth login"), hint, "{shown}");
+        }
     }
 
     #[cfg(target_os = "linux")]

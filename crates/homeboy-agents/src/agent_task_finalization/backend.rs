@@ -474,6 +474,19 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         )
     }
 
+    fn publication_contains(
+        &mut self,
+        path: &str,
+        gated_base: &str,
+        live_sha: &str,
+        candidate: &crate::agent_task::AgentTaskCandidate,
+    ) -> Result<bool> {
+        self.resolve_verified_base(path, live_sha)?;
+        let root = Path::new(path);
+        homeboy_core::git::replay_onto(root, Some(gated_base), live_sha, &candidate.candidate_sha)?
+            .is_contained_in(root, live_sha)
+    }
+
     fn validate_publication_identity(
         &mut self,
         path: &str,
@@ -608,6 +621,7 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         path: &str,
         commit_sha: &str,
         head: &str,
+        expected: Option<&str>,
     ) -> Result<AgentTaskPublicationGitTracking> {
         // Resolve the transport the push will actually use (pushurl beats a
         // pushInsteadOf rewrite) before mutating anything, so a classified
@@ -616,49 +630,52 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         let push_remote = route.push_remote.clone();
         let effective_remote = resolve_effective_push_url(Path::new(path), &push_remote).ok();
         let credential = publication_credential(path)?;
-        let expected = remote_branch_head(path, head)?.unwrap_or_default();
-        let output = push_in_checkout(
-            "",
-            path,
-            PushOptions {
-                remote_url: Some(
-                    credential
+        // A push that already landed only leaves the local tracking to set up.
+        if expected != Some(commit_sha) {
+            let expected = expected.unwrap_or_default();
+            let output = push_in_checkout(
+                "",
+                path,
+                PushOptions {
+                    remote_url: Some(
+                        credential
+                            .as_ref()
+                            .map(|(repo, _)| {
+                                format!("https://{}/{}/{}.git", repo.host, repo.owner, repo.repo)
+                            })
+                            .unwrap_or_else(|| push_remote.clone()),
+                    ),
+                    token: credential
                         .as_ref()
-                        .map(|(repo, _)| {
-                            format!("https://{}/{}/{}.git", repo.host, repo.owner, repo.repo)
-                        })
-                        .unwrap_or_else(|| push_remote.clone()),
-                ),
-                token: credential
-                    .as_ref()
-                    .map(|(_, credential)| credential.token().to_string()),
-                strip_extraheader: credential.is_some(),
-                refspec: Some(format!("{commit_sha}:refs/heads/{head}")),
-                lease: Some(format!("refs/heads/{head}:{expected}")),
-                non_interactive: true,
-                timeout: Some(DEFAULT_NON_INTERACTIVE_PUSH_TIMEOUT),
-                ..Default::default()
-            },
-        )?;
-        if !output.success {
-            let classification = classify_git_push_failure(&output.stderr);
-            if classification != GitPushTransportClass::Other {
-                return Err(blocked_publication_push_error(
-                    effective_remote.as_ref().unwrap_or(&GitPushRemote {
-                        remote: push_remote.clone(),
-                        effective_push_url: String::new(),
-                        transport_kind: GitPushTransportKind::Unknown,
-                        host: None,
-                    }),
-                    classification,
-                    &output.stderr,
-                    PushPreflightPhase::Push,
-                ));
+                        .map(|(_, credential)| credential.token().to_string()),
+                    strip_extraheader: credential.is_some(),
+                    refspec: Some(format!("{commit_sha}:refs/heads/{head}")),
+                    lease: Some(format!("refs/heads/{head}:{expected}")),
+                    non_interactive: true,
+                    timeout: Some(DEFAULT_NON_INTERACTIVE_PUSH_TIMEOUT),
+                    ..Default::default()
+                },
+            )?;
+            if !output.success {
+                let classification = classify_git_push_failure(&output.stderr);
+                if classification != GitPushTransportClass::Other {
+                    return Err(blocked_publication_push_error(
+                        effective_remote.as_ref().unwrap_or(&GitPushRemote {
+                            remote: push_remote.clone(),
+                            effective_push_url: String::new(),
+                            transport_kind: GitPushTransportKind::Unknown,
+                            host: None,
+                        }),
+                        classification,
+                        &output.stderr,
+                        PushPreflightPhase::Push,
+                    ));
+                }
+                return Err(Error::git_command_failed(format!(
+                    "git push failed: {}",
+                    output.stderr
+                )));
             }
-            return Err(Error::git_command_failed(format!(
-                "git push failed: {}",
-                output.stderr
-            )));
         }
         let observed = remote_branch_head(path, head)?;
         super::ensure_published_on_remote(head, commit_sha, observed.as_deref())?;
@@ -1357,7 +1374,7 @@ mod remote_base_tests {
                 assert_eq!(route.pr_head("feature"), expected_head);
                 let sha = homeboy_test_support::git::output(path, &["rev-parse", "HEAD"]);
                 let tracking = RealAgentTaskPrFinalizationBackend
-                    .push_branch(path, &sha, "feature")
+                    .push_branch(path, &sha, "feature", None)
                     .unwrap();
                 assert_eq!(tracking.remote, expected_remote);
                 assert_eq!(
@@ -1454,8 +1471,16 @@ mod remote_base_tests {
                 &options,
                 "feature",
                 "",
+                &crate::agent_task::AgentTaskCandidate {
+                    excluded_dependency_paths: 0,
+                    base_sha: String::new(),
+                    candidate_sha: String::new(),
+                    tree_sha: String::new(),
+                },
+                false,
             )
-            .unwrap();
+            .unwrap()
+            .target;
             assert_eq!(target.live_sha, Some(expected));
         });
     }
@@ -2106,6 +2131,9 @@ mod remote_base_tests {
                     crate::agent_task_gate::NON_EXECUTION_NEXT_STEP
                 ))]
             });
+            if matches!(target_move, Move::HeadDisjoint | Move::HeadContains) {
+                backend.existing_pr = Some(super::super::tests::open_pr());
+            }
             let trace = other.path().join("git.trace");
             let result = {
                 let _trace = homeboy_core::test_support::EnvVarGuard::set("GIT_TRACE", &trace);
@@ -2311,6 +2339,8 @@ mod remote_base_tests {
         backend.lifecycle = Some(successful_lifecycle("openai/gpt-5.6-terra"));
         backend.gate_proof = Some(proof);
 
+        backend.existing_pr = Some(super::super::tests::open_pr());
+
         let report = super::super::finalize_pr_with_backend(options, &mut backend, &store)
             .expect("the candidate re-verified on the moved PR head publishes");
         let target = report.publication_intent.target;
@@ -2494,7 +2524,9 @@ mod remote_base_tests {
         let published = backend
             .publish_tree(path, &candidate, &base, Some("feature"), "publish", &dates)
             .unwrap();
-        let tracking = backend.push_branch(path, &published, "feature").unwrap();
+        let tracking = backend
+            .push_branch(path, &published, "feature", None)
+            .unwrap();
 
         assert_eq!(
             homeboy_test_support::git::output(
@@ -2585,7 +2617,7 @@ mod remote_base_tests {
             let before = state();
 
             let tracking = RealAgentTaskPrFinalizationBackend
-                .push_branch(path, &published, "feature")
+                .push_branch(path, &published, "feature", None)
                 .unwrap();
 
             assert_eq!(tracking.verified_remote_sha, published);
@@ -2635,8 +2667,11 @@ mod remote_base_tests {
             }
             let commit_sha = homeboy_test_support::git::output(&path, &["rev-parse", "HEAD"]);
 
+            let live = RealAgentTaskPrFinalizationBackend
+                .publication_head_sha(&path, "feature")
+                .unwrap();
             let tracking = RealAgentTaskPrFinalizationBackend
-                .push_branch(&path, &commit_sha, "feature")
+                .push_branch(&path, &commit_sha, "feature", live.as_deref())
                 .expect("branch published");
 
             assert_eq!(
@@ -2668,7 +2703,7 @@ mod remote_base_tests {
         let detached_at = homeboy_test_support::git::output(&path, &["rev-parse", "HEAD"]);
 
         let tracking = RealAgentTaskPrFinalizationBackend
-            .push_branch(&path, &commit_sha, "fix/cook")
+            .push_branch(&path, &commit_sha, "fix/cook", None)
             .expect("detached worktree publishes");
 
         assert_eq!(tracking.verified_remote_sha, commit_sha);
@@ -2714,8 +2749,11 @@ mod remote_base_tests {
             ],
         );
 
+        let live = RealAgentTaskPrFinalizationBackend
+            .publication_head_sha(&path, "feature")
+            .unwrap();
         let tracking = RealAgentTaskPrFinalizationBackend
-            .push_branch(&path, &commit_sha, "feature")
+            .push_branch(&path, &commit_sha, "feature", live.as_deref())
             .expect("a branch checked out in another worktree still publishes");
 
         assert_eq!(tracking.verified_remote_sha, commit_sha);
@@ -2766,16 +2804,24 @@ mod remote_base_tests {
         let mut options = super::super::tests::options();
         options.path = path.to_string();
         options.manual_finalization = false;
-        let observe = |options: &super::super::AgentTaskPrFinalizationOptions| {
+        let candidate = crate::agent_task::AgentTaskCandidate {
+            excluded_dependency_paths: 0,
+            base_sha: verified.clone(),
+            candidate_sha: homeboy_test_support::git::output(path, &["rev-parse", "HEAD"]),
+            tree_sha: homeboy_test_support::git::output(path, &["rev-parse", "HEAD^{tree}"]),
+        };
+        let observe = |options: &super::super::AgentTaskPrFinalizationOptions, open_pr| {
             super::super::target::observe_publication_target(
                 &mut RealAgentTaskPrFinalizationBackend,
                 options,
                 "feature",
                 &verified,
+                &candidate,
+                open_pr,
             )
-            .unwrap()
+            .map(|observed| observed.target)
         };
-        let target = observe(&options);
+        let target = observe(&options, true).unwrap();
         assert_eq!(
             target.kind,
             super::super::target::PublicationTargetKind::PrHead
@@ -2785,8 +2831,27 @@ mod remote_base_tests {
         assert_eq!(target.behind_by, Some(1));
 
         // The same head at the commit this Cook recorded publishing is its own.
+        // Without an open PR an unowned head is no target: refuse it (#21251).
+        let refusal = observe(&options, false).unwrap_err();
+        assert!(
+            refusal.message.contains("no record of pushing"),
+            "{refusal:?}"
+        );
+        // Nor does an open PR make it one while a push of this Cook is unfinished.
+        options.pushed = Some(super::super::PublicationPush {
+            commit: "never-landed".into(),
+            replaces: None,
+            candidate_sha: String::new(),
+            verified_base_sha: verified.clone(),
+            target,
+            base_move: None,
+            changed_files: Vec::new(),
+            reverified: None,
+        });
+        observe(&options, true).expect_err("the head moved under an unfinished push");
+        options.pushed = None;
         options.published_head_sha = Some(foreign);
-        let target = observe(&options);
+        let target = observe(&options, false).unwrap();
         assert_eq!(
             target.kind,
             super::super::target::PublicationTargetKind::BaseBranch
@@ -2808,7 +2873,7 @@ mod remote_base_tests {
         .unwrap();
 
         let error = RealAgentTaskPrFinalizationBackend
-            .push_branch(repo.path().to_str().unwrap(), &commit_sha, "feature")
+            .push_branch(repo.path().to_str().unwrap(), &commit_sha, "feature", None)
             .expect_err("push fails");
 
         assert!(error.message.contains("git push failed"));
@@ -2830,7 +2895,7 @@ mod remote_base_tests {
         .unwrap();
 
         let error = RealAgentTaskPrFinalizationBackend
-            .push_branch(path, &commit_sha, "feature")
+            .push_branch(path, &commit_sha, "feature", None)
             .expect_err("unpublished commit must fail");
 
         assert_eq!(error.details["field"], "publication_not_on_remote");

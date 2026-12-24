@@ -77,16 +77,17 @@ pub fn finalize_pr_with_backend<B: AgentTaskPrFinalizationBackend + ?Sized>(
     backend: &mut B,
     lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
 ) -> Result<AgentTaskPrFinalizationReport> {
-    finalize_pr_with_backend_mode(options, backend, true, lifecycle_store, || Ok(()))
+    finalize_pr_with_backend_mode(options, backend, true, lifecycle_store, |_| Ok(()))
 }
 
-/// Checkpoint a recovery receipt before remote mutation, but only once the
-/// finalization engine has validated the candidate and rendered its dossier.
+/// Checkpoint a recovery receipt and the push about to run (`None` when the
+/// commit is already on the head branch) before remote mutation, but only once
+/// the finalization engine has validated the candidate and rendered its dossier.
 pub(crate) fn finalize_pr_with_checkpoint<B: AgentTaskPrFinalizationBackend + ?Sized>(
     options: AgentTaskPrFinalizationOptions,
     backend: &mut B,
     lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
-    checkpoint: impl FnOnce() -> Result<()>,
+    checkpoint: impl FnOnce(Option<PublicationPush>) -> Result<()>,
 ) -> Result<AgentTaskPrFinalizationReport> {
     finalize_pr_with_backend_mode(options, backend, true, lifecycle_store, checkpoint)
 }
@@ -96,7 +97,7 @@ pub fn preflight_pr_with_backend<B: AgentTaskPrFinalizationBackend + ?Sized>(
     backend: &mut B,
     lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
 ) -> Result<AgentTaskPrFinalizationReport> {
-    finalize_pr_with_backend_mode(options, backend, false, lifecycle_store, || Ok(()))
+    finalize_pr_with_backend_mode(options, backend, false, lifecycle_store, |_| Ok(()))
 }
 
 /// Read an existing PR's body and carry its issue relationships into the
@@ -249,7 +250,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     backend: &mut B,
     publish: bool,
     lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
-    checkpoint: impl FnOnce() -> Result<()>,
+    checkpoint: impl FnOnce(Option<PublicationPush>) -> Result<()>,
 ) -> Result<AgentTaskPrFinalizationReport> {
     // Everything before the commit: proof validation, base resolution, PR
     // lookup and target observation. Without a span this time was invisible
@@ -518,10 +519,24 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         }
     }
     drop(lookup);
-    let target = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-        .time("publish.finalization.prepare.target", || {
-            target::observe_publication_target(backend, &options, &head, &base.sha)
-        })?;
+    let target::ObservedPublication {
+        target,
+        head_sha,
+        own_head,
+        landed,
+    } = homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
+        "publish.finalization.prepare.target",
+        || {
+            target::observe_publication_target(
+                backend,
+                &options,
+                &head,
+                &base.sha,
+                &candidate,
+                existing.is_some(),
+            )
+        },
+    )?;
     intent.target.publication_base_sha = target.live_sha.clone();
     intent.target.publication_base_behind_by = target.behind_by;
     if let Some(verified_base) = options.review_dossier.verified_base.as_mut() {
@@ -534,18 +549,33 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     let dates = backend.candidate_dates(&options.path, &candidate.candidate_sha)?;
     drop(prepare);
     let mut timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
-    let original_commit = timing.time("publish.finalization.commit", || {
-        backend.publish_tree(
-            &options.path,
-            &candidate,
-            &base.sha,
-            Some(&head),
-            &options.commit_message,
-            &dates,
-        )
-    })?;
-    let mut published_sha = original_commit;
-    if target.live_sha.is_some() {
+    let mut published_sha = match &landed {
+        Some(landed) => landed.commit.clone(),
+        None => timing.time("publish.finalization.commit", || {
+            backend.publish_tree(
+                &options.path,
+                &candidate,
+                &base.sha,
+                Some(&head),
+                &options.commit_message,
+                &dates,
+            )
+        })?,
+    };
+    let mut reverified = None;
+    if let Some(landed) = landed {
+        // The commit on the head branch keeps the verdict it was pushed with,
+        // however far the target moved since.
+        changed_files = landed.changed_files;
+        intent.changed_files.clone_from(&changed_files);
+        intent.target.publication_base_move = landed.base_move;
+        if let Some(base) = options.review_dossier.verified_base.as_mut() {
+            base.base_move = landed.base_move;
+        }
+        if let Some(reverified) = landed.reverified {
+            report_reverified_gates(&mut options, reverified);
+        }
+    } else if target.live_sha.is_some() {
         let verdict = backend.reconcile_with_target(
             &options,
             &target,
@@ -586,23 +616,12 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
                 changed_files = reverified_files;
                 intent.changed_files.clone_from(&changed_files);
                 if gates_reran {
-                    options.review_dossier.verified_commands = verified_commands;
-                    options.evidence.verification.targeted_checks_run = options
-                        .review_dossier
-                        .verified_commands
-                        .iter()
-                        .map(|gate| gate.command.clone())
-                        .collect();
-                    enrich_dossier(
-                        &mut options.review_dossier,
-                        &options.evidence.artifact_refs,
-                        &gates,
-                    );
-                    options.evidence.attempt_summary = format!(
-                        "{} deterministic Cook gates passed on the current target tip",
-                        gates.len()
-                    );
-                    options.normalized_gate_results = gates;
+                    let rerun = ReverifiedGates {
+                        gates,
+                        verified_commands,
+                    };
+                    report_reverified_gates(&mut options, rerun.clone());
+                    reverified = Some(rerun);
                     Some(PublicationBaseMove::Reverified)
                 } else {
                     Some(PublicationBaseMove::ReusedGates)
@@ -650,11 +669,22 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             std::path::Path::new(&options.path),
         ),
     );
-    checkpoint()?;
     let commit_sha = published_sha.as_str();
+    checkpoint(
+        (head_sha.as_deref() != Some(commit_sha)).then(|| PublicationPush {
+            commit: published_sha.clone(),
+            replaces: head_sha.clone().filter(|_| own_head),
+            candidate_sha: candidate.candidate_sha.clone(),
+            verified_base_sha: base.sha.clone(),
+            target,
+            base_move: intent.target.publication_base_move,
+            changed_files: changed_files.clone(),
+            reverified,
+        }),
+    )?;
     git_identity.commit_sha = Some(published_sha.clone());
     let tracking = timing.time("publish.finalization.push", || {
-        backend.push_branch(&options.path, commit_sha, &head)
+        backend.push_branch(&options.path, commit_sha, &head, head_sha.as_deref())
     })?;
     ensure_published_on_remote(&head, commit_sha, Some(&tracking.verified_remote_sha))?;
     let git_tracking = Some(tracking);
@@ -755,6 +785,32 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     );
     report.pr_draft = Some(published_draft);
     Ok(report)
+}
+
+/// Report the gates re-run on the moved target instead of the original ones.
+fn report_reverified_gates(
+    options: &mut AgentTaskPrFinalizationOptions,
+    reverified: ReverifiedGates,
+) {
+    let ReverifiedGates {
+        gates,
+        verified_commands,
+    } = reverified;
+    options.evidence.verification.targeted_checks_run = verified_commands
+        .iter()
+        .map(|gate| gate.command.clone())
+        .collect();
+    options.review_dossier.verified_commands = verified_commands;
+    enrich_dossier(
+        &mut options.review_dossier,
+        &options.evidence.artifact_refs,
+        &gates,
+    );
+    options.evidence.attempt_summary = format!(
+        "{} deterministic Cook gates passed on the current target tip",
+        gates.len()
+    );
+    options.normalized_gate_results = gates;
 }
 
 /// `--publish ready` marks a draft PR ready only when the publication policy

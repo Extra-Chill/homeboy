@@ -2817,6 +2817,33 @@ pub(crate) fn published_cook_pull_request(
         .map(|(pr, _)| pr)
 }
 
+/// The Cook's latest push that no publication receipt names. A push older than
+/// the newest published attempt is superseded. An unreadable push is an error:
+/// the owner of the head branch is then unproven.
+pub(super) fn unfinished_push(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    recipe: &super::cook_recipe::AgentTaskCookRecipe,
+) -> Result<Option<crate::agent_task_finalization::PublicationPush>> {
+    for attempt in recipe.attempts.iter().rev() {
+        if !agent_task_lifecycle::run_record_exists_readonly_in_store(store, &attempt.run_id)? {
+            continue;
+        }
+        let record = agent_task_lifecycle::exact_record_bounded_in_store(store, &attempt.run_id)?;
+        if let Some(push) = record.cook_delivery().artifacts().push.clone() {
+            return serde_json::from_value(push).map(Some).map_err(|error| {
+                homeboy_core::Error::internal_json(
+                    error.to_string(),
+                    Some(format!("publication push of run {}", attempt.run_id)),
+                )
+            });
+        }
+        if published_pull_request(&record).is_some() {
+            break;
+        }
+    }
+    Ok(None)
+}
+
 /// The newest published attempt numbered below `before`, with its PR.
 fn latest_published_attempt_before(
     store: &agent_task_lifecycle::AgentTaskLifecycleStore,

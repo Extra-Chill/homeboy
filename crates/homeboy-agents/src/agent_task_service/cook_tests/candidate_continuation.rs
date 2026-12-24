@@ -1503,3 +1503,111 @@ fn cook_recovery_classifies_stalled_gate_setup_as_gate_environment_unavailable()
 
 #[path = "candidate_continuation/pre_apply.rs"]
 mod pre_apply;
+
+/// #21251: the push landed but no PR was opened. `recover` opens the one PR
+/// for the commit this Cook pushed, and only for it: a head anyone else moved
+/// or whose owner is unproven is refused and left as it is.
+#[test]
+fn recover_after_a_push_without_a_pr_publishes_only_the_cooks_own_commit() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum After {
+        Nothing,
+        /// The process died between the push and the next durable write.
+        PublisherDied,
+        BaseAdvanced,
+        BaseContainsIt,
+        SomeonePushedOnTop,
+        SomeoneRewroteTheHead,
+        PushRecordLost,
+    }
+    use After::*;
+    for (after, refusal) in [
+        (Nothing, None),
+        (PublisherDied, None),
+        (BaseAdvanced, None),
+        (BaseContainsIt, Some("already contains the Cook changes")),
+        (SomeonePushedOnTop, Some("no record of pushing")),
+        (SomeoneRewroteTheHead, Some("no longer contains")),
+        (PushRecordLost, Some("no record of pushing")),
+    ] {
+        with_own_green_gates(|options, target| {
+            let run = &options.identity.initial_run_id;
+            let origin = publication_origin(&target);
+            let remote =
+                |args: &[&str]| homeboy_core::git::run_git_trimmed(origin.path(), args).unwrap();
+            let head = "refs/heads/fix/8058";
+            remote(&["update-ref", "-d", head]);
+            let backend = |fails: bool| CaptureBackend {
+                hydrate_run_id: Some(run.clone()),
+                commit_real: true,
+                push_real: true,
+                lost_after_push: fails && after == PublisherDied,
+                create_error: fails,
+                ..Default::default()
+            };
+            let mut failed = backend(true);
+            test_publish_with_review_inputs(run, &Default::default(), false, &mut failed)
+                .expect_err("no PR was opened");
+            let pushed = failed.pushed_sha.clone().unwrap();
+            assert_eq!(remote(&["rev-parse", head]), pushed);
+
+            let commit_on = |parent: Option<&str>| {
+                let tree = format!("{}^{{tree}}", parent.unwrap_or("main"));
+                let mut args = vec!["-c", "user.name=Other", "-c", "user.email=o@example.com"];
+                args.extend(["commit-tree", &tree, "-m", "someone else"]);
+                args.extend(parent.iter().flat_map(|parent| ["-p", *parent]));
+                remote(&args)
+            };
+            match after {
+                Nothing | PublisherDied => {}
+                BaseAdvanced => {
+                    remote(&["update-ref", "refs/heads/main", &commit_on(Some("main"))]);
+                }
+                BaseContainsIt => {
+                    remote(&["update-ref", "refs/heads/main", &pushed]);
+                }
+                SomeonePushedOnTop => {
+                    remote(&["update-ref", head, &commit_on(Some(&pushed))]);
+                }
+                SomeoneRewroteTheHead => {
+                    remote(&["update-ref", head, &commit_on(None)]);
+                }
+                PushRecordLost => {
+                    test_lifecycle_store()
+                        .rewrite_record_for_test(run, |record| {
+                            let delivery = record.cook_delivery_for_test();
+                            assert!(delivery.artifacts_mut().push.take().is_some());
+                        })
+                        .unwrap();
+                }
+            }
+            let live = remote(&["rev-parse", head]);
+
+            let performer = PublishCandidate(std::sync::Mutex::new(backend(false)));
+            let (report, exit) = crate::agent_task_service::recover_cook(
+                &options.identity.cook_id,
+                Default::default(),
+                &performer,
+            )
+            .unwrap();
+            let backend = performer.0.lock().unwrap();
+            assert_eq!(remote(&["rev-parse", head]), live, "{after:?}");
+            if let Some(refusal) = refusal {
+                assert_ne!(exit, 0, "{after:?}");
+                assert_eq!(backend.create_count, 0, "{after:?}");
+                let failure = report.failure.unwrap().to_string();
+                assert!(failure.contains(refusal), "{after:?}: {failure}");
+                return;
+            }
+            assert_eq!(exit, 0, "{after:?}: {report:#?}");
+            assert_eq!(backend.create_count, 1, "{after:?}");
+            // The receipt replaces the push record as the one owner proof.
+            let record = test_lifecycle_store().read_record(run).unwrap();
+            assert!(record.cook_delivery().artifacts().push.is_none());
+            assert_eq!(
+                crate::agent_task_service::cook_recovery::published_head_sha(&record),
+                Some(pushed)
+            );
+        });
+    }
+}

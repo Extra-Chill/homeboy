@@ -7536,6 +7536,13 @@ pub fn record_cook_finalization_in_store(
 ) -> Result<AgentTaskRunRecord> {
     crate::agent_task_finalization::store_finalization_report(&mut finalization);
     let record = record_cook_delivery(lifecycle_store, run_id, |_, draft, _| {
+        // The receipt now names the pushed commit; one record holds it.
+        let named = &finalization["publication_proof"]["publication_sha"];
+        if named.is_string()
+            && (draft.artifacts.push.as_ref()).is_some_and(|push| push["commit"] == *named)
+        {
+            draft.artifacts.push = None;
+        }
         draft.artifacts.finalization = Some(finalization.clone());
         Some(CookDeliveryCommit::FollowDelivery)
     })?;
@@ -7553,13 +7560,17 @@ pub fn record_cook_finalization_in_store(
     Ok(record)
 }
 
-pub fn record_cook_force_with_lease_receipt_in_store(
+/// Record the publication push about to run, so the pushed commit is known to
+/// be this Cook's whatever happens after the push (#21251).
+pub(crate) fn record_cook_push_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
-    receipt: Value,
+    push: &crate::agent_task_finalization::PublicationPush,
 ) -> Result<AgentTaskRunRecord> {
+    let push = serde_json::to_value(push)
+        .map_err(|error| Error::internal_json(error.to_string(), None))?;
     record_cook_delivery(lifecycle_store, run_id, |_, draft, _| {
-        draft.artifacts.force_with_lease = Some(receipt.clone());
+        draft.artifacts.push = Some(push.clone());
         Some(CookDeliveryCommit::FollowDelivery)
     })
 }

@@ -1,7 +1,7 @@
 //! The single writer of the delivery steps in the `cook_delivery` record (#16049).
 //!
 //! Every Cook delivery step (promotion, finalization, delivery blockers and
-//! force-with-lease receipts) commits through
+//! publication pushes) commits through
 //! [`record_cook_delivery`]. The step records its artifact in the record it
 //! read; the writer projects the delivery facts from the result, stores both
 //! in that sealed field with the Cook status the delivery
