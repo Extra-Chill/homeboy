@@ -11050,6 +11050,9 @@ struct CaptureBackend {
     commit_real: bool,
     push_real: bool,
     live_base: Option<String>,
+    /// `push_branch` errors after its push landed, like a process that died there.
+    lost_after_push: bool,
+    create_error: bool,
 }
 
 impl AgentTaskPrFinalizationBackend for CaptureBackend {
@@ -11162,7 +11165,34 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
         })
     }
     fn publication_base_sha(&mut self, _path: &str, _base: &str) -> Result<Option<String>> {
+        if self.push_real {
+            return RealAgentTaskPrFinalizationBackend.publication_base_sha(_path, _base);
+        }
         Ok(self.live_base.clone())
+    }
+    fn publication_head_sha(&mut self, path: &str, head: &str) -> Result<Option<String>> {
+        if self.push_real {
+            return RealAgentTaskPrFinalizationBackend.publication_head_sha(path, head);
+        }
+        Ok(None)
+    }
+    fn publication_divergence(
+        &mut self,
+        path: &str,
+        branch: &str,
+        base: &str,
+        live: &str,
+    ) -> Option<(u64, u64)> {
+        RealAgentTaskPrFinalizationBackend.publication_divergence(path, branch, base, live)
+    }
+    fn publication_contains(
+        &mut self,
+        path: &str,
+        base: &str,
+        live: &str,
+        candidate: &crate::agent_task::AgentTaskCandidate,
+    ) -> Result<bool> {
+        RealAgentTaskPrFinalizationBackend.publication_contains(path, base, live, candidate)
     }
     fn reconcile_with_target(
         &mut self,
@@ -11206,11 +11236,21 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
         _path: &str,
         _commit_sha: &str,
         head: &str,
+        expected: Option<&str>,
     ) -> Result<AgentTaskPublicationGitTracking> {
         self.pushed = true;
         self.pushed_sha = Some(_commit_sha.to_string());
         if self.push_real {
-            return RealAgentTaskPrFinalizationBackend.push_branch(_path, _commit_sha, head);
+            let tracking = RealAgentTaskPrFinalizationBackend.push_branch(
+                _path,
+                _commit_sha,
+                head,
+                expected,
+            )?;
+            if self.lost_after_push {
+                return Err(Error::git_command_failed("publisher died"));
+            }
+            return Ok(tracking);
         }
         Ok(AgentTaskPublicationGitTracking {
             local_branch: head.to_string(),
@@ -11247,6 +11287,9 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
         body: &str,
         draft: bool,
     ) -> Result<AgentTaskPrRef> {
+        if self.create_error {
+            return Err(Error::internal_io("`gh` is not authenticated", None));
+        }
         self.created = true;
         self.draft = draft;
         self.title = _title.to_string();

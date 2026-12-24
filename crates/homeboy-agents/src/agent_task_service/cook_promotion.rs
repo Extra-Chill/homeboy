@@ -2639,16 +2639,21 @@ fn publish_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
         run_id,
         serde_json::to_value(promotion).unwrap_or(Value::Null),
     )?;
-    let report =
-        finalize_pr_with_checkpoint(finalization, backend, lifecycle_store, || match receipt {
+    let report = finalize_pr_with_checkpoint(finalization, backend, lifecycle_store, |push| {
+        match receipt {
             Some(RecoveryPublicationReceipt::OperatorAcceptance(acceptance)) => {
-                lifecycle_store.record_operator_acceptance(run_id, acceptance)
+                lifecycle_store.record_operator_acceptance(run_id, acceptance)?
             }
             Some(RecoveryPublicationReceipt::Partial(partial)) => {
-                lifecycle_store.record_partial_delivery(run_id, partial)
+                lifecycle_store.record_partial_delivery(run_id, partial)?
             }
-            None => Ok(()),
-        })?;
+            None => {}
+        }
+        if let Some(push) = push {
+            agent_task_lifecycle::record_cook_push_in_store(lifecycle_store, run_id, &push)?;
+        }
+        Ok(())
+    })?;
     let mut value = serde_json::to_value(&report).unwrap_or(Value::Null);
     if let Some(override_receipt) = promotion
         .provenance
@@ -2811,6 +2816,8 @@ fn cook_finalization_options_with_receipt(
         )))
         .collect();
     let artifact_refs = Vec::new();
+    let (published_head_sha, pushed) =
+        cook_published_head(store, lifecycle_store, &options.identity.cook_id)?;
     let verified_base = promotion
         .verified_base
         .as_ref()
@@ -2919,7 +2926,8 @@ fn cook_finalization_options_with_receipt(
         base: options.finalization.base.clone(),
         verified_base_sha: Some(verified_base.sha.clone()),
         head: options.finalization.head.clone(),
-        published_head_sha: cook_published_head(store, lifecycle_store, &options.identity.cook_id)?,
+        published_head_sha,
+        pushed,
         title: pr_title,
         cook_form_title: form_title,
         commit_message,
@@ -2972,20 +2980,25 @@ fn cook_finalization_options_with_receipt(
 }
 
 /// The commit the Cook's latest publication pushed to its head, from its
-/// durable receipt; `None` before the Cook first publishes.
+/// durable receipt (`None` before the Cook first publishes), and the push made
+/// since then that has no receipt yet.
 fn cook_published_head(
     store: &super::cook_recipe::CookRecipeStore,
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     cook_id: &str,
-) -> Result<Option<String>> {
+) -> Result<(
+    Option<String>,
+    Option<crate::agent_task_finalization::PublicationPush>,
+)> {
     if !store.recipe_exists(cook_id) {
-        return Ok(None);
+        return Ok((None, None));
     }
     let recipe = store.load_recipe(cook_id)?;
-    Ok(
+    Ok((
         super::cook_recovery::latest_published_attempt(lifecycle_store, &recipe)?
             .and_then(|(_, record)| super::cook_recovery::published_head_sha(&record)),
-    )
+        super::cook_recovery::unfinished_push(lifecycle_store, &recipe)?,
+    ))
 }
 
 /// Source relationships for the Cook PR: the task's source refs mapped against

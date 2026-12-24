@@ -326,7 +326,6 @@ fn read_model_accessors_answer_from_the_record() {
             json!({
                 "promotion": promotion("applied", passed_gate()),
                 "finalization": published("review_ready"),
-                "force_with_lease": { "remote_sha": "lease-sha" },
             }),
             (
                 false,

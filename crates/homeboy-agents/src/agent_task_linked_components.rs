@@ -227,7 +227,13 @@ pub fn publish_linked_pull_requests<B: AgentTaskPrFinalizationBackend + ?Sized>(
             head_sha: Some(head_sha.clone()),
         };
         if head_sha != component.base_sha {
-            backend.push_branch(&component.path, &head_sha, &component.branch)?;
+            let expected = backend.publication_head_sha(&component.path, &component.branch)?;
+            backend.push_branch(
+                &component.path,
+                &head_sha,
+                &component.branch,
+                expected.as_deref(),
+            )?;
             let (status, pr) = match backend.find_open_pr(
                 Some(&component.component),
                 &component.path,

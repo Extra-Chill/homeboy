@@ -216,9 +216,10 @@ pub struct CookDeliveryArtifacts {
     /// The publication receipt, with shared gate evidence in `proof.gates`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finalization: Option<Value>,
-    /// The lease-guarded push receipt.
+    /// The latest publication push (`PublicationPush`) whose commit no
+    /// publication receipt names yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub force_with_lease: Option<Value>,
+    pub push: Option<Value>,
     #[serde(default, skip_serializing_if = "CookManualPublication::is_empty")]
     pub manual: CookManualPublication,
 }
@@ -776,9 +777,7 @@ impl CookDelivery {
                     .as_ref()
                     .is_some_and(|blocker| blocker.evidence == RECORDED_BLOCKER_EVIDENCE)
         });
-        let publication = finalization.map(|finalization| {
-            read_publication(finalization, non_null(artifacts.force_with_lease.as_ref()))
-        });
+        let publication = finalization.map(read_publication);
         let destination = read_destination(promotion, finalization.or(manual_intent));
 
         let blocked = |blocker: CookDeliveryBlocker| (CookDeliveryState::Blocked, Some(blocker));
@@ -1259,13 +1258,10 @@ fn is_no_change_receipt(finalization: &Value) -> bool {
 /// that hold the receipt rather than the run metadata (a Cook report's
 /// `finalization`). Every tolerated PR-identity path is read here.
 pub fn publication_receipt(finalization: &Value) -> CookDeliveryPublication {
-    read_publication(finalization, None)
+    read_publication(finalization)
 }
 
-fn read_publication(
-    finalization: &Value,
-    lease_receipt: Option<&Value>,
-) -> CookDeliveryPublication {
+fn read_publication(finalization: &Value) -> CookDeliveryPublication {
     // The receipt keeps its own status vocabulary; only a Cook publication
     // label marks it published.
     let status = string_at(finalization, "/status").unwrap_or_default();
@@ -1332,8 +1328,7 @@ fn read_publication(
         delivery,
         commit: string_at(proof, "/binding/candidate_sha")
             .or_else(|| string_at(proof, "/git_identity/commit_sha")),
-        pushed_sha: pushed_sha
-            .or_else(|| lease_receipt.and_then(|receipt| string_at(receipt, "/remote_sha"))),
+        pushed_sha,
         revision,
         pr_number,
         pr_url,

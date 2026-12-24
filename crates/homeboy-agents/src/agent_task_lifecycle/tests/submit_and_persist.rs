@@ -1473,12 +1473,6 @@ fn cook_write_siblings_persist_progress_and_delivery_evidence() {
     .expect("record a supervision tick into the injected store");
     record_cook_supervision_stop_in_store(&seeded, run_id, 1, json!({ "signalled": true }))
         .expect("record a supervision stop into the injected store");
-    record_cook_force_with_lease_receipt_in_store(
-        &seeded,
-        run_id,
-        json!({ "remote_sha": "abc123" }),
-    )
-    .expect("record a force-with-lease receipt into the injected store");
     record_cook_terminal_notification_outcome_in_store(
         &seeded,
         cook_id,
@@ -1517,15 +1511,6 @@ fn cook_write_siblings_persist_progress_and_delivery_evidence() {
     assert_eq!(supervision_events.len(), 2);
     assert_eq!(supervision_events[0]["kind"], "budget_breached");
     assert_eq!(supervision_events[1]["kind"], "stop_executed");
-    assert_eq!(
-        persisted
-            .cook_delivery()
-            .artifacts()
-            .force_with_lease
-            .as_ref()
-            .unwrap()["remote_sha"],
-        "abc123"
-    );
     assert_eq!(
         seeded
             .read_controller_plan(plan_only_run_id)

@@ -343,6 +343,39 @@ impl AgentTaskPrRuntimeGuardrails {
     }
 }
 
+/// A publication push, recorded before the push runs and held until the
+/// publication receipt names the same commit (#21251).
+///
+/// Recording the intent first leaves no gap in which a process can die with an
+/// unrecorded push. It is proof of ownership without a confirmation: the commit
+/// was made here for this candidate, so a head branch at exactly `commit` was
+/// pushed by this Cook, and a push that never landed matches no live head.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublicationPush {
+    /// The exact commit pushed.
+    pub commit: String,
+    /// The Cook's own head this push replaces, still live if it never landed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
+    /// The gated candidate and base `commit` publishes.
+    pub candidate_sha: String,
+    pub verified_base_sha: String,
+    /// The target `commit` was built on, and how it reconciled with its move.
+    pub target: super::PublicationTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_move: Option<super::PublicationBaseMove>,
+    pub changed_files: Vec<String>,
+    /// The gates re-run on `commit`, when the moved target required it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverified: Option<ReverifiedGates>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReverifiedGates {
+    pub gates: Vec<HomeboyGateResult>,
+    pub verified_commands: Vec<crate::agent_task_review_dossier::AgentTaskReviewVerifiedCommand>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentTaskPrFinalizationOptions {
     pub path: String,
@@ -357,6 +390,8 @@ pub struct AgentTaskPrFinalizationOptions {
     /// head; `None` when it never published. A live head at exactly this commit
     /// is the Cook's own, so finalization targets the base branch (#20405).
     pub published_head_sha: Option<String>,
+    /// The Cook's latest push that has no publication receipt yet.
+    pub pushed: Option<PublicationPush>,
     pub title: String,
     /// Validated Cook form title when no operator title was supplied.
     pub cook_form_title: Option<String>,
@@ -391,6 +426,19 @@ pub struct AgentTaskPrFinalizationOptions {
     /// Evidence from the durable promotion receipt. Finalization must not
     /// discover mutable operator policy at its target checkout.
     pub repository_integrity_evidence: Option<RepositoryIntegrityEvidence>,
+}
+
+impl AgentTaskPrFinalizationOptions {
+    /// Whether the publisher itself put the head branch at `head_tip`: the
+    /// Cook's durable receipt or its unfinished push names exactly that commit.
+    /// Manual finalization republishes the operator's own checked-out branch.
+    pub(crate) fn owns_head(&self, head_tip: &str) -> bool {
+        self.manual_finalization
+            || self.published_head_sha.as_deref() == Some(head_tip)
+            || self.pushed.as_ref().is_some_and(|pushed| {
+                pushed.commit == head_tip || pushed.replaces.as_deref() == Some(head_tip)
+            })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -531,6 +579,17 @@ pub trait AgentTaskPrFinalizationBackend {
     ) -> Option<(u64, u64)> {
         None
     }
+    /// Whether the commit `live_sha` already holds the change `candidate`
+    /// makes to `gated_base`.
+    fn publication_contains(
+        &mut self,
+        _path: &str,
+        _gated_base: &str,
+        _live_sha: &str,
+        _candidate: &crate::agent_task::AgentTaskCandidate,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     /// Reconcile the gated candidate, published as `original_commit` on
     /// `gated_base`, with the live publication `target` (#20389).
     #[allow(clippy::too_many_arguments)]
@@ -554,12 +613,15 @@ pub trait AgentTaskPrFinalizationBackend {
     }
     /// Validates the effective prospective identity before commit mutation.
     fn validate_publication_identity(&mut self, path: &str) -> Result<GitIdentityProof>;
-    /// Pushes the verified commit SHA to the candidate branch.
+    /// Pushes the verified commit SHA to the candidate branch, only while its
+    /// remote tip is still `expected` (`None`: the branch does not exist).
+    /// Pushes nothing when `expected` already is the commit.
     fn push_branch(
         &mut self,
         path: &str,
         commit_sha: &str,
         head: &str,
+        expected: Option<&str>,
     ) -> Result<AgentTaskPublicationGitTracking>;
     fn find_open_pr(
         &mut self,
