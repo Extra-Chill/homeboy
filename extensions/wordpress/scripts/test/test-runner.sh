@@ -403,6 +403,44 @@ fi
 # with --file, --host-smoke-file, or the HOMEBOY_WORDPRESS_HOST_SMOKE_FILES
 # scope environment.
 
+# Standalone smokes read a sibling by its checkout path, so a prepared copy
+# elsewhere is not enough: lend the prepared vendor tree to the checkout while
+# the smokes run. The prepared tree has no dev packages and an authoritative
+# classmap, so it must not stay behind as the checkout's own vendor directory.
+# Each stage directory holds the displaced vendor tree, if any, and names the
+# marker that identifies the lent one.
+STANDALONE_LENT_VENDOR_STAGES=()
+
+homeboy_wordpress_lend_standalone_vendor() {
+    local dependency_path="$1" prepared_path="$2" stage
+
+    stage="$(mktemp -d "${dependency_path}/.homeboy-vendor.XXXXXX")" || return 1
+    STANDALONE_LENT_VENDOR_STAGES+=("$stage")
+    cp -a "${prepared_path}/vendor" "${stage}/prepared" || return 1
+    : > "${stage}/prepared/${stage##*/}" || return 1
+    if [ -e "${dependency_path}/vendor" ] || [ -L "${dependency_path}/vendor" ]; then
+        mv "${dependency_path}/vendor" "${stage}/original" || return 1
+    fi
+    mv "${stage}/prepared" "${dependency_path}/vendor"
+}
+
+homeboy_wordpress_return_standalone_vendors() {
+    local stage vendor
+
+    for stage in "${STANDALONE_LENT_VENDOR_STAGES[@]}"; do
+        vendor="${stage%/*}/vendor"
+        if [ -e "${vendor}/${stage##*/}" ]; then
+            rm -rf -- "$vendor"
+        fi
+        if [ -e "${stage}/original" ] || [ -L "${stage}/original" ]; then
+            # Keep the stage if its vendor tree cannot go back.
+            { [ ! -e "$vendor" ] && mv "${stage}/original" "$vendor"; } || continue
+        fi
+        rm -rf -- "$stage"
+    done
+    STANDALONE_LENT_VENDOR_STAGES=()
+}
+
 # Resolve declared validation dependencies into the same environment contract
 # the booted-WordPress backend publishes: a JSON roster plus one variable per
 # dependency slug. A standalone smoke that needs a cross-plugin checkout can
@@ -422,6 +460,12 @@ homeboy_wordpress_standalone_dependency_environment() {
     [ -n "${HOMEBOY_WORDPRESS_DEPENDENCY_PATHS:-}" ] || return 0
 
     local dependency_path dependency_slug legacy_name
+    local artifacts_dir="" prepared_path dependency_index
+    local -a unhydrated_paths=() prepared_paths=()
+    if type homeboy_hydrate_validation_dependency_for_smoke >/dev/null 2>&1; then
+        homeboy_runner_harness_append_exit_trap "trap -- 'homeboy_wordpress_return_standalone_vendors' EXIT"
+        homeboy_runner_harness_temp_dir artifacts_dir || return 1
+    fi
     while IFS= read -r dependency_path; do
         [ -n "$dependency_path" ] || continue
         [ -d "$dependency_path" ] || continue
@@ -433,6 +477,16 @@ homeboy_wordpress_standalone_dependency_environment() {
         case "$dependency_slug" in
             ''|*[!A-Za-z0-9._-]*) continue ;;
         esac
+        if [ -n "$artifacts_dir" ]; then
+            prepared_path="$(homeboy_hydrate_validation_dependency_for_smoke "$dependency_path" "$dependency_slug" "$artifacts_dir")" || return 1
+            case "$prepared_path" in
+                "$dependency_path"|"$dependency_path"/*) ;;
+                *)
+                    unhydrated_paths+=("$dependency_path")
+                    prepared_paths+=("$prepared_path")
+                    ;;
+            esac
+        fi
         STANDALONE_DEPENDENCY_ROOTS_JSON="$(jq -nc --argjson roots "$STANDALONE_DEPENDENCY_ROOTS_JSON" --arg slug "$dependency_slug" --arg root "$dependency_path" '$roots + {($slug): $root}')"
         legacy_name="$(printf '%s' "$dependency_slug" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9_' '_')_PATH"
         case "$legacy_name" in
@@ -441,6 +495,16 @@ homeboy_wordpress_standalone_dependency_environment() {
         STANDALONE_DEPENDENCY_ENV_NAMES+=("$legacy_name")
         STANDALONE_DEPENDENCY_ENV_VALUES+=("$dependency_path")
     done <<< "$HOMEBOY_WORDPRESS_DEPENDENCY_PATHS"
+
+    # Lend only after every dependency is prepared: preparation copies and
+    # fingerprints the whole repository, which siblings share.
+    for dependency_index in "${!unhydrated_paths[@]}"; do
+        if ! homeboy_wordpress_lend_standalone_vendor "${unhydrated_paths[$dependency_index]}" "${prepared_paths[$dependency_index]}"; then
+            echo "Error: WordPress validation dependency hydration failed: could not place vendor in '${unhydrated_paths[$dependency_index]}'." >&2
+            return 1
+        fi
+    done
+    homeboy_runner_harness_cleanup_path directory "$artifacts_dir"
 }
 
 # Standalone smokes run with host PHP and no booted WordPress, but some load
@@ -510,20 +574,56 @@ homeboy_wordpress_standalone_wp_cli_override() {
     chmod +x "${shim_dir}/wp"
 }
 
+# Print the first line that names why a smoke failed, bounded and valid UTF-8.
+# The streams are captured separately, so there is no reliable order between
+# them: stderr goes first because PHP logs fatals there.
+homeboy_wordpress_standalone_php_failure_cause() {
+    python3 - "$@" <<'PY'
+import re
+import sys
+
+for path in sys.argv[1:]:
+    with open(path, encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if re.match(r"\s*(?:(?:PHP )?Fatal error\b|FAIL:)", line):
+                sys.stdout.buffer.write(line.replace("\0", "").strip()[:500].encode("utf-8"))
+                sys.exit(0)
+PY
+}
+
+# Print whole lines from the end of a capture. The record redacts and then
+# bounds its excerpts, so leave it more than it keeps and never a partial line.
+homeboy_wordpress_standalone_php_output_tail() {
+    local file="$1" limit=65536
+
+    if [ "$(wc -c < "$file")" -gt "$limit" ]; then
+        tail -c "$limit" "$file" | sed 1d
+    else
+        cat "$file"
+    fi | tr -d '\0'
+}
+
 homeboy_wordpress_record_standalone_php_failure() {
     local rel_path="$1"
     local exit_code="$2"
-    local failure_json
+    local cause="$3"
+    local stdout_file="$4"
+    local stderr_file="$5"
+    local failure_json stdout_tail stderr_tail
 
     homeboy_test_failures_enabled || return 0
-    failure_json="$(homeboy_test_failure_record_json standalone-php "$rel_path" "" "$rel_path" "" "standalone PHP smoke exited ${exit_code}" test_failure)" || return 1
+    stdout_tail="$(homeboy_wordpress_standalone_php_output_tail "$stdout_file")" || return 1
+    stderr_tail="$(homeboy_wordpress_standalone_php_output_tail "$stderr_file")" || return 1
+    # parse-test-failures.php rebuilds this message and fingerprint from the log.
+    failure_json="$(homeboy_test_failure_record_json standalone-php "$rel_path" "" "$rel_path" "" "standalone PHP smoke exited ${exit_code}${cause:+: ${cause}}" test_failure "$stdout_tail" "$stderr_tail")" || return 1
     homeboy_test_failure_emit_record_json "$failure_json"
 }
 
 homeboy_wordpress_run_standalone_php_smoke_files() {
     local smoke_files_raw="$1"
     local php_bin="${HOMEBOY_PHP_BIN:-php}"
-    local smoke_file smoke_abs rel_path exit_code
+    local smoke_file smoke_abs rel_path exit_code cause
+    local smoke_stdout="" smoke_stderr=""
     local passed=0
     local failed=0
     local last_failure_exit=0
@@ -593,6 +693,12 @@ homeboy_wordpress_run_standalone_php_smoke_files() {
         printf "  WP-CLI: %s (%s)\n" "$wp_path" "${wp_version:-version unavailable}"
     ' || true
 
+    if ! homeboy_runner_harness_temp smoke_stdout || ! homeboy_runner_harness_temp smoke_stderr; then
+        echo "ERROR: could not create the standalone smoke output captures." >&2
+        homeboy_runner_harness_cleanup_path directory "$shim_root"
+        return 1
+    fi
+
     while IFS= read -r smoke_file; do
         [ -n "$smoke_file" ] || continue
         if ! smoke_abs="$(homeboy_wordpress_rel_test_file "$smoke_file")"; then
@@ -602,23 +708,43 @@ homeboy_wordpress_run_standalone_php_smoke_files() {
         fi
         rel_path="$smoke_abs"
         echo "PHP_SMOKE_BEGIN:${rel_path}"
-        if env ${core_env[@]+"${core_env[@]}"} "${smoke_env[@]}" "$php_bin" "${PLUGIN_PATH}/${rel_path}"; then
+        # Stream both outputs live and capture each. The pipeline ends only when
+        # both copies are flushed, so the markers below stay after the output.
+        if {
+            env ${core_env[@]+"${core_env[@]}"} "${smoke_env[@]}" "$php_bin" "${PLUGIN_PATH}/${rel_path}" 2>&1 1>&3 3>&- \
+                | tee "$smoke_stderr" >&2 3>&-
+            exit "${PIPESTATUS[0]}"
+        } 3>&1 | tee "$smoke_stdout"; then
+            exit_code=0
+        else
+            # The smoke's own status, not that of the copies.
+            exit_code="${PIPESTATUS[0]}"
+        fi
+        # Markers are read as whole lines; end an unfinished one first.
+        if [ -n "$(tail -c 1 "$smoke_stdout" | tr -d '\0')$(tail -c 1 "$smoke_stderr" | tr -d '\0')" ]; then
+            echo
+        fi
+        if [ "$exit_code" -eq 0 ]; then
             echo "PHP_SMOKE_OK:${rel_path}"
             passed=$((passed + 1))
         else
-            exit_code=$?
+            cause="$(homeboy_wordpress_standalone_php_failure_cause "$smoke_stderr" "$smoke_stdout")" || cause=""
+            [ -z "$cause" ] || echo "PHP_SMOKE_CAUSE:${rel_path}:${cause}"
             echo "PHP_SMOKE_FAIL:${rel_path}:exit=${exit_code}"
             # The test ID is the inventory member ID (the component-relative
             # path), so core can attribute this failure to its planned test.
             # A record that cannot be written leaves the failure unattributed;
             # the failing exit status below still stands.
-            homeboy_wordpress_record_standalone_php_failure "$rel_path" "$exit_code" || true
+            homeboy_wordpress_record_standalone_php_failure "$rel_path" "$exit_code" "$cause" "$smoke_stdout" "$smoke_stderr" || true
             failed=$((failed + 1))
             last_failure_exit="$exit_code"
         fi
     done <<< "$smoke_files_raw"
     # The router can exec a PHPUnit backend, bypassing the EXIT trap.
     homeboy_runner_harness_cleanup_path directory "$shim_root"
+    homeboy_runner_harness_cleanup_path file "$smoke_stdout"
+    homeboy_runner_harness_cleanup_path file "$smoke_stderr"
+    homeboy_wordpress_return_standalone_vendors
 
     echo "PHP_SMOKE_SUMMARY:passed=${passed} failed=${failed}"
     if [ "$failed" -gt 0 ] && [ -n "$STANDALONE_WORDPRESS_CORE_ERROR" ]; then
