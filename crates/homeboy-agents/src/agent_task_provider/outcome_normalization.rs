@@ -1,6 +1,10 @@
 use super::*;
 use crate::agent_task::HOMEBOY_EMPTY_ATTEMPT_VERIFIED_KEY;
-use crate::agent_task_cook_loop::AgentTaskIntentionalNoChange;
+use crate::agent_task_cook_loop::{
+    starts_from_candidate, AgentTaskIntentionalNoChange, INTENTIONAL_NO_CHANGE_KEY,
+    INTENTIONAL_NO_CHANGE_SCHEMA,
+};
+use crate::agent_task_review_dossier::{AiReviewNoChange, AI_REVIEW_FORM_OUTPUT_KEY};
 
 pub(super) fn normalize_provider_outcome_roles(
     outcome: &mut AgentTaskOutcome,
@@ -41,14 +45,13 @@ fn normalize_provider_account_block(
 }
 
 const HOMEBOY_ARTIFACT_PROVENANCE_KEY: &str = "artifact_provenance";
-const HOMEBOY_INTENTIONAL_NO_CHANGE_VERIFIED_KEY: &str = "intentional_no_change_verified";
 
 /// Provider payloads cannot assert Homeboy-owned verification or artifact
 /// provenance. Those fields are added only after local validation.
 fn strip_reserved_provider_metadata(outcome: &mut AgentTaskOutcome) {
     if let Some(metadata) = outcome.metadata.as_object_mut() {
         for key in [
-            HOMEBOY_INTENTIONAL_NO_CHANGE_VERIFIED_KEY,
+            INTENTIONAL_NO_CHANGE_KEY,
             HOMEBOY_EMPTY_ATTEMPT_VERIFIED_KEY,
         ] {
             metadata.remove(key);
@@ -74,14 +77,9 @@ pub(super) fn normalize_homeboy_local_artifact_sizes(
     outcome: &mut AgentTaskOutcome,
     artifact_root: &std::path::Path,
     provenance: &AgentTaskArtifactsPathProvenance,
-    workspace_root: Option<&std::path::Path>,
 ) {
     if provenance.owner != "homeboy" || provenance.locality != "runner" {
         return;
-    }
-
-    if let Some(metadata) = outcome.metadata.as_object_mut() {
-        metadata.remove(HOMEBOY_INTENTIONAL_NO_CHANGE_VERIFIED_KEY);
     }
 
     let Ok(artifact_root) = artifact_root.canonicalize() else {
@@ -101,25 +99,24 @@ pub(super) fn normalize_homeboy_local_artifact_sizes(
             }
         }
     }
-
-    if outcome.status == AgentTaskOutcomeStatus::Succeeded {
-        classify_empty_change_outcome(outcome, workspace_root);
-    }
 }
 
 /// Validate explicit review verdicts. Only harvest decides whether code changed.
-pub(crate) fn classify_empty_change_outcome(
+pub(super) fn classify_empty_change_outcome(
     outcome: &mut AgentTaskOutcome,
-    workspace_root: Option<&std::path::Path>,
+    request: &AgentTaskRequest,
 ) {
-    match intentional_no_change_verdict(outcome, workspace_root) {
-        IntentionalNoChangeValidation::Verified => {
+    if outcome.status != AgentTaskOutcomeStatus::Succeeded {
+        return;
+    }
+    match intentional_no_change_verdict(outcome, request) {
+        IntentionalNoChangeValidation::Verified(no_change) => {
             // Preserve Succeeded. Cook applies task policy before deciding
             // whether this evidence-only result may terminalize.
             if !outcome.metadata.is_object() {
                 outcome.metadata = json!({});
             }
-            outcome.metadata[HOMEBOY_INTENTIONAL_NO_CHANGE_VERIFIED_KEY] = Value::Bool(true);
+            outcome.metadata[INTENTIONAL_NO_CHANGE_KEY] = json!(no_change);
             outcome.summary = Some(
                 "provider declared an intentional no-change review verdict bound to the verified workspace revision"
                     .to_string(),
@@ -230,69 +227,49 @@ pub(crate) fn record_verified_unchanged_empty_attempt(outcome: &mut AgentTaskOut
     outcome.metadata[HOMEBOY_EMPTY_ATTEMPT_VERIFIED_KEY] = Value::Bool(true);
 }
 
-const INTENTIONAL_NO_CHANGE_SCHEMA: &str = "homeboy/intentional-no-change/v1";
-
 enum IntentionalNoChangeValidation {
     Absent,
-    Verified,
+    Verified(AgentTaskIntentionalNoChange),
     Invalid(String),
 }
 
-/// A provider may declare a no-change review only through this versioned result
-/// field. Homeboy, rather than the provider, verifies the declared revision and
-/// the complete checkout state before allowing transcript evidence to be a
-/// successful no-op.
+/// An agent declares that no change is needed only in its review form's
+/// `no_change`. Homeboy, rather than the agent, supplies the inspected revision
+/// and verifies that the whole checkout still matches it.
 fn intentional_no_change_verdict(
     outcome: &AgentTaskOutcome,
-    workspace_root: Option<&std::path::Path>,
+    request: &AgentTaskRequest,
 ) -> IntentionalNoChangeValidation {
-    let Some(verdict) = outcome
-        .outputs
-        .get("provider_run_result")
-        .and_then(|result| result.get("intentional_no_change"))
-    else {
+    let declared = &outcome.outputs[AI_REVIEW_FORM_OUTPUT_KEY]["no_change"];
+    if declared.is_null() || starts_from_candidate(request) {
         return IntentionalNoChangeValidation::Absent;
-    };
-    let Ok(declaration) = serde_json::from_value::<AgentTaskIntentionalNoChange>(verdict.clone())
-    else {
-        return IntentionalNoChangeValidation::Invalid(
-            "provider declared an intentional no-change verdict without a valid schema, supported disposition, and inspected workspace revision; changes require recovery review"
-                .to_string(),
-        );
-    };
-    if declaration.schema != INTENTIONAL_NO_CHANGE_SCHEMA
-        || declaration.inspected_revision.trim().is_empty()
-    {
-        return IntentionalNoChangeValidation::Invalid(
-            "provider declared an invalid intentional no-change verdict; changes require recovery review"
-                .to_string(),
-        );
     }
-    let Some(workspace_root) = workspace_root else {
+    let Ok(declaration) = serde_json::from_value::<AiReviewNoChange>(declared.clone()) else {
         return IntentionalNoChangeValidation::Invalid(
-            "provider declared an intentional no-change verdict but Homeboy has no workspace checkout to verify; changes require recovery review"
+            "provider declared an intentional no-change verdict without a supported disposition; changes require recovery review"
                 .to_string(),
         );
     };
-    let head = homeboy_core::git::output_allow_empty(workspace_root, &["rev-parse", "HEAD"]);
-    if head.as_deref() != Some(declaration.inspected_revision.as_str()) {
-        return IntentionalNoChangeValidation::Invalid(
-            "provider declared an intentional no-change verdict for a revision that does not match the workspace checkout; changes require recovery review"
+    let workspace_root = request.workspace.root.as_deref().map(std::path::Path::new);
+    let attempt_base = request
+        .workspace
+        .attempt
+        .as_ref()
+        .map(|attempt| attempt.base_ref.trim());
+    match attempt_base {
+        Some(base) if verify_unchanged_empty_checkout(workspace_root, attempt_base) => {
+            IntentionalNoChangeValidation::Verified(AgentTaskIntentionalNoChange {
+                schema: INTENTIONAL_NO_CHANGE_SCHEMA.to_string(),
+                verdict: declaration.verdict,
+                inspected_revision: base.to_string(),
+                next_action: declaration.next_action,
+            })
+        }
+        _ => IntentionalNoChangeValidation::Invalid(
+            "provider declared an intentional no-change verdict but Homeboy could not verify that the workspace checkout is clean at the attempt's starting revision; changes require recovery review"
                 .to_string(),
-        );
+        ),
     }
-    if homeboy_core::git::output_allow_empty(
-        workspace_root,
-        &["status", "--porcelain", "--untracked-files=all"],
-    )
-    .is_none_or(|status| !status.is_empty())
-    {
-        return IntentionalNoChangeValidation::Invalid(
-            "provider declared an intentional no-change verdict but the workspace checkout changed; changes require recovery review"
-                .to_string(),
-        );
-    }
-    IntentionalNoChangeValidation::Verified
 }
 
 fn measure_homeboy_local_artifact(

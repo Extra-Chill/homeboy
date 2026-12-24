@@ -71,9 +71,23 @@ pub(super) fn gates(request: &Value) -> Vec<&str> {
         .collect()
 }
 
+/// How an agent ends a task that needs no change, instead of finishing with an
+/// unchanged checkout that Homeboy can only retry.
+const NO_CHANGE_INSTRUCTIONS: &str = r#"
+
+If the task needs no change, leave the checkout exactly as you found it (no edits, untracked files or commits) and add `no_change` to your `review_form` output, next to its required fields:
+"no_change": { "verdict": "already_satisfied", "next_action": "what should happen next" }
+`verdict` is `already_satisfied` (the workspace already does what the task asks), `blocked` (something outside this workspace must change first) or `investigation_only` (the task asked only for findings). Homeboy records the inspected revision and verifies the checkout itself. An attempt that changes nothing and does not declare this is retried."#;
+
 fn describe(request: &mut AgentTaskRequest, unavailable: &[String]) {
     request.instructions.push_str("\n\nSearch and read only the workspace, its declared inputs and installed toolchains: the host's disk is terabytes shared with other work, and a recursive search of `/` or the home directory uses up the time budget.");
     request.instructions.push_str("\n\nWhen you wait for background work, keep its process id and wait with `wait \"$pid\"` in the shell that started it or by checking `kill -0 \"$pid\"`, always with an upper limit. Do not poll `pgrep -f`: it matches the waiting shell itself, so the wait never ends.");
+    if request.output_declarations.iter().any(|declaration| {
+        declaration.name == crate::agent_task_review_dossier::AI_REVIEW_FORM_OUTPUT_KEY
+    }) && !crate::agent_task_cook_loop::starts_from_candidate(request)
+    {
+        request.instructions.push_str(NO_CHANGE_INSTRUCTIONS);
+    }
     let value = serde_json::to_value(&*request).expect("serializable request");
     if value.pointer("/inputs/homeboy/gates").is_none() {
         return;
@@ -216,6 +230,40 @@ mod tests {
                     "{case}: {rule}"
                 );
             }
+        }
+
+        // Only an agent that returns a review form, on a workspace without an
+        // earlier candidate, can declare that no change is needed.
+        for (declares_form, cook_loop, told) in [
+            (true, serde_json::json!({"no_change_feedback": true}), 1),
+            (
+                true,
+                serde_json::json!({"candidate": {"candidate_sha": "abc"}}),
+                0,
+            ),
+            (false, Value::Null, 0),
+        ] {
+            let mut request: AgentTaskRequest = serde_json::from_value(serde_json::json!({
+                "task_id": "scope", "executor": {"backend": "pi"},
+                "instructions": "Implement it.", "inputs": {"cook_loop": cook_loop},
+            }))
+            .unwrap();
+            if declares_form {
+                request.output_declarations = vec![
+                    crate::agent_task_review_dossier::review_form_output_declaration(
+                        crate::agent_task_review_dossier::PrTitlePolicy::Plain,
+                    ),
+                ];
+            }
+            describe(&mut request, &[]);
+            assert_eq!(
+                request
+                    .instructions
+                    .matches(r#""no_change": { "verdict": "#)
+                    .count(),
+                told,
+                "{cook_loop}"
+            );
         }
     }
 }
