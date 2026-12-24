@@ -17,7 +17,7 @@ impl ReleaseScope {
     pub fn resolve(component: &Component, component_id: &str) -> Result<Self> {
         let git_root = git::get_git_root(&component.local_path)
             .unwrap_or_else(|_| component.local_path.clone());
-        let detected_prefix = git::get_component_path_prefix(&component.local_path);
+        let detected_prefix = git::component_path_prefix_in(&git_root, &component.local_path);
         let mut path_prefixes = release_scope_prefixes(component);
         let configured_prefix = release_scope_namespace_prefix(component);
 

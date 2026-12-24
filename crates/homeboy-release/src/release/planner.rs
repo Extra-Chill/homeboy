@@ -39,6 +39,23 @@ pub(super) fn oversized_patch_release_bump(bump: &str, item_count: usize) -> &st
 ///
 /// Requires a clean working tree (uncommitted changes cause an error).
 pub(crate) fn plan(component_id: &str, options: &ReleaseOptions) -> Result<ReleasePlan> {
+    plan_with_tags(component_id, options, options.cascade_preview)
+}
+
+/// [`plan`] for a caller that has just fetched tags to resolve the bump. The
+/// plan reads the same local history, so both describe one commit range.
+pub(super) fn plan_with_fetched_tags(
+    component_id: &str,
+    options: &ReleaseOptions,
+) -> Result<ReleasePlan> {
+    plan_with_tags(component_id, options, true)
+}
+
+fn plan_with_tags(
+    component_id: &str,
+    options: &ReleaseOptions,
+    local_history: bool,
+) -> Result<ReleasePlan> {
     let component = load_component(component_id, options)?;
     let extensions = resolve_extensions(&component)?;
 
@@ -46,7 +63,7 @@ pub(crate) fn plan(component_id: &str, options: &ReleaseOptions) -> Result<Relea
     let mut warnings = Vec::new();
 
     let mut release_scope = ReleaseScope::resolve(&component, component_id)?;
-    if options.cascade_preview {
+    if local_history {
         release_scope = release_scope.with_local_history();
     }
     let version_info = v.capture(version::read_component_version(&component), "version");

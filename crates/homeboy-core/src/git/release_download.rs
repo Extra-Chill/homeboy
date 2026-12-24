@@ -1803,7 +1803,13 @@ pub fn detect_remote_url_within(
     timeout: std::time::Duration,
 ) -> crate::git::BoundedGitRead {
     let started = std::time::Instant::now();
-    let remotes = match crate::git::output_optional_within(repo_path, &["remote"], timeout) {
+    let origin = ["remote", "get-url", "origin"];
+    match crate::git::output_optional_within(repo_path, &origin, timeout) {
+        crate::git::BoundedGitRead::Unresolved => {}
+        outcome => return outcome,
+    }
+    let remaining = timeout.saturating_sub(started.elapsed());
+    let remotes = match crate::git::output_optional_within(repo_path, &["remote"], remaining) {
         crate::git::BoundedGitRead::Resolved(remotes) => remotes,
         outcome => return outcome,
     };
@@ -1812,12 +1818,8 @@ pub fn detect_remote_url_within(
         .map(str::trim)
         .filter(|remote| !remote.is_empty())
         .collect::<Vec<_>>();
-    let remote = if remotes.iter().any(|remote| *remote == "origin") {
-        "origin"
-    } else if let [remote] = remotes.as_slice() {
-        remote
-    } else {
-        "origin"
+    let [remote] = remotes.as_slice() else {
+        return crate::git::BoundedGitRead::Unresolved;
     };
     let remaining = timeout.saturating_sub(started.elapsed());
     if remaining.is_zero() {
@@ -1852,12 +1854,21 @@ mod tests {
             "https://github.com/example/portable.git",
         ]);
 
-        assert_eq!(
-            detect_remote_url_within(repo.path(), std::time::Duration::from_secs(1)),
-            crate::git::BoundedGitRead::Resolved(
-                "https://github.com/example/portable.git".to_string()
-            )
+        // `origin`, then a sole remote of any name, then nothing to choose from.
+        let detect = || detect_remote_url_within(repo.path(), std::time::Duration::from_secs(1));
+        let resolved = crate::git::BoundedGitRead::Resolved(
+            "https://github.com/example/portable.git".to_string(),
         );
+        assert_eq!(detect(), resolved);
+        git(&["remote", "rename", "origin", "upstream"]);
+        assert_eq!(detect(), resolved);
+        git(&[
+            "remote",
+            "add",
+            "fork",
+            "https://github.com/fork/portable.git",
+        ]);
+        assert_eq!(detect(), crate::git::BoundedGitRead::Unresolved);
     }
 
     #[cfg(unix)]

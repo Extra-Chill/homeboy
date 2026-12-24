@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 use super::execution_plan::{build_initial_preflight_plan, initial_executable_preflight_ids};
 use super::pipeline_summary::{build_summary, derive_overall_status};
-use super::planner::plan;
+use super::planner::{plan, plan_with_fetched_tags};
 use super::types::{
     ReleaseOptions, ReleasePlan, ReleaseRollbackEvidence, ReleaseRun, ReleaseRunResult,
     ReleaseStepResult, ReleaseStepStatus, ReleaseWorkspaceOutput,
@@ -195,8 +195,10 @@ fn run_with_plan_inner(
     // Refresh the auto-detected bump type from the same post-remote-sync scope
     // so both sides of that comparison observe one commit range. An explicit
     // `--bump` is a real user request and is never refreshed away.
+    let release_plan;
     let effective_options: ReleaseOptions =
         if options.pipeline.head || options.bump_policy.bump_type_explicit {
+            release_plan = plan(component_id, options)?;
             options.clone()
         } else {
             let release_scope =
@@ -205,11 +207,11 @@ fn run_with_plan_inner(
                 super::workflow::refresh_auto_bump_type(&preflight_component, &release_scope)?;
             let mut refreshed = options.clone();
             refreshed.bump_type = refreshed_bump_type;
+            release_plan = plan_with_fetched_tags(component_id, &refreshed)?;
             refreshed
         };
     let options = &effective_options;
 
-    let release_plan = plan(component_id, options)?;
     if let Some((source, version)) = options.cascade_source.as_ref() {
         if &preflight_source.commit != source
             || super::workflow::extract_new_version_from_plan(&release_plan).as_ref()
