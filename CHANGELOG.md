@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.31] - 2026-12-24
+
+### Changed
+- reuse just-fetched tags when planning a release
+
+### Fixed
+- give local agents and gates their own admission slots
+
 ## [0.565.30] - 2026-12-24
 
 ### Changed
