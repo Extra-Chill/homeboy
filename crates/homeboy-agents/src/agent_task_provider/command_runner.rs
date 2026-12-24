@@ -3590,7 +3590,7 @@ pub(super) fn provider_command_env_with_credentials(
     // even when the provider receives a per-attempt HOME/data root.
     if let Ok(root) = homeboy_core::paths::homeboy_data() {
         env.push((
-            "HOMEBOY_GATE_VERDICT_DATA_ROOT".into(),
+            homeboy_core::paths::COOK_OPERATOR_DATA_ROOT_ENV.into(),
             root.display().to_string(),
         ));
     }

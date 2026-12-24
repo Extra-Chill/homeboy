@@ -153,6 +153,10 @@ pub(crate) fn store_generation_at_path(path: &Path) -> Result<Option<i64>> {
         .map_err(|error| store_error(path, "read daemon job store generation", error))
 }
 
+/// Schema the job store adds to the observation store when it first opens it.
+pub(crate) const JOB_RETENTION_SCHEMA: &str = include_str!("job_retention.sql");
+pub(crate) const TERMINAL_TOTALS_SCHEMA: &str = include_str!("terminal_totals.sql");
+
 /// Open the SQL store for writing, creating its state row the first time.
 pub(super) fn open_sql_store(path: &Path) -> Result<Connection> {
     let mut connection = open_ledger(path)?;
@@ -168,7 +172,7 @@ pub(super) fn open_sql_store(path: &Path) -> Result<Connection> {
             .map_err(|error| store_error(path, "initialize daemon job store", error))?;
     }
     connection
-        .execute_batch(include_str!("job_retention.sql"))
+        .execute_batch(JOB_RETENTION_SCHEMA)
         .map_err(|error| store_error(path, "initialize daemon maintenance indexes", error))?;
     // Install and backfill atomically so a peer writer cannot leave the totals
     // out of sync between the initial count and trigger creation.
@@ -183,7 +187,7 @@ pub(super) fn open_sql_store(path: &Path) -> Result<Connection> {
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| store_error(path, "begin terminal totals backfill", error))?;
-        tx.execute_batch(include_str!("terminal_totals.sql"))
+        tx.execute_batch(TERMINAL_TOTALS_SCHEMA)
             .map_err(|error| store_error(path, "initialize terminal totals", error))?;
         tx.commit()
             .map_err(|error| store_error(path, "commit terminal totals backfill", error))?;

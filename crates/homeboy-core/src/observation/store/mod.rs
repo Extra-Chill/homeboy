@@ -10,6 +10,8 @@ mod control_plane_actions;
 mod control_plane_events;
 mod cook_scheduler_migration;
 pub mod coordination;
+mod declared_triggers;
+pub use declared_triggers::undeclared_triggers;
 mod findings;
 mod helpers;
 mod interventions;

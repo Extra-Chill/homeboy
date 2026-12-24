@@ -5,6 +5,20 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 const CHECK: &str = "homeboy.store_schema";
+/// One JSON row, so either SQLite reader below prints it as one line.
+const RECORDED_SQL: &str = "SELECT json_object(
+    'schema_version', (SELECT MAX(version) FROM schema_migrations),
+    'data_version', (SELECT user_version FROM pragma_user_version),
+    'triggers', (SELECT json_group_array(json_array(name, tbl_name))
+                 FROM sqlite_master WHERE type = 'trigger'))";
+
+#[derive(serde::Deserialize)]
+struct Recorded {
+    schema_version: i64,
+    data_version: i64,
+    /// Name and table of each trigger.
+    triggers: Vec<(String, String)>,
+}
 
 pub(super) fn probe(
     client: &SshClient,
@@ -44,7 +58,7 @@ pub(super) fn probe(
     };
 
     let Some(recorded) = common::remote_line(client, &recorded_schema_command(&path))
-        .and_then(|line| line.parse::<i64>().ok())
+        .and_then(|line| serde_json::from_str::<Recorded>(&line).ok())
     else {
         return checks::warning(CHECK, format!("Could not read the schema recorded in {path}"),
             Some("Verify that the runner can read the store with sqlite3 or Python 3's sqlite3 module".to_string()));
@@ -74,12 +88,11 @@ pub(super) fn probe(
 }
 
 fn recorded_schema_command(path: &str) -> String {
-    const SQL: &str = "SELECT MAX(version) FROM schema_migrations";
     // Python's stdlib is a fallback on hosts that have no sqlite3 CLI. Both
     // readers preserve WAL visibility without creating or migrating a store.
     const PYTHON: &str = "import pathlib, sqlite3, sys; db = sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + '?mode=ro', uri=True); print(db.execute(sys.argv[2]).fetchone()[0])";
     let path = common::shell_word(path);
-    let sql = common::shell_word(SQL);
+    let sql = common::shell_word(RECORDED_SQL);
     let python = common::shell_word(PYTHON);
     format!("if command -v sqlite3 >/dev/null 2>&1; then sqlite3 -readonly {path} {sql}; else python3 -c {python} {path} {sql}; fi")
 }
@@ -87,14 +100,24 @@ fn recorded_schema_command(path: &str) -> String {
 fn compare(
     runner_id: &str,
     path: &str,
-    recorded: i64,
+    store: Recorded,
     daemon: Option<i64>,
     command: Option<i64>,
 ) -> RunnerCheck {
+    let recorded = store.schema_version;
+    let undeclared = homeboy::core::observation::store::undeclared_triggers(
+        recorded,
+        store.data_version,
+        store.triggers,
+    )
+    .join(", ");
     let mut details = BTreeMap::from([
         ("path".to_string(), path.to_string()),
         ("store_schema_version".to_string(), recorded.to_string()),
     ]);
+    if !undeclared.is_empty() {
+        details.insert("undeclared_triggers".to_string(), undeclared.clone());
+    }
     let mut mismatches = Vec::new();
     let mut unknown = Vec::new();
     for (name, version) in [("daemon", daemon), ("homeboy_path", command)] {
@@ -124,6 +147,16 @@ fn compare(
             Some(remediation()),
             details,
         )
+    } else if !undeclared.is_empty() {
+        checks::warning_with_details(
+            CHECK,
+            format!("Runner observation store has triggers this Homeboy does not declare: {undeclared}"),
+            Some(format!(
+                "Run `homeboy runner refresh-homeboy {}`; a current Homeboy drops them when it next opens the store.",
+                posix_quote_arg(runner_id)
+            )),
+            details,
+        )
     } else if !unknown.is_empty() {
         checks::warning_with_details(
             CHECK,
@@ -148,13 +181,21 @@ mod tests {
     use super::*;
     use crate::commands::runner::doctor::RunnerDoctorStatus;
 
+    fn recorded() -> Recorded {
+        Recorded {
+            schema_version: 33,
+            data_version: 0,
+            triggers: Vec::new(),
+        }
+    }
+
     #[test]
     fn either_binary_mismatching_the_store_fails_with_refresh_remediation() {
         for (daemon, command, mismatch) in [(32, 33, "daemon"), (33, 34, "homeboy_path")] {
             let check = compare(
                 "lab",
                 "/state/homeboy-v32.sqlite",
-                33,
+                recorded(),
                 Some(daemon),
                 Some(command),
             );
@@ -171,7 +212,41 @@ mod tests {
                 .unwrap()
                 .contains("homeboy runner refresh-homeboy"));
         }
-        let matching = compare("lab", "/state/homeboy-v32.sqlite", 33, Some(33), Some(33));
+        let matching = compare(
+            "lab",
+            "/state/homeboy-v32.sqlite",
+            recorded(),
+            Some(33),
+            Some(33),
+        );
         assert_eq!(matching.status, RunnerDoctorStatus::Ok);
+    }
+
+    /// Reads a real store with the probe's own query (#21233).
+    #[test]
+    fn a_trigger_this_version_does_not_declare_is_named() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("observations.sqlite");
+        drop(homeboy::core::observation::ObservationStore::open_initialized_at(&path).unwrap());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let check = || {
+            let line: String = db.query_row(RECORDED_SQL, [], |row| row.get(0)).unwrap();
+            let store: Recorded = serde_json::from_str(&line).unwrap();
+            let version = Some(store.schema_version);
+            compare("lab", "/state/homeboy-v32.sqlite", store, version, version)
+        };
+        assert_eq!(check().status, RunnerDoctorStatus::Ok);
+
+        db.execute_batch(
+            "CREATE TRIGGER runs_metadata_cap_update BEFORE UPDATE ON runs BEGIN SELECT 1; END;",
+        )
+        .unwrap();
+        let found = check();
+        assert_eq!(found.status, RunnerDoctorStatus::Warning);
+        assert!(found.message.ends_with(": runs_metadata_cap_update"));
+        assert_eq!(
+            found.details["undeclared_triggers"],
+            "runs_metadata_cap_update"
+        );
     }
 }

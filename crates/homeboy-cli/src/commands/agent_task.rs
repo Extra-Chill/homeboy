@@ -442,7 +442,9 @@ pub(crate) fn run_with_cook_progress_and_provenance(
         }
         AgentTaskCommand::Gate { cook_id, id } => {
             use homeboy::agents::agent_task_gate;
-            let recipe = if let Some(root) = std::env::var_os("HOMEBOY_GATE_VERDICT_DATA_ROOT") {
+            let recipe = if let Some(root) =
+                std::env::var_os(homeboy::core::paths::COOK_OPERATOR_DATA_ROOT_ENV)
+            {
                 homeboy::agents::agent_task_service::CookRecipeStore::from_data_root(
                     std::path::PathBuf::from(root),
                 )
