@@ -1222,7 +1222,7 @@ pub(super) fn run_materialized_provider_command_once(
     // process itself — reaps the descendants instead of only the direct child
     // (#11477). Fail closed: an uncontainable provider is one whose orphans
     // nothing can reap.
-    let mut containment = match AgentTaskProcessContainment::prepare(&mut command_builder) {
+    let mut containment = match AgentTaskProcessContainment::prepare_agent(&mut command_builder) {
         Ok(containment) => containment,
         Err(error) => {
             return failure_outcome(

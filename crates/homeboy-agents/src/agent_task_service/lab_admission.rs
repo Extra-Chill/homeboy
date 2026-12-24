@@ -100,13 +100,11 @@ fn binding_admission_gate(reason: &str, wait: &Value, context: &Value) -> (Strin
             if let Some(budget) = budget.filter(|budget| active >= *budget) {
                 return (format!("slots {active} of {budget} held"), true);
             }
-            if let (Some(load), Some(cpus)) =
-                (wait["load_average_1m"].as_f64(), wait["cpus"].as_u64())
-            {
+            if let (Some(load), Some(cpus)) = (wait["cpu_demand"].as_f64(), wait["cpus"].as_u64()) {
                 if homeboy_core::lab_capacity::load_exceeds_cpus(load, cpus as usize) {
                     return (
                         format!(
-                            "load_per_cpu {:.2} > {:.2} (load {load:.1} on {cpus} CPUs)",
+                            "CPU demand {:.2} > {:.2} per CPU ({load:.1} on {cpus} CPUs)",
                             load / cpus as f64,
                             homeboy_core::lab_capacity::LOAD_PER_CPU_LIMIT
                         ),
@@ -168,8 +166,8 @@ fn runner_wait_queue_summary(wait: &Value, slot_bound: bool) -> String {
             "; Lab budget {budget} slots, {} active",
             wait["active_slots"].as_u64().unwrap_or(0)
         ));
-        if let Some(load) = wait["load_average_1m"].as_f64() {
-            summary.push_str(&format!(", load {load:.1}"));
+        if let Some(load) = wait["cpu_demand"].as_f64() {
+            summary.push_str(&format!(", CPU demand {load:.1}"));
         }
     }
     match wait["eta_seconds"].as_u64() {
@@ -591,19 +589,19 @@ mod tests {
                 "slot-bound",
                 json!({
                     "queue_position": 3, "waiters_ahead": 2, "queue_scope": "lab",
-                    "effective_budget": 4, "active_slots": 4, "cpus": 32, "load_average_1m": 30.3,
+                    "effective_budget": 4, "active_slots": 4, "cpus": 32, "cpu_demand": 30.3,
                     "eta_seconds": 600, "estimated_start_at": "2026-11-20T12:00:00+00:00",
                 }),
-                "waiting for lab: slots 4 of 4 held; queue position 3 (2 ahead, normal lane, Lab-wide); Lab budget 4 slots, 4 active, load 30.3; ETA <= 600s, by 2026-11-20T12:00:00+00:00 (estimate from declared budgets)",
+                "waiting for lab: slots 4 of 4 held; queue position 3 (2 ahead, normal lane, Lab-wide); Lab budget 4 slots, 4 active, CPU demand 30.3; ETA <= 600s, by 2026-11-20T12:00:00+00:00 (estimate from declared budgets)",
             ),
             (
-                "load-bound",
+                "demand-bound",
                 json!({
                     "queue_position": 1, "waiters_ahead": 0, "queue_scope": "lab",
-                    "effective_budget": 32, "active_slots": 0, "cpus": 32, "load_average_1m": 40.0,
+                    "effective_budget": 32, "active_slots": 0, "cpus": 32, "cpu_demand": 40.0,
                     "eta_seconds": 0,
                 }),
-                "waiting for lab: load_per_cpu 1.25 > 1.00 (load 40.0 on 32 CPUs); queue position 1 (0 ahead, normal lane, Lab-wide); Lab budget 32 slots, 0 active, load 40.0; ETA unknown",
+                "waiting for lab: CPU demand 1.25 > 1.00 per CPU (40.0 on 32 CPUs); queue position 1 (0 ahead, normal lane, Lab-wide); Lab budget 32 slots, 0 active, CPU demand 40.0; ETA unknown",
             ),
             (
                 "unknown ETA",

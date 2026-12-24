@@ -3,8 +3,9 @@
 A runner's `effective_budget` is its configured `concurrency_limit`. When unset,
 it defaults to one slot per logical CPU (`available_parallelism`, or one if
 unavailable). Capacity observations and the step queue report the same budget.
-The first `/proc/loadavg` value remains diagnostic only: the runner's own jobs
-already occupy slots and must not subtract from capacity a second time. Host
+CPU demand does not change the budget: the runner's own jobs already occupy
+slots and must not subtract from capacity a second time. It does hold heavy
+gates; see [CPU demand and CPU shares](#cpu-demand-and-cpu-shares). Host
 overload refusal uses the existing PSI pressure thresholds (`admission_reason:
 pressure`), independently of slot capacity. Existing work is never preempted.
 
@@ -80,7 +81,7 @@ controller-local ranking.
 
 Waiting progress reports `waiting_for: lab_capacity`, `queue_position`,
 `waiters_ahead`, `active_slots`, `priority`, `owner_slot_cap`,
-`load_average_1m`, `effective_budget`, and `eta_seconds` with
+`cpu_demand`, `effective_budget`, and `eta_seconds` with
 `eta_kind: upper_bound_from_declared_budgets`. A step declares its expected run
 time with `HOMEBOY_LAB_BUDGET_SECONDS`. When that is unset, `agent-task cook`
 declares one attempt's existing limits: the provider wall-clock ceiling
@@ -97,7 +98,7 @@ waiters and marks remote ones. A Cook waiting on runner eligibility reports
 `queue_position`, `waiters_ahead`, `queue_scope` (`lab` or `controller`), and
 `priority`. The controller computes `eta_seconds` and `estimated_start_at`
 from the holder budgets in the Lab's reply, and records the Lab's
-`effective_budget`, `active_slots`, and `load_average_1m`. `agent-task status`
+`effective_budget`, `active_slots`, and `cpu_demand`. `agent-task status`
 and `diagnose` show all of them in the wait message.
 
 `homeboy agent-task capacity` includes Lab observations alongside provider
@@ -141,7 +142,7 @@ The weight comes from one model that local admission also uses:
   the p90 of its last 20 runs, rounded up and clamped to `[1, cpus]`.
 - **Default**: a gate never measured reserves `HOMEBOY_LAB_GATE_CPU_WEIGHT` from
   the controller's environment, or 3 CPUs (the measured p90 of unseen gates,
-  rounded up) when that is unset. The load and pressure holds guard against an
+  rounded up) when that is unset. The CPU demand and pressure holds guard against an
   unseen gate that turns out to be heavier.
 
 The runner clamps every weight to its CPU count. Direct jobs that declare no
@@ -149,7 +150,7 @@ weight hold only their child slot.
 
 The daemon holds a new gate while gates already running would reserve more than
 the runner's CPUs with it (`pending_admission_reason: gate_cpu_weight`), or while
-the measured one-minute load exceeds the CPU count (`gate_load`). An idle gate
+the measured CPU demand exceeds the CPU count (`gate_load`). An idle gate
 lane always admits one gate. Held gates start by `HOMEBOY_LAB_PRIORITY` lane
 (`high` before `normal`), then in arrival order. A gate behind a higher-ranked
 waiting gate reports `gate_queue`, and `queue_position` uses the same order. The
@@ -158,17 +159,41 @@ never exceeds the CPU count.
 
 A light gate is one with a measured weight of 1 and a p90 wall time under 60
 seconds, such as a JSON check or a lint of a few files. Light gates ride their
-own lane. They skip the heavy queue, the weight pool, and load holds, and they
+own lane. They skip the heavy queue, the weight pool, and CPU demand holds, and they
 are bounded only by `HOMEBOY_GATE_LIGHT_SLOTS` concurrent light gates (default
 2). A light gate held by that cap reports `gate_light_lane`. Light gates never
 hold heavy gates.
 
 The daemon `/capacity` response reports `gate_reserve.cpu_weight` with `cpus`,
-`load_average_1m`, the `reserved` heavy weight, `light_lane` (`active`, `slots`),
+`cpu_demand`, the `reserved` heavy weight, `light_lane` (`active`, `slots`),
 and each gate's `cpu_weight`, `weight_source`, and `light`. A held job's
 admission report carries the same fields under `gate_weight`. A Cook waiting on
 admission records `cpu_weight` and `weight_source` in its gate's
 `admission_wait`.
+
+## CPU demand and CPU shares
+
+`cpu_demand` is the number of CPUs the host's work asks for. Lab gate
+admission, local gate admission, and `/capacity` all read the same measurement.
+It is the sum of:
+
+- for each job in the runner's job tree, the CPU time it uses, from its
+  cgroup's `cpu.stat` over at most the last 10 seconds, scaled up by the part of
+  that time it waited for a CPU (`cpu.pressure`). A job counts for at most its
+  CPU share, however many processes it runs.
+- the CPU time used outside the job tree.
+
+One job therefore cannot hold other jobs' gates by itself, while several
+saturating jobs still do. Hosts without cgroup v2 CPU accounting and a job tree,
+such as macOS, use the one-minute load average instead.
+
+Agents (on a Lab or with local placement) and Lab gates are pinned to one CPU
+share, so `nproc` and tools that size themselves by CPU count see the share
+instead of the whole host. The default share is the CPUs of one default local
+gate slot: 8 on a 32-CPU host. `runner exec --cpus` sets the share, and a larger
+declared gate weight widens it. Shares may overlap when more jobs run than
+shares fit; the kernel then divides those CPUs between the jobs. Workflow steps
+and plain `runner exec` commands are not pinned to a share.
 
 ## Readiness lane
 
