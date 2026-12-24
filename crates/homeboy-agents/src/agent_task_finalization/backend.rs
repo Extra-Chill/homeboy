@@ -1842,6 +1842,57 @@ mod remote_base_tests {
                     paths: &[],
                 },
             ),
+            // #21229: a candidate its own gates rejected runs no gate on the
+            // moved target; containment and conflict need none.
+            (
+                "red candidate, overlap",
+                Move::MainOverlap,
+                None,
+                Expect::Published(Some(PublicationBaseMove::NotReverified)),
+            ),
+            (
+                "red candidate, rewritten",
+                Move::MainRewritten,
+                None,
+                Expect::Published(Some(PublicationBaseMove::NotReverified)),
+            ),
+            (
+                "red candidate, disjoint",
+                Move::MainDisjoint,
+                None,
+                Expect::Published(Some(PublicationBaseMove::Disjoint { target_commits: 2 })),
+            ),
+            (
+                "red candidate, contained",
+                Move::HeadContains,
+                None,
+                Expect::Refused {
+                    code: Code::ResolvedExternally,
+                    cause: Some("target_move.contained"),
+                    paths: &[],
+                },
+            ),
+            (
+                "red candidate, conflict",
+                Move::MainConflict,
+                None,
+                Expect::Refused {
+                    code: Code::BaseConflict,
+                    cause: Some("target_move.conflict"),
+                    paths: &["shared.txt"],
+                },
+            ),
+            (
+                // Its gates never judged it, so it is not red: gates still run.
+                "blocked candidate, overlap",
+                Move::MainOverlap,
+                None,
+                Expect::Refused {
+                    code: Code::Gate(GateVerdict::GateFailed),
+                    cause: Some("target_move.red"),
+                    paths: &[],
+                },
+            ),
         ];
 
         let _home = homeboy_core::test_support::HomeGuard::new();
@@ -2017,6 +2068,28 @@ mod remote_base_tests {
                     ..Default::default()
                 });
             }
+            let red = name.starts_with("red candidate");
+            if red || name.starts_with("blocked candidate") {
+                options.gate_failed_draft = true;
+                let gate = &mut proof.promotion.deterministic_gates[0];
+                gate.status = crate::agent_task_gate::AgentTaskGateStatus::Failed;
+                gate.exit_code = 1;
+                if !red {
+                    gate.failure_evidence = Some(
+                        serde_json::from_value(serde_json::json!({
+                            "classification": "environment", "summary": "missing tool",
+                            "command": "cargo test", "exit_code": 1, "agent_feedback": "",
+                        }))
+                        .unwrap(),
+                    );
+                }
+                proof.promotion.status =
+                    crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(
+                        GateVerdict::GateFailed,
+                    );
+                proof.promotion.gate_results = proof.promotion.gate_outcome().gate_results;
+            }
+            let original_gates = proof.promotion.gate_results.clone();
             let mut backend = MockBackend::default();
             backend.real_git = true;
             backend.lifecycle = Some(successful_lifecycle("openai/gpt-5.6-terra"));
@@ -2066,7 +2139,12 @@ mod remote_base_tests {
                         report.publication_intent.target.publication_base_move, base_move,
                         "{name}"
                     );
-                    assert_eq!(report.status, CookStatus::ReviewReady, "{name}");
+                    if red {
+                        assert_eq!(report.status, CookStatus::DraftPublished, "{name}");
+                        assert_eq!(report.proof.gates, original_gates, "{name}");
+                    } else {
+                        assert_eq!(report.status, CookStatus::ReviewReady, "{name}");
+                    }
                     let published =
                         homeboy_test_support::git::output(origin.path(), &["rev-parse", "feature"]);
                     assert_eq!(

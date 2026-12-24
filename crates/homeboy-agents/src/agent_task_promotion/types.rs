@@ -126,6 +126,14 @@ impl AgentTaskPromotionReport {
         ) && self.finalization_eligible()
     }
 
+    /// Whether a gate judged the candidate red. Never true together with
+    /// [`Self::applied_with_passing_verdict`]; both are false while gates are
+    /// blocked and have reached no verdict.
+    pub(crate) fn rejected_by_gates(&self) -> bool {
+        self.finalization_blocking_gates()
+            .any(|gate| gate.rejected_candidate())
+    }
+
     /// Gates that keep the report from crossing the finalization boundary,
     /// using the same per-gate rule as [`Self::finalization_eligible`].
     pub fn finalization_blocking_gates(&self) -> impl Iterator<Item = &AgentTaskGateReport> {

@@ -24,8 +24,8 @@ pub enum TargetMove {
     /// The target still sits on the gated base: publish the gated candidate.
     Unmoved,
     /// The target only advanced, by `target_commits` commits touching none of
-    /// the candidate's files, and the candidate replays cleanly onto it: the
-    /// gates already passed are its verdict (#20562).
+    /// the candidate's files, and the candidate replays cleanly onto it: its
+    /// original gate results stay its verdict (#20562).
     Disjoint {
         commit: String,
         changed_files: Vec<String>,
@@ -46,7 +46,8 @@ pub enum TargetMove {
     },
     /// The replay onto the live tip re-ran its gates and one ran red.
     Red { gates: Vec<HomeboyGateResult> },
-    /// A clean replay whose target gates were explicitly deferred.
+    /// A clean replay whose target gates did not run: they were explicitly
+    /// deferred, or the candidate's own gates already rejected it (#21229).
     Skipped {
         commit: String,
         changed_files: Vec<String>,
@@ -225,8 +226,10 @@ fn unverifiable(blocked: &[HomeboyGateResult], branch: &str, tip: &str, run_id: 
 /// One replay onto the live tip decides containment and conflict. A target
 /// that only advanced by commits sharing no path with the candidate publishes
 /// the replay as is; otherwise the replay is re-verified through `verify`
-/// against the durable `promotion`'s gate contract. A manual finalization
-/// (no `promotion`) has no contract to re-run, so that is `Unverifiable`.
+/// against the durable `promotion`'s gate contract. A candidate its own gates
+/// rejected reaches here only to publish its opt-in draft: it runs no gate and
+/// keeps its red verdict (#21229). A manual finalization (no `promotion`) has
+/// no contract to re-run, so that is `Unverifiable`.
 pub(super) fn reconcile_with_target(
     options: &AgentTaskPrFinalizationOptions,
     target: &PublicationTarget,
@@ -321,7 +324,9 @@ pub(super) fn reconcile_with_target(
             verified_commands: verified_commands_from_promotion(promotion),
         });
     }
-    if options.reverification_skip.is_some() && promotion.applied_with_passing_verdict() {
+    if promotion.rejected_by_gates()
+        || (options.reverification_skip.is_some() && promotion.applied_with_passing_verdict())
+    {
         return Ok(TargetMove::Skipped {
             commit,
             changed_files,
@@ -530,8 +535,9 @@ fn publication_gate_contract(
                 .map(str::to_owned);
         }
     }
-    // Re-verification finishes work whose gates already passed once: its Lab
-    // jobs are admitted ahead of first-run gates (#20562).
+    // Re-verification finishes work no gate has rejected (its gates passed, or
+    // an operator waived blocked ones): its Lab jobs are admitted ahead of
+    // first-run gates (#20562).
     gates.gate_environment.lab_priority = Some(homeboy_core::lab_capacity::LabPriority::High);
     if gates.gate_environment.lab_runner.is_none() {
         let mut runners = promotion
