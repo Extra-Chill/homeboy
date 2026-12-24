@@ -5282,6 +5282,50 @@ mod tests {
         (request, report)
     }
 
+    /// #21228: a gate that declares its failure final on the runner is not
+    /// dispatched to the Lab a second time.
+    #[test]
+    fn lab_gate_that_declares_its_failure_final_is_dispatched_once() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let previous = active_transport();
+            register_lab_gate_transport(Arc::new(TamperingRunnerTransport { previous }));
+            let temp = tempfile::tempdir().unwrap();
+            repository(temp.path());
+            let runs = tempfile::NamedTempFile::new().unwrap();
+            for (declaration, expected_runs) in
+                [("true", 2), ("echo homeboy-gate-verdict final", 1)]
+            {
+                fs::write(runs.path(), "").unwrap();
+                let report = run_gate_command_with_supervision(
+                    temp.path(),
+                    1,
+                    &format!(
+                        "echo run >> '{}'; {declaration}; exit 1",
+                        runs.path().display()
+                    ),
+                    AgentTaskGateVisibility::Visible,
+                    AgentTaskGateRevealPolicy::FullEvidence,
+                    None,
+                    None,
+                    &AgentTaskGateEnvironmentPolicy {
+                        lab_runner: Some("tamper-ran".to_string()),
+                        ..Default::default()
+                    },
+                    &[],
+                )
+                .unwrap();
+                assert_eq!(report.status, AgentTaskGateStatus::Failed, "{report:?}");
+                assert_eq!(report.verdict_final, expected_runs == 1);
+                assert_eq!(
+                    report.lab_receipt.as_ref().unwrap()["schema"],
+                    LAB_GATE_RECEIPT_SCHEMA
+                );
+                let ran = fs::read_to_string(runs.path()).unwrap().lines().count();
+                assert_eq!(ran, expected_runs, "{declaration}");
+            }
+        });
+    }
+
     /// #20313: a Lab-offloaded lint gate's findings are retained on the
     /// controller from the runner content the receipt carried back, even when
     /// the runner itself did not parse them, and reach status, evidence and

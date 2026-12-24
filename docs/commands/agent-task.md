@@ -1166,6 +1166,24 @@ Malformed lines stay ordinary output; a gate without markers has no `phases`
 field. `agent-task diagnose` lists them under `gate_phases` and names the
 slowest phase in its summary.
 
+A gate command that completes and fails is run once more in the same workspace,
+because one failure under load may be a lost race. If the second run passes, the
+gate passes and the report keeps the first failure as `flaky`. A gate that has
+already confirmed its own failure can skip that second run by printing the line
+`homeboy-gate-verdict final` on stdout or stderr before it exits nonzero.
+Homeboy then records the candidate failure at once, with `verdict_final: true`
+on the gate report and a note in the failure summary and agent feedback that the
+gate was not re-run.
+
+- The marker must be a whole line (surrounding spaces are allowed) within the
+  final 64 KiB of either stream, so print it with the verdict. A wrapper that
+  captures and re-prints its child's output passes it through.
+- It applies only to the run that printed it, on local and Lab gates alike.
+  Print it only once the verdict is measured, never at the start of the gate.
+- It never changes a result. It has no effect on a run that passes, that Homeboy
+  stops or cancels, or whose failure is an environment or gate-declaration fault.
+- Homeboy removes the line from the retained output of a completed, failed run.
+
 Use `--private-verify <command>` for orchestrator-only completion gates that
 should decide completion without exposing hidden evaluator details to the next
 agent attempt. Private gate reports still appear in the promotion report for
