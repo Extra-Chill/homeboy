@@ -293,7 +293,7 @@ fn settle_unclaimed_terminal_continuation(
 }
 
 /// Announce a failed terminal continuation. The alert describes the Cook, so
-/// an attempt a successor run already replaced stays silent (#20238).
+/// an attempt a later run superseded stays silent (#20238, #21187).
 pub fn announce_failed_terminal_continuation(
     store: &super::CookRecipeStore,
     cook_id: &str,
