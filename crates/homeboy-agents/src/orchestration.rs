@@ -53,11 +53,12 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 
 use crate::agent_task_gate::AgentTaskGateStatus;
+use crate::agent_task_lifecycle::cook_run_state::ADMISSION_PHASE;
 use crate::agent_task_lifecycle::{
     canonical_control_plane_identities, cook_cancellation_fence,
     lifecycle_action_eligibility_fenced, now_timestamp, AgentTaskAdvance, AgentTaskLifecycleStore,
-    AgentTaskRunRecord, CanonicalControlPlaneIdentities, ControllerCancellationPhase,
-    ProviderExecutionEntry, ProviderExecutionState, RegisteredReference,
+    AgentTaskRunRecord, CanonicalControlPlaneIdentities, ControllerCancellationPhase, CookRunPhase,
+    CookRunState, ProviderExecutionEntry, ProviderExecutionState, RegisteredReference,
 };
 use crate::agent_task_promotion::AgentTaskPromotionStatus;
 use crate::agent_task_schedule::AgentTaskPlan;
@@ -4621,10 +4622,9 @@ fn project_summary_fields(
         }
     }
     project_live_gate_verification(&mut resource, record);
-    let cook_state = crate::agent_task_lifecycle::CookRunState::of(record);
+    let cook_state = CookRunState::of(record).with_cook_index_fence(fence.is_some());
     if let Some(live) = crate::agent_task_lifecycle::cook_live_phase(record).filter(|live| {
-        live.phase == "waiting_for_cook_driver"
-            || cook_state.phase == crate::agent_task_lifecycle::CookRunPhase::Continuing
+        live.phase == "waiting_for_cook_driver" || cook_state.phase == CookRunPhase::Continuing
     }) {
         let owner_pid = live.owner_pid;
         resource.state = ControlPlaneState::Running;
@@ -4652,15 +4652,7 @@ fn project_summary_fields(
             });
         }
     }
-    // A candidate the mission already produced keeps its own state: the fence
-    // stops future work, not the regate and publication path.
-    let preserved_candidate = fence.is_some()
-        && crate::agent_task_lifecycle::CookRunState::of(record)
-            .with_cook_index_fence(true)
-            .allows(ControlPlaneAction::Recover);
-    if let Some(fence) = fence.filter(|_| {
-        !preserved_candidate && crate::agent_task_service::live_cook_continuation(record).is_none()
-    }) {
+    if let Some(fence) = fence.filter(|_| cook_state.cancelled_by_fence()) {
         // The classifier's `fenced` fact; the public projection keeps its
         // historical `cancelled` label for a fenced mission.
         resource.state = ControlPlaneState::Cancelled;
@@ -5068,33 +5060,17 @@ fn fanout_mission(record: &AgentTaskRunRecord) -> Option<MissionId> {
 }
 
 pub(crate) fn run_state(record: &AgentTaskRunRecord) -> ControlPlaneState {
-    if record.cook_id().is_some() {
-        use crate::agent_task_lifecycle::{CookRunPhase, CookRunState};
-        return match CookRunState::of(record).phase {
-            CookRunPhase::Queued => ControlPlaneState::Queued,
-            CookRunPhase::Running | CookRunPhase::Continuing => ControlPlaneState::Running,
-            CookRunPhase::CandidateRecoverable => ControlPlaneState::CandidateRecoverable,
-            CookRunPhase::Succeeded => ControlPlaneState::Succeeded,
-            CookRunPhase::PartialFailure => ControlPlaneState::PartialFailure,
-            CookRunPhase::Failed => ControlPlaneState::Failed,
-            CookRunPhase::Cancelled => ControlPlaneState::Cancelled,
-            CookRunPhase::Unknown => ControlPlaneState::Failed,
-        };
-    }
-    if (record.state() == RunExecutionState::CandidateRecoverable
-        && record.owner_process_is_running())
-        || record.has_live_execution_step_owner()
-    {
-        return ControlPlaneState::Running;
-    }
-    if record.is_stale_running() {
-        return ControlPlaneState::Stale;
-    }
-    match record.state() {
+    match CookRunState::of(record).resource_phase(record) {
+        None => ControlPlaneState::Stale,
+        Some(CookRunPhase::Queued) => ControlPlaneState::Queued,
+        Some(CookRunPhase::Running | CookRunPhase::Continuing) => ControlPlaneState::Running,
+        Some(CookRunPhase::CandidateRecoverable) => ControlPlaneState::CandidateRecoverable,
+        Some(CookRunPhase::Succeeded) => ControlPlaneState::Succeeded,
+        Some(CookRunPhase::PartialFailure) => ControlPlaneState::PartialFailure,
+        Some(CookRunPhase::Cancelled) => ControlPlaneState::Cancelled,
         // A run whose stored state this binary cannot read is reported as
         // failed so it does not stay an open resource forever.
-        RunExecutionState::Unknown => ControlPlaneState::Failed,
-        state => state.into(),
+        Some(CookRunPhase::Failed | CookRunPhase::Unknown) => ControlPlaneState::Failed,
     }
 }
 
@@ -5229,81 +5205,9 @@ pub(crate) fn placement(record: &AgentTaskRunRecord) -> Option<ControlPlaneRunPl
 }
 
 pub(crate) fn phase(record: &AgentTaskRunRecord) -> Option<String> {
-    // Terminal durable failures outrank stale staging/progress and owner hints.
-    if matches!(
-        record.state(),
-        RunExecutionState::Failed | RunExecutionState::PartialFailure
-    ) {
-        return Some(
-            if record.runner_phase().failure().is_object() && !record.has_cook_agent_progress() {
-                "pre_execution_failure"
-            } else if crate::agent_task_lifecycle::CookRunState::of(record).recoverable {
-                "candidate_recoverable"
-            } else {
-                "failed"
-            }
-            .to_string(),
-        );
-    }
-    if record.state() == RunExecutionState::CandidateRecoverable
-        && record.runner_phase().transport_follow_up_failure.is_some()
-        && crate::agent_task_lifecycle::CookRunState::of(record).recoverable
-    {
-        return Some("candidate_recoverable".to_string());
-    }
-    if record.is_controller_pre_provider_phase() && record.is_materializing_source() {
-        return Some("source_materialization".to_string());
-    }
-    // A queued execution step, or one parked in `pending_resource_admission`,
-    // is waiting on admission, not running gates (#18638).
-    if !record.state().is_terminal()
-        && record.execution_scheduling().is_some_and(|scheduling| {
-            homeboy_core::pending_admission::PendingAdmission::is_pending(
-                scheduling.admission_wait(),
-            )
-        })
-    {
-        return Some(ADMISSION_PHASE.to_string());
-    }
-    if record.has_live_execution_step_owner() {
-        if record.state() == RunExecutionState::Queued {
-            return Some(ADMISSION_PHASE.to_string());
-        }
-        return Some("promotion_gates".to_string());
-    }
-    if has_running_provider_execution(record) {
-        return Some("provider_execution".to_string());
-    }
-    if record.owner_process_is_running() {
-        if let Some(progress) = record.promotion_progress() {
-            return Some(bounded(&progress.phase, STATE_BOUND));
-        }
-        if record.cook_progress_phase() == Some("provider_execution") {
-            return Some("provider_execution".to_string());
-        }
-    }
-    record
-        .cook_progress_phase()
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| bounded(value, STATE_BOUND))
-        .or_else(|| {
-            record
-                .candidate_adoption()
-                .map(|adoption| bounded(&adoption.phase, STATE_BOUND))
-                .filter(|value| !value.is_empty())
-        })
-        .or_else(|| {
-            record
-                .runner_phase()
-                .phase
-                .as_deref()
-                .filter(|value| !value.trim().is_empty())
-                .map(|value| bounded(value, STATE_BOUND))
-        })
-}
-
-fn has_running_provider_execution(record: &AgentTaskRunRecord) -> bool {
-    record.state() == RunExecutionState::Running && record.running_provider_execution().is_some()
+    CookRunState::of(record)
+        .step_label(record)
+        .map(|label| bounded(label, STATE_BOUND))
 }
 
 /// Read metadata for the finite stream references recorded at provider launch.
@@ -5378,9 +5282,6 @@ fn missing_argument_details(details: &Value) -> Option<Value> {
         })
     })
 }
-
-/// The projected phase of a Cook whose execution waits on admission.
-const ADMISSION_PHASE: &str = "admission";
 
 fn blocker(
     record: &AgentTaskRunRecord,
@@ -11169,6 +11070,194 @@ mod tests {
         assert_eq!(resource.state, ControlPlaneState::CandidateRecoverable);
         assert_eq!(resource.phase.as_deref(), Some("promotion_gates"));
         assert_eq!(resource.finished_at, record.updated_at);
+    }
+
+    /// `CookRunState` decides the state and phase of every run resource, Cook
+    /// or not; each row is one record shape read both ways.
+    #[test]
+    fn run_resource_state_and_phase_come_from_the_run_projection() {
+        use crate::agent_task_lifecycle as lifecycle;
+        use ControlPlaneState as S;
+        use RunExecutionState as E;
+        type Arrange = fn(&mut AgentTaskRunRecord);
+        type Expected = (ControlPlaneState, Option<&'static str>);
+        let plain: Arrange = |_| {};
+        let owned: Arrange = |record| record.set_runner_pid_for_test(std::process::id());
+        let step: Arrange = |record| lifecycle::record_execution_step_fixture(record, "cook");
+        let parked: Arrange = |record| {
+            lifecycle::record_execution_step_fixture(record, "cook");
+            let scheduling = record.execution_step_for_test().scheduling.as_mut();
+            scheduling.expect("fixture scheduling").admission_wait = Some(
+                homeboy_core::pending_admission::PendingAdmission::held(Some("pressure"))
+                    .record(json!({})),
+            );
+        };
+        let gating: Arrange = |record| {
+            crate::agent_task_service::set_cook_delivery_artifact_for_test(
+                record.cook_delivery_for_test(),
+                "/promotion",
+                json!({ "status": "verification_pending" }),
+            );
+            let now = chrono::Utc::now().to_rfc3339();
+            record.set_promotion_progress_for_test(Some(
+                serde_json::from_value(json!({
+                    "active": true, "phase": "gate", "gate": "cargo check",
+                    "started_at": now, "updated_at": now,
+                }))
+                .expect("promotion progress"),
+            ));
+            record.set_run_owner_for_test(lifecycle::StoredRunOwner::for_test(
+                lifecycle::RunOwnerRole::Promotion,
+                std::process::id(),
+                None,
+            ));
+        };
+        let continuing: Arrange = |record| {
+            record.set_cook_continuation_for_test(Some(
+                lifecycle::CookContinuation::claimed_by_this_process_for_test("cook"),
+            ));
+        };
+        let same = |state: ControlPlaneState, phase| ((state, phase), (state, phase));
+        // (name, execution state, record facts, mission fenced, (Cook, other run))
+        let table: [(&str, E, Arrange, bool, (Expected, Expected)); 18] = [
+            ("queued", E::Queued, plain, false, same(S::Queued, None)),
+            (
+                "queued step",
+                E::Queued,
+                step,
+                false,
+                (
+                    (S::Queued, Some("admission")),
+                    (S::Running, Some("admission")),
+                ),
+            ),
+            (
+                "waiting for admission",
+                E::Running,
+                parked,
+                false,
+                same(S::Running, Some("admission")),
+            ),
+            ("running", E::Running, owned, false, same(S::Running, None)),
+            (
+                "running step",
+                E::Running,
+                step,
+                false,
+                same(S::Running, Some("promotion_gates")),
+            ),
+            (
+                "gates running",
+                E::CandidateRecoverable,
+                gating,
+                false,
+                same(S::Running, Some("verifying")),
+            ),
+            (
+                "stale",
+                E::Running,
+                plain,
+                false,
+                ((S::Running, None), (S::Stale, None)),
+            ),
+            (
+                "recoverable",
+                E::CandidateRecoverable,
+                plain,
+                false,
+                same(S::CandidateRecoverable, None),
+            ),
+            (
+                "recoverable with a live owner",
+                E::CandidateRecoverable,
+                owned,
+                false,
+                ((S::CandidateRecoverable, None), (S::Running, None)),
+            ),
+            (
+                "recoverable with a live step",
+                E::CandidateRecoverable,
+                step,
+                false,
+                (
+                    (S::CandidateRecoverable, Some("promotion_gates")),
+                    (S::Running, Some("promotion_gates")),
+                ),
+            ),
+            (
+                "continuing",
+                E::CandidateRecoverable,
+                continuing,
+                false,
+                same(S::Running, Some("continuing")),
+            ),
+            (
+                "fenced",
+                E::Failed,
+                plain,
+                true,
+                same(S::Cancelled, Some("cancelled")),
+            ),
+            (
+                "fenced with a candidate",
+                E::CandidateRecoverable,
+                plain,
+                true,
+                same(S::CandidateRecoverable, None),
+            ),
+            (
+                "fenced while continuing",
+                E::CandidateRecoverable,
+                continuing,
+                true,
+                same(S::Running, Some("continuing")),
+            ),
+            (
+                "succeeded",
+                E::Succeeded,
+                plain,
+                false,
+                same(S::Succeeded, None),
+            ),
+            (
+                "partial failure",
+                E::PartialFailure,
+                plain,
+                false,
+                same(S::PartialFailure, Some("failed")),
+            ),
+            (
+                "cancelled",
+                E::Cancelled,
+                plain,
+                false,
+                same(S::Cancelled, None),
+            ),
+            ("unknown", E::Unknown, plain, false, same(S::Failed, None)),
+        ];
+        for (name, execution, arrange, fenced, (cook, other)) in table {
+            for (is_cook, expected) in [(true, cook), (false, other)] {
+                let mut record: AgentTaskRunRecord = serde_json::from_value(json!({
+                    "schema": "homeboy/agent-task-run/v1", "run_id": "run", "plan_id": "plan",
+                    "state": execution, "submitted_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:01:00Z", "plan_path": "/plan",
+                }))
+                .expect("record");
+                arrange(&mut record);
+                let membership = is_cook.then(|| lifecycle::CookMembership {
+                    cook_id: "cook".into(),
+                    attempt: None,
+                });
+                record.set_cook_membership(&lifecycle::SealedWrite::for_test(), membership);
+                let fence = fenced.then(|| json!({ "reason": "cancelled" }));
+                let resource = project_record(&record, None, fence.as_ref()).expect("projection");
+                assert_eq!(
+                    (resource.state, resource.phase.as_deref()),
+                    expected,
+                    "{name}, Cook: {is_cook}"
+                );
+            }
+        }
     }
 
     #[test]

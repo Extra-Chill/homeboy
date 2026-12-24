@@ -35,6 +35,9 @@ liveness and action eligibility. Delivery receipts and terminal labels can
 explain the result but do not replace the stored state. Existing rows are not
 backfilled.
 
+It also decides the state and phase of the public run resource, for Cook and
+other runs. `orchestration.rs` maps that answer to its output types.
+
 ## Task URL admission reservations
 
 A reservation makes a Cook visible to admission, status, and history before
