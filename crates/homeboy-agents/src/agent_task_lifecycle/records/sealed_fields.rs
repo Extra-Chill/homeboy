@@ -254,13 +254,19 @@ static SEALED_FIELDS: &[SealedField] = &[
         terminal_evidence,
         |r| r.terminal_evidence(),
         "the terminal evidence",
-        [Start, RunnerPhase]
+        [Start, RunnerPhase, RequestCancellation]
     ),
     settled!(
         runner_observation,
         |r| r.provider_execution(),
         "the provider execution",
-        [Start, BindLabHandoff, BindRunnerExecution, RunnerPhase]
+        [
+            Start,
+            BindLabHandoff,
+            ReleaseLabHandoff,
+            BindRunnerExecution,
+            RunnerPhase
+        ]
     ),
     settled!(
         materialization,
@@ -300,6 +306,7 @@ static SEALED_FIELDS: &[SealedField] = &[
             Requeue,
             DetachedHandoff,
             BindLabHandoff,
+            ReleaseLabHandoff,
             CookContinuation,
             PromotionProgress,
             ProviderExecution,
