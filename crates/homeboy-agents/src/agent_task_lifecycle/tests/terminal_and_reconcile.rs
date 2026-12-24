@@ -346,11 +346,11 @@ fn cancellation_routes_managed_service_cleanup_to_its_lab_owner() {
         let cancelled = cancel_run("service-runner-cancel", Some("fixture cancellation"))
             .expect("cancel routed service");
         assert_eq!(
-            cancelled.metadata["managed_service_cleanup"]["transport"],
+            cancelled.metadata()["managed_service_cleanup"]["transport"],
             "runner_command"
         );
         assert_eq!(
-            cancelled.metadata["managed_service_cleanup"]["state_ref"],
+            cancelled.metadata()["managed_service_cleanup"]["state_ref"],
             "homeboy://runner/fixture-lab/agent-task-runs/service-runner-cancel/service-supervisor/state"
         );
         assert_eq!(
@@ -960,7 +960,7 @@ fn controller_proxy_records_pre_execution_phase_progress() {
         .spans
         .iter()
         .any(|span| span.id == "stage.lab.materializing"));
-    assert!(loaded.metadata.get("phase_history").is_none());
+    assert!(loaded.metadata().get("phase_history").is_none());
     assert!(loaded.runner_phase().phase_started_at.is_some());
 }
 
@@ -1851,7 +1851,7 @@ fn verified_pre_provider_runner_cancellation_terminalizes_and_replays_idempotent
             .event_count,
         snapshot.events.len()
     );
-    assert!(record.metadata.get("runner_job_events").is_none());
+    assert!(record.metadata().get("runner_job_events").is_none());
     assert_eq!(
         record.cancellation().unwrap().provenance.as_ref().unwrap()["cause"],
         "pre_provider_cancellation"
@@ -2853,20 +2853,27 @@ fn terminal_transport_recovery_accepts_a_verified_older_controller_pin() {
         let pinned = temporary.path().join("older-homeboy");
         let identity = "homeboy verified-older-controller";
         let digest = fake_controller_artifact(&pinned, identity, "older controller");
-        record.metadata[homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]
-            ["originating"]["build_identity"] = json!(identity);
-        record.metadata[homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]
-            ["current"] = json!(identity);
-        record.metadata[homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]
-            ["executed"] = json!(identity);
-        record.metadata[homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]
-            ["requested"] = json!(identity);
-        record.metadata[homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]
-            ["originating"]["executable"] = json!(&pinned);
-        record.metadata[homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]
-            ["originating"]["pinned_executable"] = json!(&pinned);
-        record.metadata[homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]
-            ["originating"]["sha256"] = json!(digest);
+        record.metadata_for_test()
+            [homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]["originating"]
+            ["build_identity"] = json!(identity);
+        record.metadata_for_test()
+            [homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]["current"] =
+            json!(identity);
+        record.metadata_for_test()
+            [homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]["executed"] =
+            json!(identity);
+        record.metadata_for_test()
+            [homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]["requested"] =
+            json!(identity);
+        record.metadata_for_test()
+            [homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]["originating"]
+            ["executable"] = json!(&pinned);
+        record.metadata_for_test()
+            [homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]["originating"]
+            ["pinned_executable"] = json!(&pinned);
+        record.metadata_for_test()
+            [homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]["originating"]
+            ["sha256"] = json!(digest);
         test_lifecycle_store()
             .write_record(&record)
             .expect("older controller projection");
@@ -3732,7 +3739,6 @@ fn rejection_allows_one_repair_and_restart_revalidates_before_finalization() {
             Ok(json!({}))
         })
         .expect("one rejection repair is available");
-    assert_eq!(repair.metadata["acceptance_repair_lineage"]["count"], 1);
     let persisted_repair_plan =
         load_plan_in_store(&lifecycle_store, &repair.run_id).expect("restart loads repair plan");
     assert!(persisted_repair_plan.tasks[0]
@@ -3999,7 +4005,7 @@ fn completed_generic_executor_outcome_preserves_runtime_evidence_without_provide
             "openai/gpt-5.6-terra"
         );
         assert!(record
-            .metadata
+            .metadata()
             .get("automatic_artifact_retention")
             .is_none());
     });

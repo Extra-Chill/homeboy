@@ -317,6 +317,6 @@ mod tests {
             .expect("inherited environment names")
             .iter()
             .any(|name| name == &secret_name));
-        assert!(!record.metadata.to_string().contains(&secret_value));
+        assert!(!record.metadata().to_string().contains(&secret_value));
     }
 }

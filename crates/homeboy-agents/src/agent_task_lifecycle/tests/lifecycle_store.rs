@@ -19,7 +19,7 @@ fn record(store: &AgentTaskLifecycleStore, run_id: &str, marker: &str) -> AgentT
             "2026-08-13T00:00:00Z".to_string(),
         );
         record.lifecycle = RunLifecycleRecord::with_execution_state(RunExecutionState::Queued);
-        record.metadata = json!({ "store_marker": marker });
+        *record.metadata_for_test() = json!({ "store_marker": marker });
         record.set_state_for_test(RunExecutionState::Queued);
         record
     }
@@ -150,7 +150,7 @@ fn status_repairs_legacy_cook_schedulers_before_strict_decode() {
         let attempt = status_in_store(&store, status).unwrap();
         assert_eq!(attempt.state(), RunExecutionState::CandidateRecoverable);
         assert_eq!(
-            attempt.metadata["store_marker"],
+            attempt.metadata()["store_marker"],
             "preserve candidate evidence"
         );
         let work = attempt.cook_continuation_work().unwrap();
@@ -306,7 +306,7 @@ fn runner_job_terminal_and_other_legacy_run_payloads_migrate_once() {
         runner.runner_job_terminal(),
         Some(&RunnerJobTerminal::compact_from_events(&events))
     );
-    assert!(runner.metadata.get("runner_job_events").is_none());
+    assert!(runner.metadata().get("runner_job_events").is_none());
     let blocker = crate::orchestration::runner_job_failure_blocker(&runner).unwrap();
     assert_eq!(
         blocker.message,
@@ -373,7 +373,7 @@ fn annotations_use_the_current_revision_and_only_commit_when_requested() {
         let stale = store.read_record(run_id).unwrap();
         let current = store
             .mutate_record(run_id, |record| {
-                record.metadata["store_marker"] = json!("concurrent");
+                record.metadata_for_test()["store_marker"] = json!("concurrent");
                 true
             })
             .unwrap()
@@ -381,8 +381,8 @@ fn annotations_use_the_current_revision_and_only_commit_when_requested() {
         let annotate = || {
             store.mutate_record(run_id, |record| {
                 assert!(record.revision > stale.revision);
-                assert_eq!(record.metadata["store_marker"], "concurrent");
-                record.metadata["annotation"] = json!(run_id);
+                assert_eq!(record.metadata()["store_marker"], "concurrent");
+                record.metadata_for_test()["annotation"] = json!(run_id);
                 write
             })
         };
@@ -395,7 +395,7 @@ fn annotations_use_the_current_revision_and_only_commit_when_requested() {
         let stored = store.read_record(run_id).unwrap();
         if write {
             assert_eq!(committed.unwrap(), stored);
-            assert_eq!(stored.metadata["annotation"], run_id);
+            assert_eq!(stored.metadata()["annotation"], run_id);
             assert_eq!(stored.revision, current.revision + 1);
         } else {
             assert!(committed.is_none());
@@ -482,7 +482,7 @@ fn cook_workspace_execution_rejects_retired_run_evidence() {
         "control_plane_submission",
     ] {
         let mut run = record(&store, key, "old-workspace");
-        run.metadata = json!({ key: {"resolved_base": "obsolete"} });
+        *run.metadata_for_test() = json!({ key: {"resolved_base": "obsolete"} });
         store.write_record(&run).unwrap();
         let stored = store.read_record(&run.run_id).unwrap();
         assert!(stored.cook_workspace_binding().is_none());
@@ -512,12 +512,12 @@ fn cook_baseline_survives_record_rewrites() {
     store
         .mutate_record("baseline", |record| {
             record.set_cook_baseline_for_test(None);
-            record.metadata["update"] = json!(true);
+            record.metadata_for_test()["update"] = json!(true);
             true
         })
         .unwrap();
     let stored = store.read_record("baseline").unwrap();
-    assert_eq!(stored.metadata["update"], true);
+    assert_eq!(stored.metadata()["update"], true);
     assert_eq!(
         stored.cook_baseline().unwrap().repro_base.as_ref(),
         Some(&evidence)
@@ -605,7 +605,7 @@ fn active_scope_original_owner_survives_metadata_updates_and_cannot_be_reassigne
     store.write_record(&owned).unwrap();
     store
         .mutate_record(&owned.run_id, |record| {
-            record.metadata = json!({"update": true});
+            *record.metadata_for_test() = json!({"update": true});
             record.cook_workspace_binding_for_test().caller_workspace = None;
             true
         })
@@ -852,9 +852,12 @@ fn lifecycle_stores_submit_identical_run_ids_without_ambient_runtime() {
     );
     assert_eq!(left_record.plan_id, "left-submission-plan");
     assert_eq!(right_record.plan_id, "right-submission-plan");
-    assert_eq!(left_record.metadata["controller_runtime"]["store"], "left");
     assert_eq!(
-        right_record.metadata["controller_runtime"]["store"],
+        left_record.metadata()["controller_runtime"]["store"],
+        "left"
+    );
+    assert_eq!(
+        right_record.metadata()["controller_runtime"]["store"],
         "right"
     );
 }

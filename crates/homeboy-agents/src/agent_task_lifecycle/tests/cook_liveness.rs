@@ -492,7 +492,7 @@ fn settle(
             record.revision,
             AgentTaskTransition::Terminate {
                 outcome,
-                metadata: serde_json::Map::new(),
+                metadata: Vec::new(),
             },
         )
         .expect("settle the run");

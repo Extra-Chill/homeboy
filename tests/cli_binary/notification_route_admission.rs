@@ -140,11 +140,11 @@ fn cook_startup_persists_the_route_resolved_from_caller_context() {
     );
     let record = store.read_record_bounded(run_id).expect("admitted Cook");
     assert_eq!(
-        record.metadata["notification_route"]["transport"],
+        record.metadata()["notification_route"]["transport"],
         "test.completed"
     );
     assert_eq!(
-        record.metadata["notification_route"]["route"],
+        record.metadata()["notification_route"]["route"],
         "discord:v1:thread:42"
     );
 }

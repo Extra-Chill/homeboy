@@ -1471,7 +1471,7 @@ fn terminal_executor_artifacts_are_projected_under_logical_ids() {
                 Some(crate::agent_task_lifecycle::ArtifactProjection::Complete)
             ),
             "{:#}",
-            record.metadata
+            record.metadata()
         );
 
         let store = homeboy_core::observation::ObservationStore::open_initialized_in_roots(
@@ -2050,7 +2050,7 @@ fn retry_submits_new_run_from_existing_plan() {
         .submit_plan_with_runtime_admission(&plan, "run-original", |_| Ok(json!({})))
         .expect("submitted");
     let mut source = lifecycle_store.read_record("run-original").expect("source");
-    source.metadata["notification_route"] = json!({
+    source.metadata_for_test()["notification_route"] = json!({
         "transport": "extension",
         "route": "opaque-origin"
     });
@@ -2073,7 +2073,7 @@ fn retry_submits_new_run_from_existing_plan() {
     assert_eq!(record.state(), RunExecutionState::Queued);
     assert_eq!(record.retry_of(), Some("run-original"));
     assert_eq!(
-        record.metadata["notification_route"]["route"],
+        record.metadata()["notification_route"]["route"],
         "opaque-origin"
     );
     assert_eq!(loaded_plan.plan_id, "plan-a");
@@ -2092,7 +2092,7 @@ fn mark_running_reclaims_stale_running_record() {
         .read_record("run-stale-dead-owner")
         .expect("record");
     record.set_state_for_test(RunExecutionState::Running);
-    record.metadata = json!({});
+    *record.metadata_for_test() = json!({});
     record.set_runner_pid_for_test(u32::MAX);
     lifecycle_store
         .write_record(&record)

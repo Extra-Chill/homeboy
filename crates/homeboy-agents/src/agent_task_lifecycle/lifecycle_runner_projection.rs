@@ -252,12 +252,9 @@ fn project_lab_host_telemetry(
     record: &mut AgentTaskRunRecord,
     snapshot: &homeboy_core::api_jobs::RunnerJobLogSnapshot,
 ) -> bool {
-    let key = homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY;
-    let sample = lab_host_telemetry(snapshot);
-    if let Some(sample) = sample.filter(|sample| record.metadata.get(key) != Some(*sample)) {
-        record
-            .ensure_metadata_object()
-            .insert(key.to_string(), sample.clone());
+    let recorded = record.annotation(RunAnnotation::LabHostTelemetry);
+    if let Some(sample) = lab_host_telemetry(snapshot).filter(|sample| recorded != Some(*sample)) {
+        record.annotate(RunAnnotation::LabHostTelemetry, sample.clone());
         return true;
     }
     false

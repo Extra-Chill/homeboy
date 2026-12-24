@@ -698,7 +698,7 @@ mod tests {
             homeboy::agents::agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Succeeded);
                 record.set_cook_id_for_test("checkout-cook");
-                record.metadata = Value::Null;
+                *record.metadata_for_test() = Value::Null;
                 record.set_cook_delivery_for_test(json!({"artifacts": {"promotion": {
                     "target": {"path": source, "branch": "cook/head"}
                 }}}));

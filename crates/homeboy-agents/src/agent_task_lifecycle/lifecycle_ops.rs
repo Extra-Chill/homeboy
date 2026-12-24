@@ -201,7 +201,7 @@ pub fn record_detached_cook_handoff_parent_in_store(
         None,
         Some(&cook_id),
         None,
-        None,
+        Vec::new(),
         None,
         None,
         None,
@@ -364,7 +364,7 @@ pub fn prepare_unmaterialized_cook_admission_for_supervisor(
             )?
             .ok_or_else(|| unmaterialized_binding_conflict(&cook_id));
         }
-        submit_unmaterialized_cook_root(&store, &cook_id, admission, serde_json::Map::new())
+        submit_unmaterialized_cook_root(&store, &cook_id, admission, Vec::new())
     })
 }
 
@@ -447,7 +447,7 @@ fn submit_unmaterialized_cook_root(
     store: &AgentTaskLifecycleStore,
     cook_id: &str,
     admission: UnmaterializedAdmission,
-    metadata: serde_json::Map<String, Value>,
+    annotations: Vec<(RunAnnotation, Value)>,
 ) -> Result<AgentTaskRunRecord> {
     let mut plan = AgentTaskPlan::new(format!("detached-cook-handoff-{cook_id}"), Vec::new());
     if let Some(workspace) = admission.binding.get("caller_workspace") {
@@ -461,7 +461,7 @@ fn submit_unmaterialized_cook_root(
         None,
         Some(cook_id),
         execution_runner_id(),
-        Some(metadata),
+        annotations,
         None,
         None,
         None,
@@ -534,7 +534,7 @@ pub(crate) fn record_abandoned_cook_admission_in_store(
             UnmaterializedAdmissionState::Queued,
             reason,
         );
-        submit_unmaterialized_cook_root(store, &cook_id, admission, serde_json::Map::new())?;
+        submit_unmaterialized_cook_root(store, &cook_id, admission, Vec::new())?;
         Ok(true)
     })?;
     if created {
@@ -563,7 +563,7 @@ pub fn record_unmaterialized_cook_admission_in_store(
             binding,
             state,
             reason,
-            serde_json::Map::new(),
+            Vec::new(),
         )
     })
 }
@@ -574,7 +574,7 @@ fn record_unmaterialized_cook_admission_locked(
     binding: Value,
     state: &str,
     reason: &str,
-    metadata: serde_json::Map<String, Value>,
+    annotations: Vec<(RunAnnotation, Value)>,
 ) -> Result<AgentTaskRunRecord> {
     let state = validate_unmaterialized_admission_input(&binding, state)?;
 
@@ -584,7 +584,7 @@ fn record_unmaterialized_cook_admission_locked(
             lifecycle_store,
             &cook_id,
             unmaterialized_admission(binding, state, state, reason),
-            metadata,
+            annotations,
         )?;
         return record_cook_progress_in_store(
             lifecycle_store,
@@ -2161,7 +2161,7 @@ where
         None,
         requested_run_id,
         execution_runner_id,
-        None,
+        Vec::new(),
         None,
         control_plane,
         None,
@@ -2192,7 +2192,7 @@ where
         handoff_cook_id,
         Some(run_id),
         execution_runner_id,
-        None,
+        Vec::new(),
         // The durable identity must accompany the first queued commit.
         // Publishing it immediately afterward leaves a window where the daemon
         // watchdog sees an ownerless queued Cook and cancels it before
@@ -2236,7 +2236,7 @@ fn submit_plan_with_runtime_admission_in_store_without_runtime(
         None,
         requested_run_id,
         None,
-        None,
+        Vec::new(),
         None,
         None,
         None,
@@ -2253,7 +2253,7 @@ fn submit_plan_with_runtime_admission_in_store_optional<F>(
     handoff_cook_id: Option<&str>,
     requested_run_id: Option<&str>,
     execution_runner_id: Option<String>,
-    submission_metadata: Option<serde_json::Map<String, Value>>,
+    mut annotations: Vec<(RunAnnotation, Value)>,
     cook_progress: Option<super::CookProgress>,
     control_plane: Option<super::ControlPlaneSubmission>,
     mission_placement: Option<&homeboy_lab_contract::ExecutionPlacementDecision>,
@@ -2333,12 +2333,6 @@ where
         }
     };
 
-    let mut metadata = json!({
-        "task_count": plan.tasks.len(),
-        "max_concurrency": plan.options.max_concurrency,
-        "lifecycle_schema": RUN_LIFECYCLE_RECORD_SCHEMA,
-        "note": "submitted tasks are durable; provider run ids are recorded after an executor returns them as generic artifacts or evidence refs"
-    });
     // Persist compact ownership and attribution independently of the plan file.
     let client = plan
         .metadata
@@ -2358,8 +2352,8 @@ where
     if let Some(context) = activity_contexts.first() {
         // Keep the original single-task context readable for mixed-version
         // consumers while publishing every identity in the additive array.
-        metadata["activity_context"] = context.clone();
-        metadata["activity_contexts"] = json!(activity_contexts);
+        annotations.push((RunAnnotation::ActivityContext, context.clone()));
+        annotations.push((RunAnnotation::ActivityContexts, json!(activity_contexts)));
     }
     // Discovery is a read over lifecycle records, so retain the branch scope
     // carried by the submitted plan instead of depending on later worktree
@@ -2371,7 +2365,7 @@ where
                 .and_then(Value::as_str)
         })
     }) {
-        metadata["branch"] = json!(branch);
+        annotations.push((RunAnnotation::Branch, json!(branch)));
     }
     let acceptance_requirement = plan
         .metadata
@@ -2424,17 +2418,8 @@ where
         fanout: canonical_fanout_mission(plan)?,
         control_plane,
     };
-    if let Some(route) = homeboy_core::notification_route::current() {
-        route.insert_into_metadata(&mut metadata);
-    }
     if let Some(resolution) = homeboy_core::notification_route::current_resolution() {
-        resolution.insert_into_metadata(&mut metadata);
-    }
-    if let Some(submission_metadata) = submission_metadata {
-        metadata
-            .as_object_mut()
-            .expect("submission metadata is an object")
-            .extend(submission_metadata);
+        annotations.push((RunAnnotation::NotificationResolution, json!(resolution)));
     }
     // A submission only needs `run_id`'s own row to merge forward, whether
     // it is brand new or a resubmission of a record this same write path
@@ -2477,7 +2462,14 @@ where
     record.workspace_identity = plan.workspace_identity.clone();
     record.workspace_lifecycle_revision = plan.workspace_lifecycle_revision;
     record.workspace_owner_lease = plan.workspace_owner_lease.clone();
-    record.metadata = metadata;
+    record.metadata = annotations.into_iter().collect();
+    if let Some(route) = retry
+        .as_ref()
+        .and_then(|retry| retry.notification_route.clone())
+        .or_else(homeboy_core::notification_route::current)
+    {
+        record.set_notification_route(&route);
+    }
     let recorded_progress = existing
         .as_ref()
         .and_then(|existing| existing.cook_progress().cloned());
@@ -2526,9 +2518,6 @@ where
             // explicit local recovery decision (#11897).
             transition: pre_execution_recovery,
         };
-        if let Some(requested_at) = existing.metadata.get("retry_requested_at") {
-            record.metadata["retry_requested_at"] = requested_at.clone();
-        }
         if execution_runner_id.as_deref().is_some_and(|runner_id| {
             existing
                 .runner_id()
@@ -2542,8 +2531,7 @@ where
                 bound_job_id = existing.runner_job_id().map(str::to_owned);
             }
             preserved_controller_runtime = existing
-                .metadata
-                .get(homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY)
+                .annotation(RunAnnotation::ControllerRuntime)
                 .cloned();
             keeps_lab_handoff = CookRunState::accepted_lab_handoff(existing);
         }
@@ -2699,16 +2687,12 @@ where
                 // The runner executes the portable plan, but the durable run
                 // remains owned by the controller that admitted the handoff.
                 // Keep their immutable pins distinct across host boundaries.
-                record.metadata
-                    [homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY] =
-                    controller_runtime;
+                record.annotate(RunAnnotation::ControllerRuntime, controller_runtime);
                 lifecycle_store.prepare_transition(&mut record, |record, write| {
                     record.provider_execution_mut(write).execution_runtime = Some(admission);
                 });
             } else {
-                record.metadata
-                    [homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY] =
-                    admission.clone();
+                record.annotate(RunAnnotation::ControllerRuntime, admission);
             }
             if pre_execution_recovery {
                 // Clear the terminal pre-provider projection. The record
@@ -2720,13 +2704,15 @@ where
                 // provenance to the record read under the lock, so a
                 // cancellation request or progress committed meanwhile is
                 // kept rather than overwritten by this pre-wait copy (#15718).
-                let key = homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY;
-                let runtime = record.metadata[key].clone();
+                let runtime = record
+                    .annotation(RunAnnotation::ControllerRuntime)
+                    .cloned()
+                    .unwrap_or_default();
                 let pin = |stored: &mut AgentTaskRunRecord| {
                     if stored.state().is_terminal() {
                         return false;
                     }
-                    stored.metadata[key] = runtime;
+                    stored.annotate(RunAnnotation::ControllerRuntime, runtime);
                     true
                 };
                 let runner_runtime = record.provider_execution().execution_runtime.clone();
@@ -2788,7 +2774,7 @@ pub fn persist_notification_route(
 ) -> Result<()> {
     AgentTaskLifecycleStore::from_environment()?
         .mutate_record(run_id, |record| {
-            route.insert_into_metadata(&mut record.metadata);
+            record.set_notification_route(route);
             true
         })
         .map(|_| ())
@@ -2812,8 +2798,9 @@ pub fn durable_notification_route(
     if run_id.trim().is_empty() {
         return None;
     }
-    let record = store::read_record(&resolve_run_id(run_id).ok()?).ok()?;
-    homeboy_core::notification_route::NotificationRoute::from_metadata(&record.metadata)
+    store::read_record(&resolve_run_id(run_id).ok()?)
+        .ok()?
+        .notification_route()
 }
 
 /// [`durable_notification_route`] read from the store that owns the run.
@@ -2825,8 +2812,10 @@ pub(crate) fn durable_notification_route_in_store(
         return None;
     }
     let run_id = resolve_run_id_in_store(lifecycle_store, run_id).ok()?;
-    let record = lifecycle_store.read_record(&run_id).ok()?;
-    homeboy_core::notification_route::NotificationRoute::from_metadata(&record.metadata)
+    lifecycle_store
+        .read_record(&run_id)
+        .ok()?
+        .notification_route()
 }
 
 /// Claim a Cook's single terminal notification within an explicitly rooted
@@ -3429,22 +3418,16 @@ pub fn record_cook_observer_event_in_store(
 
     let run_id = sanitize_run_id(run_id);
     let record = lifecycle_store.mutate_record(&run_id, |record| {
-        let metadata = record.ensure_metadata_object();
-        let events = metadata
-            .entry("cook_observer_events".to_string())
-            .or_insert_with(|| Value::Array(Vec::new()));
-        let events = events
-            .as_array_mut()
-            .expect("cook observer events are an array");
-        events.push(json!({
-            "kind": "delivery_failed",
-            "phase": phase,
-            "at": now_timestamp(),
-            "diagnostic": diagnostic,
-        }));
-        if events.len() > MAX_EVENTS {
-            events.drain(..events.len() - MAX_EVENTS);
-        }
+        record.append_annotation(
+            RunAnnotation::CookObserverEvents,
+            [json!({
+                "kind": "delivery_failed",
+                "phase": phase,
+                "at": now_timestamp(),
+                "diagnostic": diagnostic,
+            })],
+            MAX_EVENTS,
+        );
         true
     })?;
     record.ok_or_else(|| Error::internal_unexpected("Cook observer event record was unchanged"))
@@ -3472,41 +3455,26 @@ pub fn record_cook_supervision_in_store(
     let run_id = sanitize_run_id(run_id);
     let record = lifecycle_store.mutate_record(&run_id, |record| {
         let now = now_timestamp();
-        let metadata = record.ensure_metadata_object();
         if let Some(sample) = sample {
-            let timeline = metadata
-                .entry("cook_resource_timeline".to_string())
-                .or_insert_with(|| Value::Array(Vec::new()));
-            let timeline = timeline
-                .as_array_mut()
-                .expect("cook resource timeline is an array");
-            timeline.push(json!({
-                "at": now,
-                "attempt": attempt,
-                "sample": sample,
-            }));
-            if timeline.len() > MAX_COOK_RESOURCE_SAMPLES {
-                timeline.drain(..timeline.len() - MAX_COOK_RESOURCE_SAMPLES);
-            }
+            record.append_annotation(
+                RunAnnotation::CookResourceTimeline,
+                [json!({ "at": now, "attempt": attempt, "sample": sample })],
+                MAX_COOK_RESOURCE_SAMPLES,
+            );
         }
         if !decisions.is_empty() {
-            let events = metadata
-                .entry("cook_supervision_events".to_string())
-                .or_insert_with(|| Value::Array(Vec::new()));
-            let events = events
-                .as_array_mut()
-                .expect("cook supervision events are an array");
-            for decision in &decisions {
-                events.push(json!({
-                    "kind": "budget_breached",
-                    "at": now,
-                    "attempt": attempt,
-                    "decision": decision,
-                }));
-            }
-            if events.len() > MAX_COOK_SUPERVISION_EVENTS {
-                events.drain(..events.len() - MAX_COOK_SUPERVISION_EVENTS);
-            }
+            record.append_annotation(
+                RunAnnotation::CookSupervisionEvents,
+                decisions.iter().map(|decision| {
+                    json!({
+                        "kind": "budget_breached",
+                        "at": now,
+                        "attempt": attempt,
+                        "decision": decision,
+                    })
+                }),
+                MAX_COOK_SUPERVISION_EVENTS,
+            );
         }
         true
     })?;
@@ -3521,22 +3489,16 @@ pub fn record_cook_supervision_stop_in_store(
 ) -> Result<AgentTaskRunRecord> {
     let run_id = sanitize_run_id(run_id);
     let record = lifecycle_store.mutate_record(&run_id, |record| {
-        let metadata = record.ensure_metadata_object();
-        let events = metadata
-            .entry("cook_supervision_events".to_string())
-            .or_insert_with(|| Value::Array(Vec::new()));
-        let events = events
-            .as_array_mut()
-            .expect("cook supervision events are an array");
-        events.push(json!({
-            "kind": "stop_executed",
-            "at": now_timestamp(),
-            "attempt": attempt,
-            "outcome": outcome,
-        }));
-        if events.len() > MAX_COOK_SUPERVISION_EVENTS {
-            events.drain(..events.len() - MAX_COOK_SUPERVISION_EVENTS);
-        }
+        record.append_annotation(
+            RunAnnotation::CookSupervisionEvents,
+            [json!({
+                "kind": "stop_executed",
+                "at": now_timestamp(),
+                "attempt": attempt,
+                "outcome": outcome,
+            })],
+            MAX_COOK_SUPERVISION_EVENTS,
+        );
         true
     })?;
     record.ok_or_else(|| Error::internal_unexpected("Cook supervision stop was unchanged"))
@@ -4842,9 +4804,6 @@ fn project_cook_alias_view_in_store(
         return;
     };
     project_cook_alias_adoption_in_store(lifecycle_store, record, &index);
-    record
-        .ensure_metadata_object()
-        .insert("cook_alias".to_string(), json!(requested_run_id));
     record.cook_index = Some(Box::new(index));
 }
 
@@ -4950,9 +4909,7 @@ fn reconcile_resolved_run_state_in_store(
                         .map(|committed| reconciled = committed.unwrap_or(record.clone()))
                 };
                 if let Err(error) = committed {
-                    reconciled
-                        .ensure_metadata_object()
-                        .insert("finalization_error".to_string(), json!(error.message));
+                    reconciled.annotate(RunAnnotation::FinalizationError, json!(error.message));
                 }
 
                 record = reconciled;
@@ -4989,7 +4946,7 @@ fn reconcile_resolved_run_state_in_store(
             candidate_adoption_terminal_state_is_known(lifecycle_store, stored).then(|| {
                 AgentTaskTransition::Terminate {
                     outcome: RunExecutionState::Failed,
-                    metadata: serde_json::Map::new(),
+                    metadata: Vec::new(),
                 }
             })
         })? {
@@ -5270,9 +5227,6 @@ pub(crate) fn mark_resuming_in_store(
             ));
             return RecordMutation::Skip;
         }
-        record
-            .ensure_metadata_object()
-            .insert("resume_requested_at".to_string(), json!(now_timestamp()));
         RecordMutation::RenewWorkspace
     })?;
     if let Some(error) = refused {
@@ -5401,18 +5355,16 @@ pub fn relaunch_unmaterialized_cook_in_store(
         crate::agent_task_service::prepare_admission_arguments(&relaunch_binding, &relaunch_id)
             .map_err(|error| refuse(error.message))?;
         let recovered_at = chrono::Utc::now().to_rfc3339();
-        let mut metadata = serde_json::Map::new();
-        metadata.insert(
-            "recovered_from".to_string(),
-            json!({ "run_id": source.run_id, "recovered_at": recovered_at }),
-        );
         let relaunch = record_unmaterialized_cook_admission_locked(
             store,
             &relaunch_id,
             relaunch_binding,
             "queued",
             &format!("relaunched from Cook {}", source.run_id),
-            metadata,
+            vec![(
+                RunAnnotation::RecoveredFrom,
+                json!({ "run_id": source.run_id, "recovered_at": recovered_at }),
+            )],
         )?;
         store.advance_when(
             &source.run_id,
@@ -5597,6 +5549,9 @@ pub(crate) fn retry_with_force_in_store(
 struct RetrySubmission {
     lineage: super::RetryLineage,
     preparation: Option<crate::agent_task_service::RetryPreparation>,
+    /// Retries are new durable runs, but retain the initiating route. Resume
+    /// operates on the same record and therefore needs no copy.
+    notification_route: Option<homeboy_core::notification_route::NotificationRoute>,
 }
 
 /// A recipe-owned retry's reservation: the recipe dispatch the successor
@@ -5833,17 +5788,6 @@ where
         // while this lineage is locked, immediately before the successor write.
         preflight(&plan)?;
     }
-    let mut metadata = serde_json::Map::new();
-    if let Some(route) =
-        homeboy_core::notification_route::NotificationRoute::from_metadata(&source.metadata)
-    {
-        // Retries are new durable runs, but retain the initiating route. Resume
-        // operates on the same record and therefore needs no copy.
-        metadata.insert(
-            homeboy_core::notification_route::NOTIFICATION_ROUTE_METADATA_KEY.to_string(),
-            serde_json::to_value(route).expect("notification route is serializable"),
-        );
-    }
     let remote_command = &source.controller_record().remote_command;
     let mut retry_origin = [
         (
@@ -5890,7 +5834,6 @@ where
         origin: (!retry_origin.is_empty()).then_some(Value::Object(retry_origin)),
         ..Default::default()
     };
-    metadata.insert("retry_requested_at".to_string(), json!(now_timestamp()));
     let preparation = reservation.map(|reservation| {
         lineage.cook_placement = reservation.cook_placement;
         reservation.preparation
@@ -5911,7 +5854,7 @@ where
         None,
         requested_run_id,
         execution_runner_id(),
-        Some(metadata),
+        Vec::new(),
         None,
         None,
         mission_placement.as_ref(),
@@ -5920,6 +5863,7 @@ where
         Some(RetrySubmission {
             lineage,
             preparation,
+            notification_route: source.notification_route(),
         }),
     )?;
     if let Some(mut acceptance) = source.acceptance.clone() {
@@ -5941,10 +5885,6 @@ where
             .unwrap_or_default();
         if let Some(updated) = lifecycle_store.mutate_record(&record.run_id, |child| {
             child.acceptance = Some(acceptance.clone());
-            child.ensure_metadata_object().insert(
-                "acceptance_repair_lineage".to_string(),
-                json!({ "source_run_id": source.run_id, "count": acceptance.repair_attempts, "max": 1 }),
-            );
             true
         })? {
             record = updated;
@@ -6392,9 +6332,6 @@ fn inherit_cook_notification_route_locked_in_store(
     cook_id: &str,
     run_id: &str,
 ) -> Result<()> {
-    use homeboy_core::notification_route::{
-        NotificationRoute, NOTIFICATION_RESOLUTION_METADATA_KEY,
-    };
     let cook_id = sanitize_run_id(cook_id);
     let run_id = sanitize_run_id(run_id);
     if cook_id == run_id {
@@ -6403,20 +6340,19 @@ fn inherit_cook_notification_route_locked_in_store(
     let Ok(cook) = lifecycle_store.read_record(&cook_id) else {
         return Ok(());
     };
-    let Some(route) = NotificationRoute::from_metadata(&cook.metadata) else {
+    let Some(route) = cook.notification_route() else {
         return Ok(());
     };
     let resolution = cook
-        .metadata
-        .get(NOTIFICATION_RESOLUTION_METADATA_KEY)
+        .annotation(RunAnnotation::NotificationResolution)
         .cloned();
     lifecycle_store.mutate_record(&run_id, |attempt| {
-        if NotificationRoute::from_metadata(&attempt.metadata).is_some() {
+        if attempt.notification_route().is_some() {
             return false;
         }
-        route.insert_into_metadata(&mut attempt.metadata);
+        attempt.set_notification_route(&route);
         if let Some(resolution) = resolution {
-            attempt.metadata[NOTIFICATION_RESOLUTION_METADATA_KEY] = resolution;
+            attempt.annotate(RunAnnotation::NotificationResolution, resolution);
         }
         true
     })?;

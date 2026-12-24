@@ -519,31 +519,19 @@ fn admit_cook_spine(
             error.details["cook_materialized_by_invocation"] = materialized_by_invocation.into();
             error
         })?;
-        if let Some(workspace_base) = workspace_base {
-            match workspace_base {
-                CookWorkspaceBaseValidation::Snapshot(snapshot) => {
-                    lifecycle_store.advance_cook_workspace(
-                        &options.identity.initial_run_id,
-                        |binding| {
-                            binding.base_snapshot = Some(snapshot.clone());
-                        },
-                    )?;
-                }
-                CookWorkspaceBaseValidation::Convergence(evidence) => {
-                    record_cook_workspace_base_convergence(
-                        lifecycle_store,
-                        &options.identity.initial_run_id,
-                        evidence,
-                    )?;
-                }
-            }
+        if let Some(snapshot) = workspace_base {
+            lifecycle_store.advance_cook_workspace(
+                &options.identity.initial_run_id,
+                |binding| {
+                    binding.base_snapshot = Some(snapshot.clone());
+                },
+            )?;
         }
     }
     validate_cook_candidate_group(&options.identity.initial_plan)?;
     // Surface disk pressure in orchestration terms BEFORE the byte reserve:
-    // an advisory below the reserve is recorded on the run, and an exhausted
-    // filesystem refuses admission here with measured, attributed evidence
-    // rather than leaving an unrelated build to fail opaque on the reserve.
+    // an exhausted filesystem refuses admission here with measured, attributed
+    // evidence rather than leaving an unrelated build to fail opaque on it.
     let disk_pressure = run_cook_startup_phase(
         lifecycle_store,
         durable_observer,
@@ -552,14 +540,7 @@ fn admit_cook_spine(
         "workspace_disk_pressure",
         || preflight_cook_materialization_capacity(lifecycle_store),
     )?;
-    if !disk_pressure.is_exhausted() {
-        record_cook_disk_pressure_advisory(
-            lifecycle_store,
-            &options.identity.initial_run_id,
-            &disk_pressure,
-        )?;
-    } else if let Some(error) = disk_pressure.error() {
-        let mut error = error;
+    if let Some(mut error) = disk_pressure.error() {
         error.details["cook_disk_pressure_preflight"] = serde_json::json!({
             "subject": disk_pressure.subject,
             "path": disk_pressure.path,
@@ -761,13 +742,15 @@ fn admit_cook_spine(
             )));
         }
     }
-    record_active_cook_worktree_warning(lifecycle_store, &options)?;
     if let Some(warning) = options.gates.lint_overlap_warning() {
-        lifecycle_store.record_metadata_value(
-            &options.identity.initial_run_id,
-            "cook_gate_overlap_warning",
-            serde_json::json!({"policy": "warn", "message": warning}),
-        )?;
+        lifecycle_store.mutate_record(&options.identity.initial_run_id, |record| {
+            record.annotate(
+                agent_task_lifecycle::RunAnnotation::CookGateOverlapWarning,
+                serde_json::json!({"policy": "warn", "message": warning}),
+            );
+            record.updated_at = Some(agent_task_lifecycle::now_timestamp());
+            true
+        })?;
         eprintln!("Cook gate admission warning: {warning}");
     }
     // Admission through the first dispatch observes each runner identity once.
@@ -1360,7 +1343,7 @@ pub(super) fn run_cook_spine(
                 let repair_snapshot =
                     super::cook_attempt_workspace::delivery_repair_snapshot(&record, &plan)?;
                 let workspace_base = if let Some(snapshot) = repair_snapshot {
-                    Some(CookWorkspaceBaseValidation::Snapshot(snapshot))
+                    Some(snapshot)
                 } else if options.provider_transport.attempt_dispatcher.is_none()
                     || options.workspace.source_worktree_path.is_some()
                 {
@@ -1374,15 +1357,7 @@ pub(super) fn run_cook_spine(
                 } else {
                     None
                 };
-                let base_snapshot = match workspace_base {
-                    Some(CookWorkspaceBaseValidation::Snapshot(snapshot)) => Some(snapshot),
-                    Some(CookWorkspaceBaseValidation::Convergence(evidence)) => {
-                        record_cook_workspace_base_convergence(lifecycle_store, &run_id, evidence)?;
-                        None
-                    }
-                    None => None,
-                }
-                .or_else(|| {
+                let base_snapshot = workspace_base.or_else(|| {
                     record
                         .cook_workspace_binding()
                         .and_then(|binding| binding.base_snapshot.clone())
@@ -3283,8 +3258,10 @@ fn decide_cook_attempt(
             .and_then(super::cook_summary::bounded_attempt_reason)
         {
             let _ = lifecycle_store.mutate_record(&run_id, |record| {
-                record.metadata[super::cook_summary::NO_CHANGE_REASON_KEY] =
-                    Value::String(reason.clone());
+                record.annotate(
+                    agent_task_lifecycle::RunAnnotation::AgentNoChangeReason,
+                    Value::String(reason.clone()),
+                );
                 true
             });
         }

@@ -41,7 +41,7 @@ impl AgentStageWorkspace {
         let (_, run_id) = homeboy_core::observation::phase_context::current()?;
         let record = homeboy_agents::agent_task_lifecycle::status(&run_id).ok()?;
         let remote_path = record
-            .metadata
+            .metadata()
             .get("remote_workspace")?
             .as_str()?
             .trim()

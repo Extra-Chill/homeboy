@@ -1041,7 +1041,7 @@ mod tests {
                 AgentTaskRunRecord::new_queued("cook", "plan", "/plan", "now".to_string());
             record.set_detached_handoff_for_test(handoff);
             if let Some(legacy) = legacy_metadata {
-                record.metadata["detached_cook_handoff"] = legacy;
+                record.metadata_for_test()["detached_cook_handoff"] = legacy;
             }
             assert_eq!(is_detached_root(&record), expected);
         }

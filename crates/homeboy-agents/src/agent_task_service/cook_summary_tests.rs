@@ -257,9 +257,12 @@ fn summary_lists_every_attempt_with_sha_gates_and_disposition() {
 fn attempt_without_a_candidate_carries_the_agents_bounded_reason() {
     let reason = "The comment only exists in commits which aren't in this PR's history";
     let mut unchanged = record(RunExecutionState::Failed, Default::default());
-    unchanged.metadata = json!({ NO_CHANGE_REASON_KEY: format!("  {reason}\n") });
+    unchanged.annotate(
+        RunAnnotation::AgentNoChangeReason,
+        json!(format!("  {reason}\n")),
+    );
     let mut latest = record(RunExecutionState::Failed, Default::default());
-    latest.metadata = json!({ NO_CHANGE_REASON_KEY: "x".repeat(400) });
+    latest.annotate(RunAnnotation::AgentNoChangeReason, json!("x".repeat(400)));
     let summary = cook_summary_with_attempts(&latest, &[(2, unchanged), (3, latest.clone())]);
     summary.validate().expect("valid summary");
     assert_eq!(

@@ -107,11 +107,12 @@ fn seeded(context: &homeboy_core::test_support::HermeticTestContext) -> AgentTas
 }
 
 fn failed_with(reason: &str) -> AgentTaskTransition {
-    let mut metadata = serde_json::Map::new();
-    metadata.insert("terminal_reason".to_string(), json!(reason));
     AgentTaskTransition::Terminate {
         outcome: RunExecutionState::Failed,
-        metadata,
+        metadata: vec![(
+            crate::agent_task_lifecycle::RunAnnotation::FinalizationError,
+            json!(reason),
+        )],
     }
 }
 
@@ -138,12 +139,12 @@ fn every_write_bumps_the_store_owned_revision() {
     // A legacy whole-record write bumps too, whatever revision it carried.
     let mut stale = first.clone();
     stale.revision = 41;
-    stale.metadata["progress"] = json!("legacy write");
+    stale.metadata_for_test()["progress"] = json!("legacy write");
     store.write_record(&stale).unwrap();
     assert_eq!(store.read_record(RUN_ID).unwrap().revision, 2);
     store
         .mutate_record(RUN_ID, |record| {
-            record.metadata["progress"] = json!("mutation");
+            record.metadata_for_test()["progress"] = json!("mutation");
             true
         })
         .unwrap();
@@ -162,8 +163,11 @@ fn transition_commits_at_the_expected_revision_and_records_one_event() {
 
     assert_eq!(committed.state(), RunExecutionState::Failed);
     assert_eq!(committed.revision, current.revision + 1);
-    assert_eq!(committed.metadata["terminal_reason"], "provider exited");
-    assert_eq!(committed.metadata["store_marker"], "base");
+    assert_eq!(
+        committed.metadata()["finalization_error"],
+        "provider exited"
+    );
+    assert_eq!(committed.metadata()["store_marker"], "base");
     assert_eq!(
         committed.lifecycle.execution.state,
         RunExecutionState::Failed
@@ -186,6 +190,46 @@ fn transition_commits_at_the_expected_revision_and_records_one_event() {
     assert_eq!(durable.data["revision"], committed.revision);
 }
 
+/// Only a key this build does not name can be lost by typing the writes: an
+/// old run, or one written by a newer build, must keep all of its metadata.
+#[test]
+fn a_rewritten_run_keeps_stored_keys_it_does_not_know() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = seeded(&context);
+    let unknown = json!({ "written_by": "another build", "entries": [1, null] });
+    store
+        .mutate_record(RUN_ID, |record| {
+            record.metadata_for_test()["unknown_to_this_build"] = unknown.clone();
+            true
+        })
+        .unwrap();
+    store
+        .mutate_record(RUN_ID, |record| {
+            record.annotate(
+                crate::agent_task_lifecycle::RunAnnotation::CookGateOverlapWarning,
+                json!({ "policy": "warn" }),
+            );
+            true
+        })
+        .unwrap();
+    let current = store.read_record(RUN_ID).unwrap();
+    store
+        .transition(RUN_ID, current.revision, failed_with("provider exited"))
+        .unwrap();
+
+    let stored = store.read_record(RUN_ID).unwrap();
+    assert_eq!(stored.state(), RunExecutionState::Failed);
+    assert_eq!(
+        serde_json::to_value(&stored).unwrap()["metadata"],
+        json!({
+            "store_marker": "base",
+            "unknown_to_this_build": unknown,
+            "cook_gate_overlap_warning": { "policy": "warn" },
+            "finalization_error": "provider exited",
+        })
+    );
+}
+
 #[test]
 fn stale_transition_is_a_typed_conflict_and_writes_nothing() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -202,7 +246,7 @@ fn stale_transition_is_a_typed_conflict_and_writes_nothing() {
             stale.revision,
             AgentTaskTransition::Terminate {
                 outcome: RunExecutionState::Succeeded,
-                metadata: serde_json::Map::new(),
+                metadata: Vec::new(),
             },
         )
         .expect_err("writer B decided from a stale revision");
@@ -238,7 +282,7 @@ fn transition_when_redecides_from_the_fresh_record_and_skips_a_terminal_run() {
         .unwrap();
     assert!(second.is_none(), "a terminal run is a no-op");
     assert_eq!(
-        store.read_record(RUN_ID).unwrap().metadata["terminal_reason"],
+        store.read_record(RUN_ID).unwrap().metadata()["finalization_error"],
         "first"
     );
 }
@@ -254,7 +298,7 @@ fn a_projection_rebases_over_live_writes_but_not_over_another_terminal_state() {
     let mut snapshot = store.read_record(RUN_ID).unwrap();
     store
         .mutate_record(RUN_ID, |record| {
-            record.metadata["progress"] = json!("heartbeat");
+            record.metadata_for_test()["progress"] = json!("heartbeat");
             true
         })
         .unwrap();
@@ -273,7 +317,7 @@ fn a_projection_rebases_over_live_writes_but_not_over_another_terminal_state() {
     let mut terminal = store.read_record(RUN_ID).unwrap();
     store
         .mutate_record(RUN_ID, |record| {
-            record.metadata["progress"] = json!("terminal evidence");
+            record.metadata_for_test()["progress"] = json!("terminal evidence");
             true
         })
         .unwrap();
@@ -311,7 +355,7 @@ fn a_terminal_record_commit_rebases_over_live_writes_but_yields_to_a_terminal_wi
     let snapshot = store.read_record(RUN_ID).unwrap();
     store
         .mutate_record(RUN_ID, |record| {
-            record.metadata["progress"] = json!("heartbeat");
+            record.metadata_for_test()["progress"] = json!("heartbeat");
             true
         })
         .unwrap();

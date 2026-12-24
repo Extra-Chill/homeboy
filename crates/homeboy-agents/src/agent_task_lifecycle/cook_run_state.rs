@@ -1274,7 +1274,7 @@ mod tests {
             "state": state, "submitted_at": "2026-01-01T00:00:00Z", "plan_path": "/plan",
         }))
         .expect("record");
-        record.metadata = metadata;
+        *record.metadata_for_test() = metadata;
         record
     }
 

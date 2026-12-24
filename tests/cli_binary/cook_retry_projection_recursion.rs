@@ -301,7 +301,7 @@ fn exercise_historical_runtime_retry(compatible_binary: &str, expected_identity_
     let original_runtime = store
         .read_record(&run_id)
         .expect("read source runtime pin")
-        .metadata[homeboy::core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]
+        .metadata()[homeboy::core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]
         .clone();
     store
         .rewrite_record_for_test(&run_id, |record| {
@@ -325,7 +325,7 @@ fn exercise_historical_runtime_retry(compatible_binary: &str, expected_identity_
         store
             .read_record(&run_id)
             .expect("verify immutable source runtime")
-            .metadata[homeboy::core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY],
+            .metadata()[homeboy::core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY],
         original_runtime
     );
 
@@ -472,7 +472,7 @@ fn exercise_historical_runtime_retry(compatible_binary: &str, expected_identity_
     assert_eq!(successor.retry_of(), Some(run_id.as_str()));
     assert!(
         successor
-            .metadata
+            .metadata()
             .get("controller_runtime_recovery")
             .is_none(),
         "{successor:#?}"
@@ -490,7 +490,7 @@ fn exercise_historical_runtime_retry(compatible_binary: &str, expected_identity_
         store
             .read_record(&retry_id)
             .expect("inspect successor")
-            .metadata
+            .metadata()
     );
     assert_eq!(
         std::fs::read_to_string(provider_started)

@@ -5623,7 +5623,7 @@ mod tests {
                     .run_id,
                 relaunch_id
             );
-            assert_eq!(relaunch.metadata["recovered_from"]["run_id"], cook_id);
+            assert_eq!(relaunch.metadata()["recovered_from"]["run_id"], cook_id);
             assert_eq!(
                 relaunch.state(),
                 homeboy_lifecycle_contract::RunExecutionState::Queued
@@ -5671,7 +5671,7 @@ mod tests {
                 "state": state, "submitted_at": "2026-01-01T00:00:00Z", "plan_path": "/plan",
             }))
             .expect("record");
-        record.metadata = metadata;
+        *record.metadata_for_test() = metadata;
         record
     }
 
@@ -6026,7 +6026,7 @@ mod tests {
                 requeued.state(),
                 homeboy_lifecycle_contract::RunExecutionState::Queued
             );
-            assert_eq!(requeued.metadata["recovered_from"]["run_id"], cook_id);
+            assert_eq!(requeued.metadata()["recovered_from"]["run_id"], cook_id);
             assert_eq!(
                 serde_json::to_value(requeued.unmaterialized_admission()).unwrap()["binding"]
                     ["notification"],

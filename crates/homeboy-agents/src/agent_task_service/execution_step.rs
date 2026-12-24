@@ -1615,9 +1615,7 @@ pub fn execute_execution_step_reported(
             // The internal adapter runs the parsed Cook in-process, without
             // the normal CLI notification binding. Use the admitted route so
             // failures and attempts created during replay reach the requester.
-            let route = homeboy_core::notification_route::NotificationRoute::from_metadata(
-                &record.metadata,
-            );
+            let route = record.notification_route();
             homeboy_core::notification_route::with_current(route, || {
                 transport.admission_reported(argv, intent.runner.clone())
             })?
@@ -1968,7 +1966,7 @@ mod input_tests {
             "state": "succeeded", "submitted_at": "2026-01-01T00:00:00Z", "plan_path": "/plan",
         }))
         .unwrap();
-        record.metadata = json!({});
+        *record.metadata_for_test() = json!({});
         let step = record.execution_step_for_test();
         step.scheduling = Some(crate::agent_task_lifecycle::ExecutionScheduling {
             current_intent_id: Some("intent-1".into()),

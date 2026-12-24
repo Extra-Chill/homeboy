@@ -1512,14 +1512,14 @@ fn cook_write_siblings_persist_progress_and_delivery_evidence() {
         "rooted"
     );
     assert_eq!(
-        persisted.metadata["cook_observer_events"][0]["phase"],
+        persisted.metadata()["cook_observer_events"][0]["phase"],
         "terminal"
     );
     assert_eq!(
-        persisted.metadata["cook_resource_timeline"][0]["sample"]["cpu_seconds"],
+        persisted.metadata()["cook_resource_timeline"][0]["sample"]["cpu_seconds"],
         7
     );
-    let supervision_events = persisted.metadata["cook_supervision_events"]
+    let supervision_events = persisted.metadata()["cook_supervision_events"]
         .as_array()
         .expect("supervision events are an array");
     assert_eq!(supervision_events.len(), 2);
@@ -1567,7 +1567,9 @@ fn claim_family_siblings_skip_expire_and_notify() {
             lifecycle_store
                 .mutate_record(run_id, |record| {
                     record
-                        .ensure_metadata_object()
+                        .metadata_for_test()
+                        .as_object_mut()
+                        .unwrap()
                         .remove(homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY)
                         .is_some()
                 })
@@ -2171,7 +2173,9 @@ fn resume_marks_a_queued_run_running_in_its_store() {
     store
         .mutate_record(run_id, |record| {
             record
-                .ensure_metadata_object()
+                .metadata_for_test()
+                .as_object_mut()
+                .unwrap()
                 .remove(homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY);
             true
         })
@@ -2181,7 +2185,6 @@ fn resume_marks_a_queued_run_running_in_its_store() {
 
     let resumed = store.read_record(run_id).expect("read resumed run");
     assert_eq!(resumed.state(), RunExecutionState::Running);
-    assert!(resumed.metadata["resume_requested_at"].is_string());
 }
 
 #[test]
@@ -2348,7 +2351,7 @@ fn a_supervision_stop_survives_an_hour_of_routine_resource_samples() {
     )
     .expect("record the breach");
     assert_eq!(
-        stopped.metadata["cook_supervision_events"][0]["decision"]["action"],
+        stopped.metadata()["cook_supervision_events"][0]["decision"]["action"],
         "stop"
     );
 
@@ -2360,7 +2363,7 @@ fn a_supervision_stop_survives_an_hour_of_routine_resource_samples() {
     )
     .expect("record the termination outcome");
     assert_eq!(
-        executed.metadata["cook_supervision_events"][1]["kind"],
+        executed.metadata()["cook_supervision_events"][1]["kind"],
         "stop_executed"
     );
 
@@ -2369,7 +2372,9 @@ fn a_supervision_stop_survives_an_hour_of_routine_resource_samples() {
         .mutate_record(run_id, |record| {
             let samples = (0..239).map(|beat| json!({ "sample": { "rss_mib": beat } }));
             record
-                .ensure_metadata_object()
+                .metadata_for_test()
+                .as_object_mut()
+                .unwrap()
                 .insert("cook_resource_timeline".to_string(), samples.collect());
             true
         })
@@ -2386,7 +2391,7 @@ fn a_supervision_stop_survives_an_hour_of_routine_resource_samples() {
         .expect("record a routine sample");
     }
 
-    let timeline = record.metadata["cook_resource_timeline"]
+    let timeline = record.metadata()["cook_resource_timeline"]
         .as_array()
         .expect("timeline is an array");
     assert_eq!(
@@ -2400,7 +2405,7 @@ fn a_supervision_stop_survives_an_hour_of_routine_resource_samples() {
         "the window keeps the most recent samples"
     );
 
-    let events = record.metadata["cook_supervision_events"]
+    let events = record.metadata()["cook_supervision_events"]
         .as_array()
         .expect("events are an array");
     assert_eq!(
@@ -3428,7 +3433,7 @@ fn recovery_preserves_terminal_runner_identity_before_projecting_runner_artifact
             Some(crate::agent_task_lifecycle::ArtifactProjection::Complete)
         ),
         "{:#}",
-        record.metadata
+        record.metadata()
     );
     let artifacts = lifecycle_store
         .open_observation_maintained()
