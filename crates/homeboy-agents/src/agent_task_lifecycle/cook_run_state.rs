@@ -250,7 +250,10 @@ pub(crate) fn classify_liveness(
     now: chrono::DateTime<chrono::Utc>,
     live: &SupervisorJobs,
 ) -> AgentTaskLiveness {
-    if record.owner_process_is_running()
+    let runner = record
+        .run_owner(RunOwnerRole::Runner)
+        .map(StoredRunOwner::liveness);
+    if runner == Some(OwnerLiveness::Live)
         || crate::agent_task_service::live_cook_continuation(record).is_some()
         || record.has_live_execution_step_owner()
         || live.has_live_supervisor(record)
@@ -286,13 +289,10 @@ pub(crate) fn classify_liveness(
         return AgentTaskLiveness::Active;
     }
 
-    match record
-        .run_owner(RunOwnerRole::Runner)
-        .map(StoredRunOwner::liveness)
-    {
-        Some(OwnerLiveness::Live) => return AgentTaskLiveness::Active,
+    // A live runner already returned above.
+    match runner {
         Some(OwnerLiveness::Unverifiable) => return AgentTaskLiveness::Unreconciled,
-        Some(OwnerLiveness::Dead) => return AgentTaskLiveness::Stale,
+        Some(_) => return AgentTaskLiveness::Stale,
         None => {}
     }
 
@@ -323,6 +323,9 @@ fn durable_queued_retry_is_live(record: &AgentTaskRunRecord) -> bool {
     record.state() == homeboy_lifecycle_contract::RunExecutionState::Queued
         && record.retry_of().is_some()
 }
+
+/// The step label of a run whose execution waits on admission.
+pub(crate) const ADMISSION_PHASE: &str = "admission";
 
 /// Where one Cook run is in its lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -804,6 +807,9 @@ pub struct CookRunState {
     /// The recorded controller process is still alive, even after execution
     /// ended, so the run can still be cancelled. A live gate owner counts.
     pub live_owner: bool,
+    /// A live process holds the run's continuation claim.
+    #[serde(skip)]
+    pub(crate) live_continuation: bool,
     /// A gate phase still owned by a live, heartbeating process (#19108).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_gate: Option<LiveGateOwner>,
@@ -940,6 +946,7 @@ impl CookRunState {
                 || record.owner_process_is_running()
                 || live_gate.is_some()
                 || live_publication.is_some(),
+            live_continuation,
             live_gate,
             reverifying,
             live_publication,
@@ -1057,6 +1064,90 @@ impl CookRunState {
     pub fn with_cook_index_fence(mut self, fenced: bool) -> Self {
         self.fenced |= fenced;
         self
+    }
+
+    /// The mission fence ended this run: nothing continues it and it left no
+    /// candidate to recover.
+    pub(crate) fn cancelled_by_fence(&self) -> bool {
+        self.fenced
+            && !self.live_continuation
+            && !self.allows(homeboy_control_plane_contract::ControlPlaneAction::Recover)
+    }
+
+    /// The phase `record`'s public run resource reports, or `None` when it
+    /// reads as stale. A Cook reports its own phase: `recover` acts on a Cook
+    /// whose owner is gone, and a step owner does not replace its outcome
+    /// (#19398). Any other run is only as live as its owner.
+    pub(crate) fn resource_phase(&self, record: &AgentTaskRunRecord) -> Option<CookRunPhase> {
+        if record.cook_id().is_some() {
+            return Some(self.phase);
+        }
+        if record.has_live_execution_step_owner()
+            || (self.phase == CookRunPhase::CandidateRecoverable && self.live_owner)
+        {
+            return Some(CookRunPhase::Running);
+        }
+        (!record.is_stale_running()).then_some(self.phase)
+    }
+
+    /// The step `record` is at, as its public run resource names it.
+    pub(crate) fn step_label<'r>(&self, record: &'r AgentTaskRunRecord) -> Option<&'r str> {
+        let runner = record.runner_phase();
+        // Terminal durable failures outrank stale staging/progress and owner hints.
+        match record.state() {
+            RunExecutionState::Failed | RunExecutionState::PartialFailure => {
+                let unstarted = runner.failure().is_object() && !record.has_cook_agent_progress();
+                return Some(if unstarted {
+                    "pre_execution_failure"
+                } else {
+                    "failed"
+                });
+            }
+            RunExecutionState::CandidateRecoverable
+                if self.recoverable && runner.transport_follow_up_failure.is_some() =>
+            {
+                return Some("candidate_recoverable");
+            }
+            _ => {}
+        }
+        if record.is_controller_pre_provider_phase() && record.is_materializing_source() {
+            return Some("source_materialization");
+        }
+        // A queued execution step, or one parked in `pending_resource_admission`,
+        // is waiting on admission, not running gates (#18638).
+        let live_step = record.has_live_execution_step_owner();
+        let parked = !self.terminal
+            && record.execution_scheduling().is_some_and(|scheduling| {
+                homeboy_core::pending_admission::PendingAdmission::is_pending(
+                    scheduling.admission_wait(),
+                )
+            });
+        if parked || (live_step && record.state() == RunExecutionState::Queued) {
+            return Some(ADMISSION_PHASE);
+        }
+        if live_step {
+            return Some("promotion_gates");
+        }
+        if record.state() == RunExecutionState::Running
+            && record.running_provider_execution().is_some()
+        {
+            return Some("provider_execution");
+        }
+        if let Some(progress) = record
+            .promotion_progress()
+            .filter(|_| record.owner_process_is_running())
+        {
+            return Some(&progress.phase);
+        }
+        let named = |value: &&str| !value.trim().is_empty();
+        record
+            .cook_progress_phase()
+            .filter(named)
+            .or_else(|| {
+                let adoption = record.candidate_adoption()?;
+                Some(adoption.phase.as_str()).filter(|phase| !phase.is_empty())
+            })
+            .or_else(|| runner.phase.as_deref().filter(named))
     }
 
     pub fn allows_regate(&self) -> bool {
@@ -1299,6 +1390,7 @@ mod tests {
             recoverable: phase == P::CandidateRecoverable,
             fenced,
             live_owner,
+            live_continuation: false,
             live_gate: None,
             reverifying: None,
             live_publication: None,
