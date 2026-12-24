@@ -1794,10 +1794,8 @@ mod admission_tests {
             r#"{"id": "lab-local", "kind": "local"}"#,
         )
         .expect("write runner config");
-        let old_forward = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let replaced_forward = old_forward.local_addr().expect("loopback address");
+        let replaced_forward = crate::test_support::RefusedEndpoint::reserve();
         let daemon = tiny_http::Server::http("127.0.0.1:0").expect("replacement daemon");
-        drop(old_forward);
         let current_url = format!("http://{}", daemon.server_addr());
         let job_id = uuid::Uuid::new_v4();
         let server = std::thread::spawn(move || {
@@ -1835,7 +1833,7 @@ mod admission_tests {
             || {
                 attempts += 1;
                 let (url, lease) = if attempts == 1 {
-                    (format!("http://{replaced_forward}"), "lease-a")
+                    (replaced_forward.url(), "lease-a")
                 } else {
                     (current_url.clone(), "lease-b")
                 };
