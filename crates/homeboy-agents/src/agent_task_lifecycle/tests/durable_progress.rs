@@ -128,9 +128,9 @@ fn lab_handoff_replayed_transport_snapshot_has_content_scoped_events() {
         .unwrap();
     for (timestamp, phase) in [(1000, "pressure_wait"), (2000, "lab_handoff")] {
         store
-            .mutate_record(run_id, |record| {
+            .advance_runner_phase(run_id, |record, write| {
                 record.observe_runner_job_events(
-                    &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                    write,
                     &[homeboy_core::api_jobs::JobEvent {
                         job_id: uuid::Uuid::from_u128(1),
                         sequence: 1,

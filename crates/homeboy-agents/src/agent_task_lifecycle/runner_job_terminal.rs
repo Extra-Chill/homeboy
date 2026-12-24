@@ -40,7 +40,7 @@ impl AgentTaskRunRecord {
     }
 
     /// Compact the result without replaying events already observed.
-    pub(crate) fn compact_runner_job_result(&mut self) {
+    pub(crate) fn compact_runner_job_result(&mut self, _: &SealedWrite) {
         if let Some(terminal) = &mut self.runner_job_terminal {
             terminal.compact_result();
         }

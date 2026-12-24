@@ -4253,11 +4253,8 @@ fn append_runner_progress_events(store: &AgentTaskLifecycleStore, run_id: &str, 
         })
         .collect::<Vec<_>>();
     store
-        .mutate_record(run_id, |record| {
-            record.observe_runner_job_events(
-                &crate::agent_task_lifecycle::SealedWrite::for_test(),
-                &events,
-            );
+        .advance_runner_phase(run_id, |record, write| {
+            record.observe_runner_job_events(write, &events);
             true
         })
         .expect("runner progress events appended");

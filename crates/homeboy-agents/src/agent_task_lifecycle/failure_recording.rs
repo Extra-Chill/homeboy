@@ -1310,11 +1310,11 @@ pub fn record_remote_dispatch_failure(
             .controller_record_mut(write)
             .remote_command
             .clone_from(&failure.remote_command);
+        record.set_remote_workspace(write, failure.remote_workspace);
+        record.set_remote_run_id(write, &remote_run_id);
         true
     };
     lifecycle_store.prepare_transition(&mut record, annotate);
-    record.set_remote_workspace(failure.remote_workspace);
-    record.set_remote_run_id(&remote_run_id);
 
     if aggregate
         .outcomes
@@ -1358,8 +1358,6 @@ pub fn record_remote_dispatch_failure(
                         Some(failure.identity.runner_id),
                         job_id.as_deref(),
                     );
-                    stored.set_remote_workspace(failure.remote_workspace);
-                    stored.set_remote_run_id(&remote_run_id);
                     annotate(stored, write);
                     true
                 },

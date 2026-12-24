@@ -2842,7 +2842,7 @@ fn claim_lifecycle_record(
     let deadline = claimed_continuation_deadline_seconds(&recipes, cook_id, run_id);
     let claim_identity = format!("{}-{}", std::process::id(), Uuid::new_v4());
     let mut claimed = false;
-    lifecycle_store.advance_cook_continuation(run_id, |record, continuation, _| {
+    lifecycle_store.advance_cook_continuation(run_id, |record, continuation, write| {
         claimed = update_continuation_work(continuation, |work| {
             if work.cook_id != cook_id || !continuation_claimable(Some(work), foreign_driver) {
                 return false;
@@ -2861,7 +2861,7 @@ fn claim_lifecycle_record(
             true
         });
         if claimed {
-            record.set_cook_continuation_deadline_seconds(deadline);
+            record.set_cook_continuation_deadline_seconds(write, deadline);
         }
         claimed
     })?;
@@ -3147,7 +3147,7 @@ pub fn claim_continuation_for_recovery_and_clear_failure_in_store(
             true
         });
         if rearmed {
-            record.set_cook_continuation_deadline_seconds(deadline);
+            record.set_cook_continuation_deadline_seconds(write, deadline);
             if record.controller_failure().is_some() {
                 record.controller_record_mut(write).failure = None;
             }

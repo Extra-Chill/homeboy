@@ -245,7 +245,7 @@ pub(crate) fn record_lab_offload_phase_with_submission_in_store(
             record.updated_at = Some(now_timestamp());
             let phase_started_at = record.updated_at.clone().unwrap_or_else(now_timestamp);
             if let Some(workspace) = input.remote_workspace {
-                record.set_remote_workspace(workspace);
+                record.set_remote_workspace(write, workspace);
             }
             enter_lab_offload_phase(
                 lifecycle_store,
@@ -318,7 +318,7 @@ pub fn record_local_lab_identity_fallback(
                 "Lab identity drift returned the attempt to controller-local execution",
             );
             record.provider_execution_mut(write).state = Some(ProviderState::Pending);
-            record.clear_runner_transport();
+            record.clear_runner_transport(write);
             record.release_run_owner(write, RunOwnerRole::LabAdmission);
             Ok(())
         },
@@ -746,8 +746,8 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
                     .to_owned(),
             );
             record.set_runner_binding(write, None, None);
-            record.clear_runner_transport();
-            record.set_remote_workspace(input.remote_workspace);
+            record.clear_runner_transport(write);
+            record.set_remote_workspace(write, input.remote_workspace);
             record.release_run_owner(write, RunOwnerRole::LabAdmission);
             Ok(())
         },
@@ -894,7 +894,7 @@ fn record_lab_offload_proxy_in_store(
             stored.plan_path.clone_from(&record.plan_path);
             stored.set_runner_binding(write, Some(runner_id), None);
             if remote_workspace != "pending" {
-                stored.set_remote_workspace(remote_workspace);
+                stored.set_remote_workspace(write, remote_workspace);
             }
             stored.runner_observation_mut().execution = Some(
                 homeboy_core::runner_execution_envelope::RunnerExecutionRecord::planned(

@@ -952,27 +952,29 @@ pub(crate) fn project_persisted_terminal_runner_events_in_store(
         if matches_committed_runner_aggregate(lifecycle_store, &record.run_id, &aggregate) {
             // Older records can still carry a full result after projection.
             // Recheck both the revision and aggregate under the store lock.
-            if let Some(compacted) = lifecycle_store.mutate_record(&record.run_id, |stored| {
-                if stored.revision != record.revision
-                    || !matches_committed_runner_aggregate(
-                        lifecycle_store,
-                        &stored.run_id,
-                        &aggregate,
-                    )
-                {
-                    return false;
-                }
-                stored.compact_runner_job_result();
-                true
-            })? {
+            if let Some(compacted) =
+                lifecycle_store.advance_runner_phase(&record.run_id, |stored, write| {
+                    if stored.revision != record.revision
+                        || !matches_committed_runner_aggregate(
+                            lifecycle_store,
+                            &stored.run_id,
+                            &aggregate,
+                        )
+                    {
+                        return false;
+                    }
+                    stored.compact_runner_job_result(write);
+                    true
+                })?
+            {
                 *record = compacted;
             }
             return Ok(false);
         }
         let projection_plan = aggregate_projection_plan_from_outcomes(&aggregate);
         record.verify_lab_placement_outcome()?;
-        record.compact_runner_job_result();
         lifecycle_store.prepare_transition(record, |record, write| {
+            record.compact_runner_job_result(write);
             record.runner_phase_mut(write).terminal_transport_recovery =
                 Some(json!("persisted_runner_job_events"));
         });
