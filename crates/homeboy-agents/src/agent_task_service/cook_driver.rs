@@ -264,7 +264,7 @@ impl CookService {
             )?;
         }
         if runtime.operator_continue_route {
-            authorize_cook_continue_route(runtime.lifecycle_store, cook_id, run_id)?;
+            agent_task_lifecycle::exact_record_in_store(runtime.lifecycle_store, run_id)?;
         }
         Self::run(request, runtime)
     }

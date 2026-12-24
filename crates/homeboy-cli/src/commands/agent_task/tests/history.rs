@@ -35,7 +35,7 @@ fn persist_cook_run(
             } else if key == "cook_delivery" {
                 record.set_cook_delivery_for_test(value.clone());
             } else {
-                record.metadata[key] = value.clone();
+                record.metadata_for_test()[key] = value.clone();
             }
         }
         record.candidate = candidate_sha.map(|sha| AgentTaskCandidate {

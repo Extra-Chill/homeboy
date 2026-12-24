@@ -881,9 +881,7 @@ fn cancel_resolved_run_in_store(
         .map_err(Error::internal_unexpected)?;
     if service_cleanup != serde_json::json!({ "transport": "local", "services": [] }) {
         record = annotate_stored_record(lifecycle_store, &record.run_id, |stored| {
-            stored
-                .ensure_metadata_object()
-                .insert("managed_service_cleanup".to_string(), service_cleanup);
+            stored.annotate(RunAnnotation::ManagedServiceCleanup, service_cleanup);
         })?;
     }
     if record
@@ -1980,7 +1978,7 @@ mod tests {
                     .rewrite_record_for_test(id, |record| {
                         set_run_state(record, state);
                         record.set_cook_id_for_test(cook);
-                        record.metadata["candidate_evidence"] = json!("preserved");
+                        record.metadata_for_test()["candidate_evidence"] = json!("preserved");
                         true
                     })
                     .unwrap();
@@ -1989,7 +1987,7 @@ mod tests {
 
             let candidate = store.read_record("preserve-candidate-attempt-1").unwrap();
             assert_eq!(candidate.state(), RunExecutionState::CandidateRecoverable);
-            assert_eq!(candidate.metadata["candidate_evidence"], "preserved");
+            assert_eq!(candidate.metadata()["candidate_evidence"], "preserved");
             let fence = cook_cancellation_fence(&store, &candidate).expect("index fence");
             assert_eq!(fence["reason"], "workflow Cook step cancelled");
             let state = CookRunState::of(&candidate).with_cook_index_fence(true);

@@ -350,7 +350,7 @@ mod tests {
         let plan = crate::commands::agent_task::tests::support::test_plan();
         homeboy::agents::agent_task_lifecycle::submit_plan(&plan, Some(run_id)).unwrap();
         homeboy::agents::agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata = metadata.clone();
+            *record.metadata_for_test() = metadata.clone();
             record.materialization_for_test().source_checkout = checkout.as_str().map(|path| {
                 homeboy::agents::agent_task_lifecycle::SourceCheckout::at_path_for_test(path)
             });

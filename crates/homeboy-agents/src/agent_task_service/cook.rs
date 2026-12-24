@@ -1100,27 +1100,6 @@ pub struct CookFinalization {
     pub protected_branches: Vec<String>,
 }
 
-pub(super) const COOK_CONTINUE_ROUTE_SCHEMA: &str = "homeboy/agent-task-cook-continue-route/v1";
-
-/// Record that the Cook continuation lifecycle route (`agent-task recover`) selected this exact attempt.
-/// This is durable route authority, not caller-controlled plan metadata.
-pub(super) fn authorize_cook_continue_route(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    cook_id: &str,
-    run_id: &str,
-) -> Result<()> {
-    agent_task_lifecycle::exact_record_in_store(lifecycle_store, run_id)?;
-    lifecycle_store.record_metadata_value(
-        run_id,
-        "cook_continue_route",
-        serde_json::json!({
-            "schema": COOK_CONTINUE_ROUTE_SCHEMA,
-            "cook_id": cook_id,
-            "run_id": run_id,
-        }),
-    )
-}
-
 /// A Cook outcome.
 ///
 /// `Serialize` is written by hand so the derived completion projection is
@@ -1570,31 +1549,6 @@ pub fn preflight_cook_materialization_capacity(
         "Cook controller scratch and workspace materialization",
         homeboy_core::capacity::CapacityReserve::configured(),
     ))
-}
-
-/// Record an advisory-only disk-pressure observation alongside the orchestration
-/// state, naming the reclaim routes an operator can run before the next
-/// capacity reserve refuses admission.
-pub(super) fn record_cook_disk_pressure_advisory(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    preflight: &homeboy_core::capacity::CapacityPreflight,
-) -> Result<()> {
-    let advisory = serde_json::json!({
-        "schema": "homeboy/cook-disk-pressure-advisory/v1",
-        "subject": preflight.subject,
-        "status": preflight.status,
-        "available_bytes": preflight.available_bytes,
-        "available_inodes": preflight.available_inodes,
-        "reserve_bytes": preflight.reserve_bytes,
-        "reserve_inodes": preflight.reserve_inodes,
-        "warning": preflight.warning,
-        "reclaim_actions": [
-            "homeboy worktree reclaim --apply",
-            "homeboy cleanup --apply",
-        ],
-    });
-    lifecycle_store.record_metadata_value(run_id, "cook_workspace_disk_pressure_advisory", advisory)
 }
 
 /// Reviewers re-run a Cook's visible gates, so at least one `--verify` gate

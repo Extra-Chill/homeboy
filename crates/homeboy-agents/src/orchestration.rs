@@ -5887,8 +5887,8 @@ fn owner(record: &AgentTaskRunRecord) -> ControlPlaneOwner {
 
 fn runtime(record: &AgentTaskRunRecord) -> Option<ControlPlaneRuntime> {
     record
-        .metadata
-        .pointer("/controller_runtime/originating/build_identity")
+        .annotation(crate::agent_task_lifecycle::RunAnnotation::ControllerRuntime)?
+        .pointer("/originating/build_identity")
         .and_then(|value| value.as_str())
         .filter(|value| !value.trim().is_empty())
         .map(|value| ControlPlaneRuntime {
@@ -5950,13 +5950,10 @@ fn executed_provider_model(record: &AgentTaskRunRecord) -> Option<String> {
         .rev()
         .find_map(|entry| entry.model.as_deref().and_then(non_empty))
         .or_else(|| {
-            record.provider_handles.iter().find_map(|handle| {
-                handle
-                    .metadata
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .and_then(non_empty)
-            })
+            record
+                .provider_handles
+                .iter()
+                .find_map(|handle| handle.model().and_then(non_empty))
         })
 }
 
@@ -9063,11 +9060,11 @@ mod tests {
         with_isolated_home(|_| {
             let store = AgentTaskLifecycleStore::from_environment().expect("store");
             let mut run = record(AGENT_TASK_RUN);
-            run.metadata["automatic_artifact_retention"] = json!({
+            run.metadata_for_test()["automatic_artifact_retention"] = json!({
                 "worktree_count": 2,
                 "worktrees": ["/private/unrelated-one", "/private/unrelated-two"],
             });
-            run.metadata["automatic_artifact_retention_inaccessible_roots"] = json!({
+            run.metadata_for_test()["automatic_artifact_retention_inaccessible_roots"] = json!({
                 "worktrees": ["/private/inaccessible"],
             });
             store.write_record(&run).expect("record");
@@ -10095,7 +10092,7 @@ mod tests {
             let store = AgentTaskLifecycleStore::from_environment().unwrap();
             let mut candidate = record(AGENT_TASK_RUN);
             candidate.set_state_for_test(RunExecutionState::Running);
-            candidate.metadata = json!({});
+            *candidate.metadata_for_test() = json!({});
             candidate.artifact_refs.clear();
             candidate.provider_handles.clear();
             store.write_record(&candidate).unwrap();
@@ -10186,7 +10183,7 @@ mod tests {
             let store = AgentTaskLifecycleStore::from_environment().expect("store");
             let mut terminal = record(AGENT_TASK_RUN);
             terminal.set_state_for_test(RunExecutionState::Running);
-            terminal.metadata = json!({});
+            *terminal.metadata_for_test() = json!({});
             terminal.artifact_refs.clear();
             terminal.provider_handles.clear();
             store.write_record(&terminal).expect("record");
@@ -10261,7 +10258,7 @@ mod tests {
             stranded.set_state_for_test(RunExecutionState::CandidateRecoverable);
             stranded.artifact_refs.clear();
             stranded.provider_handles.clear();
-            stranded.metadata = json!({});
+            *stranded.metadata_for_test() = json!({});
             stranded.set_cook_id_for_test("cook-15668");
             store.write_record(&stranded).expect("record");
             store
@@ -11059,7 +11056,7 @@ mod tests {
         failed.controller_record_for_test().failure = None;
         let rss_bytes: u64 = 13_173_456_896;
         let rss_limit_bytes: u64 = 17_179_869_184;
-        failed.metadata["runner_failure_diagnostics"] = json!({
+        failed.metadata_for_test()["runner_failure_diagnostics"] = json!({
             "exit_code": 1,
             "metrics": {
                 "guard_violation": {

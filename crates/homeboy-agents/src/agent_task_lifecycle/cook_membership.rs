@@ -37,7 +37,7 @@ mod tests {
                 "plan".to_string(),
                 at.clone(),
             );
-            record.metadata = json!({});
+            *record.metadata_for_test() = json!({});
             record.set_state_for_test(state);
             record.updated_at = Some(at);
             store.write_record(&record).unwrap();
@@ -88,8 +88,8 @@ mod tests {
         };
         assert_cooks_resolve();
         let published = store.read_record("published-run").unwrap();
-        assert!(published.metadata.get("cook_id").is_none());
-        assert!(published.metadata.get("cook_attempt").is_none());
+        assert!(published.metadata().get("cook_id").is_none());
+        assert!(published.metadata().get("cook_attempt").is_none());
         // A process still running the old binary finds its Cook by these keys.
         assert_eq!(metadata("running-run")["cook_id"], "running-cook");
         assert_eq!(raw("plain-run"), before[1]);

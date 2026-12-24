@@ -63,7 +63,7 @@ fn foreign_worktree_never_becomes_controller_executable_provenance() {
         homeboy::agents::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots())
             .read_record("foreign-runtime-provenance")
             .expect("durable lifecycle record for the recorded run");
-    let runtime = &record.metadata["controller_runtime"];
+    let runtime = &record.metadata()["controller_runtime"];
     assert_eq!(
         runtime["originating"]["build_identity"],
         homeboy_core::build_identity::current().display

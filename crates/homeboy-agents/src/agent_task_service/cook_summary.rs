@@ -14,7 +14,7 @@ use super::cook_delivery::gate_name;
 use super::CookDelivery;
 use crate::agent_task_gate::AgentTaskGateStatus;
 use crate::agent_task_lifecycle::{
-    legal_actions, AgentTaskLifecycleStore, AgentTaskRunRecord, CookRunState,
+    legal_actions, AgentTaskLifecycleStore, AgentTaskRunRecord, CookRunState, RunAnnotation,
 };
 
 /// Project `record` into the stable Cook summary, with one accounting line
@@ -114,10 +114,6 @@ fn cook_attempt_records(
         .collect()
 }
 
-/// Run-record metadata key holding the agent's own reason for an attempt that
-/// produced no candidate (#18916).
-pub(crate) const NO_CHANGE_REASON_KEY: &str = "agent_no_change_reason";
-
 /// Longest no-change reason, in characters, an attempt line carries.
 const ATTEMPT_REASON_LIMIT: usize = 160;
 
@@ -183,8 +179,7 @@ fn attempt_line(attempt: u32, record: &AgentTaskRunRecord, latest: bool) -> Stri
     let reason = (sha == "none")
         .then(|| {
             record
-                .metadata
-                .get(NO_CHANGE_REASON_KEY)
+                .annotation(RunAnnotation::AgentNoChangeReason)
                 .and_then(Value::as_str)
                 .and_then(bounded_attempt_reason)
         })

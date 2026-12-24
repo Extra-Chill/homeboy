@@ -710,7 +710,7 @@ mod tests {
                     .run_id,
                 relaunch_id
             );
-            assert_eq!(relaunch.metadata["recovered_from"]["run_id"], cook_id);
+            assert_eq!(relaunch.metadata()["recovered_from"]["run_id"], cook_id);
             // The relaunch admits the same request: its admission inputs equal
             // the source's except for the run identity.
             let without_run_id = |record: &agent_task_lifecycle::AgentTaskRunRecord, id: &str| {
@@ -887,7 +887,7 @@ mod tests {
                     }))
                     .unwrap(),
                 ));
-                record.metadata = serde_json::json!({ "cook_id": "cook-gate-replace" });
+                *record.metadata_for_test() = serde_json::json!({ "cook_id": "cook-gate-replace" });
                 homeboy::agents::agent_task_service::set_cook_delivery_artifact_for_test(
                     record.cook_delivery_for_test(),
                     "/promotion",

@@ -559,7 +559,7 @@ mod tests {
             store.controller_plan_path(&run_id).display().to_string(),
             "2026-11-21T00:00:00Z".to_string(),
         );
-        record.metadata = json!({ "cook_id": cook_id });
+        *record.metadata_for_test() = json!({ "cook_id": cook_id });
         record.set_cook_delivery_for_test(
             json!({"artifacts": {"promotion": {"deterministic_gates": gates}}}),
         );
@@ -754,7 +754,7 @@ mod tests {
             );
             let now = chrono::Utc::now();
             let started = now - chrono::Duration::minutes(25);
-            record.metadata = json!({ "cook_id": cook });
+            *record.metadata_for_test() = json!({ "cook_id": cook });
             record.set_provider_execution_for_test(
                 crate::agent_task_lifecycle::ProviderExecutionState::Running,
             );

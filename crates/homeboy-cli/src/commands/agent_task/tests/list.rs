@@ -17,7 +17,7 @@ fn persist_run(run_id: &str, repo: &str, task_url: &str, minutes_ago: i64, metad
         record.set_state_for_test(RunExecutionState::Running);
         record.lifecycle.execution.state = RunExecutionState::Running.into();
         for (key, value) in metadata.as_object().into_iter().flatten() {
-            record.metadata[key] = value.clone();
+            record.metadata_for_test()[key] = value.clone();
         }
     })
     .expect("seed run");

@@ -43,14 +43,6 @@ impl NotificationRouteResolution {
         }
     }
 
-    pub fn insert_into_metadata(&self, metadata: &mut serde_json::Value) {
-        if !metadata.is_object() {
-            *metadata = serde_json::json!({});
-        }
-        metadata[NOTIFICATION_RESOLUTION_METADATA_KEY] =
-            serde_json::to_value(self).expect("notification resolution is serializable");
-    }
-
     pub fn validate(&self) -> bool {
         self.schema == "homeboy/notification-route-resolution/v1"
             && matches!(
@@ -420,18 +412,13 @@ mod tests {
             resolver_transport: Some("example.completed".to_string()),
             missing_context: vec!["CALLER_THREAD_ID".to_string()],
         };
-        let mut metadata = serde_json::json!({"existing": true});
-        resolution.insert_into_metadata(&mut metadata);
         assert_eq!(
-            metadata,
+            serde_json::to_value(resolution).unwrap(),
             serde_json::json!({
-                "existing": true,
-                "notification_resolution": {
-                    "schema": "homeboy/notification-route-resolution/v1",
-                    "classification": "route_less",
-                    "resolver_transport": "example.completed",
-                    "missing_context": ["CALLER_THREAD_ID"]
-                }
+                "schema": "homeboy/notification-route-resolution/v1",
+                "classification": "route_less",
+                "resolver_transport": "example.completed",
+                "missing_context": ["CALLER_THREAD_ID"]
             })
         );
     }

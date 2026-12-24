@@ -6021,7 +6021,7 @@ mod tests {
         store.enqueue_terminal_continuation("cook", "run").unwrap();
         lifecycle
             .mutate_record("run", |record| {
-                record.ensure_metadata_object().insert(
+                record.metadata_for_test().as_object_mut().unwrap().insert(
                     "lifecycle".into(),
                     serde_json::json!({"cleanup": {"status": "completed"}}),
                 );
@@ -7002,7 +7002,7 @@ mod tests {
             .read_record("run")
             .expect("reconstructed record");
         assert_eq!(
-            record.metadata["reconstructed_from_recipe"]["cook_id"],
+            record.metadata()["reconstructed_from_recipe"]["cook_id"],
             "cook"
         );
         assert_eq!(record.cook_id(), Some("cook"));

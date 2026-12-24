@@ -491,8 +491,8 @@ pub struct AgentTaskRunRecord {
     pub workspace_owner_lease: Option<WorkspaceOwnerLease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_claim: Option<WorkspaceClaim>,
-    #[serde(default, skip_serializing_if = "Value::is_null")]
-    pub metadata: Value,
+    #[serde(default, skip_serializing_if = "super::RunAnnotations::is_null")]
+    pub(super) metadata: super::RunAnnotations,
     /// Opt-in self-review evidence for this run's candidate (#19588).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_review: Option<crate::agent_task_self_review::AgentTaskSelfReview>,
@@ -1022,7 +1022,7 @@ impl AgentTaskRunRecord {
             workspace_lifecycle_revision: 0,
             workspace_owner_lease: None,
             workspace_claim: None,
-            metadata: Value::Null,
+            metadata: Default::default(),
             self_review: None,
             candidate: None,
             read_base: RecordReadBase::default(),
@@ -1294,7 +1294,7 @@ impl AgentTaskRunRecord {
                     .as_ref()
                     .and_then(homeboy_runner_contract::find_resource_guard_stop)
             })
-            .or_else(|| homeboy_runner_contract::find_resource_guard_stop(&self.metadata))
+            .or_else(|| homeboy_runner_contract::find_resource_guard_stop(self.metadata()))
     }
 
     pub(crate) fn runner_phase_mut(&mut self, _: &SealedWrite) -> &mut super::RunnerPhase {
@@ -2659,13 +2659,6 @@ impl AgentTaskRunRecord {
     pub(crate) fn is_runner_backed(&self) -> bool {
         self.runner_id().is_some() || self.runner_job_id().is_some()
     }
-
-    pub(crate) fn ensure_metadata_object(&mut self) -> &mut serde_json::Map<String, Value> {
-        if !self.metadata.is_object() {
-            self.metadata = json!({});
-        }
-        self.metadata.as_object_mut().expect("metadata object")
-    }
 }
 
 impl AgentTaskLabHandoff {
@@ -3355,7 +3348,14 @@ pub struct AgentTaskRunProviderHandle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<ControlPlaneState>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
-    pub metadata: Value,
+    pub(super) metadata: Value,
+}
+
+impl AgentTaskRunProviderHandle {
+    /// The model the provider reported for this run.
+    pub(crate) fn model(&self) -> Option<&str> {
+        self.metadata.get("model").and_then(Value::as_str)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

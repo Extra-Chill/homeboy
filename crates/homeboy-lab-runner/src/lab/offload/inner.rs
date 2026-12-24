@@ -3304,7 +3304,7 @@ mod tests {
             assert!(record.runner_id().is_none());
             assert!(record.runner_job_id().is_none());
             assert_eq!(
-                record.metadata["lab_identity_fallback"]["identity_drift"]["mismatch_predicate"],
+                record.metadata()["lab_identity_fallback"]["identity_drift"]["mismatch_predicate"],
                 "active_daemon_control_plane_build_identity != job_command_binary_build_identity"
             );
             assert_eq!(

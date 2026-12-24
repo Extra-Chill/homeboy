@@ -713,12 +713,12 @@ fn submit_plan_persists_queued_status() {
         assert_eq!(record.run_id, "run_a");
         assert_eq!(loaded.state(), RunExecutionState::Queued);
         assert_eq!(
-            loaded.metadata[homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]
+            loaded.metadata()[homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]
                 ["originating"]["build_identity"],
             homeboy_core::build_identity::current().display
         );
         assert!(
-            loaded.metadata["controller_runtime"]["originating"]["pinned_executable"].is_null()
+            loaded.metadata()["controller_runtime"]["originating"]["pinned_executable"].is_null()
         );
         let roots = homeboy_core::paths::PathRoots::from_environment().unwrap();
         assert!(!roots.data().join("controller-runtimes").exists());
@@ -744,10 +744,10 @@ fn submit_plan_persists_safe_route_resolution_without_a_destination() {
         );
 
         assert_eq!(
-            record.metadata["notification_resolution"],
+            record.metadata()["notification_resolution"],
             serde_json::to_value(resolution).unwrap()
         );
-        assert!(record.metadata.get("notification_route").is_none());
+        assert!(record.metadata().get("notification_route").is_none());
         assert!(!serde_json::to_string(&record.metadata)
             .unwrap()
             .contains("opaque-destination"));
@@ -758,7 +758,8 @@ fn submit_plan_persists_safe_route_resolution_without_a_destination() {
 // identity, simulating a run created before a controller/runner upgrade.
 fn stamp_stale_controller_runtime(run_id: &str, stale_identity: &str) {
     rewrite_record_for_test(run_id, |record| {
-        record.metadata[homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY] = json!({
+        record.metadata_for_test()
+            [homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY] = json!({
             "originating": { "build_identity": stale_identity }
         });
     })
@@ -766,7 +767,7 @@ fn stamp_stale_controller_runtime(run_id: &str, stale_identity: &str) {
 }
 
 fn stamped_controller_build(run_id: &str) -> String {
-    reconcile_status(run_id).expect("record loaded").metadata
+    reconcile_status(run_id).expect("record loaded").metadata()
         [homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]["originating"]
         ["build_identity"]
         .as_str()
@@ -983,7 +984,7 @@ fn controller_proxy_is_queued_before_handoff_then_binds_runner_child() {
         running.lab_handoff().map(|handoff| handoff.state),
         Some(AgentTaskLabHandoffState::Accepted)
     );
-    assert!(running.metadata.get("runner_execution_record").is_none());
+    assert!(running.metadata().get("runner_execution_record").is_none());
 }
 
 #[test]
@@ -1274,8 +1275,8 @@ fn accepted_proxy_resume_rejects_a_different_runner_without_rewriting_legacy_pro
     .record;
     assert_eq!(stored.runner_id(), Some("homeboy-lab"));
     assert_eq!(stored.runner_job_id(), Some("job-proxy"));
-    assert!(stored.metadata.get("runner_id").is_none());
-    assert!(stored.metadata.get("runner_execution_record").is_none());
+    assert!(stored.metadata().get("runner_id").is_none());
+    assert!(stored.metadata().get("runner_execution_record").is_none());
 }
 
 #[test]
@@ -1346,7 +1347,7 @@ fn detached_cook_attempt_proxy_advances_after_daemon_acceptance() {
         "runner_handoff",
         "runner_execution_record",
     ] {
-        assert!(accepted.metadata.get(copy).is_none(), "{copy}");
+        assert!(accepted.metadata().get(copy).is_none(), "{copy}");
     }
 }
 
@@ -2293,7 +2294,6 @@ fn cook_index_keeps_repeated_attempts_unique_with_stable_latest_alias() {
     .expect("stable cook id resolves")
     .record;
     assert_eq!(latest.run_id, second_run_id);
-    assert_eq!(latest.metadata["cook_alias"], "cook-issue-6978");
     assert_eq!(
         latest
             .cook_index
@@ -2540,7 +2540,7 @@ fn completed_run_exposes_latest_executor_input_output_and_expectations() {
         vec!["proof_bundle".to_string()]
     );
     assert_eq!(
-        record.metadata["latest_executor_evidence"]["input_ref"]["uri"],
+        evidence.input_ref.uri,
         "homeboy://agent-task/run/run-evidence/plan#task=task-a"
     );
     assert!(artifact_report
