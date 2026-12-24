@@ -550,7 +550,7 @@ fn assert_detached_cook_materializes_attempt(force_pressure: bool) {
     let _running_dispatch = force_pressure.then(|| {
         use homeboy_core::lab_capacity::{gate_weight::GateWeight, LabPriority};
         use homeboy_core::local_gate_admission::{
-            LocalGateClaim, LocalGateQueueObservation, Registry,
+            LocalGateClaim, LocalGateQueueObservation, LocalWorkKind, Registry,
         };
         let permit = Registry::in_data_root(&context.data_dir())
             .unwrap()
@@ -558,6 +558,7 @@ fn assert_detached_cook_materializes_attempt(force_pressure: bool) {
                 owner: "running-local-dispatch".into(),
                 cook_id: "running-local-dispatch".into(),
                 run_id: None,
+                kind: LocalWorkKind::Agent,
                 gate: "provider".into(),
                 priority: LabPriority::Normal,
                 budget: Some(Duration::from_secs(600)),
