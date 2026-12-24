@@ -22,7 +22,7 @@ fn fixture() -> HermeticTestContext {
     ] {
         let run_id = submit_cook(&store, cook_id, repo, task_url);
         store
-            .mutate_record(&run_id, |record| {
+            .rewrite_record_for_test(&run_id, |record| {
                 record.submitted_at = format!("2099-01-0{day}T00:00:00Z");
                 if cook_id == COOK {
                     record.set_state_for_test(RunExecutionState::Succeeded);
@@ -31,18 +31,16 @@ fn fixture() -> HermeticTestContext {
                     record.set_state_for_test(RunExecutionState::Running);
                 }
                 if cook_id == "cook-blocked" {
-                    record.metadata["cook_progress"] = json!({
-                        "phase": "queued_local_pressure",
-                        "activity": {"local_dispatch_wait": {
-                            "pressure": {"load1": 24.74},
-                            "pressure_thresholds": {"load1": 18.0},
-                            "queue_position": 1,
-                            "eta_seconds": 240,
-                            "pressure_holders": [{"run_id": "cook-holder"}]
-                        }}
-                    });
+                    let progress = record.cook_progress_for_test();
+                    progress.phase = "queued_local_pressure".into();
+                    progress.activity = Some(json!({"local_dispatch_wait": {
+                        "pressure": {"load1": 24.74},
+                        "pressure_thresholds": {"load1": 18.0},
+                        "queue_position": 1,
+                        "eta_seconds": 240,
+                        "pressure_holders": [{"run_id": "cook-holder"}]
+                    }}));
                 }
-                true
             })
             .unwrap();
         if cook_id == COOK {
@@ -185,9 +183,8 @@ fn piped_status_prints_the_json_envelope_with_phase_and_wait_reason() {
     let store = AgentTaskLifecycleStore::new(context.path_roots());
     let run_id = submit_cook(&store, "cook-materializing", "epsilon", ISSUE);
     store
-        .mutate_record(&run_id, |record| {
-            record.metadata["cook_progress"] = json!({"phase": "source_materialization"});
-            true
+        .rewrite_record_for_test(&run_id, |record| {
+            record.cook_progress_for_test().phase = "source_materialization".into();
         })
         .unwrap();
     let queued = status("cook-materializing");

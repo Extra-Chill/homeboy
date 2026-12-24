@@ -363,12 +363,13 @@ fn publish_cook_progress(
         event.detail,
         activity_record,
     )?;
-    let progress = &record.metadata["cook_progress"];
-    event.elapsed_ms = progress["elapsed_ms"].as_u64().unwrap_or_default();
-    event.wait_owner = progress["wait_owner"]
-        .as_str()
-        .unwrap_or("cook_controller")
-        .to_string();
+    let progress = record.cook_progress();
+    event.elapsed_ms = progress
+        .and_then(|progress| progress.elapsed_ms)
+        .unwrap_or_default();
+    event.wait_owner = progress
+        .and_then(|progress| progress.wait_owner.clone())
+        .unwrap_or_else(|| "cook_controller".to_string());
     let run_id = event.run_id;
     let phase = event.phase;
     if let Some(observer) = observer {
@@ -1403,12 +1404,7 @@ pub fn live_owner_continuation_denial(
     let phase = record
         .promotion_progress()
         .map(|progress| progress.phase.as_str())
-        .or_else(|| {
-            record
-                .metadata
-                .pointer("/cook_progress/phase")
-                .and_then(Value::as_str)
-        })
+        .or_else(|| record.cook_progress_phase())
         .or_else(|| {
             record.metadata["provider_executions"]
                 .as_array()
@@ -1526,12 +1522,7 @@ pub fn cook_continuation_owner_denial(
     let phase = record
         .promotion_progress()
         .map(|progress| progress.phase.as_str())
-        .or_else(|| {
-            record
-                .metadata
-                .pointer("/cook_progress/phase")
-                .and_then(Value::as_str)
-        })
+        .or_else(|| record.cook_progress_phase())
         .unwrap_or("cook_driver");
     let mut error = Error::validation_invalid_argument(
         "cook_continuation",

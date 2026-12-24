@@ -5695,10 +5695,9 @@ mod tests {
     fn status_and_recover_agree_on_terminal_candidate_actions() {
         let mut record = lifecycle_record(
             homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
-            serde_json::json!({
-                "cook_progress": { "phase": "terminal" },
-            }),
+            serde_json::json!({}),
         );
+        record.cook_progress_for_test().phase = "terminal".into();
         record.set_cook_id_for_test("cook-17976");
         record.set_runner_binding_for_test(Some("homeboy-lab"), Some("job-17976"));
         let state = agent_task_lifecycle::CookRunState::of(&record);
@@ -5763,10 +5762,9 @@ mod tests {
     fn regression_17384_transport_retry_candidate_is_recoverable_everywhere() {
         let mut record = lifecycle_record(
             homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
-            serde_json::json!({
-                "cook_progress": { "phase": "terminal" },
-            }),
+            serde_json::json!({}),
         );
+        record.cook_progress_for_test().phase = "terminal".into();
         record.set_cook_id_for_test("cook-17384");
         let phase = record.runner_phase_for_test();
         phase.kind = Some(crate::agent_task_lifecycle::LabRecordKind::LabOffloadControllerProxy);

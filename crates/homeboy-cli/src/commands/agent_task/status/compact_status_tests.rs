@@ -338,10 +338,7 @@ fn pre_provider_wait_does_not_replace_a_more_specific_waiting_for() {
         "/plan".to_string(),
         chrono::Utc::now().to_rfc3339(),
     );
-    record.metadata = json!({"cook_progress": {
-        "phase": "gate_toolchain_preflight",
-        "phase_started_at": chrono::Utc::now().to_rfc3339(),
-    }});
+    record.cook_progress_for_test().phase = "gate_toolchain_preflight".into();
     record.set_state_for_test(RunExecutionState::Running);
     let mut value = json!({"waiting_for": "lab_admission"});
     super::attach_pre_provider_wait(&mut value, &record);

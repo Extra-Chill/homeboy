@@ -103,12 +103,8 @@ fn terminal_transition_settles_cook_observations_and_span() {
             std::fs::create_dir_all(store.cook_dir(&cook)).unwrap();
             std::fs::write(store.cook_dir(&cook).join("recipe.json"), "{}").unwrap();
             for id in [&cook, &attempt] {
-                let mut record = record(
-                    id,
-                    lifecycle,
-                    "2026-01-01T00:00:00Z",
-                    json!({"cook_progress":{"phase":"terminal"}}),
-                );
+                let mut record = record(id, lifecycle, "2026-01-01T00:00:00Z", json!({}));
+                record.cook_progress_for_test().phase = "terminal".into();
                 record.set_cook_id_for_test(&cook);
                 store.write_record(&record).unwrap();
             }

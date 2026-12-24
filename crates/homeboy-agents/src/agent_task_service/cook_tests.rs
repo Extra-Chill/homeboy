@@ -2770,12 +2770,11 @@ fn cook_runtime_admission_projects_waiting_owner_and_rejects_duplicate_resume() 
             let record = lifecycle_store
                 .read_record(&options.identity.initial_run_id)
                 .expect("read waiting Cook record");
-            assert_eq!(
-                record.metadata["cook_progress"]["phase"],
-                "runtime_promotion_wait"
-            );
-            assert!(record.metadata["cook_progress"]["detail"]
-                .as_str()
+            let progress = record.cook_progress().expect("wait progress");
+            assert_eq!(progress.phase, "runtime_promotion_wait");
+            assert!(progress
+                .detail
+                .as_deref()
                 .is_some_and(|detail| detail.contains("pid")));
 
             let duplicate = admit_cook_runtime_generation(
@@ -11736,8 +11735,7 @@ fn cook_observation_agrees_across_real_stores_without_mutation() {
                         proof.clone(),
                     );
                     if outcome.is_some() {
-                        record.metadata["cook_progress"] =
-                            serde_json::json!({ "phase": "terminal" });
+                        record.cook_progress_for_test().phase = "terminal".into();
                     }
                     if live_owner {
                         let pid = std::process::id();

@@ -4,8 +4,9 @@
 //! Cook delivery into `cook_delivery` (8), the evidence accepting a candidate
 //! depends on into `candidate_acceptance` (9), what ending or recovering a run
 //! left behind into `terminal_evidence` (10), what the controller recorded
-//! about its provider into `runner_observation.provider_execution` (11) and the
-//! source it was materialized from into `materialization` (12).
+//! about its provider into `runner_observation.provider_execution` (11), the
+//! source it was materialized from into `materialization` (12), and what the
+//! Cook's controller last reported into `cook_progress` (13).
 
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -26,7 +27,8 @@ const DELIVERY_VERSION: i64 = 8;
 const ACCEPTANCE_VERSION: i64 = 9;
 const EVIDENCE_VERSION: i64 = 10;
 const EXECUTION_VERSION: i64 = 11;
-pub(super) const REPAIRED_VERSION: i64 = 12;
+const MATERIALIZATION_VERSION: i64 = 12;
+pub(super) const REPAIRED_VERSION: i64 = 13;
 const LEGACY_EVENTS: &str = "runner_job_events";
 const TERMINAL: &str = "runner_job_terminal";
 const RUN: &str = "$.agent_task_run";
@@ -98,6 +100,19 @@ const MATERIALIZATION_KEYS: [(&str, &str); 4] = [
     ("materialization_owner", "owner"),
     ("materialization_resume", "resume"),
 ];
+/// Run metadata keys and the `cook_progress` field that replaced each. Only
+/// the first has one: the run's plan holds the same provision, Cook operations
+/// have been claimed in the control-plane outbox since before this repair, and
+/// `refs/homeboy/attempt-reset/<run>` still holds what a reset replaced.
+const PROGRESS_KEYS: [(&str, &str); 4] = [
+    ("cook_progress", "current"),
+    ("worktree_provision", "worktree_provision"),
+    ("cook_operation_claims", "cook_operation_claims"),
+    (
+        "fresh_attempt_workspace_reset",
+        "fresh_attempt_workspace_reset",
+    ),
+];
 /// The runner observation of a run that has none, with every field an older
 /// process requires.
 const EMPTY_OBSERVATION: &str =
@@ -168,13 +183,16 @@ impl ObservationStore {
                 provider_execution_sql,
             )
         })?;
-        self.migrate_run_payload_batches(REPAIRED_VERSION, "agent-task", |document| {
+        self.migrate_run_payload_batches(MATERIALIZATION_VERSION, "agent-task", |document| {
             self.move_whole(
                 document,
                 "materialization",
                 &MATERIALIZATION_KEYS,
                 materialization_sql,
             )
+        })?;
+        self.migrate_run_payload_batches(REPAIRED_VERSION, "agent-task", |document| {
+            self.move_whole(document, "cook_progress", &PROGRESS_KEYS, cook_progress_sql)
         })
     }
 
@@ -463,7 +481,7 @@ fn may_have_older_process(record: &Value) -> bool {
 /// repaired stores carry these triggers. They can go once no process that old
 /// can still be writing.
 fn typed_field_triggers() -> String {
-    let fields: [(&str, Restore); 7] = [
+    let fields: [(&str, Restore); 8] = [
         ("cook_membership", cook_membership_sql),
         ("submission", submission_sql),
         ("cook_delivery", cook_delivery_sql),
@@ -471,6 +489,7 @@ fn typed_field_triggers() -> String {
         ("terminal_evidence", terminal_evidence_sql),
         (PROVIDER_EXECUTION, provider_execution_sql),
         ("materialization", materialization_sql),
+        ("cook_progress", cook_progress_sql),
     ];
     let mut triggers = String::new();
     for (field, restore) in fields {
@@ -969,6 +988,72 @@ fn materialization_sql(new: &str, old: &str) -> String {
         },
     });
     moved_keys_sql(new, old, "materialization", &columns)
+}
+
+/// SQL for the `cook_progress` of the run document `new`, which replaces `old`.
+fn cook_progress_sql(new: &str, old: &str) -> String {
+    let kind =
+        |path: &str| format!("COALESCE(json_type({new}, '{RUN}.metadata.{path}'), 'absent')");
+    let value = |path: &str| format!("json_extract({new}, '{RUN}.metadata.{path}')");
+    let every = |fields: &[&str], kinds: &str| {
+        let checks: Vec<_> = fields
+            .iter()
+            .map(|field| format!("{} IN ({kinds})", kind(field)))
+            .collect();
+        checks.join(" AND ")
+    };
+    let columns = PROGRESS_KEYS.map(|(key, field)| MovedKey {
+        key,
+        field,
+        value: match key {
+            // How the Cook ended is part of its delivery.
+            "cook_progress" => format!(
+                "json_remove({}, '$.terminal_status', '$.terminal_success', '$.exit_code')",
+                json_text(new, &format!("{RUN}.metadata.{key}"))
+            ),
+            _ => "NULL".to_string(),
+        },
+        readable: match key {
+            "cook_progress" => format!(
+                "{} AND {} AND {} AND COALESCE({}, 0) BETWEEN 0 AND {}
+                 AND COALESCE({}, 0) >= 0",
+                every(
+                    &["cook_progress.phase", "cook_progress.updated_at"],
+                    "'text'"
+                ),
+                every(
+                    &[
+                        "cook_progress.detail",
+                        "cook_progress.phase_started_at",
+                        "cook_progress.wait_owner",
+                        "cook_progress.activity_observed_at",
+                    ],
+                    "'text', 'null', 'absent'",
+                ),
+                every(
+                    &["cook_progress.attempt", "cook_progress.elapsed_ms"],
+                    "'integer', 'null', 'absent'",
+                ),
+                value("cook_progress.attempt"),
+                u32::MAX,
+                value("cook_progress.elapsed_ms"),
+            ),
+            "worktree_provision" => every(
+                &["worktree_provision.handle", "worktree_provision.kind"],
+                "'text'",
+            ),
+            "fresh_attempt_workspace_reset" => format!("{} = 'object'", kind(key)),
+            // One that never settled may still own its operation.
+            _ => format!(
+                "{} = 'array' AND NOT EXISTS (
+                   SELECT 1 FROM json_each({new}, '{RUN}.metadata.{key}') AS claim
+                   WHERE COALESCE(json_extract({new}, claim.fullkey || '.state'), '')
+                     NOT IN ('completed', 'failed'))",
+                kind(key)
+            ),
+        },
+    });
+    moved_keys_sql(new, old, "cook_progress", &columns)
 }
 
 /// One metadata key moving into a field of a typed object: SQL for the value it

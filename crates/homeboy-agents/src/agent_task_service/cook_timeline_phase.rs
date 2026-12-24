@@ -98,15 +98,14 @@ pub fn cook_timeline_phase_at(
     spans: &[PhaseSpan],
     now: DateTime<Utc>,
 ) -> Option<CookTimelinePhase> {
-    let progress = record.metadata.get("cook_progress")?;
-    let lifecycle_phase = progress["phase"]
-        .as_str()
-        .map(str::trim)
-        .filter(|phase| !phase.is_empty())?;
-    let lifecycle_started = progress["phase_started_at"]
-        .as_str()
-        .or_else(|| progress["updated_at"].as_str())
-        .and_then(parse)?;
+    let progress = record.cook_progress()?;
+    let lifecycle_phase = Some(progress.phase.trim()).filter(|phase| !phase.is_empty())?;
+    let lifecycle_started = parse(
+        progress
+            .phase_started_at
+            .as_deref()
+            .unwrap_or(&progress.updated_at),
+    )?;
     let since_lifecycle: Vec<(DateTime<Utc>, &PhaseSpan)> = spans
         .iter()
         .filter_map(|span| Some((parse(&span.started_at)?, span)))

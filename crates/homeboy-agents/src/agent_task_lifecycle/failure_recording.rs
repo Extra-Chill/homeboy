@@ -282,17 +282,15 @@ fn record_interrupted_local_owner_locked(
         },
     };
     apply_aggregate_to_record(&mut record, &plan, &aggregate);
-    let metadata = record.ensure_metadata_object();
-    metadata.insert(
-        "cook_progress".to_string(),
-        json!({
-            "phase": "terminal",
-            "attempt": 1,
-            "detail": "interrupted_owner",
-            "updated_at": now,
-        }),
-    );
     lifecycle_store.prepare_transition(&mut record, |record, write| {
+        record.set_cook_progress(
+            write,
+            Some(super::CookProgress {
+                attempt: Some(1),
+                detail: Some("interrupted_owner".to_string()),
+                ..super::CookProgress::at_phase("terminal")
+            }),
+        );
         record.cook_delivery_mut(write).write_outcome(Some(
             crate::agent_task_service::CookOutcome {
                 status: None,

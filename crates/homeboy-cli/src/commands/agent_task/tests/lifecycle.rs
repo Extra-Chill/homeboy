@@ -4822,33 +4822,44 @@ fn cook_retry_run_recovers_a_historical_transport_recipe_after_zero_provider_exe
     });
 }
 
+/// Claim the promotion of `run_id` as its Cook does, and record its failure.
+fn fail_promotion(run_id: &str, failure: Value) {
+    let claim = test_lifecycle_store()
+        .claim_cook_operation(
+            run_id,
+            &format!("promote:{run_id}"),
+            std::time::Duration::from_secs(60),
+        )
+        .expect("claim promotion");
+    let agent_task_lifecycle::ClaimOutcome::Acquired(lease) = claim else {
+        panic!("promotion is unclaimed: {claim:?}");
+    };
+    lease.fail(failure).expect("record promotion failure");
+}
+
 #[test]
 fn diagnose_full_preserves_durable_promotion_io_details() {
     with_temp_home(|| {
         let run_id = "run-cli-diagnose-promotion-io";
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id))
             .expect("persist promotion attempt");
-        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_operation_claims"] = json!([{
-                "operation_key": format!("promote:{run_id}"),
-                "state": "failed",
-                "result": {
-                    "status": "failed",
+        fail_promotion(
+            run_id,
+            json!({
+                "status": "failed",
+                "code": "internal.io_error",
+                "message": "IO error",
+                "details": {
+                    "context": "hydrate Rust gate cache",
+                    "path": "/tmp/promotion-verification/gate-1",
+                    "source_error": "rustup proxy must live under CARGO_HOME"
+                },
+                "deepest_cause": {
                     "code": "internal.io_error",
-                    "message": "IO error",
-                    "details": {
-                        "context": "hydrate Rust gate cache",
-                        "path": "/tmp/promotion-verification/gate-1",
-                        "source_error": "rustup proxy must live under CARGO_HOME"
-                    },
-                    "deepest_cause": {
-                        "code": "internal.io_error",
-                        "message": "IO error"
-                    }
+                    "message": "IO error"
                 }
-            }]);
-        })
-        .expect("persist promotion I/O failure");
+            }),
+        );
 
         let (diagnosis, exit_code) = diagnose(DiagnoseArgs {
             run_id: run_id.to_string(),
@@ -5512,10 +5523,15 @@ fn queued_diagnosis_and_recovery_agree_on_driver_ownership() {
                         blocker: Some("runner at capacity".to_string()),
                         owner: None,
                     }));
-                    record.metadata["cook_progress"] = json!({"phase": "provider_start"});
-                } else {
-                    record.metadata["cook_progress"] = json!({"phase": "durable_identity"});
                 }
+                let progress = record.cook_progress_for_test();
+                progress.phase = if lab {
+                    "provider_start"
+                } else {
+                    "durable_identity"
+                }
+                .into();
+                progress.updated_at = "2020-01-01T00:00:00Z".into();
             })
             .unwrap();
             let (diagnosis, _) = diagnose(DiagnoseArgs {
@@ -5661,7 +5677,7 @@ fn diagnose_keeps_running_runner_ownership_as_observation_not_root_cause() {
             record.set_state_for_test(RunExecutionState::Running);
             record.updated_at = Some(chrono::Utc::now().to_rfc3339());
             record.set_runner_binding_for_test(Some("homeboy-lab"), None);
-            record.metadata["cook_progress"] = json!({ "phase": "provider_start" });
+            record.cook_progress_for_test().phase = "provider_start".into();
             record.runner_phase_for_test().phase = Some("provider_execution".into());
             record.provider_activity = Some(
                 serde_json::from_value(json!({
@@ -5771,11 +5787,10 @@ fn status_reports_the_running_gate_phase_instead_of_a_stale_provider_start() {
             record.submitted_at = at(20);
             record.updated_at = Some(at(15));
             record.set_runner_binding_for_test(Some("homeboy-lab"), None);
-            record.metadata["cook_progress"] = json!({
-                "phase": "provider_start",
-                "phase_started_at": at(15),
-                "updated_at": at(15),
-            });
+            let progress = record.cook_progress_for_test();
+            progress.phase = "provider_start".into();
+            progress.phase_started_at = Some(at(15));
+            progress.updated_at = at(15);
         })
         .expect("persist provider_start record");
         // The runner moved on: its materialization finished, then its gate
@@ -6649,23 +6664,19 @@ fn diagnose_recorded_destination_owner_failure_outranks_hydrated_process_stream(
         let message = format!(
             "destination_owner: branch fix/issue-6145-blocks-engine-2 is owned by Cook {owner_cook}"
         );
-        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_operation_claims"] = json!([{
-                "operation_key": format!("promote:{run_id}"),
-                "state": "failed",
-                "result": {
+        fail_promotion(
+            run_id,
+            json!({
+                "code": "validation.invalid_argument",
+                "message": message,
+                "details": { "field": "destination_owner" },
+                "deepest_cause": {
                     "code": "validation.invalid_argument",
-                    "message": message,
-                    "details": { "field": "destination_owner" },
-                    "deepest_cause": {
-                        "code": "validation.invalid_argument",
-                        "field": "destination_owner",
-                        "message": message
-                    }
+                    "field": "destination_owner",
+                    "message": message
                 }
-            }]);
-        })
-        .expect("persist destination owner failure");
+            }),
+        );
 
         let (value, exit_code) = diagnose(DiagnoseArgs {
             run_id: run_id.to_string(),

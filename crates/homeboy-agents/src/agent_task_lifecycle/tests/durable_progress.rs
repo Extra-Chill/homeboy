@@ -220,65 +220,6 @@ fn replacement_gate_retry_with_changed_results_gets_distinct_events() {
 }
 
 #[test]
-fn failed_action_retry_and_distinct_cooks_have_distinct_event_identities() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let store = AgentTaskLifecycleStore::new(context.path_roots());
-    for run_id in ["first-cook", "second-cook"] {
-        store
-            .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
-            .unwrap();
-        let key = "control-plane-action:retry:https://github.com/example/repo/issues/1";
-        // Exercise action-event projection independently of Cook ownership.
-        // Historical action evidence still projects through write_record_guarded.
-        for attempt in 1..=3 {
-            store
-                .mutate_record(run_id, |record| {
-                    record.metadata["cook_operation_claims"] = json!([{
-                        "operation_key": key,
-                        "event_identity": format!("attempt-{attempt}"),
-                        "leased_at": record.submitted_at,
-                        "result": {"outcome": if attempt == 3 { "succeeded" } else { "failed" }},
-                    }]);
-                    true
-                })
-                .unwrap();
-        }
-        let before = durable_events(&store, run_id);
-        store.mutate_record(run_id, |_| true).unwrap();
-        assert_eq!(
-            durable_events(&store, run_id),
-            before,
-            "identical projection replays stored events"
-        );
-        assert_eq!(
-            before
-                .iter()
-                .filter(|event| event.kind == "action.accepted")
-                .count(),
-            3
-        );
-    }
-    let observation = store.open_observation_readonly().unwrap();
-    let first_receipts = observation
-        .control_plane_event_receipt_digests(&RunId::new("first-cook").unwrap())
-        .unwrap();
-    let second_receipts = observation
-        .control_plane_event_receipt_digests(&RunId::new("second-cook").unwrap())
-        .unwrap();
-    assert!(first_receipts
-        .iter()
-        .all(|key| !second_receipts.contains(key)));
-    let first = durable_events(&store, "first-cook");
-    let second = durable_events(&store, "second-cook");
-    for event in first
-        .iter()
-        .filter(|event| event.kind.starts_with("action."))
-    {
-        assert!(second.iter().all(|other| other.event != event.event));
-    }
-}
-
-#[test]
 fn reserve_provider_execution_appends_running_progress_once() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
@@ -1135,22 +1076,6 @@ fn seed_historical_fixture(store: &AgentTaskLifecycleStore, run_id: &str) -> Age
         "state": "running",
         "started_at": "2026-07-24T00:00:00Z"
     }]);
-    record.metadata["cook_operation_claims"] = json!([
-        {
-            "operation_key": "control-plane-action:cancel:receipted",
-            "leased_at": "2026-07-24T00:00:01Z",
-            "completed_at": "2026-07-24T00:00:02Z",
-            "intent": { "action": "cancel" },
-            "result": { "outcome": "succeeded" }
-        },
-        {
-            "operation_key": "control-plane-action:cancel:unreceipted",
-            "leased_at": "2026-07-24T00:00:03Z",
-            "completed_at": "2026-07-24T00:00:04Z",
-            "intent": { "action": "cancel" },
-            "result": { "outcome": "succeeded" }
-        }
-    ]);
     persist_record_without_writer(store, &record);
     let record = store.read_record(run_id).expect("persisted record");
     append_ledger_event(
@@ -1245,9 +1170,6 @@ fn owning_write_migrates_historical_progress_twice_without_read_writes() {
     assert!(first
         .iter()
         .any(|event| event.kind == "run.progress" && event.data["message"] == "external note"));
-    assert!(first.iter().any(|event| {
-        event.kind == "action.accepted" && event.data.get("acknowledgement").is_none()
-    }));
     assert!(first
         .iter()
         .any(|event| event.kind == "action.succeeded"
@@ -1281,134 +1203,6 @@ fn obsolete_event_cursors_expire_with_reset_guidance() {
         control_plane_events_in_store(&lifecycle_store, run_id, Some(&v1)).expect_err("v1 cursor");
     assert_eq!(error.class, ControlPlaneErrorClass::CursorExpired);
     assert!(error.message.contains("retry without a cursor to reset"));
-}
-
-#[test]
-fn canonical_already_satisfied_does_not_synthesize_a_claim_succeeded() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
-    let run_id = "canonical-action-no-duplicate-terminal";
-    lifecycle_store
-        .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
-        .expect("submitted");
-    let mut record = lifecycle_store.read_record(run_id).expect("record");
-    append_ledger_event(
-        &lifecycle_store,
-        &record,
-        action_append_request(
-            "control-plane-action:reconcile:canonical",
-            "action.accepted",
-            json!({
-                "acknowledgement": "canonical",
-                "operation_digest": homeboy_engine_primitives::content_hash::sha256_hex(
-                    b"control-plane-action:reconcile:canonical"
-                )
-            }),
-        ),
-    );
-    append_ledger_event(
-        &lifecycle_store,
-        &record,
-        action_append_request(
-            "control-plane-action:reconcile:canonical",
-            "action.already_satisfied",
-            json!({
-                "acknowledgement": "canonical",
-                "outcome": "already_satisfied",
-                "operation_digest": homeboy_engine_primitives::content_hash::sha256_hex(
-                    b"control-plane-action:reconcile:canonical"
-                )
-            }),
-        ),
-    );
-    record.metadata["cook_operation_claims"] = json!([
-        {
-            "operation_key": "control-plane-action:reconcile:canonical",
-            "leased_at": "2026-07-24T00:00:01Z",
-            "completed_at": "2026-07-24T00:00:02Z",
-            "intent": { "action": "reconcile" },
-            "result": { "outcome": "succeeded" }
-        },
-        {
-            "operation_key": "control-plane-action:cancel:legacy",
-            "leased_at": "2026-07-24T00:00:03Z",
-            "completed_at": "2026-07-24T00:00:04Z",
-            "intent": { "action": "cancel" },
-            "result": { "outcome": "succeeded" }
-        }
-    ]);
-    lifecycle_store
-        .write_record(&record)
-        .expect("backfill mixed claims");
-    let actions: Vec<_> = durable_events(&lifecycle_store, run_id)
-        .into_iter()
-        .filter(|event| event.kind.starts_with("action."))
-        .map(|event| event.kind)
-        .collect();
-    assert_eq!(
-        actions
-            .iter()
-            .filter(|kind| *kind == "action.already_satisfied")
-            .count(),
-        1
-    );
-    assert_eq!(
-        actions
-            .iter()
-            .filter(|kind| *kind == "action.succeeded")
-            .count(),
-        1,
-        "legacy unreceipted claim may backfill succeeded; canonical already_satisfied must not"
-    );
-    assert_eq!(
-        actions
-            .iter()
-            .filter(|kind| *kind == "action.accepted")
-            .count(),
-        2
-    );
-    assert!(!actions.iter().any(|kind| kind == "action.failed"));
-}
-
-#[test]
-fn interrupted_canonical_accepted_does_not_synthesize_a_terminal() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
-    let run_id = "interrupted-canonical-accepted";
-    lifecycle_store
-        .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
-        .expect("submitted");
-    let mut record = lifecycle_store.read_record(run_id).expect("record");
-    append_ledger_event(
-        &lifecycle_store,
-        &record,
-        action_append_request(
-            "control-plane-action:reconcile:interrupted",
-            "action.accepted",
-            json!({
-                "acknowledgement": "in-flight",
-                "operation_digest": homeboy_engine_primitives::content_hash::sha256_hex(
-                    b"control-plane-action:reconcile:interrupted"
-                )
-            }),
-        ),
-    );
-    record.metadata["cook_operation_claims"] = json!([{
-        "operation_key": "control-plane-action:reconcile:interrupted",
-        "leased_at": "2026-07-24T00:00:01Z",
-        "completed_at": "2026-07-24T00:00:02Z",
-        "intent": { "action": "reconcile" },
-        "result": { "outcome": "succeeded" }
-    }]);
-    lifecycle_store
-        .write_record(&record)
-        .expect("recover interrupted action");
-    let actions: Vec<_> = durable_events(&lifecycle_store, run_id)
-        .into_iter()
-        .filter(|event| event.kind.starts_with("action."))
-        .map(|event| event.kind)
-        .collect();
-    assert_eq!(actions, ["action.accepted"]);
 }
 
 #[test]

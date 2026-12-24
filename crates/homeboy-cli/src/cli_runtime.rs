@@ -114,7 +114,7 @@ impl CookStartupAdmission {
         let Some(handoff) = record.detached_handoff() else {
             return Ok(None);
         };
-        let progress_is_current = record.metadata["cook_progress"]["phase"] == "pre_supervisor";
+        let progress_is_current = record.cook_progress_phase() == Some("pre_supervisor");
         if !record.state().is_terminal()
             && matches!(
                 handoff.admission,
@@ -5824,7 +5824,7 @@ mod tests {
                 .store
                 .read_record_bounded(&admission.cook_id)
                 .unwrap();
-            assert_eq!(record.metadata["cook_progress"]["phase"], "pre_supervisor");
+            assert_eq!(record.cook_progress_phase(), Some("pre_supervisor"));
             assert!(record.provider_handles.is_empty());
             drop(admission);
             assert_eq!(

@@ -645,11 +645,7 @@ fn admit_cook_spine(
                             let phase = lookup_lifecycle_store
                                 .read_record(&lookup_run_id)
                                 .ok()
-                                .and_then(|record| {
-                                    record.metadata["cook_progress"]["phase"]
-                                        .as_str()
-                                        .map(str::to_string)
-                                })
+                                .and_then(|record| record.cook_progress_phase().map(str::to_string))
                                 .filter(|phase| {
                                     matches!(
                                         phase.as_str(),
@@ -1546,11 +1542,7 @@ pub(super) fn run_cook_spine(
                 failed_dispatch_plan = Some(dispatch_plan.clone());
                 drop(preparation);
                 if let Some(dispatcher) = &options.provider_transport.attempt_dispatcher {
-                    admit_explicit_cook_workspace_before_provider(
-                        lifecycle_store,
-                        &options,
-                        &run_id,
-                    )?;
+                    admit_explicit_cook_workspace_before_provider(lifecycle_store, &options)?;
                     let dispatched = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
                         .time("cook.dispatch_provider", || {
                             super::cook_task_pr::recheck_cook_task_pr(&dispatch_plan)?;
@@ -1584,11 +1576,7 @@ pub(super) fn run_cook_spine(
                     }
                     dispatched
                 } else {
-                    admit_explicit_cook_workspace_before_provider(
-                        lifecycle_store,
-                        &options,
-                        &run_id,
-                    )?;
+                    admit_explicit_cook_workspace_before_provider(lifecycle_store, &options)?;
                     // Host-level admission for this local attempt only. The
                     // slot is held while the provider runs and released when
                     // this dispatch scope ends.

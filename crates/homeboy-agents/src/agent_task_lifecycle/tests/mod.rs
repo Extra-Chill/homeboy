@@ -351,6 +351,7 @@ mod cook_delivery_writer;
 mod cook_effects;
 mod cook_handoff_events;
 mod cook_liveness;
+mod cook_progress;
 mod cook_settlement;
 mod durable_progress;
 mod handoff_and_proxy;

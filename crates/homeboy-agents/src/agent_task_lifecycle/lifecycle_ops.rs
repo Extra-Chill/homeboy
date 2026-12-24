@@ -203,6 +203,7 @@ pub fn record_detached_cook_handoff_parent_in_store(
         None,
         None,
         None,
+        None,
         Some(handoff),
         None,
     )?;
@@ -459,6 +460,7 @@ fn submit_unmaterialized_cook_root(
         Some(cook_id),
         execution_runner_id(),
         Some(metadata),
+        None,
         None,
         None,
         Some(|_: &str| Ok(homeboy_core::controller_runtime::current())),
@@ -2180,6 +2182,7 @@ where
         requested_run_id,
         execution_runner_id,
         None,
+        None,
         control_plane,
         None,
         Some(admit_runtime),
@@ -2197,7 +2200,6 @@ pub(crate) fn submit_cook_attempt_in_store<F>(
     run_id: &str,
     handoff_cook_id: Option<&str>,
     execution_runner_id: Option<String>,
-    submission_metadata: serde_json::Map<String, Value>,
     mission_placement: Option<&homeboy_lab_contract::ExecutionPlacementDecision>,
     admit_runtime: F,
 ) -> Result<AgentTaskRunRecord>
@@ -2210,7 +2212,12 @@ where
         handoff_cook_id,
         Some(run_id),
         execution_runner_id,
-        Some(submission_metadata),
+        None,
+        // The durable identity must accompany the first queued commit.
+        // Publishing it immediately afterward leaves a window where the daemon
+        // watchdog sees an ownerless queued Cook and cancels it before
+        // controller setup can advance to runner dispatch.
+        Some(super::CookProgress::at_phase("durable_identity")),
         None,
         mission_placement,
         Some(admit_runtime),
@@ -2255,6 +2262,7 @@ fn submit_plan_with_runtime_admission_in_store_without_runtime(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -2266,6 +2274,7 @@ fn submit_plan_with_runtime_admission_in_store_optional<F>(
     requested_run_id: Option<&str>,
     execution_runner_id: Option<String>,
     submission_metadata: Option<serde_json::Map<String, Value>>,
+    cook_progress: Option<super::CookProgress>,
     control_plane: Option<super::ControlPlaneSubmission>,
     mission_placement: Option<&homeboy_lab_contract::ExecutionPlacementDecision>,
     admit_runtime: Option<F>,
@@ -2440,16 +2449,6 @@ where
         fanout: canonical_fanout_mission(plan)?,
         control_plane,
     };
-    // Surface controller-owned worktree convergence in the run record as well
-    // as the immutable plan, so status and resumed execution retain the same
-    // reviewer-facing evidence.
-    if let Some(provision) = plan
-        .tasks
-        .first()
-        .and_then(|task| task.metadata.get("worktree_provision"))
-    {
-        metadata["worktree_provision"] = provision.clone();
-    }
     if let Some(route) = homeboy_core::notification_route::current() {
         route.insert_into_metadata(&mut metadata);
     }
@@ -2504,6 +2503,14 @@ where
     record.workspace_lifecycle_revision = plan.workspace_lifecycle_revision;
     record.workspace_owner_lease = plan.workspace_owner_lease.clone();
     record.metadata = metadata;
+    let recorded_progress = existing
+        .as_ref()
+        .and_then(|existing| existing.cook_progress().cloned());
+    if let Some(progress) = recorded_progress.or(cook_progress) {
+        lifecycle_store.prepare_transition(&mut record, |record, write| {
+            record.set_cook_progress(write, Some(progress));
+        });
+    }
     let mut preserved_controller_runtime = None;
     let mut pre_execution_recovery = false;
     let mut controller_pre_execution_recovery = false;
@@ -2530,9 +2537,6 @@ where
                 existing,
             );
         controller_pre_execution_recovery = execution_runner_id.is_none() && pre_execution_recovery;
-        if let Some(progress) = existing.metadata.get("cook_progress") {
-            record.metadata["cook_progress"] = progress.clone();
-        }
         record.set_cook_declaration(existing.cook_declaration());
         keep_placement = KeptPlacementEvidence {
             // Local dispatch re-submits the plan, but cannot undo the Cook's
@@ -3456,7 +3460,6 @@ pub fn record_cook_progress_with_activity_in_store(
         &run_id,
         AgentTaskAdvance::CookDelivery,
         |record, write| {
-            let now = now_timestamp();
             // A Cook's settled terminal outcome freezes its progress until a
             // resumed Cook clears it; an outcome without a status is only an exit
             // code, which the next progress write retires. A status reported
@@ -3471,71 +3474,14 @@ pub fn record_cook_progress_with_activity_in_store(
                 }
                 _ => {}
             }
-            {
-                let metadata = record.ensure_metadata_object();
-                let previous = metadata.get("cook_progress").cloned();
-                let phase_started_at = previous
-                    .as_ref()
-                    .filter(|previous| previous["phase"].as_str() == Some(phase))
-                    .and_then(|previous| previous["phase_started_at"].as_str())
-                    .unwrap_or(&now)
-                    .to_string();
-                let elapsed_ms = chrono::DateTime::parse_from_rfc3339(&now)
-                    .ok()
-                    .zip(chrono::DateTime::parse_from_rfc3339(&phase_started_at).ok())
-                    .map(|(now, started)| {
-                        now.signed_duration_since(started).num_milliseconds().max(0)
-                    })
-                    .unwrap_or_default() as u64;
-                let wait_owner = match phase {
-                    phase if phase.starts_with("worktree") => "worktree_provider",
-                    phase if phase.starts_with("runtime_promotion") => "runtime_promotion",
-                    phase if phase.starts_with("queue") || phase == "queued" => "cook_queue",
-                    "provider_start" | "retry" => "provider_execution",
-                    phase if phase.contains("readiness") || phase == "provider_ready" => {
-                        "provider_readiness"
-                    }
-                    phase if phase.starts_with("provider") => "provider_execution",
-                    phase if phase.starts_with("gate") || phase == "promotion" => {
-                        "gate_or_promotion"
-                    }
-                    _ => "cook_controller",
-                };
-                let mut progress = json!({
-                    "phase": phase,
-                    "attempt": attempt,
-                    "detail": detail,
-                    "updated_at": now,
-                    "phase_started_at": phase_started_at,
-                    "elapsed_ms": elapsed_ms,
-                    "wait_owner": wait_owner,
-                });
-                match &activity {
-                    Some(activity) => {
-                        progress["activity"] = activity.clone();
-                        progress["activity_observed_at"] = json!(now);
-                    }
-                    // A probe that could not read the worktree or the process table
-                    // says nothing about the provider. Carry the last real sample
-                    // forward with its own observation time so a reader can see both
-                    // what was last seen and how stale it is.
-                    None => {
-                        if let Some(previous) = previous.as_ref() {
-                            if let Some(retained) = previous
-                                .get("activity")
-                                .filter(|activity| !activity.is_null())
-                            {
-                                progress["activity"] = retained.clone();
-                                progress["activity_observed_at"] = previous
-                                    .get("activity_observed_at")
-                                    .cloned()
-                                    .unwrap_or(Value::Null);
-                            }
-                        }
-                    }
-                }
-                metadata.insert("cook_progress".to_string(), progress);
-            }
+            let progress = super::CookProgress::next(
+                record.cook_progress(),
+                phase,
+                attempt,
+                detail,
+                activity.clone(),
+            );
+            record.set_cook_progress(write, Some(progress));
             if !record.state().is_terminal()
                 && (!record.is_runner_backed() || record.is_controller_pre_provider_phase())
             {
@@ -6155,6 +6101,7 @@ where
         requested_run_id,
         execution_runner_id(),
         Some(metadata),
+        None,
         None,
         mission_placement.as_ref(),
         Some(admit_runtime),
