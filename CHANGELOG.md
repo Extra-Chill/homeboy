@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.29] - 2026-12-24
+
+### Fixed
+- count deleted and renamed files when choosing tests
+
 ## [0.565.28] - 2026-12-23
 
 ### Changed
