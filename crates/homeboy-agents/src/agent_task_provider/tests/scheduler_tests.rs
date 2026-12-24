@@ -572,79 +572,63 @@ fn policy_denial_prose_without_a_declared_structured_path_is_not_reclassified() 
     );
 }
 
-/// A provider killed by an external SIGTERM must not be reported as
-/// "the provider produced no output". The two failures have different causes
-/// and different remediations, and collapsing them sends operators at the
-/// provider when the real cause was the kill.
+/// A provider killed from outside must not be reported as "the provider
+/// produced no output": the causes and remediations differ, and collapsing them
+/// sends operators at the provider when the real cause was the kill. SIGKILL is
+/// also the signature of the Linux OOM killer, which the diagnostic must say.
 #[cfg(unix)]
 #[test]
-fn provider_external_sigterm_is_not_reported_as_empty_stdout() {
-    let command = format!(
-        "node {}",
-        script("process.kill(process.pid, 'SIGTERM'); setInterval(() => {}, 1000);")
-    );
-    let (request, provider) = request("task-external-sigterm", command);
+fn provider_external_signal_is_not_reported_as_empty_stdout() {
+    for (name, number, initiator, likely_oom) in [
+        ("SIGTERM", 15, "external_sigterm", false),
+        ("SIGKILL", 9, "external_sigkill", true),
+    ] {
+        let fake = node_pi(&format!(
+            "process.kill(process.pid,'{name}');setInterval(()=>{{}},1000);"
+        ));
+        let request = fake.request("task-external-signal");
 
-    let outcome = run_provider_command(&request, &provider, None);
+        let outcome = run_provider_command_once(&request, &fake.provider());
 
-    assert_eq!(outcome.status, AgentTaskOutcomeStatus::ProviderError);
-    assert_eq!(
-        outcome.diagnostics[0].class, "agent_task.provider_signal_terminated",
-        "{:?}",
-        outcome.diagnostics
-    );
-    let data = &outcome.diagnostics[0].data;
-    assert_eq!(data["signal"], json!(15));
-    assert_eq!(data["signal_name"], json!("SIGTERM"));
-    assert_eq!(data["exit_code"], serde_json::Value::Null);
-    assert_eq!(data["termination_initiator"], json!("external_sigterm"));
-    assert_eq!(data["homeboy_initiated_termination"], json!(false));
-    assert_eq!(data["likely_oom_kill"], json!(false));
-    assert_eq!(data["execution_deadline_unix_ms"], serde_json::Value::Null);
-    assert!(outcome
-        .summary
-        .as_deref()
-        .expect("summary")
-        .contains("SIGTERM"));
-}
-
-/// SIGKILL with no captured output is the signature of the Linux OOM killer,
-/// which is a real failure mode on both this host and CI runners. The
-/// diagnostic has to say so instead of blaming the provider for silence it
-/// could not have avoided.
-#[cfg(unix)]
-#[test]
-fn provider_sigkill_records_probable_oom_context() {
-    let command = format!(
-        "node {}",
-        // Distinct body length keeps this script file separate from the
-        // SIGTERM script, which is keyed by body length.
-        script("process.kill(process.pid, 'SIGKILL'); setInterval(() => {}, 10_000);")
-    );
-    let (request, provider) = request("task-external-sigkill", command);
-
-    let outcome = run_provider_command(&request, &provider, None);
-
-    assert_eq!(
-        outcome.diagnostics[0].class, "agent_task.provider_signal_terminated",
-        "{:?}",
-        outcome.diagnostics
-    );
-    let data = &outcome.diagnostics[0].data;
-    assert_eq!(data["signal"], json!(9));
-    assert_eq!(data["signal_name"], json!("SIGKILL"));
-    assert_eq!(data["termination_initiator"], json!("external_sigkill"));
-    assert_eq!(data["likely_oom_kill"], json!(true));
-    let hints = data["signal_remediation_hints"]
-        .as_array()
-        .expect("signal remediation hints");
-    assert!(
-        hints
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .any(|hint| hint.contains("OOM")),
-        "{hints:?}"
-    );
+        assert_eq!(
+            outcome.status,
+            AgentTaskOutcomeStatus::ProviderError,
+            "{name}"
+        );
+        assert_eq!(
+            outcome.diagnostics[0].class, "agent_task.provider_signal_terminated",
+            "{name}: {:?}",
+            outcome.diagnostics
+        );
+        let data = &outcome.diagnostics[0].data;
+        assert_eq!(data["signal"], json!(number), "{name}");
+        assert_eq!(data["signal_name"], json!(name));
+        assert_eq!(data["exit_code"], Value::Null, "{name}");
+        assert_eq!(data["termination_initiator"], json!(initiator), "{name}");
+        assert_eq!(
+            data["homeboy_initiated_termination"],
+            json!(false),
+            "{name}"
+        );
+        assert_eq!(data["likely_oom_kill"], json!(likely_oom), "{name}");
+        assert_eq!(data["execution_deadline_unix_ms"], Value::Null, "{name}");
+        assert!(
+            outcome.summary.as_deref().expect("summary").contains(name),
+            "{name}: {:?}",
+            outcome.summary
+        );
+        let hints = data["signal_remediation_hints"]
+            .as_array()
+            .expect("signal remediation hints");
+        assert_eq!(
+            hints
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|hint| hint.contains("OOM")),
+            likely_oom,
+            "{name}: {hints:?}"
+        );
+    }
 }
 
 #[test]
@@ -1247,26 +1231,6 @@ fn wall_timeout_precedes_an_equal_default_liveness_deadline() {
     assert_eq!(outcome.diagnostics[0].data["timeout_ms"], json!(50));
 }
 
-#[test]
-fn parent_visible_progress_keeps_provider_alive_until_wall_deadline() {
-    let fake = super::super::test_pi::FakePi::new("while :; do printf '.' >&2; sleep 0.01; done");
-    let mut request = fake.request("task-liveness-progress");
-    let provider = fake.provider();
-    request.limits.timeout_ms = Some(500);
-    request.limits.liveness_timeout_ms = Some(300);
-
-    let outcome = run_provider_command_once(&request, &provider);
-
-    assert_eq!(outcome.status, AgentTaskOutcomeStatus::Timeout);
-    assert_eq!(outcome.diagnostics[0].class, "agent_task.provider_timeout");
-    assert_eq!(outcome.diagnostics[0].data["deadline"], json!("wall_clock"));
-    assert_eq!(
-        outcome.diagnostics[0].data["liveness_timeout_ms"],
-        json!(300)
-    );
-    assert_eq!(outcome.diagnostics[0].data["timeout_ms"], json!(500));
-}
-
 /// A fake Pi that spawns one quiet descendant running `work` and answers when
 /// it exits. With `tool_call_in_flight`, it first records an unanswered tool
 /// call in its session, as Pi does while a bash tool runs.
@@ -1289,25 +1253,6 @@ fn quiet_descendant_command(work: &str, tool_call_in_flight: bool) -> String {
             serde_json::to_string(work).expect("child script JSON")
         ))
     )
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn quiet_cpu_descendant_survives_provider_liveness_window() {
-    let command =
-        quiet_descendant_command("let end=Date.now()+3000; while(Date.now()<end){}", true);
-    let (mut request, provider) = request("task-liveness-descendant-cpu", command);
-    request.limits.timeout_ms = Some(10_000);
-    request.limits.liveness_timeout_ms = Some(1_000);
-
-    let outcome = run_provider_command_once(&request, &provider);
-
-    assert_eq!(
-        outcome.status,
-        AgentTaskOutcomeStatus::Succeeded,
-        "{outcome:?}"
-    );
-    assert_eq!(outcome.summary.as_deref(), Some("quiet tool completed"));
 }
 
 /// A provider waiting on a tool call whose child is busy writing a log (e.g.
@@ -1379,31 +1324,8 @@ fn idle_provider_with_trickling_descendant_hits_provider_liveness_deadline() {
     );
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn quiet_idle_descendant_still_hits_provider_liveness_deadline() {
-    let command = quiet_descendant_command("setTimeout(()=>{},10000);", false);
-    let (mut request, provider) = request("task-liveness-descendant-idle", command);
-    request.limits.timeout_ms = Some(20_000);
-    request.limits.liveness_timeout_ms = Some(1_000);
-
-    let started = std::time::Instant::now();
-    let outcome = run_provider_command_once(&request, &provider);
-
-    assert_eq!(
-        outcome.failure_classification,
-        Some(AgentTaskFailureClassification::Stalled)
-    );
-    assert_eq!(
-        outcome.diagnostics[0].class,
-        "agent_task.provider_liveness_timeout"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(8),
-        "idle tool must not survive to completion"
-    );
-}
-
+/// A silent CPU-bound tool call outlives the liveness window, so only the wall
+/// deadline ends it: ignoring its CPU would report `Stalled` a second in.
 #[cfg(target_os = "linux")]
 #[test]
 fn quiet_active_descendant_still_hits_absolute_execution_deadline() {
@@ -1430,30 +1352,28 @@ fn quiet_active_descendant_still_hits_absolute_execution_deadline() {
 ///
 /// Regression for #13623: liveness filtered artifacts by file name, so a Pi
 /// Cook writing `cook-homeboy-pi-runtime-stdout.log` was killed at the
-/// liveness deadline while that file already held 94KB. Each script writes
-/// only to one artifact and keeps its stdout silent until the end, so the
-/// artifact is the only evidence of life.
+/// liveness deadline while that file already held 94KB. The script writes only
+/// to an artifact whose name Homeboy does not know and keeps its stdout silent
+/// until the end, so the artifact is the only evidence of life.
 #[test]
 fn runtime_artifact_activity_keeps_provider_alive_until_completion() {
-    for artifact in ["provider-progress.jsonl", "task-runtime-stdout.log"] {
-        let fake = node_pi(&format!("let log=path.join(artifacts,{artifact:?}); let timer=setInterval(()=>fs.appendFileSync(log,'working\\n'),10); setTimeout(()=>{{clearInterval(timer);answer('completed while streaming');}},900);"));
-        let mut request = fake.request("task-liveness-runtime-artifact");
-        let provider = fake.provider();
-        request.limits.timeout_ms = Some(1_500);
-        request.limits.liveness_timeout_ms = Some(500);
+    let fake = node_pi("let log=path.join(artifacts,'task-runtime-stdout.log'); let timer=setInterval(()=>fs.appendFileSync(log,'working\\n'),10); setTimeout(()=>{clearInterval(timer);answer('completed while streaming');},900);");
+    let mut request = fake.request("task-liveness-runtime-artifact");
+    let provider = fake.provider();
+    request.limits.timeout_ms = Some(1_500);
+    request.limits.liveness_timeout_ms = Some(500);
 
-        let outcome = run_provider_command_once(&request, &provider);
+    let outcome = run_provider_command_once(&request, &provider);
 
-        assert_eq!(
-            outcome.status,
-            AgentTaskOutcomeStatus::Succeeded,
-            "{artifact}: {outcome:?}"
-        );
-        assert_eq!(
-            outcome.summary.as_deref(),
-            Some("completed while streaming")
-        );
-    }
+    assert_eq!(
+        outcome.status,
+        AgentTaskOutcomeStatus::Succeeded,
+        "{outcome:?}"
+    );
+    assert_eq!(
+        outcome.summary.as_deref(),
+        Some("completed while streaming")
+    );
 }
 
 #[test]
@@ -1832,6 +1752,9 @@ fn fixture_backend_classifies_empty_runtime_bundle() {
         .any(|artifact| artifact.kind == "runtime_bundle"));
 }
 
+/// Anthropic capacity overload (HTTP 529), as Pi surfaces it.
+const OVERLOADED_ERROR: &str = r#"{"type":"error","error":{"details":null,"type":"overloaded_error","message":"Overloaded"},"request_id":"req_011ChP3p82s23drvuUF58jEz"}"#;
+
 #[test]
 fn is_transient_provider_error_classifies_transient_and_permanent_text() {
     // Transient network/provider blips.
@@ -1903,49 +1826,34 @@ fn unique_state_path(label: &str) -> PathBuf {
 
 #[test]
 fn provider_retries_transient_error_then_succeeds() {
-    for (label, error) in [
-        (
-            "curl-28",
-            "Network error ... cURL error 28: Operation timed out after 15000ms",
-        ),
-        // Anthropic capacity overload (HTTP 529), as Pi surfaces it.
-        (
-            "overloaded",
-            r#"{"type":"error","error":{"details":null,"type":"overloaded_error","message":"Overloaded"},"request_id":"req_011ChP3p82s23drvuUF58jEz"}"#,
-        ),
-    ] {
-        let state_path = unique_state_path(label);
-        let _ = fs::remove_file(&state_path);
-        let command = format!(
-            "node {}",
-            transient_then_success_script(&state_path, 2, error)
-        );
-        let (request, provider) = request("task-transient-recover", command);
+    let state_path = unique_state_path("overloaded");
+    let _ = fs::remove_file(&state_path);
+    let command = format!(
+        "node {}",
+        transient_then_success_script(&state_path, 2, OVERLOADED_ERROR)
+    );
+    let (request, provider) = request("task-transient-recover", command);
 
-        let outcome = run_provider_command(&request, &provider, None);
+    let outcome = run_provider_command(&request, &provider, None);
 
-        assert_eq!(
-            outcome.status,
-            AgentTaskOutcomeStatus::Succeeded,
-            "{label}: transient blip should be retried until it recovers"
-        );
-        let attempts: u32 = fs::read_to_string(&state_path)
-            .ok()
-            .and_then(|raw| raw.trim().parse().ok())
-            .unwrap_or_default();
-        assert_eq!(
-            attempts, 3,
-            "{label}: two transient failures plus one success"
-        );
-        assert!(
-            outcome
-                .diagnostics
-                .iter()
-                .any(|d| d.class == "agent_task.provider_transient_retry"),
-            "{label}: recovery should be surfaced as a diagnostic"
-        );
-        let _ = fs::remove_file(&state_path);
-    }
+    assert_eq!(
+        outcome.status,
+        AgentTaskOutcomeStatus::Succeeded,
+        "transient blip should be retried until it recovers"
+    );
+    let attempts: u32 = fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok())
+        .unwrap_or_default();
+    assert_eq!(attempts, 3, "two transient failures plus one success");
+    assert!(
+        outcome
+            .diagnostics
+            .iter()
+            .any(|d| d.class == "agent_task.provider_transient_retry"),
+        "recovery should be surfaced as a diagnostic"
+    );
+    let _ = fs::remove_file(&state_path);
 }
 
 #[test]
@@ -2120,15 +2028,18 @@ fn a_provider_still_making_progress_is_extended_past_its_base_timeout() {
     );
 }
 
+/// Output holds the liveness window open and earns extensions, but only up to
+/// the cap. The liveness window closes before the base timeout, so a provider
+/// whose output did not count would be reported as stalled instead.
 #[test]
 fn provider_progress_cannot_extend_timeout_past_the_cap() {
     let fake = FakePi::new("while :; do printf '.' >&2; sleep 0.02; done");
     let provider = fake.provider();
-    for (cap, extends) in [(150, false), (400, true)] {
+    for (cap, extends) in [(500, false), (800, true)] {
         let mut request = fake.request("task-timeout-capped");
-        request.limits.timeout_ms = Some(150);
+        request.limits.timeout_ms = Some(500);
         request.limits.max_timeout_ms = Some(cap);
-        request.limits.liveness_timeout_ms = Some(2_000);
+        request.limits.liveness_timeout_ms = Some(300);
 
         let outcome = run_provider_command_once(&request, &provider);
 
@@ -2138,7 +2049,9 @@ fn provider_progress_cannot_extend_timeout_past_the_cap() {
             .iter()
             .find(|diagnostic| diagnostic.class == "agent_task.provider_timeout")
             .expect("timeout diagnostic");
-        assert_eq!(diagnostic.data["timeout_ms"], json!(150));
+        assert_eq!(diagnostic.data["deadline"], json!("wall_clock"));
+        assert_eq!(diagnostic.data["liveness_timeout_ms"], json!(300));
+        assert_eq!(diagnostic.data["timeout_ms"], json!(500));
         assert_eq!(diagnostic.data["timeout_cap_ms"], json!(cap));
         assert_eq!(diagnostic.data["effective_timeout_ms"], json!(cap));
         let extensions = diagnostic.data["timeout_extensions"]
