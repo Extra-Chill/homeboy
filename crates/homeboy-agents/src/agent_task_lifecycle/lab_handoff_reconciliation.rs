@@ -499,7 +499,7 @@ pub(crate) fn terminalize_lost_accepted_lab_job_in_store(
         crate::agent_task_scheduler::managed_services::reconcile_run_services_on_owner_at(
             &lifecycle_store.data_root(),
             &run_id,
-            record.metadata.get("managed_service_supervisor"),
+            record.materialization().service_supervisor.as_ref(),
             "accepted_lab_runner_job_lost",
         )
         .map_err(Error::internal_unexpected)?;

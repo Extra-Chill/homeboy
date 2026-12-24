@@ -1750,6 +1750,7 @@ impl AgentTaskLifecycleStore {
             record.keep_candidate_acceptance_from(&SealedWrite(()), stored.as_ref());
             record.replace_terminal_evidence_of(&SealedWrite(()), stored.as_ref());
             record.replace_provider_execution_of(&SealedWrite(()), stored.as_ref());
+            record.replace_materialization_of(&SealedWrite(()), stored.as_ref());
             let committed = write_record_fenced(
                 self,
                 record,
@@ -1950,6 +1951,7 @@ impl AgentTaskLifecycleStore {
             let acceptance = record.candidate_acceptance().clone();
             let evidence = record.terminal_evidence().clone();
             let provider_execution = record.provider_execution().clone();
+            let materialization = record.materialization().clone();
             let mutation = mutate(&mut record).into();
             let changed = if matches!(mutation, RecordMutation::Skip) {
                 None
@@ -1965,6 +1967,8 @@ impl AgentTaskLifecycleStore {
                 Some("only a typed transition can change the terminal evidence")
             } else if *record.provider_execution() != provider_execution {
                 Some("only a typed transition can change the provider execution")
+            } else if *record.materialization() != materialization {
+                Some("only a typed transition can change the materialization")
             } else {
                 None
             };

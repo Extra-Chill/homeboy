@@ -355,6 +355,7 @@ mod cook_settlement;
 mod durable_progress;
 mod handoff_and_proxy;
 mod lifecycle_store;
+mod materialization;
 mod non_terminal_transitions;
 mod private_attachment;
 mod provider_execution;

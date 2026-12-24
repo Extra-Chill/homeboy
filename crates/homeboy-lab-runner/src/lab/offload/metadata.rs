@@ -643,7 +643,9 @@ fn source_checkout_for_binary(binary: &Path) -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn lab_source_checkout_metadata(source_path: &Path) -> serde_json::Value {
+pub(crate) fn lab_source_checkout(
+    source_path: &Path,
+) -> homeboy_agents::agent_task_lifecycle::LabSourceCheckout {
     let git_branch = homeboy_core::git::run_git_trimmed(source_path, &["branch", "--show-current"])
         .ok()
         .filter(|value| !value.is_empty())
@@ -659,14 +661,14 @@ pub(crate) fn lab_source_checkout_metadata(source_path: &Path) -> serde_json::Va
     .filter(|value| !value.is_empty());
     let dirty = homeboy_core::git::status_porcelain(source_path).map(|status| !status.is_empty());
 
-    serde_json::json!({
-        "schema": "homeboy/lab-source-checkout/v1",
-        "local_path": source_path.display().to_string(),
-        "git_branch": git_branch,
-        "git_sha": git_sha,
-        "git_remote": git_remote,
-        "dirty": dirty,
-    })
+    homeboy_agents::agent_task_lifecycle::LabSourceCheckout {
+        schema: homeboy_agents::agent_task_lifecycle::LAB_SOURCE_CHECKOUT_SCHEMA.to_string(),
+        local_path: source_path.display().to_string(),
+        git_branch,
+        git_sha,
+        git_remote,
+        dirty,
+    }
 }
 
 pub(crate) fn lab_materialization_proof_metadata(

@@ -7938,7 +7938,9 @@ fn retryable_lab_pre_provider_cook(cook_id: &str, message: &str) -> CookRequest 
     super::super::materialize_initial_cook_attempt(&options).expect("materialize first attempt");
     agent_task_lifecycle::rewrite_record_for_test(&options.identity.initial_run_id, |record| {
         record.set_runner_binding_for_test(Some("fixture-lab"), None);
-        record.metadata["source_checkout"] = serde_json::json!({ "commit": "source-a" });
+        record.materialization_for_test().source_checkout = Some(
+            agent_task_lifecycle::SourceCheckout::at_path_for_test("source-a"),
+        );
     })
     .expect("seed Lab identity");
     agent_task_lifecycle::record_pre_execution_failure(
@@ -7990,7 +7992,9 @@ fn snapshot_divergence_opens_a_per_cook_circuit_until_source_identity_changes() 
         );
 
         agent_task_lifecycle::rewrite_record_for_test(&options.identity.initial_run_id, |record| {
-            record.metadata["source_checkout"] = serde_json::json!({ "commit": "source-b" });
+            record.materialization_for_test().source_checkout = Some(
+                agent_task_lifecycle::SourceCheckout::at_path_for_test("source-b"),
+            );
         })
         .expect("record refreshed source identity");
         let replay = crate::agent_task_service::retry(

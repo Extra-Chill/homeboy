@@ -802,7 +802,7 @@ fn lab_pre_execution_identity(
     plan: &AgentTaskPlan,
 ) -> LabExecutionIdentity {
     let source = json!({
-        "source_checkout": record.metadata["source_checkout"],
+        "source_checkout": record.materialization().source_checkout,
         "tasks": plan.tasks.iter().map(|task| json!({
             "workspace": task.workspace,
             "source_refs": task.source_refs,
@@ -1278,7 +1278,7 @@ pub fn record_remote_dispatch_failure(
         aggregate.events = events_for_outcomes(&aggregate.outcomes);
     }
 
-    let (mut record, remote_run_id, remote_plan_path, needs_atomic_terminal_commit) =
+    let (mut record, remote_run_id, needs_atomic_terminal_commit) =
         if let Some(record_value) = envelope.get("record") {
             let mut record: AgentTaskRunRecord = serde_json::from_value(record_value.clone())
                 .map_err(|error| {
@@ -1288,7 +1288,6 @@ pub fn record_remote_dispatch_failure(
                     )
                 })?;
             let remote_run_id = record.run_id.clone();
-            let remote_plan_path = record.plan_path.clone();
             let plan = if std::path::Path::new(&record.plan_path).is_file() {
                 read_plan_path(&record.plan_path)?
             } else {
@@ -1300,30 +1299,19 @@ pub fn record_remote_dispatch_failure(
                 .display()
                 .to_string();
             apply_aggregate_to_record(&mut record, &plan, &aggregate);
-            (record, remote_run_id, remote_plan_path, true)
+            (record, remote_run_id, true)
         } else {
             let remote_run_id = envelope
                 .get("run_id")
                 .and_then(Value::as_str)
                 .unwrap_or(failure.identity.run_id)
                 .to_string();
-            let remote_plan_path = envelope
-                .get("plan_path")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| {
-                    envelope
-                        .get("plan_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&aggregate.plan_id)
-                        .to_string()
-                });
             let plan = synthetic_remote_dispatch_plan(&run_id, &failure, envelope, &aggregate);
             // One store for both: the record this submits and the aggregate written
             // against it are one durable outcome (#7505).
             let mut record = submit_plan_in_store(lifecycle_store, &plan, Some(&run_id))?;
             record_aggregate_in_store(lifecycle_store, &mut record, &plan, &aggregate)?;
-            (record, remote_run_id, remote_plan_path, false)
+            (record, remote_run_id, false)
         };
 
     let annotate = |record: &mut AgentTaskRunRecord, write: &SealedWrite| {
@@ -1337,7 +1325,6 @@ pub fn record_remote_dispatch_failure(
         metadata.insert("remote_command".to_string(), json!(failure.remote_command));
         metadata.insert("stdout".to_string(), json!(failure.stdout));
         metadata.insert("stderr".to_string(), json!(failure.stderr));
-        metadata.insert("remote_plan_path".to_string(), json!(remote_plan_path));
         true
     };
     lifecycle_store.prepare_transition(&mut record, annotate);

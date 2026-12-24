@@ -113,6 +113,19 @@ pub(crate) fn reject_retired_run_workspace_evidence(
             ],
         )?;
     }
+    // So does the materialization.
+    if !record.has_materialization() {
+        reject_retired_workspace_evidence(
+            &record.metadata,
+            run_id,
+            &[
+                "source_checkout",
+                "materialization_execution_ids",
+                "materialization_owner",
+                "materialization_resume",
+            ],
+        )?;
+    }
     Ok(())
 }
 

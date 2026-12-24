@@ -680,13 +680,7 @@ pub(super) fn ensure_rooted_exact_cancellation_supported(
             None,
         ));
     }
-    if record
-        .metadata
-        .get("managed_service_supervisor")
-        .and_then(Value::as_object)
-        .and_then(|owner| owner.get("runner_id"))
-        .is_some()
-    {
+    if record.materialization().service_supervisor.is_some() {
         return Err(Error::validation_invalid_argument(
             "run_id",
             "rooted exact cancellation cannot reconcile runner-owned managed services without an explicit lifecycle-store transport",
@@ -887,7 +881,7 @@ fn cancel_resolved_run_in_store(
         crate::agent_task_scheduler::managed_services::reconcile_run_services_on_owner_at(
             &lifecycle_store.data_root(),
             &record.run_id,
-            record.metadata.get("managed_service_supervisor"),
+            record.materialization().service_supervisor.as_ref(),
             reason.unwrap_or("cancelled"),
         )
         .map_err(Error::internal_unexpected)?;
