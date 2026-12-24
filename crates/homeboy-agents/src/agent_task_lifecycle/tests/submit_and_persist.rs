@@ -2038,6 +2038,7 @@ fn run_outcome_siblings_record_placement_and_acceptance() {
         lifecycle_store
             .rewrite_record_for_test(run_id, |record| {
                 record.set_provider_execution_for_test(ProviderExecutionState::Running);
+                record.provider_executions_for_test()[0].task_id = "task-a".to_string();
             })
             .expect("seed a reserved provider execution");
         record_cook_controller_failure_in_store(

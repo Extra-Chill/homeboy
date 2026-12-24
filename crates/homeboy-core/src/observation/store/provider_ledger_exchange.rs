@@ -85,4 +85,37 @@ mod tests {
             assert_eq!(served, record);
         });
     }
+
+    /// A runner older than the typed ledger serves it in metadata only. It is
+    /// read from there, and one that cannot be read is reported, not dropped.
+    #[test]
+    fn a_ledger_served_by_an_older_runner_is_read_or_refused() {
+        with_isolated_home(|_| {
+            let store = ObservationStore::open_initialized().unwrap();
+            let entry = json!({
+                "task_id": "task", "attempt": 1, "backend": "pi", "state": "failed",
+                "started_at": "2020-01-01T00:00:00Z", "owner_identity": "run:task:1",
+                "execution_identity": "run:task:1:execution",
+            });
+            let mut older = entry.clone();
+            older["key"] = json!("task:1");
+            older["owner_pid"] = json!(1);
+            let mut served = json!({ "metadata": { LEDGER_KEYS[0].0: [older] } });
+            assert!(store.accept_served_provider_ledger(&mut served).unwrap());
+            assert_eq!(
+                served,
+                json!({ "metadata": {}, LEDGER: { "entries": [entry] } })
+            );
+
+            older["state"] = json!("paused");
+            let unreadable = json!({ "metadata": { LEDGER_KEYS[0].0: [older] } });
+            let mut served = unreadable.clone();
+            assert!(!store.accept_served_provider_ledger(&mut served).unwrap());
+            assert_eq!(served, unreadable);
+
+            let mut without = json!({ "metadata": {} });
+            assert!(store.accept_served_provider_ledger(&mut without).unwrap());
+            assert_eq!(without, json!({ "metadata": {} }));
+        });
+    }
 }
