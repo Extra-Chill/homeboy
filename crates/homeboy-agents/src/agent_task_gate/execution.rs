@@ -862,13 +862,19 @@ pub(super) fn run_gate_argv_local(
     selected_environment.report.phase_name = Some(gate_phase_name(None, command, index));
     selected_environment.report.host_pressure_start = Some(telemetry::host_pressure());
     let verdict_started = Instant::now();
+    let component = resolve_gate_component(gate_environment.admitted_component_id.as_deref(), cwd);
     selected_environment.configure_cargo_target(
+        component.as_ref(),
         cwd,
         gate_environment.shared_cargo_target,
         &command_vec,
     )?;
     selected_environment.configure_rust_cache(cwd)?;
-    selected_environment.configure_component_inputs(cwd, std::slice::from_ref(&command_vec))?;
+    selected_environment.configure_component_inputs(
+        component.as_ref(),
+        cwd,
+        std::slice::from_ref(&command_vec),
+    )?;
     // Do not clear again: the gate's nested deadlines are already applied.
     process.envs(&selected_environment.values);
     process.env("HOMEBOY_GATE_ARTIFACT_HANDOFF", "1");

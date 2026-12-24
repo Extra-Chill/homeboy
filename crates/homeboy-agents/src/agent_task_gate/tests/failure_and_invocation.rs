@@ -1495,41 +1495,86 @@ fn declared_shared_cargo_target_is_reported_without_parsing_gate_shell_text() {
     });
 }
 
+/// The admitted component's Cargo target, linked extensions and test secrets
+/// come from one resolution per gate: a gate gets all three, and the next gate
+/// sees the component as it has become.
 #[test]
-fn gate_inherits_shared_cargo_target_from_component_metadata() {
-    homeboy_core::test_support::with_isolated_home(|_| {
+fn gate_inherits_its_environment_from_current_component_metadata() {
+    homeboy_core::test_support::with_isolated_home(|home| {
         configure_fixture_cargo_capacity();
-        let temp = tempfile::tempdir().expect("gate fixture");
+        const SECRET: &str = "GATE_FIXTURE_DECLARED_SECRET";
+        let _secret = homeboy_core::test_support::EnvVarGuard::set(SECRET, "fixture");
+        let extension = home.path().join(".config/homeboy/extensions/gate-fixture");
+        std::fs::create_dir_all(&extension).expect("extension directory");
         std::fs::write(
-            temp.path().join("homeboy.json"),
-            r#"{"id":"cargo-fixture","managed_execution":{"shared_cargo_target":true}}"#,
+            extension.join("gate-fixture.json"),
+            json!({
+                "name": "Gate fixture",
+                "version": "1.0.0",
+                "test": { "extension_script": "test.sh", "secret_env": { SECRET: SECRET } },
+            })
+            .to_string(),
         )
-        .expect("component manifest");
-        let mut policy = AgentTaskGateEnvironmentPolicy::default();
+        .expect("extension manifest");
+        homeboy_test_support::write_executable(
+            extension.join("test.sh"),
+            "#!/bin/sh\nexit 0\n",
+            0o755,
+        )
+        .expect("extension script");
+        let temp = tempfile::tempdir().expect("gate fixture");
+        let mut policy = AgentTaskGateEnvironmentPolicy {
+            isolate_home: true,
+            admitted_component_id: Some("cargo-fixture".to_string()),
+            ..AgentTaskGateEnvironmentPolicy::default()
+        };
         policy
             .variables
             .insert("CARGO_TARGET_DIR".to_string(), String::new());
-
-        let report = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
-            temp.path(),
-            1,
-            "test -n \"$CARGO_TARGET_DIR\"",
-            AgentTaskGateVisibility::Visible,
-            AgentTaskGateRevealPolicy::FullEvidence,
-            None,
-            &policy,
-            &[],
-        )
-        .expect("metadata-managed gate");
-
-        assert_eq!(report.status, AgentTaskGateStatus::Succeeded);
-        assert_eq!(
-            report
+        let run = |manifest: &str, command: &str| {
+            std::fs::write(temp.path().join("homeboy.json"), manifest).expect("component manifest");
+            let report = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
+                temp.path(),
+                1,
+                command,
+                AgentTaskGateVisibility::Visible,
+                AgentTaskGateRevealPolicy::FullEvidence,
+                None,
+                &policy,
+                &[],
+            )
+            .expect("metadata-managed gate");
+            assert_eq!(report.status, AgentTaskGateStatus::Succeeded);
+            let linked: Vec<String> = report
                 .environment
-                .cargo_target
-                .expect("target evidence")
-                .resolution,
-            "isolated"
+                .linked_extensions
+                .into_iter()
+                .map(|extension| extension.id)
+                .collect();
+            (
+                report
+                    .environment
+                    .cargo_target
+                    .map(|target| target.resolution),
+                linked,
+                report.environment.declared_secret_env,
+            )
+        };
+
+        assert_eq!(
+            run(
+                r#"{"id":"cargo-fixture","extensions":{"gate-fixture":{}},"managed_execution":{"shared_cargo_target":true}}"#,
+                "test -n \"$CARGO_TARGET_DIR\"",
+            ),
+            (
+                Some("isolated".to_string()),
+                vec!["gate-fixture".to_string()],
+                vec![SECRET.to_string()],
+            )
+        );
+        assert_eq!(
+            run(r#"{"id":"cargo-fixture"}"#, "test -z \"$CARGO_TARGET_DIR\""),
+            (None, Vec::new(), Vec::new())
         );
     });
 }

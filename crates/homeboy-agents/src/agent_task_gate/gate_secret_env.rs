@@ -28,28 +28,23 @@ use homeboy_core::component::Component;
 /// Unresolvable components contribute no names; the gate reports its own
 /// error as before.
 pub fn gate_test_secret_env_names<'a>(
-    admitted_component_id: Option<&str>,
+    admitted: Option<&Component>,
     cwd: &Path,
     gate_argvs: impl IntoIterator<Item = &'a [String]>,
 ) -> Vec<String> {
     let mut names = BTreeSet::new();
-    let mut add = |component: Option<Component>| {
+    let mut add = |component: Option<&Component>| {
         if let Some(component) = component {
             names.extend(
-                homeboy_core::extension::test::declared_secret_env_names(&component)
+                homeboy_core::extension::test::declared_secret_env_names(component)
                     .unwrap_or_default(),
             );
         }
     };
-    add(homeboy_core::component::resolve_effective(
-        admitted_component_id,
-        Some(&cwd.to_string_lossy()),
-        None,
-    )
-    .ok());
+    add(admitted);
     for argv in gate_argvs {
         for target in gate_test_targets(cwd, argv) {
-            add(target.resolve(cwd));
+            add(target.resolve(cwd).as_ref());
         }
     }
     names.into_iter().collect()

@@ -58,18 +58,11 @@ pub(super) fn select_command_extension_inputs(gates: &mut VerifyGateOptions) -> 
 /// `homeboy.json` in the executing checkout (#15383, #17569), plus the
 /// extensions the gate names by id.
 pub(super) fn declared_component_extension_ids(
-    admitted_component_id: Option<&str>,
+    component: Option<&homeboy_core::component::Component>,
     named_extensions: &[String],
     cwd: &Path,
 ) -> std::collections::BTreeSet<String> {
-    let mut components = Vec::new();
-    if let Ok(component) = homeboy_core::component::resolve_effective(
-        admitted_component_id,
-        Some(&cwd.to_string_lossy()),
-        None,
-    ) {
-        components.push(component);
-    }
+    let mut siblings = Vec::new();
     // Resolve portable sibling contracts from the executing checkout, not
     // controller registry paths. Git excludes ignored dependency trees.
     if let Some((root, files)) = homeboy_core::git::repo_root(cwd).and_then(|root| {
@@ -94,14 +87,15 @@ pub(super) fn declared_component_extension_ids(
             if let Some(component) =
                 homeboy_core::component::discover_from_portable(manifest.parent().unwrap_or(&root))
             {
-                components.push(component);
+                siblings.push(component);
             }
         }
     }
-    components
+    component
         .into_iter()
-        .filter_map(|component| component.extensions)
-        .flat_map(|linked| linked.into_keys())
+        .chain(&siblings)
+        .filter_map(|component| component.extensions.as_ref())
+        .flat_map(|linked| linked.keys().cloned())
         .chain(named_extensions.iter().cloned())
         .collect()
 }
@@ -117,11 +111,8 @@ pub(super) fn with_controller_extension_sources(
     if !policy.isolate_home {
         return policy;
     }
-    for id in declared_component_extension_ids(
-        policy.admitted_component_id.as_deref(),
-        &policy.named_extensions,
-        cwd,
-    ) {
+    let component = resolve_gate_component(policy.admitted_component_id.as_deref(), cwd);
+    for id in declared_component_extension_ids(component.as_ref(), &policy.named_extensions, cwd) {
         if policy.extension_inputs.iter().any(|input| input.id == id)
             || policy
                 .extension_sources

@@ -56,8 +56,10 @@ fn args(words: &[&str]) -> Vec<String> {
 fn gate_declares_secrets_for_the_component_its_test_command_targets() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let root = monorepo_fixture(home.path());
+        let admitted =
+            crate::agent_task_gate::resolve_gate_component(Some("mono-root-19187"), root.path());
         assert!(
-            gate_test_secret_env_names(Some("mono-root-19187"), root.path(), []).is_empty(),
+            gate_test_secret_env_names(admitted.as_ref(), root.path(), []).is_empty(),
             "the admitted root declares no test secrets"
         );
         for argv in [
@@ -70,7 +72,7 @@ fn gate_declares_secrets_for_the_component_its_test_command_targets() {
             ),
         ] {
             assert_eq!(
-                gate_test_secret_env_names(Some("mono-root-19187"), root.path(), [argv.as_slice()]),
+                gate_test_secret_env_names(admitted.as_ref(), root.path(), [argv.as_slice()]),
                 expected(),
                 "{argv:?}"
             );
@@ -82,6 +84,8 @@ fn gate_declares_secrets_for_the_component_its_test_command_targets() {
 fn non_test_and_out_of_tree_commands_request_no_names() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let root = monorepo_fixture(home.path());
+        let admitted =
+            crate::agent_task_gate::resolve_gate_component(Some("mono-root-19187"), root.path());
         for script in [
             "( cd plugins/mono-events-19187 && homeboy lint )",
             "( cd plugins/mono-events-19187 ) && homeboy review test",
@@ -90,12 +94,8 @@ fn non_test_and_out_of_tree_commands_request_no_names() {
         ] {
             let shell = crate::agent_task_gate::legacy_gate_argv(script);
             assert!(
-                gate_test_secret_env_names(
-                    Some("mono-root-19187"),
-                    root.path(),
-                    [shell.as_slice()]
-                )
-                .is_empty(),
+                gate_test_secret_env_names(admitted.as_ref(), root.path(), [shell.as_slice()])
+                    .is_empty(),
                 "{script}"
             );
         }

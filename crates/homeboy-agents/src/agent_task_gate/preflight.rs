@@ -283,7 +283,8 @@ pub(super) fn preflight_gate_toolchains_local(
         .flat_map(|requirement| &requirement.probe_arguments)
         .map(|probe| legacy_gate_argv(probe))
         .collect();
-    selected_environment.configure_component_inputs(cwd, &gate_argvs)?;
+    let component = resolve_gate_component(policy.admitted_component_id.as_deref(), cwd);
+    selected_environment.configure_component_inputs(component.as_ref(), cwd, &gate_argvs)?;
     // The deadline covers declared probe execution. Controller scheduling before
     // the first child starts cannot make an otherwise successful probe fail.
     let mut started = None;

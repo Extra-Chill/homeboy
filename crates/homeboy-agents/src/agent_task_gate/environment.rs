@@ -1,4 +1,5 @@
 use super::*;
+use homeboy_core::component::Component;
 
 /// Prefix of the probe-failure sentence naming unprovisioned extensions.
 pub(super) const MISSING_GATE_EXTENSIONS: &str =
@@ -38,6 +39,23 @@ impl Drop for PooledRustOverlay {
     }
 }
 
+/// The component a gate prepares its environment for, as the registry and the
+/// gate checkout describe it now. Resolution starts several Git processes, so
+/// each gate resolves once and passes the result on; it is never kept for a
+/// later gate, which may find the checkout moved or re-pointed. An
+/// unresolvable component is `None` and the gate reports its own error.
+pub fn resolve_gate_component(
+    admitted_component_id: Option<&str>,
+    cwd: &Path,
+) -> Option<Component> {
+    homeboy_core::component::resolve_effective(
+        admitted_component_id,
+        Some(&cwd.to_string_lossy()),
+        None,
+    )
+    .ok()
+}
+
 impl SelectedGateEnvironment {
     /// Expose the admitted and checkout sibling components' linked extensions
     /// inside an isolated gate HOME (#15383, #17569).
@@ -59,12 +77,13 @@ impl SelectedGateEnvironment {
     /// (Extra-Chill/homeboy#16268).
     pub(super) fn configure_component_inputs(
         &mut self,
+        component: Option<&Component>,
         cwd: &Path,
         gate_argvs: &[Vec<String>],
     ) -> Result<()> {
         self.register_admitted_component(cwd)?;
-        self.configure_linked_extensions(cwd)?;
-        self.carry_declared_secret_env(cwd, gate_argvs);
+        self.configure_linked_extensions(component, cwd)?;
+        self.carry_declared_secret_env(component, cwd, gate_argvs);
         Ok(())
     }
 
@@ -141,12 +160,14 @@ impl SelectedGateEnvironment {
     /// its `secret_env` refs) supplied them to this process (#15824). Only the
     /// names the component's test capability declares are carried, only when
     /// present here, and the report records names, never values.
-    pub(super) fn carry_declared_secret_env(&mut self, cwd: &Path, gate_argvs: &[Vec<String>]) {
-        let names = super::gate_test_secret_env_names(
-            self.admitted_component_id.as_deref(),
-            cwd,
-            gate_argvs.iter().map(Vec::as_slice),
-        );
+    pub(super) fn carry_declared_secret_env(
+        &mut self,
+        component: Option<&Component>,
+        cwd: &Path,
+        gate_argvs: &[Vec<String>],
+    ) {
+        let names =
+            super::gate_test_secret_env_names(component, cwd, gate_argvs.iter().map(Vec::as_slice));
         self.carry_secret_env_names(&names, |name| std::env::var(name).ok());
     }
 
@@ -207,15 +228,15 @@ impl SelectedGateEnvironment {
         }
     }
 
-    pub(super) fn configure_linked_extensions(&mut self, cwd: &Path) -> Result<()> {
+    pub(super) fn configure_linked_extensions(
+        &mut self,
+        component: Option<&Component>,
+        cwd: &Path,
+    ) -> Result<()> {
         let Some(home) = self.isolated_home.clone() else {
             return Ok(());
         };
-        let ids = declared_component_extension_ids(
-            self.admitted_component_id.as_deref(),
-            &self.named_extensions,
-            cwd,
-        );
+        let ids = declared_component_extension_ids(component, &self.named_extensions, cwd);
         let Ok(host_extensions) = homeboy_core::paths::extensions() else {
             return Ok(());
         };
@@ -529,6 +550,7 @@ impl SelectedGateEnvironment {
 
     pub(super) fn configure_cargo_target(
         &mut self,
+        component: Option<&Component>,
         cwd: &Path,
         override_enabled: Option<bool>,
         argv: &[String],
@@ -536,15 +558,8 @@ impl SelectedGateEnvironment {
         if format_only_cargo_gate(argv) {
             return Ok(());
         }
-        let admitted_component_id = self.admitted_component_id.clone();
         let enabled = override_enabled.unwrap_or_else(|| {
-            homeboy_core::component::resolve_effective(
-                admitted_component_id.as_deref(),
-                Some(&cwd.to_string_lossy()),
-                None,
-            )
-            .map(|component| component.managed_execution.shared_cargo_target)
-            .unwrap_or(false)
+            component.is_some_and(|component| component.managed_execution.shared_cargo_target)
         });
         if !enabled {
             return Ok(());
