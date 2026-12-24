@@ -174,6 +174,9 @@ pub fn validate_effective_cook_budget(
     Ok(effective)
 }
 
+/// An execution is one scheduler attempt of a task that started, however many
+/// `Running` events it logged: the scheduler gives every retry and rotation its
+/// own attempt number, and reports an expired deadline on the running attempt.
 pub(crate) fn execution_budget_usage(aggregate: &AgentTaskAggregate) -> ExecutionBudgetUsage {
     let refused = aggregate
         .outcomes
@@ -188,7 +191,9 @@ pub(crate) fn execution_budget_usage(aggregate: &AgentTaskAggregate) -> Executio
         .events
         .iter()
         .filter(|event| event.state == ControlPlaneState::Running)
-        .count()
+        .map(|event| (event.task_id.as_str(), event.attempt))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
         .saturating_sub(refused)
         .try_into()
         .unwrap_or(u32::MAX);

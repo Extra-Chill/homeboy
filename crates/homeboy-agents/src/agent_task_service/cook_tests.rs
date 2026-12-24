@@ -11453,6 +11453,134 @@ fn timed_out_attempt_follow_up_retries_the_same_provider_instead_of_rotating() {
     );
 }
 
+/// #21213: the scheduler logs a second `running` event when a provider passes
+/// its deadline. That is still one execution, so a refused candidate gets the
+/// attempt it has left. When none is left, status names the gate and why.
+#[test]
+fn timed_out_gate_refused_candidate_uses_the_attempts_it_has_left() {
+    use crate::agent_task_scheduler::{AgentTaskExecutionBudget, AgentTaskProgressEvent};
+    for (name, running_attempts, max_attempts, refusal) in [
+        ("retry", [1, 1], 2, None),
+        ("budget", [1, 2], 2, Some("max_provider_executions")),
+        ("last", [1, 1], 1, Some("attempt budget ran out")),
+    ] {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let cook_id = format!("cook-21213-{name}");
+            let run_id = format!("{cook_id}-attempt-1");
+            let dispatches = Arc::new(AtomicUsize::new(0));
+            let (options, mut red) = seed_moving_base_attempt_with(&cook_id, &run_id, |options| {
+                options.retry_policy.max_attempts = max_attempts;
+                options.identity.initial_plan.options.execution_budget =
+                    AgentTaskExecutionBudget::new(max_attempts, max_attempts - 1, 0);
+                options.provider_transport.attempt_dispatcher =
+                    Some(Arc::new(RecordingDetachedAttemptDispatcher {
+                        dispatches: Arc::clone(&dispatches),
+                    }));
+            });
+
+            let store = test_lifecycle_store();
+            let mut aggregate = store.read_aggregate(&run_id).unwrap();
+            aggregate.totals.succeeded = 0;
+            aggregate.totals.candidate_recoverable = 1;
+            let outcome = &mut aggregate.outcomes[0];
+            outcome.status = crate::agent_task::AgentTaskOutcomeStatus::CandidateRecoverable;
+            outcome.failure_classification =
+                Some(crate::agent_task::AgentTaskFailureClassification::Timeout);
+            outcome.outputs["review_form"]["completion"] = "incomplete".into();
+            outcome.outputs["review_form"]["incomplete_reason"] = "docs are not written".into();
+            aggregate.events = running_attempts
+                .map(|attempt| AgentTaskProgressEvent {
+                    task_id: "provider".to_string(),
+                    state: ControlPlaneState::Running,
+                    attempt,
+                    message: None,
+                })
+                .to_vec();
+            store
+                .record_run_aggregate(&run_id, &options.identity.initial_plan, &aggregate)
+                .unwrap();
+
+            // The seed is already promoted; this attempt has yet to be.
+            agent_task_lifecycle::rewrite_record_for_test(&run_id, |record| {
+                *record.cook_delivery_for_test() = Default::default();
+            })
+            .unwrap();
+
+            let temp = tempfile::tempdir().unwrap();
+            let repo = temp.path().join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            for args in [
+                vec!["init", "--quiet"],
+                vec!["config", "user.name", "Test"],
+                vec!["config", "user.email", "test@example.com"],
+                vec!["commit", "--quiet", "--allow-empty", "-m", "base"],
+            ] {
+                homeboy_test_support::git::run(&repo, &args);
+            }
+            let head = homeboy_test_support::git::output(&repo, &["rev-parse", "HEAD"]);
+            red.source.task_id = "provider".to_string();
+            red.target.path = Some(repo.display().to_string());
+            red.provenance["worktree_path"] = repo.display().to_string().into();
+            red.provenance["candidate_commit"] = serde_json::to_value(
+                crate::agent_task_promotion::tests::candidate_snapshot::snapshot(
+                    &repo, &head, &run_id,
+                ),
+            )
+            .unwrap();
+            red.deterministic_gates = vec![crate::agent_task_gate::run_gate_command(
+                &repo,
+                0,
+                "echo 'error: missing semicolon' >&2; exit 1",
+            )
+            .unwrap()];
+            red.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
+            red.normalize_gate_outcome();
+            let gate = red.deterministic_gates[0].id.clone();
+
+            let report = run_cook(CookContext {
+                side_effects: Some(CookSideEffects::for_test(
+                    move |store, _, id| {
+                        store.record_promotion(id, serde_json::to_value(&red).unwrap())?;
+                        Ok(red.clone())
+                    },
+                    |_, _, _, _| panic!("red gates must never reach finalization"),
+                )),
+                ..CookContext::new(options, Arc::new(UnusedExecutor))
+            })
+            .unwrap();
+
+            let recipe = load_recipe(&cook_id).unwrap();
+            let next = recipe.attempts.iter().find(|attempt| attempt.attempt == 2);
+            let Some(refusal) = refusal else {
+                assert_eq!(dispatches.load(Ordering::SeqCst), 1, "{report:#?}");
+                let task = &next.expect("attempt 2").plan.tasks[0];
+                assert!(
+                    serde_json::to_string(task)
+                        .unwrap()
+                        .contains("missing semicolon"),
+                    "{task:#?}"
+                );
+                return;
+            };
+            assert!(next.is_none(), "{name}: {report:#?}");
+            assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+            let run = crate::orchestration::OrchestrationService::new(
+                crate::orchestration::LifecycleStoreLookup::new(store),
+            )
+            .run(&homeboy_control_plane_contract::RunId::new(&run_id).unwrap())
+            .unwrap();
+            let blocker = run.blocker.expect("gate blocker");
+            assert_eq!(blocker.code.as_deref(), Some("gate_failed"));
+            assert!(blocker.message.contains(&gate), "{blocker:#?}");
+            assert!(blocker.message.contains(refusal), "{blocker:#?}");
+            assert_eq!(
+                blocker.details.unwrap()["incomplete_reason"],
+                "docs are not written"
+            );
+        });
+    }
+}
+
 #[test]
 fn verified_empty_attempt_dispatches_the_next_rotation_route() {
     homeboy_core::test_support::with_isolated_home(|_| {

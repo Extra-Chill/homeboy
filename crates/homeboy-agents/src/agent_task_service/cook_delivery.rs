@@ -154,7 +154,8 @@ impl CookOutcome {
     }
 
     /// `outcome` with the status `delivery` reports, when it reports one. A
-    /// settled outcome whose status changes takes that status's exit code.
+    /// settled outcome whose status changes takes that status's exit code; a
+    /// failure keeps why the Cook stopped.
     fn reported_by(outcome: Option<Self>, delivery: Option<&CookDelivery>) -> Option<Self> {
         let Some(status) = delivery.and_then(|delivery| delivery.lifecycle().cook_status) else {
             return outcome;
@@ -165,12 +166,13 @@ impl CookOutcome {
         {
             return outcome;
         }
+        let (exit_code, stop_reason) = outcome.map_or((None, None), |outcome| {
+            (outcome.exit_code, outcome.stop_reason)
+        });
         Some(Self {
             status: Some(status),
-            exit_code: outcome
-                .and_then(|outcome| outcome.exit_code)
-                .map(|_| i32::from(!status.is_success_exit())),
-            stop_reason: None,
+            exit_code: exit_code.map(|_| i32::from(!status.is_success_exit())),
+            stop_reason: stop_reason.filter(|_| !status.is_success_exit()),
         })
     }
 
@@ -334,10 +336,18 @@ impl CookDeliveryRecord {
         artifacts: &CookDeliveryArtifacts,
     ) {
         let previous = self.delivery();
-        let outcome = self
+        let mut outcome = self
             .outcome
             .take()
             .filter(|outcome| !outcome.superseded(previous.as_ref(), delivery));
+        // A delivery that changes the status leaves the old reason behind.
+        let reported = delivery.and_then(|delivery| delivery.lifecycle().cook_status);
+        if let Some(outcome) = outcome
+            .as_mut()
+            .filter(|outcome| reported.is_some() && outcome.status != reported)
+        {
+            outcome.stop_reason = None;
+        }
         self.delivery = delivery.cloned();
         self.artifacts = artifacts.clone();
         self.write_outcome(outcome);
