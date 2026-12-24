@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.33] - 2026-12-24
+
+### Fixed
+- stop one job's processes from holding every gate
+
 ## [0.565.32] - 2026-12-24
 
 ### Changed
