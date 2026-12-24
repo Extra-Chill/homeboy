@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.565.36] - 2026-12-24
+
+### Changed
+- provider executions as a typed ledger
+
 ## [0.565.35] - 2026-12-24
 
 ### Fixed
