@@ -696,7 +696,7 @@ fn live_owner_past_the_continuation_deadline_is_fenced_and_settles_recoverable()
         let record = store.read_record(run).unwrap();
         assert_eq!(record.candidate, before.candidate, "candidate retained");
         assert!(!record.promotion_progress().unwrap().active);
-        let failure = &record.metadata["cook_controller_failure"];
+        let failure = &record.controller_failure().unwrap().diagnostic;
         assert_eq!(failure["error_code"], "deadline_exceeded", "{failure}");
         assert_eq!(failure["next_action"], verdict.next_action.as_str());
         assert_eq!(failure["candidate_retained"], true);

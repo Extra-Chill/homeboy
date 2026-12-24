@@ -335,18 +335,22 @@ fn queued_lab_admission_projects_its_verified_existing_checkout() {
         "caller_workspace": {"repository": "repo", "working_directory": workspace},
         "worktree_ref": "repo@existing",
     });
-    let record = record_unmaterialized_cook_admission_with_metadata_in_store(
+    let record = record_unmaterialized_cook_admission_in_store(
         &store,
         "queued-lab",
         binding,
         "blocked_runner_unavailable",
         "no capacity",
-        serde_json::Map::from_iter([(
-            "client_context".into(),
-            json!({"caller_context": "lab-caller", "requester": "opaque-user:42"}),
-        )]),
     )
     .unwrap();
+    store
+        .rewrite_record_for_test("queued-lab", |record| {
+            record.controller_record_for_test().client = Some(ClientContext {
+                caller_context: Some("lab-caller".into()),
+                requester: Some("opaque-user:42".into()),
+            });
+        })
+        .unwrap();
     assert_eq!(record.state(), RunExecutionState::Queued);
     let scope = store
         .open_observation_initialized()
@@ -360,16 +364,24 @@ fn queued_lab_admission_projects_its_verified_existing_checkout() {
     );
     assert_eq!(record.provider_executions_consumed(), 0);
     let mut persisted = store.read_record("queued-lab").unwrap();
-    assert_eq!(
-        persisted.metadata["client_context"]["requester"],
-        "opaque-user:42"
-    );
-    persisted.metadata["client_context"]["requester"] = json!("worker-identity");
+    let requester = |record: &AgentTaskRunRecord| {
+        record
+            .controller_record()
+            .client
+            .as_ref()?
+            .requester
+            .clone()
+    };
+    assert_eq!(requester(&persisted).as_deref(), Some("opaque-user:42"));
+    persisted
+        .controller_record_for_test()
+        .client
+        .as_mut()
+        .unwrap()
+        .requester = Some("worker-identity".into());
     store.write_record(&persisted).unwrap();
-    assert_eq!(
-        store.read_record("queued-lab").unwrap().metadata["client_context"]["requester"],
-        "opaque-user:42"
-    );
+    let kept = store.read_record("queued-lab").unwrap();
+    assert_eq!(requester(&kept).as_deref(), Some("opaque-user:42"));
 }
 
 #[test]
@@ -1496,7 +1508,7 @@ fn cook_write_siblings_persist_progress_and_delivery_evidence() {
         Some(0)
     );
     assert_eq!(
-        persisted.metadata["cook_controller_failure"]["reason"],
+        persisted.controller_failure().unwrap().diagnostic["reason"],
         "rooted"
     );
     assert_eq!(
@@ -2111,9 +2123,6 @@ fn run_outcome_siblings_record_placement_and_acceptance() {
         AgentTaskAcceptanceVerdict::Accepted
     );
 
-    clear_cook_controller_failure_in_store(&seeded, run_id)
-        .expect("clear the controller failure in the injected store");
-
     // The positive: every outcome is durable in the store that was handed in.
     let persisted = seeded
         .read_record(run_id)
@@ -2138,7 +2147,6 @@ fn run_outcome_siblings_record_placement_and_acceptance() {
     assert_eq!(acceptance.verdict, AgentTaskAcceptanceVerdict::Accepted);
     assert_eq!(acceptance.actor.as_deref(), Some("rooted-reviewer"));
     assert_eq!(acceptance.signature.as_deref(), Some("rooted-signature"));
-    assert!(persisted.metadata.get("cook_controller_failure").is_none());
 
     assert!(
         !seeded

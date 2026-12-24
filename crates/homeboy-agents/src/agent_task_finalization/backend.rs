@@ -178,10 +178,10 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
             Err(error) => return Err(error),
         };
         let requester = record
-            .metadata
-            .pointer("/client_context/requester")
-            .and_then(|value| value.as_str())
-            .map(str::to_owned);
+            .controller_record()
+            .client
+            .as_ref()
+            .and_then(|client| client.requester.clone());
         lifecycle_store.record_publication_identity(run_id, &identity)?;
         Ok((identity, requester))
     }

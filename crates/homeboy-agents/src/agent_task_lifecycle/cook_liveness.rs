@@ -457,7 +457,7 @@ pub fn enforce_cook_continuation_deadline_in_store(
         return Ok(Some(stall));
     }
     let diagnostic = format!("{COOK_DEADLINE_EXCEEDED_CODE}: {}", stall.message);
-    lifecycle_store.advance_cook_continuation(run_id, |record, continuation, _| {
+    lifecycle_store.advance_cook_continuation(run_id, |record, continuation, write| {
         if let Some(work) = continuation
             .work
             .as_mut()
@@ -467,9 +467,8 @@ pub fn enforce_cook_continuation_deadline_in_store(
                 diagnostic: diagnostic.clone(),
             };
         }
-        record
-            .ensure_metadata_object()
-            .insert("cook_controller_failure".to_string(), failure.clone());
+        record.controller_record_mut(write).failure =
+            Some(super::CookControllerFailure::new(failure.clone()));
         true
     })?;
     Ok(Some(stall))

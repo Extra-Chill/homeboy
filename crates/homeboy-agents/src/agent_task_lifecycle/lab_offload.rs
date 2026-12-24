@@ -292,15 +292,7 @@ pub fn record_local_lab_identity_fallback(
     }
 
     record.updated_at = Some(now_timestamp());
-    let metadata = record.ensure_metadata_object();
-    for key in [
-        "lab_staging_controller_job_id",
-        "lab_staging_controller_runner_id",
-        "remote_command",
-    ] {
-        metadata.remove(key);
-    }
-    metadata.insert(
+    record.ensure_metadata_object().insert(
         "lab_identity_fallback".to_string(),
         json!({
             "schema": "homeboy/lab-identity-fallback/v1",
@@ -318,6 +310,9 @@ pub fn record_local_lab_identity_fallback(
         |record, write| {
             record.set_lab_handoff(write, None);
             record.set_runner_binding(write, None, None);
+            let controller = record.controller_record_mut(write);
+            controller.staging_job = None;
+            controller.remote_command.clear();
             record.runner_phase_mut(write).enter(
                 "local_fallback",
                 "Lab identity drift returned the attempt to controller-local execution",
@@ -355,15 +350,10 @@ pub fn record_lab_staging_controller_job_in_store(
                 "materializing",
                 &started_at,
             );
-            let metadata = record.ensure_metadata_object();
-            metadata.insert(
-                "lab_staging_controller_job_id".to_string(),
-                json!(controller_job_id),
-            );
-            metadata.insert(
-                "lab_staging_controller_runner_id".to_string(),
-                json!(runner_id),
-            );
+            record.controller_record_mut(write).staging_job = Some(super::LabStagingJob {
+                job_id: controller_job_id.to_string(),
+                runner_id: runner_id.to_string(),
+            });
         },
     )
 }
@@ -724,9 +714,6 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
             accepted_at.clone(),
         )
     });
-    record
-        .ensure_metadata_object()
-        .insert("remote_command".to_string(), json!(input.remote_command));
     // Fenced at the revision the acceptance was validated against: a write
     // committed since (a cancellation request, progress, a competing
     // acceptance) fails this commit instead of being overwritten (#15718).
@@ -736,6 +723,7 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
         AgentTaskAdvance::BindLabHandoff,
         |record, write| {
             record.set_lab_handoff(write, Some(accepted));
+            record.controller_record_mut(write).remote_command = input.remote_command.to_vec();
             record.provider_execution_mut(write).state = Some(ProviderState::Active);
             record_dispatch_acceptance_receipt(
                 record.candidate_acceptance_mut(write),
@@ -928,9 +916,7 @@ fn record_lab_offload_proxy_in_store(
                 });
             }
             if !remote_command.is_empty() {
-                stored
-                    .ensure_metadata_object()
-                    .insert("remote_command".to_string(), json!(remote_command));
+                stored.controller_record_mut(write).remote_command = remote_command.to_vec();
             }
             stored.updated_at = Some(now_timestamp());
             true

@@ -617,10 +617,10 @@ pub(super) fn runner_result_not_projected_diagnostic(
     if aggregate_projected || !agent_task_service::runner_reported_success(record) {
         return None;
     }
-    let projection = record.metadata.get("runner_result_projection");
+    let projection = &record.controller_record().result_projection;
     let reason = projection
-        .and_then(|projection| projection["reason"].as_str())
-        .unwrap_or("unrecorded");
+        .as_ref()
+        .map_or("unrecorded", |projection| projection.reason.as_str());
     let not_retained = reason == "runner_job_not_retained";
     let next_action = (!not_retained)
         .then(|| runner_job_logs_command(record))
@@ -744,7 +744,7 @@ pub(super) fn persisted_cook_failure_diagnostic(
             }),
         });
     }
-    let diagnostic = record.metadata.get("cook_controller_failure")?;
+    let diagnostic = &record.controller_failure()?.diagnostic;
     let cause = diagnostic
         .get("deepest_cause")
         .filter(|value| value.is_object())

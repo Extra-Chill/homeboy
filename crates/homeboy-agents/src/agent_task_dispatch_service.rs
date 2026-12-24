@@ -166,13 +166,13 @@ pub struct AgentTaskInitialProviderRoute {
 }
 
 /// A runner sends its controller this report, and the controller may be older
-/// than the typed provider ledger.
+/// than a typed field it holds.
 fn serve_record<S: serde::Serializer>(
     record: &AgentTaskRunRecord,
     serializer: S,
 ) -> std::result::Result<S::Ok, S::Error> {
     let mut record = serde_json::to_value(record).map_err(serde::ser::Error::custom)?;
-    homeboy_core::observation::store::provider_ledger_exchange::serve_provider_ledger_to_older_controllers(&mut record);
+    homeboy_core::observation::store::run_exchange::serve_run_to_older_controllers(&mut record);
     record.serialize(serializer)
 }
 

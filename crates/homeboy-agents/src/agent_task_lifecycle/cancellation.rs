@@ -1014,12 +1014,8 @@ fn cancel_resolved_run_in_store(
     // Staging is controller-local work, not a runner child. Persist the request
     // and its owner before asking the daemon to stop it; provider shutdown can
     // take arbitrarily long after the observing CLI has gone away.
-    let controller_cancelled = if let Some(controller_job_id) = record
-        .metadata
-        .get("lab_staging_controller_job_id")
-        .and_then(serde_json::Value::as_str)
-        .filter(|id| !id.trim().is_empty())
-        .map(str::to_string)
+    let controller_cancelled = if let Some(controller_job_id) =
+        record.lab_staging_controller_job_id().map(str::to_string)
     {
         // The durable fence prevents any later runner submission. Release this
         // per-run lock before the controller can synchronously ask its worker to

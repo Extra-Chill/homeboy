@@ -470,6 +470,12 @@ pub struct AgentTaskRunRecord {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::agent_task_service::inline_only"
     )]
+    controller_record: Option<Box<super::ControllerRecord>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent_task_service::inline_only"
+    )]
     cook_progress: Option<Box<super::cook_progress::RecordedCookProgress>>,
     #[serde(
         default,
@@ -1009,6 +1015,7 @@ impl AgentTaskRunRecord {
             candidate_acceptance: None,
             terminal_evidence: None,
             materialization: None,
+            controller_record: None,
             cook_progress: None,
             provider_executions: None,
             workspace_identity: None,
@@ -1424,6 +1431,55 @@ impl AgentTaskRunRecord {
 
     pub(crate) fn has_materialization(&self) -> bool {
         self.materialization.is_some()
+    }
+
+    /// What the controller recorded about the run; empty when nothing is.
+    pub fn controller_record(&self) -> &super::ControllerRecord {
+        static EMPTY: std::sync::OnceLock<super::ControllerRecord> = std::sync::OnceLock::new();
+        self.controller_record
+            .as_deref()
+            .unwrap_or_else(|| EMPTY.get_or_init(Default::default))
+    }
+
+    /// The controller failure that keeps this run from succeeding.
+    pub fn controller_failure(&self) -> Option<&super::CookControllerFailure> {
+        self.controller_record().failure.as_ref()
+    }
+
+    pub(crate) fn controller_record_mut(
+        &mut self,
+        _: &SealedWrite,
+    ) -> &mut super::ControllerRecord {
+        self.controller_record.get_or_insert_with(Box::default)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn controller_record_for_test(&mut self) -> &mut super::ControllerRecord {
+        self.controller_record_mut(&SealedWrite::for_test())
+    }
+
+    /// Replace `stored`'s controller record with this record's own, recording
+    /// an empty one when it has none.
+    pub(crate) fn replace_controller_record_of(&mut self, _: &SealedWrite, stored: Option<&Self>) {
+        if stored.is_some_and(Self::has_controller_record) {
+            self.controller_record.get_or_insert_with(Box::default);
+        }
+    }
+
+    pub(crate) fn has_controller_record(&self) -> bool {
+        self.controller_record.is_some()
+    }
+
+    /// Keep who asked for `stored`, refusing another caller.
+    pub(crate) fn keep_client_from(&mut self, write: &SealedWrite, stored: &Self) -> Result<()> {
+        let Some(client) = &stored.controller_record().client else {
+            return Ok(());
+        };
+        let run_id = self.run_id.clone();
+        self.controller_record_mut(write)
+            .client
+            .get_or_insert_with(Default::default)
+            .keep(client, &run_id)
     }
 
     /// What the Cook's controller last reported, if it still applies.
@@ -2077,6 +2133,7 @@ impl AgentTaskRunRecord {
         }
         self.replace_terminal_evidence_of(write, Some(existing));
         self.replace_materialization_of(write, Some(existing));
+        self.replace_controller_record_of(write, Some(existing));
         self.replace_provider_execution_of(write, Some(existing));
         self.replace_provider_executions_of(write, Some(existing));
     }
@@ -2319,10 +2376,8 @@ impl AgentTaskRunRecord {
 
     /// The controller job that owns this attempt's Lab staging, if any.
     pub fn lab_staging_controller_job_id(&self) -> Option<&str> {
-        self.metadata
-            .get("lab_staging_controller_job_id")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
+        let staging = self.controller_record().staging_job.as_ref()?;
+        Some(&staging.job_id)
     }
 
     /// Whether a runner job or a controller staging job owns execution. Such

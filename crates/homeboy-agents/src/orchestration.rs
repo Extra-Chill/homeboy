@@ -55,9 +55,9 @@ use std::time::{Duration, Instant};
 use crate::agent_task_gate::AgentTaskGateStatus;
 use crate::agent_task_lifecycle::{
     canonical_control_plane_identities, cook_cancellation_fence,
-    lifecycle_action_eligibility_fenced, now_timestamp, AgentTaskLifecycleStore,
+    lifecycle_action_eligibility_fenced, now_timestamp, AgentTaskAdvance, AgentTaskLifecycleStore,
     AgentTaskRunRecord, CanonicalControlPlaneIdentities, ControllerCancellationPhase,
-    ProviderExecutionEntry, ProviderExecutionState,
+    ProviderExecutionEntry, ProviderExecutionState, RegisteredReference,
 };
 use crate::agent_task_promotion::AgentTaskPromotionStatus;
 use crate::agent_task_schedule::AgentTaskPlan;
@@ -738,36 +738,11 @@ fn references_for_record(
             })
         })
         .collect::<Result<Vec<_>, ControlPlaneError>>()?;
-    let registered = match record.metadata.get("control_plane_references") {
-        None => &[][..],
-        Some(Value::Array(references)) => references.as_slice(),
-        Some(_) => {
-            return Err(ControlPlaneError::invalid_argument(
-                "durable control-plane reference registry is not an array",
-            ))
-        }
-    };
-    if registered.len() > REGISTERED_REFERENCE_BOUND * 3 {
-        return Err(ControlPlaneError::invalid_argument(
-            "durable control-plane reference registry exceeds its bound",
-        ));
-    }
-    let mut registered_counts = [0usize; 3];
-    for value in registered {
-        let stored_type = stored_reference_type(value)?;
-        let count = &mut registered_counts[reference_type_index(stored_type)];
-        *count += 1;
-        if *count > REGISTERED_REFERENCE_BOUND {
-            return Err(ControlPlaneError::invalid_argument(format!(
-                "durable control-plane {} reference registry exceeds its bound",
-                reference_type_name(stored_type)
-            )));
-        }
-        let reference = project_registered_reference(&run, stored_type, value)?;
-        if stored_type == reference_type {
-            references.push(reference);
-        }
-    }
+    references.extend(
+        registered_references(record, &run)?
+            .into_iter()
+            .filter(|reference| reference.reference_type == reference_type),
+    );
     references.sort_by(|left, right| left.reference.cmp(&right.reference));
     let mut unique: Vec<ControlPlaneReference> = Vec::with_capacity(references.len());
     for reference in references {
@@ -799,42 +774,57 @@ fn reference_type_index(reference_type: ControlPlaneReferenceType) -> usize {
     }
 }
 
-fn stored_reference_type(value: &Value) -> Result<ControlPlaneReferenceType, ControlPlaneError> {
-    match value["reference_type"].as_str() {
-        Some("artifact") => Ok(ControlPlaneReferenceType::Artifact),
-        Some("evidence") => Ok(ControlPlaneReferenceType::Evidence),
-        Some("external_reference") => Ok(ControlPlaneReferenceType::ExternalReference),
-        _ => Err(ControlPlaneError::invalid_argument(
-            "registered reference type is missing or unsupported",
-        )),
-    }
+/// The run's durable registry, refused whole when an entry is not valid or a
+/// type exceeds its bound.
+fn registered_references(
+    record: &AgentTaskRunRecord,
+    run: &RunId,
+) -> Result<Vec<ControlPlaneReference>, ControlPlaneError> {
+    let mut counts = [0usize; 3];
+    record
+        .controller_record()
+        .references
+        .iter()
+        .map(|registered| {
+            let count = &mut counts[reference_type_index(registered.reference_type)];
+            *count += 1;
+            if *count > REGISTERED_REFERENCE_BOUND {
+                return Err(ControlPlaneError::invalid_argument(format!(
+                    "durable control-plane {} reference registry exceeds its bound",
+                    reference_type_name(registered.reference_type)
+                )));
+            }
+            project_registered_reference(run, registered)
+        })
+        .collect()
 }
 
 fn project_registered_reference(
     run: &RunId,
-    reference_type: ControlPlaneReferenceType,
-    value: &Value,
+    registered: &RegisteredReference,
 ) -> Result<ControlPlaneReference, ControlPlaneError> {
-    let string = |name: &str, limit: usize| {
-        value[name]
-            .as_str()
-            .filter(|value| !value.trim().is_empty() && value.len() <= limit)
-            .map(str::to_string)
-            .ok_or_else(|| {
-                ControlPlaneError::invalid_argument(format!(
-                    "registered reference {name} is missing"
-                ))
-            })
-    };
-    let registered_at = string("registered_at", 128)?;
-    if DateTime::parse_from_rfc3339(&registered_at).is_err() {
+    for (name, value, limit) in [
+        ("registered_at", &registered.registered_at, 128),
+        ("idempotency_digest", &registered.idempotency_digest, 64),
+        ("reference", &registered.reference, 256),
+        ("kind", &registered.kind, 128),
+        ("uri", &registered.uri, 2048),
+        ("actor", &registered.actor, 256),
+    ] {
+        if value.trim().is_empty() || value.len() > limit {
+            return Err(ControlPlaneError::invalid_argument(format!(
+                "registered reference {name} is empty or exceeds its bound"
+            )));
+        }
+    }
+    if DateTime::parse_from_rfc3339(&registered.registered_at).is_err() {
         return Err(ControlPlaneError::invalid_argument(
             "registered reference timestamp is invalid",
         ));
     }
-    let idempotency_digest = string("idempotency_digest", 64)?;
-    if idempotency_digest.len() != 64
-        || !idempotency_digest
+    if registered.idempotency_digest.len() != 64
+        || !registered
+            .idempotency_digest
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit())
     {
@@ -845,12 +835,12 @@ fn project_registered_reference(
     Ok(ControlPlaneReference {
         schema: CONTROL_PLANE_REFERENCE_SCHEMA.to_string(),
         run: run.clone(),
-        reference_type,
-        reference: public_reference_id(&string("reference", 256)?)?,
-        kind: redacted_bounded(&string("kind", 128)?, 128),
-        uri: redacted_reference_uri(&string("uri", 2048)?, 2048),
-        registered_at: Some(registered_at),
-        actor: Some(redacted_bounded(&string("actor", 256)?, 256)),
+        reference_type: registered.reference_type,
+        reference: public_reference_id(&registered.reference)?,
+        kind: redacted_bounded(&registered.kind, 128),
+        uri: redacted_reference_uri(&registered.uri, 2048),
+        registered_at: Some(registered.registered_at.clone()),
+        actor: Some(redacted_bounded(&registered.actor, 256)),
     })
 }
 
@@ -875,15 +865,21 @@ fn register_reference_in_store(
 ) -> Result<ControlPlaneReference, ControlPlaneError> {
     public_reference_id(request.reference.as_str())?;
     let type_name = reference_type_name(reference_type);
-    let kind = redacted_bounded(&request.kind, 128);
-    let uri = redacted_reference_uri(&request.uri, 2048);
-    let actor = redacted_bounded(&request.actor, 256);
-    let idempotency_digest =
-        homeboy_engine_primitives::content_hash::sha256_hex(request.idempotency_key.as_bytes());
-    let registered_at = now_timestamp();
+    let registration = RegisteredReference {
+        reference_type,
+        reference: request.reference.to_string(),
+        kind: redacted_bounded(&request.kind, 128),
+        uri: redacted_reference_uri(&request.uri, 2048),
+        registered_at: now_timestamp(),
+        actor: redacted_bounded(&request.actor, 256),
+        idempotency_digest: homeboy_engine_primitives::content_hash::sha256_hex(
+            request.idempotency_key.as_bytes(),
+        ),
+    };
     let mut conflict = None;
     let updated = store
-        .mutate_record(run.as_str(), |record| {
+        .advance_when(run.as_str(), AgentTaskAdvance::ControllerRecord, |record, write| {
+            conflict = None;
             let automatic_id_exists = match reference_type {
                 ControlPlaneReferenceType::Artifact => artifact_refs(record),
                 ControlPlaneReferenceType::Evidence => evidence_refs(record),
@@ -898,86 +894,47 @@ fn register_reference_in_store(
                 )));
                 return false;
             }
-            let stored = record
-                .ensure_metadata_object()
-                .entry("control_plane_references".to_string())
-                .or_insert_with(|| serde_json::json!([]));
-            let Some(references) = stored.as_array_mut() else {
-                conflict = Some(ControlPlaneError::invalid_argument(
-                    "durable control-plane reference registry is not an array",
-                ));
-                return false;
-            };
-            if references.len() > REGISTERED_REFERENCE_BOUND * 3 {
-                conflict = Some(ControlPlaneError::invalid_argument(
-                    "durable control-plane reference registry exceeds its bound",
-                ));
+            if let Err(error) = registered_references(record, run) {
+                conflict = Some(error);
                 return false;
             }
-            let mut registered_counts = [0usize; 3];
-            for existing in references.iter() {
-                let validation = stored_reference_type(existing).and_then(|stored_type| {
-                    let count = &mut registered_counts[reference_type_index(stored_type)];
-                    *count += 1;
-                    if *count > REGISTERED_REFERENCE_BOUND {
-                        return Err(ControlPlaneError::invalid_argument(format!(
-                            "durable control-plane {} reference registry exceeds its bound",
-                            reference_type_name(stored_type)
-                        )));
-                    }
-                    project_registered_reference(run, stored_type, existing).map(|_| ())
-                });
-                if let Err(error) = validation {
-                    conflict = Some(error);
-                    return false;
-                }
-            }
-            if let Some(existing) = references.iter().find(|existing| {
-                existing["idempotency_digest"].as_str() == Some(idempotency_digest.as_str())
-            }) {
-                let matches = existing["reference_type"].as_str() == Some(type_name)
-                    && existing["reference"].as_str() == Some(request.reference.as_str())
-                    && existing["kind"].as_str() == Some(kind.as_str())
-                    && existing["uri"].as_str() == Some(uri.as_str())
-                    && existing["actor"].as_str() == Some(actor.as_str());
-                if !matches {
+            let references = &record.controller_record().references;
+            if let Some(existing) = references
+                .iter()
+                .find(|existing| existing.idempotency_digest == registration.idempotency_digest)
+            {
+                let replay = RegisteredReference {
+                    registered_at: existing.registered_at.clone(),
+                    ..registration.clone()
+                };
+                if *existing != replay {
                     conflict = Some(ControlPlaneError::invalid_argument(
                         "reference idempotency key was already used for different inputs",
                     ));
                 }
                 return false;
             }
-            if references.iter().any(|existing| {
-                existing["reference_type"].as_str() == Some(type_name)
-                    && existing["reference"].as_str() == Some(request.reference.as_str())
-            }) {
+            let same_type = || {
+                references
+                    .iter()
+                    .filter(|existing| existing.reference_type == reference_type)
+            };
+            if same_type().any(|existing| existing.reference == registration.reference) {
                 conflict = Some(ControlPlaneError::invalid_argument(format!(
                     "{type_name} reference identity is already registered with another idempotency key"
                 )));
                 return false;
             }
-            if references
-                .iter()
-                .filter(|existing| {
-                    existing["reference_type"].as_str() == Some(type_name)
-                })
-                .count()
-                >= REGISTERED_REFERENCE_BOUND
-            {
+            if same_type().count() >= REGISTERED_REFERENCE_BOUND {
                 conflict = Some(ControlPlaneError::invalid_argument(format!(
                     "run has reached the {REGISTERED_REFERENCE_BOUND} registered {type_name} reference limit"
                 )));
                 return false;
             }
-            references.push(serde_json::json!({
-                "reference_type": type_name,
-                "reference": request.reference,
-                "kind": kind,
-                "uri": uri,
-                "registered_at": registered_at,
-                "actor": actor,
-                "idempotency_digest": idempotency_digest,
-            }));
+            record
+                .controller_record_mut(write)
+                .references
+                .push(registration.clone());
             true
         })
         .map_err(map_lifecycle_error)?;
@@ -5560,10 +5517,8 @@ fn blocker(
         }
     }
     if let Some(message) = record
-        .metadata
-        .pointer("/cook_controller_failure/message")
-        .or_else(|| record.metadata.pointer("/cook_controller_failure/detail"))
-        .and_then(|value| value.as_str())
+        .controller_failure()
+        .map(|failure| failure.message.as_str())
         .filter(|value| !value.trim().is_empty())
     {
         return Some(ControlPlaneBlocker {
@@ -7439,11 +7394,12 @@ mod tests {
             "metadata": {
                 "controller_runtime": {
                     "originating": { "build_identity": "homeboy 0.1.0+test" }
-                },
-                "cook_controller_failure": {
-                    "message": "provider failed token=super-secret"
                 }
-            }
+            },
+            "controller_record": { "failure": {
+                "message": "provider failed token=super-secret",
+                "diagnostic": { "message": "provider failed token=super-secret" }
+            }}
         }))
         .expect("record");
         crate::agent_task_service::edit_cook_delivery_for_test(
@@ -8067,8 +8023,7 @@ mod tests {
     /// or delivery history, so only the cause under test can explain it.
     fn bare_terminal_snapshot(run_id: &str, state: RunExecutionState) -> RunSnapshot {
         let mut snapshot = snapshot(run_id, None);
-        let metadata = snapshot.record.metadata.as_object_mut().expect("metadata");
-        metadata.remove("cook_controller_failure");
+        snapshot.record.controller_record_for_test().failure = None;
         *snapshot.record.cook_delivery_for_test() = Default::default();
         snapshot.record.set_state_for_test(state);
         snapshot
@@ -8555,43 +8510,30 @@ mod tests {
     #[test]
     fn malformed_durable_reference_registry_fails_closed() {
         let mut record = record(AGENT_TASK_RUN);
-        record.metadata["control_plane_references"] = json!({ "unexpected": true });
-
-        let error = references_for_record(&record, ControlPlaneReferenceType::ExternalReference)
-            .expect_err("malformed registry");
-
-        assert_eq!(error.class, ControlPlaneErrorClass::InvalidArgument);
-
-        record.metadata["control_plane_references"] = json!([{
-            "reference_type": "external_reference",
-            "reference": "runner?token=secret",
-            "kind": "runner_job",
-            "uri": "homeboy://runner/jobs/1",
-            "registered_at": "2026-01-01T00:00:00Z",
-            "actor": "broker:controller",
-            "idempotency_digest": "a".repeat(64),
-        }]);
-        references_for_record(&record, ControlPlaneReferenceType::ExternalReference)
-            .expect_err("unsafe persisted identity");
-
-        record.metadata["control_plane_references"] = Value::Array(
+        let registered = |reference: &str| super::RegisteredReference {
+            reference_type: ControlPlaneReferenceType::Artifact,
+            reference: reference.to_string(),
+            kind: "patch".to_string(),
+            uri: "homeboy://artifact/1".to_string(),
+            registered_at: "2026-01-01T00:00:00Z".to_string(),
+            actor: "broker:controller".to_string(),
+            idempotency_digest: "a".repeat(64),
+        };
+        for references in [
+            vec![registered("artifact?token=secret")],
+            vec![super::RegisteredReference {
+                registered_at: "yesterday".to_string(),
+                ..registered("artifact")
+            }],
             (0..=super::REGISTERED_REFERENCE_BOUND)
-                .map(|index| {
-                    json!({
-                        "reference_type": "artifact",
-                        "reference": format!("artifact-{index}"),
-                        "kind": "patch",
-                        "uri": format!("homeboy://artifact/{index}"),
-                        "registered_at": "2026-01-01T00:00:00Z",
-                        "actor": "broker:controller",
-                        "idempotency_digest": "a".repeat(64),
-                    })
-                })
+                .map(|index| registered(&format!("artifact-{index}")))
                 .collect(),
-        );
-        let error = references_for_record(&record, ControlPlaneReferenceType::Artifact)
-            .expect_err("over-bound registry");
-        assert_eq!(error.class, ControlPlaneErrorClass::InvalidArgument);
+        ] {
+            record.controller_record_for_test().references = references;
+            let error = references_for_record(&record, ControlPlaneReferenceType::Artifact)
+                .expect_err("malformed registry");
+            assert_eq!(error.class, ControlPlaneErrorClass::InvalidArgument);
+        }
     }
 
     #[test]
@@ -10886,8 +10828,7 @@ mod tests {
     fn live_execution_step_only_projects_submission_blocker_while_queued() {
         let mut record = record(AGENT_TASK_RUN);
         record.set_state_for_test(RunExecutionState::Queued);
-        let metadata = record.metadata.as_object_mut().unwrap();
-        metadata.remove("cook_controller_failure");
+        record.controller_record_for_test().failure = None;
         crate::agent_task_lifecycle::record_execution_step_fixture(&mut record, "cook");
         record.set_unmaterialized_admission_for_test(
             crate::agent_task_lifecycle::UnmaterializedAdmissionState::BlockedRunnerUnavailable,
@@ -11087,11 +11028,7 @@ mod tests {
     fn published_candidate_ignores_a_stale_moving_base_recovery() {
         let mut published = record(AGENT_TASK_RUN);
         published.set_state_for_test(RunExecutionState::Succeeded);
-        published
-            .metadata
-            .as_object_mut()
-            .expect("metadata")
-            .remove("cook_controller_failure");
+        published.controller_record_for_test().failure = None;
         crate::agent_task_service::record_cook_delivery_blocker_for_test(
             published.cook_delivery_for_test(),
             crate::agent_task_service::CookDeliveryBlockerCode::BaseConflict,
@@ -11119,11 +11056,7 @@ mod tests {
     fn project_record_names_a_runner_resource_guard_stop() {
         let mut failed = record(AGENT_TASK_RUN);
         failed.set_state_for_test(RunExecutionState::Failed);
-        failed
-            .metadata
-            .as_object_mut()
-            .expect("metadata")
-            .remove("cook_controller_failure");
+        failed.controller_record_for_test().failure = None;
         let rss_bytes: u64 = 13_173_456_896;
         let rss_limit_bytes: u64 = 17_179_869_184;
         failed.metadata["runner_failure_diagnostics"] = json!({

@@ -267,17 +267,7 @@ fn resume_transport_proxy_on_runner_in_store(
     let remote_workspace = record
         .remote_workspace()
         .filter(|path| !path.trim().is_empty());
-    let remote_command = record
-        .metadata
-        .get("remote_command")
-        .and_then(Value::as_array)
-        .map(|command| {
-            command
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
+    let remote_command = Some(record.controller_record().remote_command.clone())
         .filter(|command| !command.is_empty());
 
     let resume = remote_workspace.zip(remote_command).filter(|_| {
@@ -361,18 +351,7 @@ pub(crate) fn bind_pending_lab_handoff_snapshot_in_store(
         return Ok(());
     }
     let remote_workspace = record.remote_workspace().unwrap_or_default().to_string();
-    let remote_command = record
-        .metadata
-        .get("remote_command")
-        .and_then(Value::as_array)
-        .map(|command| {
-            command
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let remote_command = record.controller_record().remote_command.clone();
     if record.state().is_terminal() {
         // The runner can finish and mirror its aggregate before the controller
         // projects the daemon snapshot. Preserve that terminal outcome while

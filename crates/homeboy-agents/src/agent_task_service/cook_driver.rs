@@ -703,7 +703,7 @@ pub(crate) fn settle_undriven_cook(
                 .execution_step_failure()
                 .and_then(|failure| failure["message"].as_str())
         })
-        .or_else(|| record.metadata["cook_controller_failure"]["message"].as_str())
+        .or_else(|| Some(record.controller_failure()?.message.as_str()))
         .or_else(|| {
             record
                 .detached_handoff()

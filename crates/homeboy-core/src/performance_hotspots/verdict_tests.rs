@@ -9,7 +9,7 @@ fn cohort(store: &ObservationStore, version: &str, n: usize, ms: u64, failures: 
     for i in 0..n {
         let run = store.start_run(crate::observation::NewRunRecordBuilder::new("agent-task")
             .component_id("engine").homeboy_version(version)
-            .metadata(json!({"agent_task_run":{"metadata":{"cook_controller_failure":{"message":"transport disconnected"}}}}))
+            .metadata(json!({"agent_task_run":{"controller_record":{"failure":{"diagnostic":{"message":"transport disconnected"}}}}}))
             .build()).unwrap();
         let mut timer = PhaseTimer::with_version(version);
         timer.record_ok("cook", Duration::from_millis(ms));

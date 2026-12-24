@@ -567,8 +567,7 @@ fn settle_missing_launch_index(
         Some(
             agent_task_lifecycle::AgentTaskTransition::EndDetachedHandoff {
                 handoff,
-                metadata: serde_json::Map::from_iter([(
-                    "cook_controller_failure".to_string(),
+                failure: Some(agent_task_lifecycle::CookControllerFailure::new(
                     homeboy_core::redaction::redact_json(&json!({
                         "code": diagnostic.code.as_str(),
                         "message": diagnostic.message,
@@ -578,7 +577,7 @@ fn settle_missing_launch_index(
                         "step_key": exit.key,
                         "phase": "step_terminal_missing_cook_index",
                     })),
-                )]),
+                )),
             },
         )
     })?;
@@ -662,7 +661,7 @@ mod tests {
                 homeboy_lifecycle_contract::RunExecutionState::Cancelled
             );
             assert_eq!(after.revision, before.revision);
-            assert!(after.metadata.get("cook_controller_failure").is_none());
+            assert!(after.controller_failure().is_none());
         });
     }
 

@@ -1739,6 +1739,7 @@ impl AgentTaskLifecycleStore {
             record.replace_terminal_evidence_of(&SealedWrite(()), stored.as_ref());
             record.replace_provider_execution_of(&SealedWrite(()), stored.as_ref());
             record.replace_materialization_of(&SealedWrite(()), stored.as_ref());
+            record.replace_controller_record_of(&SealedWrite(()), stored.as_ref());
             record.keep_cook_progress_from(&SealedWrite(()), stored.as_ref());
             record.replace_provider_executions_of(&SealedWrite(()), stored.as_ref());
             let committed = write_record_fenced(
@@ -1941,6 +1942,7 @@ impl AgentTaskLifecycleStore {
             let evidence = record.terminal_evidence().clone();
             let provider_execution = record.provider_execution().clone();
             let materialization = record.materialization().clone();
+            let controller = record.controller_record().clone();
             let progress = record.cook_progress().cloned();
             let executions = record.provider_executions().to_vec();
             let mutation = mutate(&mut record).into();
@@ -1960,6 +1962,8 @@ impl AgentTaskLifecycleStore {
                 Some("only a typed transition can change the provider execution")
             } else if *record.materialization() != materialization {
                 Some("only a typed transition can change the materialization")
+            } else if *record.controller_record() != controller {
+                Some("only a typed transition can change the controller record")
             } else if record.cook_progress() != progress.as_ref() {
                 Some("only a typed transition can change the Cook progress")
             } else if record.provider_executions() != executions {
@@ -2720,31 +2724,8 @@ fn prepare_record_write(
         &record,
         stored_record.as_ref().filter(|_| guard.is_some()),
     )?;
-    if let Some(owner) =
-        existing_metadata.pointer("/agent_task_run/metadata/client_context/caller_context")
-    {
-        if let Some(incoming) = record.metadata.pointer("/client_context/caller_context") {
-            if incoming != owner {
-                return Err(Error::validation_invalid_argument(
-                    "caller_context",
-                    "A durable task's original caller ownership cannot be reassigned",
-                    Some(record.run_id.clone()),
-                    None,
-                ));
-            }
-        }
-        if record.metadata["client_context"].is_null() {
-            record.metadata["client_context"] = json!({});
-        }
-        record.metadata["client_context"]["caller_context"] = owner.clone();
-    }
-    if let Some(requester) =
-        existing_metadata.pointer("/agent_task_run/metadata/client_context/requester")
-    {
-        if record.metadata["client_context"].is_null() {
-            record.metadata["client_context"] = json!({});
-        }
-        record.metadata["client_context"]["requester"] = requester.clone();
+    if let Some(stored) = &stored_record {
+        record.keep_client_from(&SealedWrite(()), stored)?;
     }
     let mut events = if emit_events {
         super::durable_progress::prepared_progress_events(&record, aggregate.as_ref())?

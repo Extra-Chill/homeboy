@@ -3124,7 +3124,7 @@ pub fn claim_continuation_for_recovery_and_clear_failure_in_store(
     let deadline = claimed_continuation_deadline_seconds(store, cook_id, run_id);
     let claim_identity = format!("{}-{}", std::process::id(), Uuid::new_v4());
     let mut claimed = false;
-    lifecycle_store.advance_cook_continuation(run_id, |record, continuation, _| {
+    lifecycle_store.advance_cook_continuation(run_id, |record, continuation, write| {
         let rearmed = update_continuation_work(continuation, |work| {
             if !matches!(work.stage, CookContinuationStage::Failed { .. })
                 || work.cook_id != cook_id
@@ -3148,9 +3148,9 @@ pub fn claim_continuation_for_recovery_and_clear_failure_in_store(
         });
         if rearmed {
             record.set_cook_continuation_deadline_seconds(deadline);
-            record
-                .ensure_metadata_object()
-                .remove("cook_controller_failure");
+            if record.controller_failure().is_some() {
+                record.controller_record_mut(write).failure = None;
+            }
             claimed = true;
         }
         rearmed
@@ -3615,18 +3615,13 @@ fn continuation_decision(
             Err(error) if error.retryable == Some(true) => ContinuationDecision::Retry,
             Err(error) => ContinuationDecision::Fail(error.message.clone()),
             Ok((0, disposition)) => {
-                if record.cook_delivery().artifacts().promotion.is_none()
-                    && record
-                        .metadata
-                        .pointer("/cook_controller_failure/details/promotion_pre_apply_refusal")
-                        == Some(&Value::Bool(true))
+                let refusal = record
+                    .controller_failure()
+                    .filter(|failure| failure.promotion_pre_apply_refusal);
+                if let (None, Some(refusal)) =
+                    (&record.cook_delivery().artifacts().promotion, refusal)
                 {
-                    ContinuationDecision::Fail(
-                        record.metadata["cook_controller_failure"]["message"]
-                            .as_str()
-                            .unwrap_or("promotion refused before apply")
-                            .to_owned(),
-                    )
+                    ContinuationDecision::Fail(refusal.message.clone())
                 } else if disposition.is_terminal()
                     || record
                         .cook_delivery()
@@ -3639,24 +3634,20 @@ fn continuation_decision(
                 }
             }
             Ok((exit_code, _)) => {
-                let reason =
-                    if let Some(diagnostic) = record.metadata.get("cook_controller_failure") {
-                        diagnostic["message"]
-                            .as_str()
-                            .unwrap_or("Cook controller failure")
-                            .to_owned()
-                    } else if let Some(blocker) = record
-                        .cook_delivery()
-                        .delivery()
-                        .and_then(|delivery| delivery.blocker)
-                        .filter(|blocker| {
-                            blocker.code == super::CookDeliveryBlockerCode::PublishRefused
-                        })
-                    {
-                        format!("{}: {}", blocker.code.as_str(), blocker.message)
-                    } else {
-                        format!("Cook continuation exited unsuccessfully with status {exit_code}")
-                    };
+                let reason = if let Some(failure) = record.controller_failure() {
+                    failure.message.clone()
+                } else if let Some(blocker) = record
+                    .cook_delivery()
+                    .delivery()
+                    .and_then(|delivery| delivery.blocker)
+                    .filter(|blocker| {
+                        blocker.code == super::CookDeliveryBlockerCode::PublishRefused
+                    })
+                {
+                    format!("{}: {}", blocker.code.as_str(), blocker.message)
+                } else {
+                    format!("Cook continuation exited unsuccessfully with status {exit_code}")
+                };
                 ContinuationDecision::Fail(reason)
             }
         }
@@ -3819,14 +3810,12 @@ fn consume_claimed_with_dispatcher_policy(
         .as_ref()
         .ok()
         .filter(|(code, _)| *code != 0)
-        .and_then(|_| current.metadata.get("cook_controller_failure"))
-        .map(|diagnostic| {
+        .and_then(|_| current.controller_failure())
+        .map(|failure| {
             Error::new(
                 homeboy_core::ErrorCode::InternalUnexpected,
-                diagnostic["message"]
-                    .as_str()
-                    .unwrap_or("Cook controller failure"),
-                diagnostic.clone(),
+                failure.message.clone(),
+                failure.diagnostic.clone(),
             )
         });
     settle_continuation(claim, decision)?;
@@ -4190,13 +4179,12 @@ mod tests {
             } else {
                 let result = store.consume_claimed_with_dispatcher(claim, &|_| Ok(None), |_, _| {
                     if refusal {
-                        lifecycle.mutate_record("run", |record| {
-                            record.ensure_metadata_object().insert(
-                                "cook_controller_failure".into(),
-                                serde_json::json!({"message": "promotion refused before apply",
+                        lifecycle.rewrite_record_for_test("run", |record| {
+                            record.controller_record_for_test().failure =
+                                Some(agent_task_lifecycle::CookControllerFailure::new(
+                                    serde_json::json!({"message": "promotion refused before apply",
                                     "details": {"promotion_pre_apply_refusal": true}}),
-                            );
-                            true
+                                ));
                         })?;
                     }
                     if retryable {
@@ -6089,12 +6077,14 @@ mod tests {
             let job = jobs.create("deterministically-failing-continuation");
             jobs.cancel(job.id, "worker stopped").unwrap();
             lifecycle
-                .mutate_record("run", |record| {
+                .rewrite_record_for_test("run", |record| {
                     scheduled(record, job.id);
-                    record.metadata["cook_controller_failure"] = serde_json::json!({
-                        "message": "worker stopped", "job_id": job.id.to_string(),
-                    });
-                    true
+                    record.controller_record_for_test().failure =
+                        Some(crate::agent_task_lifecycle::CookControllerFailure::new(
+                            serde_json::json!({
+                                "message": "worker stopped", "job_id": job.id.to_string(),
+                            }),
+                        ));
                 })
                 .unwrap();
             assert_eq!(
@@ -6105,7 +6095,7 @@ mod tests {
             assert_eq!(work_of(&record).retries, retry);
             assert_eq!(work_of(&record).generation, u64::from(retry));
             assert_eq!(
-                record.metadata["cook_controller_failure"]["message"],
+                record.controller_failure().unwrap().diagnostic["message"],
                 "worker stopped"
             );
         }
@@ -6133,15 +6123,16 @@ mod tests {
         let dead = jobs.create("stranded-continuation");
         jobs.cancel(dead.id, "worker stopped").unwrap();
         lifecycle
-            .mutate_record("run", |record| {
+            .rewrite_record_for_test("run", |record| {
                 agent_task_lifecycle::set_run_state(
                     record,
                     homeboy_lifecycle_contract::RunExecutionState::Succeeded,
                 );
                 scheduled(record, dead.id);
-                record.metadata["cook_controller_failure"] =
-                    serde_json::json!({"message": "worker stopped"});
-                true
+                record.controller_record_for_test().failure =
+                    Some(crate::agent_task_lifecycle::CookControllerFailure::new(
+                        serde_json::json!({"message": "worker stopped"}),
+                    ));
             })
             .unwrap();
         let mut submitted = 0;
@@ -6173,7 +6164,7 @@ mod tests {
             dead.id.to_string()
         );
         assert_eq!(
-            record.metadata["cook_controller_failure"]["message"],
+            record.controller_failure().unwrap().diagnostic["message"],
             "worker stopped"
         );
         super::super::reconcile::reconcile_stranded_terminal_cooks(&lifecycle, |_| {
@@ -6747,7 +6738,7 @@ mod tests {
         let rearmed = agent_task_lifecycle::exact_record_in_store(&lifecycle_store, "run")
             .expect("read rearmed record");
         assert!(
-            rearmed.metadata.get("cook_controller_failure").is_none(),
+            rearmed.controller_failure().is_none(),
             "a durable rearm clears the stale controller cause before later terminal phases"
         );
         assert_eq!(

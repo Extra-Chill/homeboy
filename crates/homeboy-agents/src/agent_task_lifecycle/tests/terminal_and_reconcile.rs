@@ -561,7 +561,11 @@ fn staging_controller_cancellation_fixture(
     .expect("write rooted serving lease");
     lifecycle_store
         .advance_runner_phase(run_id, |record, write| {
-            record.metadata["lab_staging_controller_job_id"] = json!(controller_job_id);
+            record.controller_record_for_test().staging_job =
+                Some(crate::agent_task_lifecycle::LabStagingJob {
+                    job_id: controller_job_id.to_string(),
+                    runner_id: "homeboy-lab".to_string(),
+                });
             if reconcile {
                 record.runner_phase_mut(write).kind =
                     Some(crate::agent_task_lifecycle::LabRecordKind::LabOffloadControllerProxy);
@@ -1904,14 +1908,14 @@ fn stale_snapshot_pre_provider_cancellation_cannot_overwrite_a_concurrent_termin
 
     // Another writer terminalizes the run after the reconciler's read.
     lifecycle_store
-        .mutate_record(run_id, |record| {
-            record.metadata["cook_controller_failure"] =
-                json!({ "reason": "concurrent writer: controller failure" });
+        .rewrite_record_for_test(run_id, |record| {
+            record.controller_record_for_test().failure =
+                Some(crate::agent_task_lifecycle::CookControllerFailure::new(
+                    json!({ "reason": "concurrent writer: controller failure" }),
+                ));
             set_run_state(record, RunExecutionState::Failed);
-            true
         })
-        .expect("concurrent terminal write")
-        .expect("concurrent writer wrote");
+        .expect("concurrent terminal write");
 
     reconcile_runner_job_snapshot_in_store(
         &lifecycle_store,
@@ -1927,7 +1931,7 @@ fn stale_snapshot_pre_provider_cancellation_cannot_overwrite_a_concurrent_termin
         "lost update: a stale runner snapshot replaced the concurrent terminal state"
     );
     assert_eq!(
-        stored.metadata["cook_controller_failure"]["reason"],
+        stored.controller_failure().unwrap().diagnostic["reason"],
         "concurrent writer: controller failure",
         "lost update: the concurrent terminal evidence was erased"
     );
@@ -4872,7 +4876,7 @@ fn interrupted_local_owner_leaves_remotely_owned_attempts_running() {
         let store = test_lifecycle_store();
         for (run_id, key) in [
             ("remote-runner-job", "runner_job_id"),
-            ("remote-staging-job", "lab_staging_controller_job_id"),
+            ("remote-staging-job", "staging_job"),
         ] {
             submit_plan(&test_plan(), Some(run_id)).expect("submitted");
             mark_running(run_id).expect("running");
@@ -4880,7 +4884,11 @@ fn interrupted_local_owner_leaves_remotely_owned_attempts_running() {
                 if key == "runner_job_id" {
                     record.set_runner_binding_for_test(Some("homeboy-lab"), Some("remote-owner"));
                 } else {
-                    record.metadata[key] = json!("remote-owner");
+                    record.controller_record_for_test().staging_job =
+                        Some(crate::agent_task_lifecycle::LabStagingJob {
+                            job_id: "remote-owner".to_string(),
+                            runner_id: "homeboy-lab".to_string(),
+                        });
                 }
             })
             .expect("remote owner fixture");
@@ -5349,7 +5357,7 @@ fn controller_failure_cannot_terminalize_a_successful_aggregate() {
         assert_eq!(terminal.state(), RunExecutionState::Failed);
         assert!(terminal.totals.is_some());
         assert_eq!(
-            terminal.metadata["cook_controller_failure"]["code"],
+            terminal.controller_failure().unwrap().diagnostic["code"],
             "controller_failure"
         );
     });
@@ -5890,7 +5898,7 @@ fn foreground_succeeded_result_without_aggregate_is_retained_with_projection_rea
     let record = lifecycle_store.read_record(run_id).expect("record");
     assert_eq!(record.state(), RunExecutionState::Succeeded);
     assert_eq!(
-        record.metadata["runner_result_projection"],
+        json!(record.controller_record().result_projection),
         json!({ "reason": "stdout_not_json", "stdout_bytes": stdout.len() })
     );
     let terminal = record.runner_job_terminal().expect("runner job terminal");

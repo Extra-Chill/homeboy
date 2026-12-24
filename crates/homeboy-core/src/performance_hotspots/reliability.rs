@@ -86,7 +86,7 @@ fn classify(diagnostic: Option<&str>, phase: &str) -> &'static str {
     ]
     .iter()
     .any(|key| owner.contains(key))
-        || reason.starts_with("/cook_controller_failure:")
+        || reason.starts_with("/controller_record/failure/diagnostic:")
         || reason.starts_with("/pre_execution_failure:")
         || reason.starts_with("/lab_staging_controller_failure:")
     {
@@ -112,7 +112,7 @@ fn diagnostic(run: &RunRecord) -> Option<String> {
     let metadata = &record["metadata"];
     for (owner, path) in [
         (record, "/cook_delivery/delivery/blocker"),
-        (metadata, "/cook_controller_failure"),
+        (record, "/controller_record/failure/diagnostic"),
         (&record["runner_phase"], "/pre_execution_failure"),
         (metadata, "/lab_staging_controller_failure"),
     ] {
@@ -312,7 +312,7 @@ mod tests {
                 "before",
                 RunStatus::Fail,
                 "stage.transfer",
-                json!({"metadata":{"cook_controller_failure":{"message":"transport disconnected"}}}),
+                json!({"controller_record":{"failure":{"diagnostic":{"message":"transport disconnected"}}}}),
             ),
             (
                 "before",

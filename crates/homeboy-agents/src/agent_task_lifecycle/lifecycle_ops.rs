@@ -556,24 +556,6 @@ pub fn record_unmaterialized_cook_admission_in_store(
     state: &str,
     reason: &str,
 ) -> Result<AgentTaskRunRecord> {
-    record_unmaterialized_cook_admission_with_metadata_in_store(
-        lifecycle_store,
-        cook_id,
-        binding,
-        state,
-        reason,
-        serde_json::Map::new(),
-    )
-}
-
-pub(crate) fn record_unmaterialized_cook_admission_with_metadata_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    cook_id: &str,
-    binding: Value,
-    state: &str,
-    reason: &str,
-    metadata: serde_json::Map<String, Value>,
-) -> Result<AgentTaskRunRecord> {
     lifecycle_store.with_store_lock(|| {
         record_unmaterialized_cook_admission_locked(
             lifecycle_store,
@@ -581,7 +563,7 @@ pub(crate) fn record_unmaterialized_cook_admission_with_metadata_in_store(
             binding,
             state,
             reason,
-            metadata,
+            serde_json::Map::new(),
         )
     })
 }
@@ -1379,7 +1361,7 @@ pub(crate) fn apply_cook_handoff_event(
         }
         Some(AgentTaskTransition::EndDetachedHandoff {
             handoff,
-            metadata: Default::default(),
+            failure: None,
         })
     };
     let record = lifecycle_store.transition_when(cook_id, decide)?;
@@ -2358,15 +2340,10 @@ where
         "note": "submitted tasks are durable; provider run ids are recorded after an executor returns them as generic artifacts or evidence refs"
     });
     // Persist compact ownership and attribution independently of the plan file.
-    if let Some(context) = plan.metadata.get("client_context") {
-        let mut projection = serde_json::Map::new();
-        for field in ["caller_context", "requester"] {
-            if let Some(value) = context.get(field) {
-                projection.insert(field.into(), value.clone());
-            }
-        }
-        metadata["client_context"] = Value::Object(projection);
-    }
+    let client = plan
+        .metadata
+        .get("client_context")
+        .and_then(super::ClientContext::from_plan);
     let activity_contexts = plan
         .tasks
         .iter()
@@ -2618,6 +2595,12 @@ where
         }
         if let Some(evidence) = &execution_context_evidence {
             record.provider_execution_mut(write).execution_context = Some(evidence.clone());
+        }
+        if client.is_some() {
+            record
+                .controller_record_mut(write)
+                .client
+                .clone_from(&client);
         }
         if let Some(requirement) = &acceptance_requirement {
             record.candidate_acceptance_mut(write).requirement = Some(requirement.clone());
@@ -3354,70 +3337,16 @@ pub fn record_cook_controller_failure_in_store(
     diagnostic: &Value,
 ) -> Result<AgentTaskRunRecord> {
     let run_id = sanitize_run_id(run_id);
-    let diagnostic = diagnostic.clone();
-    let record = lifecycle_store.mutate_record(&run_id, |record| {
-        record
-            .ensure_metadata_object()
-            .insert("cook_controller_failure".to_string(), diagnostic);
-        true
-    })?;
+    let failure = super::CookControllerFailure::new(diagnostic.clone());
+    let record = lifecycle_store.advance_when(
+        &run_id,
+        AgentTaskAdvance::ControllerRecord,
+        |record, write| {
+            record.controller_record_mut(write).failure = Some(failure.clone());
+            true
+        },
+    )?;
     record.ok_or_else(|| Error::internal_unexpected("Cook controller failure record was unchanged"))
-}
-
-/// Restore a compensated controller failure without replacing evidence written
-/// by a concurrent controller after the original failure was removed.
-pub fn restore_cook_controller_failure_if_absent_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    diagnostic: &Value,
-) -> Result<()> {
-    let run_id = sanitize_run_id(run_id);
-    let diagnostic = diagnostic.clone();
-    lifecycle_store.mutate_record(&run_id, |record| {
-        let metadata = record.ensure_metadata_object();
-        if metadata.contains_key("cook_controller_failure") {
-            return false;
-        }
-        metadata.insert("cook_controller_failure".to_string(), diagnostic);
-        true
-    })?;
-    Ok(())
-}
-
-/// Clear a durable controller failure inside an explicitly rooted store.
-///
-/// A successful explicit rearm starts a new continuation pass. Its prior
-/// controller failure remains in the failed continuation artifact, but must not
-/// be presented as the cause of a later terminal promotion or finalization.
-///
-/// This is the erasing half of [`record_cook_controller_failure_in_store`] and
-/// has to follow the same root. An ambient reach would leave the injected
-/// store's failure standing — so a rearmed continuation would still be
-/// presented as the cause of a later promotion — while silently erasing a
-/// failure in whatever home the environment pointed at.
-pub fn clear_cook_controller_failure_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-) -> Result<()> {
-    take_cook_controller_failure_in_store(lifecycle_store, run_id).map(|_| ())
-}
-
-/// Atomically remove and return the controller failure so a cross-store rearm
-/// can compensate if publishing queue ownership fails.
-pub fn take_cook_controller_failure_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-) -> Result<Option<Value>> {
-    let run_id = sanitize_run_id(run_id);
-    let mut removed = None;
-    let record = lifecycle_store.mutate_record(&run_id, |record| {
-        removed = record
-            .ensure_metadata_object()
-            .remove("cook_controller_failure");
-        removed.is_some()
-    })?;
-    let _ = record;
-    Ok(removed)
 }
 
 pub fn record_cook_progress_with_activity_in_store(
@@ -5419,8 +5348,8 @@ pub fn relaunch_unmaterialized_cook_in_store(
     let source_id = sanitize_run_id(source_id);
     store.with_store_lock(|| {
         let source = store.read_record(&source_id)?;
-        if let Some(existing) = source.metadata["recovered_by"]["run_id"].as_str() {
-            if let Ok(existing) = store.read_record(existing) {
+        if let Some(existing) = &source.controller_record().recovered_by {
+            if let Ok(existing) = store.read_record(&existing.run_id) {
                 return Ok((existing, true));
             }
         }
@@ -5485,11 +5414,17 @@ pub fn relaunch_unmaterialized_cook_in_store(
             &format!("relaunched from Cook {}", source.run_id),
             metadata,
         )?;
-        store.mutate_record(&source.run_id, |record| {
-            record.metadata["recovered_by"] =
-                json!({ "run_id": relaunch.run_id, "recovered_at": recovered_at });
-            true
-        })?;
+        store.advance_when(
+            &source.run_id,
+            AgentTaskAdvance::ControllerRecord,
+            |record, write| {
+                record.controller_record_mut(write).recovered_by = Some(super::RecoveredBy {
+                    run_id: relaunch.run_id.clone(),
+                    recovered_at: recovered_at.clone(),
+                });
+                true
+            },
+        )?;
         Ok((relaunch, false))
     })
 }
@@ -5909,15 +5844,19 @@ where
             serde_json::to_value(route).expect("notification route is serializable"),
         );
     }
+    let remote_command = &source.controller_record().remote_command;
     let mut retry_origin = [
-        ("remote_command", source.metadata.get("remote_command")),
+        (
+            "remote_command",
+            (!remote_command.is_empty()).then(|| json!(remote_command)),
+        ),
         (
             "pre_execution_failure",
-            source.runner_phase().pre_execution_failure.as_ref(),
+            source.runner_phase().pre_execution_failure.clone(),
         ),
     ]
     .into_iter()
-    .filter_map(|(key, value)| value.map(|value| (key.to_string(), value.clone())))
+    .filter_map(|(key, value)| value.map(|value| (key.to_string(), value)))
     .chain(source.runner_job_terminal().map(|terminal| {
         (
             super::runner_job_terminal::RUNNER_JOB_TERMINAL_KEY.to_string(),

@@ -750,7 +750,9 @@ fn continuation_policy_failure_diagnoses_declared_cause_and_dead_end() {
         });
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.set_cook_id_for_test("cook-policy-failure");
-            record.metadata["cook_controller_failure"] = diagnostic.clone();
+            record.controller_record_for_test().failure = Some(
+                agent_task_lifecycle::CookControllerFailure::new(diagnostic.clone()),
+            );
         })
         .expect("record continuation failure");
 
@@ -805,10 +807,11 @@ fn unclassified_root_cause_is_reported_as_unclassified() {
         let run_id = "run-cli-unclassified-root-cause";
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("submit plan");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_controller_failure"] = json!({
-                "code": "internal.unexpected",
-                "message": "terminal Cook continuation exited with status 1",
-            });
+            record.controller_record_for_test().failure =
+                Some(agent_task_lifecycle::CookControllerFailure::new(json!({
+                    "code": "internal.unexpected",
+                    "message": "terminal Cook continuation exited with status 1",
+                })));
         })
         .expect("record continuation failure");
 
@@ -2974,7 +2977,7 @@ fn status_diagnose_and_the_deadline_enforcer_share_one_verdict() {
         );
         let record = test_lifecycle_store().read_record(run).unwrap();
         assert_eq!(
-            record.metadata["cook_controller_failure"]["error_code"],
+            record.controller_failure().unwrap().diagnostic["error_code"],
             "deadline_exceeded"
         );
         assert!(read_status()["continuation_stall"].is_null());
@@ -4786,7 +4789,7 @@ fn cook_retry_run_recovers_a_historical_transport_recipe_after_zero_provider_exe
         // synthesize a provider result or replay the old runtime.
         assert_eq!(exit_code, 1, "{retried:#?}");
         assert!(
-            retried["metadata"]["cook_controller_failure"]["message"]
+            retried["controller_record"]["failure"]["message"]
                 .as_str()
                 .unwrap()
                 .contains("has no aggregate artifact yet"),
@@ -4926,10 +4929,11 @@ fn diagnose_prioritizes_the_current_gate_denial_after_a_repaired_controller_fail
         )
         .expect("record Cook attempt");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_controller_failure"] = json!({
-                "code": "provider.to_worktree_failed",
-                "message": "the original provider could not resolve the worktree"
-            });
+            record.controller_record_for_test().failure =
+                Some(agent_task_lifecycle::CookControllerFailure::new(json!({
+                    "code": "provider.to_worktree_failed",
+                    "message": "the original provider could not resolve the worktree"
+                })));
         })
         .expect("persist original controller failure");
 
@@ -5035,10 +5039,11 @@ fn diagnose_reads_no_change_gate_results_as_the_current_denial() {
         let run_id = "run-cli-diagnose-no-change-gate";
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("persist attempt");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_controller_failure"] = json!({
-                "code": "provider.stale_failure",
-                "message": "resolved controller failure"
-            });
+            record.controller_record_for_test().failure =
+                Some(agent_task_lifecycle::CookControllerFailure::new(json!({
+                    "code": "provider.stale_failure",
+                    "message": "resolved controller failure"
+                })));
         })
         .expect("persist stale controller failure");
         agent_task_lifecycle::record_promotion(
@@ -5294,10 +5299,11 @@ fn diagnose_prioritizes_current_finalization_failure_over_controller_history() {
         let run_id = "run-cli-diagnose-finalization-failure";
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("persist attempt");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_controller_failure"] = json!({
-                "code": "provider.to_worktree_failed",
-                "message": "resolved controller failure"
-            });
+            record.controller_record_for_test().failure =
+                Some(agent_task_lifecycle::CookControllerFailure::new(json!({
+                    "code": "provider.to_worktree_failed",
+                    "message": "resolved controller failure"
+                })));
             homeboy_agents::agent_task_service::set_cook_delivery_artifact_for_test(
                 record.cook_delivery_for_test(),
                 "/promotion",

@@ -602,7 +602,7 @@ pub(crate) fn replay_runner_result_in_store(
             None,
         ));
     }
-    let failure = match snapshot {
+    let mut failure = match snapshot {
         Ok(snapshot) => {
             validate_runner_job_snapshot(&record, &snapshot)?;
             if snapshot
@@ -629,10 +629,8 @@ pub(crate) fn replay_runner_result_in_store(
             }
             let parse_error = match terminal_runner_lifecycle_event(&record, &snapshot.events) {
                 Ok(Some(event)) => {
-                    record
-                        .ensure_metadata_object()
-                        .remove("runner_result_projection");
                     store.prepare_transition(&mut record, |record, write| {
+                        record.controller_record_mut(write).result_projection = None;
                         record.runner_phase_mut(write).terminal_transport_recovery =
                             Some(json!(DAEMON_RUNNER_RESULT_REPLAY));
                     });
@@ -654,11 +652,11 @@ pub(crate) fn replay_runner_result_in_store(
                 &snapshot.events,
             );
             if let Some(error) = parse_error {
-                failure["parse_error"] = error.details;
+                failure.parse_error = Some(error.details);
             }
-            failure["message"] = json!(format!(
+            failure.message = Some(format!(
                 "Daemon job log yielded no aggregate ({})",
-                failure["reason"].as_str().unwrap_or_default()
+                failure.reason
             ));
             failure
         }
@@ -668,22 +666,25 @@ pub(crate) fn replay_runner_result_in_store(
                 Some("ledger_absent")
             ) =>
         {
-            json!({
-                "reason": "runner_job_not_retained",
-                "message": format!("The job-owning daemon did not retain the exact job: {}", error.message),
-            })
+            RunnerResultProjection {
+                reason: "runner_job_not_retained".to_string(),
+                stdout_bytes: None,
+                message: Some(format!(
+                    "The job-owning daemon did not retain the exact job: {}",
+                    error.message
+                )),
+                parse_error: None,
+                source: None,
+            }
         }
         Err(error) => return Err(error),
     };
-    let mut failure = failure;
-    failure["source"] = json!("daemon_replay");
-    let committed = store.mutate_record(run_id, |stored| {
+    failure.source = Some(RunnerResultSource::DaemonReplay);
+    let committed = store.advance_runner_phase(run_id, |stored, write| {
         if stored.revision != record.revision {
             return false;
         }
-        stored
-            .ensure_metadata_object()
-            .insert("runner_result_projection".into(), failure.clone());
+        stored.controller_record_mut(write).result_projection = Some(failure.clone());
         true
     })?;
     if committed.is_none() {
@@ -698,7 +699,7 @@ pub(crate) fn replay_runner_result_in_store(
             "the attempt changed while replaying its runner result; recover again",
         ));
     }
-    Ok(Some(failure))
+    Ok(Some(json!(failure)))
 }
 
 fn record_pending_runner_synchronization(
@@ -799,8 +800,7 @@ fn project_terminal_runner_job_snapshot(
         error_sequence: None,
     });
     if succeeded {
-        record.ensure_metadata_object().insert(
-            "runner_result_projection".to_string(),
+        record.controller_record_mut(write).result_projection = Some(
             crate::agent_task_lifecycle::agent_task_lifecycle_event::runner_result_projection_failure(
                 &snapshot.events,
             ),
