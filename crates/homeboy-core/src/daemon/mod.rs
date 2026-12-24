@@ -68,6 +68,7 @@ pub mod runner_health;
 pub mod runner_staging;
 pub(crate) mod runner_watch;
 mod scope_adoption;
+mod self_report;
 mod serve;
 mod service_manager;
 mod shutdown_deadline;
@@ -8400,6 +8401,8 @@ where
     stream.set_read_timeout(Some(REQUEST_READ_TIMEOUT))?;
     let request_bytes = read_http_request(&mut stream)?;
     lifetime::record_controller_request();
+    self_report::count_request();
+    let started = Instant::now();
     let request = String::from_utf8_lossy(&request_bytes);
     let mut headers_and_body = request.splitn(2, "\r\n\r\n");
     let headers = headers_and_body.next().unwrap_or_default();
@@ -8427,7 +8430,7 @@ where
                         None,
                     ),
                 );
-                return write_http_response(stream, &response);
+                return write_http_response(stream, &response).map(drop);
             }
         }
     };
@@ -8444,7 +8447,7 @@ where
         .transpose();
     let lifecycle_stop = match lifecycle_stop {
         Ok(request) => request,
-        Err(error) => return write_http_response(stream, &error_response(400, error)),
+        Err(error) => return write_http_response(stream, &error_response(400, error)).map(drop),
     };
     let response = dispatch(
         method,
@@ -8454,7 +8457,16 @@ where
         analysis_runner,
         broker_auth,
     );
-    write_http_response(stream, &response)?;
+    let written = write_http_response(stream, &response);
+    self_report::report_request(&self_report::ServedRequest {
+        method,
+        path,
+        status: response.status_code,
+        streamed: response.artifact.is_some(),
+        elapsed: started.elapsed(),
+        response_bytes: written.as_ref().ok().copied(),
+    });
+    written?;
     if let Some(request) = lifecycle_stop {
         // A foreground daemon has no startup token to signal by; it stops
         // itself through its serve loop, which drains and releases the lease.
@@ -8535,7 +8547,8 @@ fn daemon_response_envelope(status_code: u16, body: &serde_json::Value) -> serde
     envelope
 }
 
-fn write_http_response(mut stream: TcpStream, response: &HttpResponse) -> std::io::Result<()> {
+/// Write the response and return the size of its body.
+fn write_http_response(mut stream: TcpStream, response: &HttpResponse) -> std::io::Result<u64> {
     if let Some(artifact) = response.artifact.clone() {
         return artifact_download::write_response(stream, response.status_code, artifact);
     }
@@ -8560,7 +8573,8 @@ fn write_http_response(mut stream: TcpStream, response: &HttpResponse) -> std::i
         body.len(),
         body
     )?;
-    stream.flush()
+    stream.flush()?;
+    Ok(body.len() as u64)
 }
 
 fn terminate_pid(pid: u32) -> Result<()> {

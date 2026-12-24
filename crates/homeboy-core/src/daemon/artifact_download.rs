@@ -66,7 +66,7 @@ pub(crate) fn write_response(
     mut stream: TcpStream,
     status_code: u16,
     artifact: ArtifactDownload,
-) -> std::io::Result<()> {
+) -> std::io::Result<u64> {
     let mut file = File::open(&artifact.path)?;
     let status_text = if status_code == 200 {
         "OK"
@@ -89,8 +89,7 @@ pub(crate) fn write_response(
         write!(stream, "X-Homeboy-Artifact-Sha256: {}\r\n", sha256)?;
     }
     write!(stream, "\r\n")?;
-    std::io::copy(&mut file, &mut stream)?;
-    Ok(())
+    std::io::copy(&mut file, &mut stream)
 }
 
 enum ResolvedArtifactResponse {
