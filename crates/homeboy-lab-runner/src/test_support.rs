@@ -91,6 +91,59 @@ pub(crate) fn direct_ssh_session(lease_id: &str) -> RunnerSession {
     }
 }
 
+/// The loopback endpoint of a stopped daemon: connections are refused at once,
+/// and no other process can answer there while this value is alive.
+///
+/// Releasing a port and expecting it to stay dead is a race: the kernel can
+/// hand it to another test's fake daemon. This socket stays bound without ever
+/// listening, and without the `SO_REUSEADDR` that std's `TcpListener::bind`
+/// sets, which would let another listener share the port.
+pub(crate) struct RefusedEndpoint(std::net::TcpListener);
+
+impl RefusedEndpoint {
+    pub(crate) fn reserve() -> Self {
+        use std::os::fd::FromRawFd;
+
+        // SAFETY: `sockaddr_in` is plain data, valid when zeroed; port 0 asks
+        // the kernel for a free port.
+        let mut address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        address.sin_family = libc::AF_INET as libc::sa_family_t;
+        address.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::LOCALHOST).to_be();
+        // SAFETY: the descriptor is checked and then owned only by the
+        // returned value; `address` outlives the call that reads it.
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+            let socket = std::net::TcpListener::from_raw_fd(fd);
+            let bound = libc::bind(
+                fd,
+                std::ptr::addr_of!(address).cast(),
+                std::mem::size_of_val(&address) as libc::socklen_t,
+            );
+            assert_eq!(bound, 0, "bind: {}", std::io::Error::last_os_error());
+            Self(socket)
+        }
+    }
+
+    pub(crate) fn address(&self) -> std::net::SocketAddr {
+        self.0.local_addr().expect("refused endpoint address")
+    }
+
+    pub(crate) fn url(&self) -> String {
+        format!("http://{}", self.address())
+    }
+}
+
+#[test]
+fn refused_endpoint_cannot_be_answered_by_another_listener() {
+    let endpoint = RefusedEndpoint::reserve();
+
+    let taken = std::net::TcpListener::bind(endpoint.address()).expect_err("port is reserved");
+    assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse);
+    let refused = std::net::TcpStream::connect(endpoint.address()).expect_err("nothing listens");
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+}
+
 /// Heap bytes the current thread holds, counted by [`ThreadHeap`]. Each thread
 /// counts only what it allocates and frees, so parallel tests do not disturb
 /// each other's measurement.

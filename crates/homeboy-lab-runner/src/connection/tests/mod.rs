@@ -89,9 +89,8 @@ fn exhausted_observation_deadline_is_retryable_not_an_ownership_blocker() {
     }
 
     // A daemon endpoint that refuses connections is not a slow observation.
-    let refused = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
-    session.local_url = Some(format!("http://{}", refused.local_addr().expect("address")));
-    drop(refused);
+    let refused = crate::test_support::RefusedEndpoint::reserve();
+    session.local_url = Some(refused.url());
     let error = describe_direct_runner_until(
         "homeboy-lab",
         &session,

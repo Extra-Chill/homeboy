@@ -1180,10 +1180,8 @@ mod tests {
             server.join().expect("server");
         }
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
-        let port = listener.local_addr().expect("address").port();
-        drop(listener);
-        let session = session_for_health_endpoint(port, "lease-live", 42);
+        let closed = crate::test_support::RefusedEndpoint::reserve();
+        let session = session_for_health_endpoint(closed.address().port(), "lease-live", 42);
 
         assert!(!session_is_live_with_timeout(
             &session,
