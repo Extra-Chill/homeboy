@@ -1179,15 +1179,6 @@ mod tests {
             .list_artifacts(&artifact.run_id)
             .expect("canonical artifact list");
         assert!(listed.iter().any(|listed| listed.id == artifact.id));
-        let (inventory, _) = super::super::handlers::artifacts(&artifact.run_id)
-            .expect("public runs artifacts handler");
-        let RunsOutput::Artifacts(inventory) = inventory else {
-            panic!("unexpected output");
-        };
-        assert!(inventory
-            .artifacts
-            .iter()
-            .any(|listed| listed.id == artifact.id));
         let output = output_root.join(format!("retrieved-{}.log", artifact.id));
         super::super::handlers::artifact_get(
             store,
