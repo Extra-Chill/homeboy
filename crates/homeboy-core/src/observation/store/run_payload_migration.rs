@@ -516,7 +516,7 @@ fn may_have_older_process(record: &Value) -> bool {
 /// else from the row being replaced, so no reader needs a fallback. Only
 /// repaired stores carry these triggers. They can go once no process that old
 /// can still be writing.
-fn typed_field_triggers() -> String {
+pub(super) fn typed_field_triggers() -> String {
     let fields: [(&str, Restore); 10] = [
         ("cook_membership", cook_membership_sql),
         ("submission", submission_sql),

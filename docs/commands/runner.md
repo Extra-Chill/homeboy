@@ -273,7 +273,10 @@ For a connected SSH runner, `homeboy.store_schema` compares the schema recorded
 in the daemon's observation store with the running daemon executable and the
 configured `homeboy_path` (or `homeboy` on PATH). The probe reads the database
 without migrating it, using `sqlite3` or Python 3 on the runner. A confirmed
-mismatch fails the check and points to `homeboy runner refresh-homeboy`.
+mismatch fails the check and points to `homeboy runner refresh-homeboy`. The
+check also warns with the name of each trigger on Homeboy's tables that this
+Homeboy version does not declare; a current release drops those when a new
+process first opens the store for writing.
 
 Use `doctor` before `connect` when you need to know whether Homeboy, Git, SSH,
 and the configured workspace root are usable on the target machine.

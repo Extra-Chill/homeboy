@@ -1263,6 +1263,11 @@ mod tests {
             let plain_before = raw("plain");
             db.pragma_update(None, "user_version", 6)
                 .expect("data version");
+            // This is the isolated home's default store, which dev builds guard.
+            let _allow = homeboy_core::test_support::EnvVarGuard::set(
+                "HOMEBOY_ALLOW_DEV_STORE_MIGRATION",
+                "1",
+            );
 
             for (id, submission) in &before {
                 if *id != "unreadable" {

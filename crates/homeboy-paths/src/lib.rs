@@ -5,6 +5,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 pub const HOMEBOY_DATA_DIR_ENV: &str = "HOMEBOY_DATA_DIR";
+/// Names the operator's data root to a Cook attempt, whose `HOME` and XDG roots
+/// are private to it.
+pub const COOK_OPERATOR_DATA_ROOT_ENV: &str = "HOMEBOY_GATE_VERDICT_DATA_ROOT";
 /// Explicit artifact-root override env var name.
 pub const HOMEBOY_ARTIFACT_ROOT_ENV: &str = "HOMEBOY_ARTIFACT_ROOT";
 
