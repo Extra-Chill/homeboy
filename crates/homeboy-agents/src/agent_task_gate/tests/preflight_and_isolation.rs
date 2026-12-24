@@ -650,6 +650,11 @@ fn gate_environment_relocates_isolated_config_root_and_data_roots_into_gate_home
         ("HOMEBOY_CONFIG_ROOT", operator_root("config")),
         ("HOMEBOY_DATA_DIR", operator_root("data")),
         ("HOMEBOY_ARTIFACT_ROOT", operator_root("artifacts")),
+        // Set on every step child by the daemon that spawned it.
+        (
+            homeboy_core::paths::DAEMON_STATE_DIR_ENV,
+            operator_root("daemon"),
+        ),
         // The supervising Cook's own identity (set by a bound step child).
         (
             homeboy_core::daemon::step_job::LOCAL_COOK_SUPERVISOR_JOB_ID_ENV,
@@ -933,6 +938,7 @@ fn dependency_setup_environment_matches_the_gate_command_environment() {
                     .iter()
                     .map(|name| name.to_string()),
             )
+            .chain([homeboy_core::paths::DAEMON_STATE_DIR_ENV.to_string()])
             .chain(std::env::vars_os().filter_map(|(name, _)| {
                 let name = name.to_str()?;
                 homeboy_core::runner_job_environment::is_runner_job_identity_env(name)

@@ -1193,6 +1193,9 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
     };
     let request = checkpoint.request.clone();
     let secrets = resolve_secrets(&request.env.secret_refs)?;
+    // The child's own `homeboy` calls must reach this daemon, so its state
+    // directory comes from this process and outranks any admitted value.
+    let daemon_state_dir = crate::paths::daemon_state_dir()?;
     let dir = step_job_dir(&job_id)?;
     std::fs::create_dir_all(&dir)
         .map_err(|error| Error::internal_io(error.to_string(), Some(dir.display().to_string())))?;
@@ -1281,6 +1284,7 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
                 .persistence_path()
                 .ok_or_else(|| invalid("step requires a durable job store"))?,
         )
+        .env(crate::paths::DAEMON_STATE_DIR_ENV, daemon_state_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err));
@@ -2851,6 +2855,7 @@ mod tests {
             assert_eq!(
                 names,
                 vec![
+                    crate::paths::DAEMON_STATE_DIR_ENV,
                     STEP_JOB_ID_ENV,
                     "PATH",
                     "STEP_DECLARED",
@@ -2868,6 +2873,34 @@ mod tests {
             assert!(log.contains("STEP_DECLARED=declared"));
             assert!(!log.contains("daemon-only"));
             assert_eq!(recorded_step_exit_code(&job.id.to_string()), Some(0));
+        });
+    }
+
+    /// #21248: the spawning daemon names its own state directory, so a child's
+    /// `homeboy` calls reach it whatever the admitted plan holds.
+    #[test]
+    fn step_job_child_reaches_its_daemon_state_dir() {
+        with_isolated_home(|home| {
+            let name = crate::paths::DAEMON_STATE_DIR_ENV;
+            let state_dir = home.path().join("service-daemon");
+            let _daemon = crate::test_support::EnvVarGuard::set(name, &state_dir);
+            for admitted in [None, Some("/stale/daemon")] {
+                let mut env = EnvMaterializationPlan::default();
+                env.public_env
+                    .extend(admitted.map(|dir| (name.to_string(), dir.to_string())));
+                let script = format!("printf '%s' \"${name}\"");
+                let harness = step_harness(&request(&script, env), home.path());
+                harness.start_via_controller_boundary().unwrap();
+                assert_eq!(
+                    harness.wait_until_terminal().unwrap().status,
+                    crate::api_jobs::JobStatus::Succeeded
+                );
+                assert_eq!(
+                    job_log(&harness),
+                    state_dir.display().to_string(),
+                    "admitted value: {admitted:?}"
+                );
+            }
         });
     }
 

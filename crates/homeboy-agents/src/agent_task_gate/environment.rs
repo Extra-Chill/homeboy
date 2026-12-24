@@ -272,6 +272,15 @@ impl SelectedGateEnvironment {
                         .filter(|name| !self.values.contains_key(**name))
                         .map(|name| name.to_string()),
                 )
+                // It outranks the isolated home, so an inherited value would
+                // connect the gate to the daemon supervising this Cook.
+                .chain(
+                    Some(homeboy_core::paths::DAEMON_STATE_DIR_ENV)
+                        .filter(|name| {
+                            self.isolated_home.is_some() && !self.values.contains_key(*name)
+                        })
+                        .map(str::to_string),
+                )
                 .chain(std::env::vars_os().filter_map(|(name, _)| {
                     let name = name.to_str()?;
                     (homeboy_core::runner_job_environment::is_runner_job_identity_env(name)
