@@ -1,5 +1,4 @@
-//! The typed Cook progress and attempt workspace and their conversion from
-//! metadata.
+//! The typed Cook progress and its conversion from metadata.
 
 use super::*;
 
@@ -42,10 +41,6 @@ fn runs_recorded_before_typed_progress_keep_it() {
         "base": "abc", "previous_head": "def", "dirty_paths": ["src/lib.rs"],
         "snapshot_ref": "refs/homeboy/attempt-reset/cook", "snapshot": "123",
     });
-    let mut moved = reset.clone();
-    moved.as_object_mut().expect("reset").remove("schema");
-    let mut bad_reset = reset.clone();
-    bad_reset["dirty_paths"] = json!([1]);
     let running = json!({
         PROGRESS: sampled, PROVISION: provision, CLAIMS: claim("completed"), RESET: reset,
     });
@@ -65,7 +60,10 @@ fn runs_recorded_before_typed_progress_keep_it() {
         ),
         ("bad-provision", json!({ PROVISION: "repo@branch" })),
         ("open-claim", json!({ CLAIMS: claim("running") })),
-        ("bad-reset", json!({ RESET: bad_reset })),
+        (
+            "bad-reset",
+            json!({ RESET: "refs/homeboy/attempt-reset/cook" }),
+        ),
         ("plain", json!({})),
     ];
 
@@ -109,11 +107,6 @@ fn runs_recorded_before_typed_progress_keep_it() {
 
     let read = |id: &str| store.read_record(id).expect("record");
     let progress = |id: &str| json!(read(id).cook_progress());
-    let workspace = |id: &str| {
-        json!(read(id)
-            .cook_workspace_binding()
-            .and_then(|binding| binding.attempt_workspace.clone()))
-    };
     let keys = |id: &str| {
         let document = raw(id);
         let metadata = &document["agent_task_run"]["metadata"];
@@ -134,11 +127,9 @@ fn runs_recorded_before_typed_progress_keep_it() {
         assert!(read(id).has_cook_progress(), "{id}");
         assert!(keys(id).is_empty(), "{id}");
     }
-    assert_eq!(workspace("sampled"), moved);
     assert_eq!(raw("plain"), plain_before);
     // An older process may still read the keys of a run in flight.
     assert_eq!(progress("running"), sampled);
-    assert_eq!(workspace("running"), moved);
     assert_eq!(keys("running"), OLD_KEYS);
     load_plan_for_execution_in_store(&store, "running").expect("the run continues");
     // A value that cannot be read stays put and is refused, never guessed.
@@ -151,7 +142,6 @@ fn runs_recorded_before_typed_progress_keep_it() {
     ] {
         assert_eq!(keys(id), kept, "{id}");
         assert_eq!(progress(id), json!(null), "{id}");
-        assert_eq!(workspace(id), json!(null), "{id}");
         let error = load_plan_for_execution_in_store(&store, id).unwrap_err();
         assert!(error.message.contains(&format!("`{refused}`")), "{error:?}");
     }
@@ -168,7 +158,6 @@ fn runs_recorded_before_typed_progress_keep_it() {
     // own step.
     write("running", &running_before);
     assert_eq!(progress("running"), sampled);
-    assert_eq!(workspace("running"), moved);
     let mut older = running_before;
     older["agent_task_run"]["metadata"][PROGRESS] = ended.clone();
     write("running", &older);
@@ -177,10 +166,8 @@ fn runs_recorded_before_typed_progress_keep_it() {
     let mut older = raw("sampled");
     let run = older["agent_task_run"].as_object_mut().expect("run");
     run.remove("cook_progress");
-    run.remove("cook_workspace_binding");
     write("sampled", &older);
     assert_eq!(progress("sampled"), sampled);
-    assert_eq!(workspace("sampled"), moved);
 
     // Only a typed transition changes it afterwards.
     let error = store

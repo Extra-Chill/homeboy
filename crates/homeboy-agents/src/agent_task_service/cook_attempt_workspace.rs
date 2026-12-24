@@ -26,7 +26,6 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::agent_task_lifecycle;
-use crate::agent_task_lifecycle::AttemptWorkspace;
 
 /// Typed failure: an attempt would start from a workspace whose HEAD is not
 /// the recorded Cook base or whose tree is not clean.
@@ -110,35 +109,26 @@ pub(crate) fn assert_attempt_workspace_at_base(workspace: &Path, base: &str) -> 
 /// `refs/homeboy/attempt-reset/<label>`, reset the workspace to `base`, and
 /// assert the attempt starts from that clean base. The snapshot uses a
 /// private index, so neither the shared stash stack nor the destination index
-/// is touched before the reset. Returns the snapshot evidence, or `None` when
-/// the workspace was already at a clean base.
+/// is touched before the reset. Returns whether it was reset: a workspace
+/// already at a clean base is left alone.
 pub(crate) fn reset_attempt_workspace_to_base(
     workspace: &Path,
     base: &str,
     label: &str,
-) -> Result<Option<AttemptWorkspace>> {
+) -> Result<bool> {
     let base_sha = run_git_trimmed(
         workspace,
         &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
     )?;
     let (head, dirty_paths) = head_and_dirty_paths(workspace)?;
     if head == base_sha && dirty_paths.is_empty() {
-        return Ok(None);
+        return Ok(false);
     }
-    let (reference, snapshot) = snapshot_workspace(workspace, &head, label, "fresh")?;
+    snapshot_workspace(workspace, &head, label, "fresh")?;
     run_git_trimmed(workspace, &["reset", "--hard", &base_sha])?;
     run_git_trimmed(workspace, &["clean", "-fd"])?;
     assert_attempt_workspace_at_base(workspace, &base_sha)?;
-    Ok(Some(AttemptWorkspace {
-        workspace: workspace.to_path_buf(),
-        base: base_sha,
-        previous_head: head,
-        dirty_paths,
-        snapshot_ref: reference,
-        snapshot,
-        candidate: None,
-        upstream_tip: None,
-    }))
+    Ok(true)
 }
 
 /// The full workspace tree (tracked and untracked changes), written through a
@@ -157,13 +147,8 @@ fn workspace_tree(workspace: &Path) -> Result<String> {
 
 /// Preserve whatever `workspace` holds (commits ahead of base plus
 /// uncommitted, including untracked, changes) at
-/// `refs/homeboy/attempt-reset/<label>`. Returns `(ref, snapshot commit)`.
-fn snapshot_workspace(
-    workspace: &Path,
-    head: &str,
-    label: &str,
-    purpose: &str,
-) -> Result<(String, String)> {
+/// `refs/homeboy/attempt-reset/<label>`.
+fn snapshot_workspace(workspace: &Path, head: &str, label: &str, purpose: &str) -> Result<()> {
     let reference = format!("refs/homeboy/attempt-reset/{label}");
     run_git_trimmed(workspace, &["check-ref-format", &reference])?;
     let tree = workspace_tree(workspace)?;
@@ -184,7 +169,7 @@ fn snapshot_workspace(
         ],
     )?;
     run_git_trimmed(workspace, &["update-ref", &reference, &snapshot])?;
-    Ok((reference, snapshot))
+    Ok(())
 }
 
 /// The tree of `candidate_sha` when that commit is present in `workspace`.
@@ -213,14 +198,14 @@ pub(crate) fn resolve_candidate_tree(workspace: &Path, candidate_sha: &str) -> O
 /// changes so the attempt's candidate is still measured
 /// against the Cook base. A workspace whose tree already is the candidate's
 /// (the candidate committed on the base, or applied uncommitted) is left alone
-/// and `None` is returned. Anything else in the workspace is snapshotted to
+/// and `false` is returned. Anything else in the workspace is snapshotted to
 /// `refs/homeboy/attempt-reset/<label>` first.
 pub(crate) fn checkout_candidate_on_base(
     workspace: &Path,
     base: &str,
     candidate_sha: &str,
     label: &str,
-) -> Result<Option<AttemptWorkspace>> {
+) -> Result<bool> {
     let base_sha = run_git_trimmed(
         workspace,
         &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
@@ -263,10 +248,10 @@ pub(crate) fn checkout_candidate_on_base(
         None => candidate_tree,
     };
     if workspace_tree(workspace)? == target_tree {
-        return Ok(None);
+        return Ok(false);
     }
-    let (head, dirty_paths) = head_and_dirty_paths(workspace)?;
-    let (reference, snapshot) = snapshot_workspace(workspace, &head, label, "gate-guided")?;
+    let (head, _) = head_and_dirty_paths(workspace)?;
+    snapshot_workspace(workspace, &head, label, "gate-guided")?;
     run_git_trimmed(workspace, &["reset", "--hard", &base_sha])?;
     run_git_trimmed(workspace, &["clean", "-fd"])?;
     run_git_trimmed(workspace, &["read-tree", "--reset", "-u", &target_tree])?;
@@ -284,16 +269,7 @@ pub(crate) fn checkout_candidate_on_base(
             None,
         ));
     }
-    Ok(Some(AttemptWorkspace {
-        workspace: workspace.to_path_buf(),
-        base: base_sha,
-        previous_head: head,
-        dirty_paths,
-        snapshot_ref: reference,
-        snapshot,
-        candidate: Some(candidate_sha.to_string()),
-        upstream_tip: advance.map(|advance| advance.tip),
-    }))
+    Ok(true)
 }
 
 /// Typed refusal: the candidate's own delta cannot be isolated from upstream
@@ -740,13 +716,7 @@ pub(crate) fn prepare_fresh_attempt_workspace_for_cook(
     };
     crate::agent_task_promotion::destination::check(&workspace, Some(&recipe.cook_id))?;
     let label = run_id.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "-");
-    if let Some(evidence) = reset_attempt_workspace_to_base(&workspace, &base, &label)? {
-        if let Ok(store) = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment() {
-            let _ = store.advance_cook_workspace(run_id, |binding| {
-                binding.attempt_workspace = Some(evidence.clone());
-            });
-        }
-    }
+    reset_attempt_workspace_to_base(&workspace, &base, &label)?;
     Ok(())
 }
 
@@ -774,18 +744,18 @@ pub(crate) fn prepare_gate_guided_attempt_workspace(
     request: &crate::agent_task::AgentTaskRequest,
     workspace: &Path,
     run_id: &str,
-) -> Result<Option<AttemptWorkspace>> {
+) -> Result<bool> {
     let Some(candidate) = gate_guided_candidate(request) else {
-        return Ok(None);
+        return Ok(false);
     };
     if !workspace.is_dir() || resolve_candidate_tree(workspace, &candidate.candidate_sha).is_none()
     {
-        return Ok(None);
+        return Ok(false);
     }
     let base = recorded_cook_base(recipe)
         .or_else(|| Some(candidate.base_sha.trim().to_string()).filter(|b| !b.is_empty()));
     let Some(base) = base else {
-        return Ok(None);
+        return Ok(false);
     };
     let label = format!(
         "{}-gate-guided",
@@ -941,9 +911,10 @@ mod tests {
         let candidate = git(&["rev-parse", "HEAD"]);
         git(&["reset", "-q", "--hard", &base]);
 
-        let evidence = checkout_candidate_on_base(dir.path(), &base, &candidate, "gate-1")
-            .unwrap()
-            .expect("the candidate is checked out");
+        assert!(
+            checkout_candidate_on_base(dir.path(), &base, &candidate, "gate-1").unwrap(),
+            "the candidate is checked out"
+        );
 
         assert_eq!(git(&["rev-parse", "HEAD"]), base);
         git(&["add", "--all"]);
@@ -953,10 +924,6 @@ mod tests {
             "fn fixed() {}\n"
         );
         assert!(!dir.path().join("CHANGELOG.md").exists());
-        assert_eq!(
-            evidence.upstream_tip,
-            Some(git(&["rev-parse", "origin/main"]))
-        );
 
         // A candidate whose change cannot be separated from upstream is refused.
         git(&["reset", "-q", "--hard", "origin/main"]);
@@ -988,9 +955,10 @@ mod tests {
         assert_eq!(error.details["failure"], AttemptWorkspaceNotAtBase::CODE);
         assert_eq!(error.details["attempt_workspace"]["head"], candidate);
 
-        let evidence = reset_attempt_workspace_to_base(dir.path(), &base, "cook-1-attempt-2")
-            .unwrap()
-            .expect("a pre-patched workspace is reset");
+        assert!(
+            reset_attempt_workspace_to_base(dir.path(), &base, "cook-1-attempt-2").unwrap(),
+            "a pre-patched workspace is reset"
+        );
         assert_attempt_workspace_at_base(dir.path(), &base).unwrap();
         assert_eq!(git(&["rev-parse", "HEAD"]), base);
         assert_eq!(
@@ -999,20 +967,14 @@ mod tests {
         );
         assert!(!dir.path().join("regression_test.rs").exists());
         // The previous attempt's work is preserved, not discarded.
-        let snapshot = evidence.snapshot.as_str();
-        assert_eq!(
-            git(&["rev-parse", "refs/homeboy/attempt-reset/cook-1-attempt-2"]),
-            snapshot
-        );
+        let snapshot = "refs/homeboy/attempt-reset/cook-1-attempt-2";
         assert_eq!(git(&["rev-parse", &format!("{snapshot}^")]), candidate);
         assert_eq!(
             git(&["show", &format!("{snapshot}:regression_test.rs")]),
             "#[test] fn t() {}"
         );
         assert!(
-            reset_attempt_workspace_to_base(dir.path(), &base, "cook-1-attempt-3")
-                .unwrap()
-                .is_none(),
+            !reset_attempt_workspace_to_base(dir.path(), &base, "cook-1-attempt-3").unwrap(),
             "a clean base tree is left alone"
         );
     }

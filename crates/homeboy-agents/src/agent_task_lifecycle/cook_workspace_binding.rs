@@ -135,17 +135,8 @@ pub(crate) fn reject_retired_run_workspace_evidence(
                 "cook_progress",
                 "worktree_provision",
                 "cook_operation_claims",
+                "fresh_attempt_workspace_reset",
             ],
-        )?;
-    }
-    if record
-        .cook_workspace_binding()
-        .is_none_or(|binding| binding.attempt_workspace.is_none())
-    {
-        reject_retired_workspace_evidence(
-            &record.metadata,
-            run_id,
-            &["fresh_attempt_workspace_reset"],
         )?;
     }
     Ok(())
@@ -270,27 +261,6 @@ pub struct CookWorkspaceBinding {
     pub superseded_by_active_cook: Option<ActiveCookWorkspaceOwner>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_candidate: Option<SupersededCandidate>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attempt_workspace: Option<AttemptWorkspace>,
-}
-
-/// How Homeboy rewrote the workspace before an attempt started in it. The
-/// snapshot ref is where the work it replaced can still be recovered.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AttemptWorkspace {
-    pub workspace: PathBuf,
-    pub base: String,
-    pub previous_head: String,
-    pub dirty_paths: Vec<String>,
-    pub snapshot_ref: String,
-    pub snapshot: String,
-    /// The previous candidate a gate-guided attempt was started from. A fresh
-    /// attempt starts from the base alone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub candidate: Option<String>,
-    /// The upstream commit whose changes were left out of the candidate.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upstream_tip: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
