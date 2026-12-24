@@ -734,12 +734,6 @@ pub fn run_with_context(
     with_provider(|provider| provider.run_with_context(requested_id, context))
 }
 
-/// Stored projection only. Domain interpreters call this so a live read does
-/// not re-enter `run_with_context`.
-pub fn run_stored(requested_id: &RunId) -> Result<ControlPlaneRun, ControlPlaneError> {
-    with_provider(|provider| provider.run(requested_id))
-}
-
 pub fn mission(requested_id: &MissionId) -> Result<ControlPlaneMission, ControlPlaneError> {
     with_provider(|provider| provider.mission(requested_id))
 }

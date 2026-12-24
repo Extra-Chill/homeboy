@@ -1171,22 +1171,6 @@ pub struct AgentTaskCookCompletion {
     pub next_action: Option<AgentTaskCookRecoveryAction>,
 }
 
-/// Compile a Cook with a caller-owned runtime-readiness cache. Batch callers
-/// share this cache so identical provider/runtime/model verdicts probe once.
-pub fn compile_cook_attempt_with_readiness_cache(
-    options: CookRequest,
-    dispatch: AgentTaskDispatchCommand,
-    readiness_cache: &mut crate::agent_task_provider::ProviderRuntimeReadinessCache,
-) -> Result<CookRequest> {
-    let catalog = crate::agent_task_provider::AgentTaskProviderCatalog::discover();
-    compile_cook_attempt_with_catalog_and_readiness_cache(
-        options,
-        dispatch,
-        &catalog,
-        readiness_cache,
-    )
-}
-
 /// Compile a Cook against one caller-supplied provider catalog. This keeps the
 /// preflight and plan construction on the same provider snapshot.
 pub fn compile_cook_attempt_with_catalog_and_readiness_cache(

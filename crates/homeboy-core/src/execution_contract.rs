@@ -73,7 +73,6 @@ pub struct LabOffloadExecutionContract {
 pub struct ApplyChangeContract {
     pub change_artifact_schema: &'static str,
     pub change_apply_result_schema: &'static str,
-    pub runner_workspace_apply_adapter: &'static str,
     pub unified_diff_patch_format: &'static str,
     pub digest_algorithm_sha256: &'static str,
 }
@@ -89,7 +88,6 @@ pub const EXECUTION_CONTRACT: ExecutionContract = ExecutionContract {
     apply: ApplyChangeContract {
         change_artifact_schema: "homeboy/change-artifact/v1",
         change_apply_result_schema: "homeboy/change-apply-result/v1",
-        runner_workspace_apply_adapter: "homeboy/runner-workspace-apply/v1",
         unified_diff_patch_format: "unified_diff",
         digest_algorithm_sha256: "sha256",
     },

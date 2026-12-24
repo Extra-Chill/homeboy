@@ -55,11 +55,6 @@ impl RunProvenance {
         self
     }
 
-    pub fn with_preview(mut self, preview: impl Serialize) -> Self {
-        self.preview = serde_json::to_value(preview).ok();
-        self
-    }
-
     pub fn with_artifact_mirror(mut self, artifact_mirror: impl Serialize) -> Self {
         self.artifact_mirror = serde_json::to_value(artifact_mirror).ok();
         self

@@ -335,17 +335,6 @@ pub fn validate_secret_env(names: &[String]) -> Result<(), AgentTaskSecretResolu
     resolve_secret_env(names).map(|_| ())
 }
 
-pub fn resolve_secret_env_with_fallbacks(
-    names: &[String],
-    fallback_sources: &HashMap<String, AgentTaskSecretSource>,
-) -> Result<Vec<(String, String)>, AgentTaskSecretResolutionError> {
-    resolve_secret_env_with_config_and_fallbacks(
-        names,
-        &AgentTaskSecretConfig::load(),
-        fallback_sources,
-    )
-}
-
 /// Resolve secret env names from configured agent-task sources only.
 ///
 /// The ambient process environment is deliberately not a source: this is the

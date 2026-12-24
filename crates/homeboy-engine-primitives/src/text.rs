@@ -242,16 +242,6 @@ pub fn lines(output: &str) -> impl Iterator<Item = &str> {
     output.lines().filter(|line| !line.is_empty())
 }
 
-/// Parse output into lines with custom filter.
-pub fn lines_filtered<'a, F>(output: &'a str, filter: F) -> impl Iterator<Item = &'a str>
-where
-    F: Fn(&str) -> bool + 'a,
-{
-    output
-        .lines()
-        .filter(move |line| !line.is_empty() && filter(line))
-}
-
 /// Parse line by splitting on whitespace, returning parts if expected count met.
 pub fn split_whitespace(line: &str, min_parts: usize) -> Option<Vec<&str>> {
     let parts: Vec<&str> = line.split_whitespace().collect();

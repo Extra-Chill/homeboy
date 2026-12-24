@@ -306,30 +306,6 @@ impl ObservedWorkflowRunner {
         }
         result
     }
-
-    pub fn finish_adapted<T, A>(self, adapter: A, workflow: crate::Result<T>) -> crate::Result<T>
-    where
-        A: WorkflowObservationAdapter<T>,
-    {
-        let scratch_succeeded = workflow
-            .as_ref()
-            .is_ok_and(|workflow| adapter.success_status(workflow) == RunStatus::Pass);
-        let result = match self.resource_run.write_to_run_dir(&self.run_dir) {
-            Ok(_) => finish_adapted_observed_workflow(adapter, workflow),
-            Err(error) => {
-                let mut observation = BestEffortObservedRun::start(adapter.start_record());
-                observation.finish_error_with_merged_metadata(Some(serde_json::json!({
-                    "observation_status": "error",
-                    "error": error.to_string(),
-                })));
-                Err(error)
-            }
-        };
-        if result.is_ok() && scratch_succeeded {
-            self.run_dir.cleanup();
-        }
-        result
-    }
 }
 
 #[cfg(test)]

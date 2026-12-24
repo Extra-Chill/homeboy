@@ -55,11 +55,6 @@ pub fn write_cache<T: Serialize>(filename: &str, payload: &T) {
     write_cache_at(&path, payload);
 }
 
-/// [`write_cache`] against an explicitly injected config root.
-pub fn write_cache_in_root<T: Serialize>(config_root: &Path, filename: &str, payload: &T) {
-    write_cache_at(&cache_path_in_root(config_root, filename), payload);
-}
-
 fn write_cache_at<T: Serialize>(path: &Path, payload: &T) {
     let Ok(content) = serde_json::to_string_pretty(payload) else {
         return;

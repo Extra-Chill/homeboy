@@ -158,14 +158,6 @@ pub struct RunPage {
     pub next_offset: Option<i64>,
 }
 
-impl RunPage {
-    /// Consume the page, discarding the truncation signal. Named so that
-    /// dropping the signal is a visible decision at the call site.
-    pub fn into_runs(self) -> Vec<RunRecord> {
-        self.runs
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArtifactCleanupFilter {
     pub run_cutoffs: Option<super::TerminalRunCutoffs>,

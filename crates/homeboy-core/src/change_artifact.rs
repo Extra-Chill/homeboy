@@ -13,8 +13,6 @@ use crate::source_snapshot::SourceSnapshot;
 
 pub const CHANGE_ARTIFACT_SCHEMA: &str = EXECUTION_CONTRACT.apply.change_artifact_schema;
 pub const CHANGE_APPLY_RESULT_SCHEMA: &str = EXECUTION_CONTRACT.apply.change_apply_result_schema;
-pub const RUNNER_WORKSPACE_APPLY_ADAPTER: &str =
-    EXECUTION_CONTRACT.apply.runner_workspace_apply_adapter;
 pub const UNIFIED_DIFF_PATCH_FORMAT: &str = EXECUTION_CONTRACT.apply.unified_diff_patch_format;
 pub const DIGEST_ALGORITHM_SHA256: &str = EXECUTION_CONTRACT.apply.digest_algorithm_sha256;
 

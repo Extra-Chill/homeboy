@@ -9,7 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::gate::{HomeboyGateResult, HomeboyGateStatus};
+use crate::gate::HomeboyGateResult;
 
 pub const HOMEBOY_PROOF_SCHEMA: &str = "homeboy/proof/v1";
 
@@ -289,33 +289,4 @@ pub fn is_ci_equivalent_gate(gate: &HomeboyGateResult) -> bool {
                 .and_then(|value| value.as_bool())
         })
         .unwrap_or(false)
-}
-
-/// Human-readable label for a gate status.
-pub fn gate_status_label(status: HomeboyGateStatus) -> &'static str {
-    match status {
-        HomeboyGateStatus::Passed => "passed",
-        HomeboyGateStatus::Failed => "failed",
-        HomeboyGateStatus::Skipped => "skipped",
-        HomeboyGateStatus::Blocked => "blocked",
-    }
-}
-
-/// Human-readable coverage-scope label for a gate.
-pub fn gate_scope_label(gate: &HomeboyGateResult) -> &'static str {
-    if is_ci_equivalent_gate(gate) {
-        "CI-equivalent"
-    } else {
-        "targeted"
-    }
-}
-
-/// Human-readable label for a proof runner.
-pub fn proof_runner_label(runner: HomeboyProofRunner) -> &'static str {
-    match runner {
-        HomeboyProofRunner::Homeboy => "Homeboy agent-task cook loop",
-        HomeboyProofRunner::Manual => "manual",
-        HomeboyProofRunner::ExternalCi => "external CI",
-        HomeboyProofRunner::Unknown => "unknown",
-    }
 }

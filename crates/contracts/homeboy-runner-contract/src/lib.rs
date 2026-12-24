@@ -583,11 +583,6 @@ impl RunnerExecutionEnvelope {
         self
     }
 
-    pub fn with_lifecycle(mut self, lifecycle: Option<RunnerExecutionLifecycle>) -> Self {
-        self.lifecycle = lifecycle;
-        self
-    }
-
     pub fn with_lifecycle_policy(
         mut self,
         lifecycle_policy: RunnerExecutionLifecyclePolicy,

@@ -27,24 +27,12 @@ pub enum OutputPresentation {
 pub struct OutputBudget {
     pub max_items: usize,
     pub max_bytes: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_events: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_seconds: Option<u64>,
 }
 
 impl OutputBudget {
     pub const COLLECTION: Self = Self {
         max_items: 20,
         max_bytes: 64 * 1024,
-        max_events: None,
-        max_seconds: None,
-    };
-    pub const STREAM: Self = Self {
-        max_items: 0,
-        max_bytes: 64 * 1024,
-        max_events: Some(200),
-        max_seconds: Some(300),
     };
 }
 
@@ -529,10 +517,6 @@ impl<T> EntityRows<T> {
 
     pub fn rows(&self) -> &[T] {
         &self.rows
-    }
-
-    pub fn into_rows(self) -> Vec<T> {
-        self.rows
     }
 }
 

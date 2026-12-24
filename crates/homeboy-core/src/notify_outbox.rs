@@ -784,11 +784,6 @@ pub fn dead_letter_entries() -> Vec<NotifyOutboxEntry> {
     read_dir_entries_opt(dead_letter_dir())
 }
 
-/// Every entry currently claimed under an already-resolved config root.
-pub fn inflight_entries_in_root(config_root: &Path) -> Vec<NotifyOutboxEntry> {
-    read_dir_entries(&inflight_dir_in_root(config_root))
-}
-
 /// Where a queued notification stands now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotifyOutboxEntryState {

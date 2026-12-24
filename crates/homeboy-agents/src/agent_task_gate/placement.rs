@@ -1960,10 +1960,6 @@ pub(super) fn preflight(
 
 /// Called by the admitted runner command while its verified execution context
 /// still resolves against the runner-owned job store, before private HOME.
-pub fn execute_admitted(request: LabGateRequest, cwd: &Path) -> Result<LabGateReceipt> {
-    execute_admitted_with_resources(request, cwd, None)
-}
-
 pub fn execute_admitted_with_resources(
     request: LabGateRequest,
     cwd: &Path,

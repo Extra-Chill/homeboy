@@ -247,29 +247,6 @@ pub fn write_json_file_owner_only<T: Serialize>(path: &Path, value: &T) -> Resul
     write_json_file_with_owner_only(path, value, true)
 }
 
-/// Remove a durable marker and sync its directory so a crash cannot resurrect it.
-pub fn remove_file_durably(path: &Path, operation: &str) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(Error::internal_io(
-                error.to_string(),
-                Some(operation.to_string()),
-            ));
-        }
-    }
-    let parent = path.parent().ok_or_else(|| {
-        Error::internal_io(
-            format!("Invalid path: {}", path.display()),
-            Some(operation.to_string()),
-        )
-    })?;
-    fs::File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| Error::internal_io(error.to_string(), Some(operation.to_string())))
-}
-
 fn write_json_file_with_owner_only<T: Serialize>(
     path: &Path,
     value: &T,

@@ -416,13 +416,6 @@ pub struct ConfigIdCollisionDetails {
     pub existing_type: String,
 }
 
-#[derive(Debug, Serialize)]
-
-pub struct NoActiveProjectDetails {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub config_path: Option<String>,
-}
-
 #[derive(Debug, Clone)]
 pub struct Error {
     pub code: ErrorCode,
@@ -1127,20 +1120,6 @@ impl Error {
         )
     }
 
-    pub fn validation_json_error(&self) -> Option<&str> {
-        if self.code != ErrorCode::ValidationInvalidJson {
-            return None;
-        }
-        self.details.get("error").and_then(Value::as_str)
-    }
-
-    pub fn validation_json_category(&self) -> Option<&str> {
-        if self.code != ErrorCode::ValidationInvalidJson {
-            return None;
-        }
-        self.details.get("category").and_then(Value::as_str)
-    }
-
     pub fn dependency_step_failed(
         step_id: impl Into<String>,
         component_id: impl Into<String>,
@@ -1649,12 +1628,6 @@ impl Error {
             "Run 'homeboy {} rename {} <new-id>' to resolve the collision",
             existing, id_str
         ))
-    }
-
-    pub fn project_no_active(config_path: Option<String>) -> Self {
-        let details = to_details(NoActiveProjectDetails { config_path });
-
-        Self::new(ErrorCode::ProjectNoActive, "No active project set", details)
     }
 
     /// A generic IO failure.

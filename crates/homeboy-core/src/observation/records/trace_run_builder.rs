@@ -25,11 +25,6 @@ impl NewTraceRunRecordBuilder {
         }
     }
 
-    pub fn trace_rig_id(mut self, rig_id: Option<impl Into<String>>) -> Self {
-        self.record.rig_id = rig_id.map(Into::into);
-        self
-    }
-
     pub fn baseline_status(mut self, baseline_status: Option<impl Into<String>>) -> Self {
         self.record.baseline_status = baseline_status.map(Into::into);
         self

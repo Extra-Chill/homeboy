@@ -38,10 +38,6 @@ impl LocalPlacement {
     pub fn is_denied(self) -> bool {
         matches!(self, Self::Denied)
     }
-
-    pub fn is_allowed(&self) -> bool {
-        matches!(self, Self::Allowed)
-    }
 }
 
 /// The `/placement` section of the user config file.

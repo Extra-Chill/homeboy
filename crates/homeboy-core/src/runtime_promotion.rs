@@ -230,12 +230,6 @@ pub struct RuntimeSelectionGuard {
     owner_path: PathBuf,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct RuntimePromotionTakeover {
-    pub previous: RuntimePromotionLeaseRecord,
-    pub archived_path: String,
-}
-
 enum LeaseRecordReadError {
     Disappeared(std::io::Error),
     Failure(Error),
@@ -1336,23 +1330,6 @@ fn duplicate_cook_admission_error(wait: &RuntimeCookAdmissionWait) -> Error {
             ]
         }),
     )
-}
-
-/// Archive, rather than delete, a proven dead promotion lease. Normal
-/// acquisition performs the same idempotent recovery automatically.
-pub fn takeover_stale_lease() -> Result<RuntimePromotionTakeover> {
-    let root = paths::runtime_promotion_dir()?;
-    let path = root.join(LEASE_DIR);
-    let previous = read_record(&path)?;
-    if !reclaimable(&previous) {
-        return Err(blocked_error(&previous, false));
-    }
-    let archived = archive_stale_lease(&root, &path, &previous)
-        .map_err(io("archive stale runtime promotion lease"))?;
-    Ok(RuntimePromotionTakeover {
-        previous,
-        archived_path: archived.display().to_string(),
-    })
 }
 
 fn archive_stale_lease(

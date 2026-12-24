@@ -315,11 +315,6 @@ impl PlanBuilder {
         self
     }
 
-    pub fn policy_value(mut self, key: impl Into<String>, value: serde_json::Value) -> Self {
-        self.plan.policy.insert(key.into(), value);
-        self
-    }
-
     pub fn warnings(mut self, warnings: impl IntoIterator<Item = String>) -> Self {
         self.plan.warnings.extend(warnings);
         self

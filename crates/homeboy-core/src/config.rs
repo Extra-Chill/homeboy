@@ -1375,14 +1375,6 @@ pub fn merge_from_json<T: ConfigEntity>(
     merge_from_json_in_root::<T>(&paths::homeboy()?, id, json_spec, replace_fields)
 }
 
-/// Merge a JSON array of patches below an already-resolved config root.
-pub fn merge_batch_from_json_in_root<T: ConfigEntity>(
-    config_root: &Path,
-    raw_json: &str,
-) -> Result<BatchResult> {
-    merge_batch_with_map_replacement_in_root::<T>(config_root, raw_json, &[])
-}
-
 /// Merge a batch, honoring replacement flags for opted-in top-level maps only.
 fn merge_batch_with_map_replacement_in_root<T: ConfigEntity>(
     config_root: &Path,
@@ -1458,10 +1450,6 @@ fn merge_batch_with_map_replacement_in_root<T: ConfigEntity>(
     }
 
     Ok(result)
-}
-
-pub fn merge_batch_from_json<T: ConfigEntity>(raw_json: &str) -> Result<BatchResult> {
-    merge_batch_from_json_in_root::<T>(&paths::homeboy()?, raw_json)
 }
 
 /// Remove JSON fields from one entity under the process config root.

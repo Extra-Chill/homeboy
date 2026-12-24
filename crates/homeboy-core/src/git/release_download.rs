@@ -347,18 +347,6 @@ pub fn resolve_artifact_name(component: &Component) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Download a release artifact from GitHub to a temporary directory.
-///
-/// Returns the local path to the downloaded file.
-pub fn download_release_artifact(
-    github: &GitHubRepo,
-    github_config: &GithubConfig,
-    tag: &str,
-    artifact_name: &str,
-) -> Result<PathBuf> {
-    Ok(resolve_and_download_release_artifact(github, github_config, tag, artifact_name)?.path)
-}
-
 /// Resolve authenticated GitHub Release metadata and download one verified asset.
 ///
 /// Metadata is mandatory: direct release-download URLs cannot prove which asset was

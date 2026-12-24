@@ -356,11 +356,6 @@ impl NotifyPayload {
         self
     }
 
-    pub fn with_attachment(mut self, attachment: NotifyAttachment) -> Self {
-        self.attachments.push(attachment);
-        self
-    }
-
     pub fn with_attachments(
         mut self,
         attachments: impl IntoIterator<Item = NotifyAttachment>,
