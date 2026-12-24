@@ -413,12 +413,6 @@ impl CookRunPhase {
         matches!(self, Self::Queued | Self::Running | Self::Continuing)
     }
 
-    /// Compatibility classification for recipe-only evidence without a run
-    /// record. Durable records always take precedence over status labels.
-    pub(crate) fn status_is_recoverable(status: &CookStatus) -> bool {
-        matches!(status, CookStatus::CandidateRecoverable)
-    }
-
     pub(crate) fn of_execution(state: RunExecutionState) -> Self {
         match state {
             RunExecutionState::Queued => Self::Queued,
@@ -954,6 +948,27 @@ impl CookRunState {
             orphaned_owner: jobs.orphaned_controller_job(record),
             status,
         }
+    }
+
+    /// The state of an ownerless attempt whose settled status label is `label`.
+    #[cfg(test)]
+    pub(crate) fn settled_as_for_test(label: &str) -> Self {
+        let mut record: AgentTaskRunRecord = serde_json::from_value(serde_json::json!({
+            "schema": "homeboy/agent-task-run/v1", "run_id": "run", "plan_id": "plan",
+            "state": "failed", "submitted_at": "2026-01-01T00:00:00Z", "plan_path": "/plan",
+        }))
+        .expect("record");
+        let status = CookStatus::from_status(label);
+        if status == Some(CookStatus::CandidateRecoverable) {
+            record.set_state_for_test(RunExecutionState::CandidateRecoverable);
+        } else if label == "succeeded" {
+            record.set_state_for_test(RunExecutionState::Succeeded);
+        }
+        let mut state = Self::of(&record);
+        if let Some(status) = status {
+            state.status = CookRunStatus::Cook(status);
+        }
+        state
     }
 
     /// The attempt's execution verdict is not yet the Cook's outcome.

@@ -5140,6 +5140,33 @@ fn upgrade_admission_keeps_a_live_provider_owner_active_despite_heartbeat_lag() 
     });
 }
 
+/// Every kind of live owner blocks as active: this process, and a queued run
+/// whose daemon step holds custody without any recorded process.
+#[test]
+fn an_active_run_blocking_an_upgrade_is_not_called_stale() {
+    with_isolated_home(|_| {
+        for run_id in ["live-local", "live-step"] {
+            agent_task_lifecycle::submit_plan(&discovery_plan(), Some(run_id)).expect("submitted");
+        }
+        agent_task_lifecycle::mark_running("live-local").expect("running");
+        agent_task_lifecycle::rewrite_record_for_test("live-step", |record| {
+            record.set_current_execution_intent_for_test("agent-task-exec:live-step:1:0");
+        })
+        .expect("step custody");
+
+        let (records, health) =
+            agent_task_lifecycle::read_all_records_with_health().expect("records");
+        let admission =
+            controller_upgrade_admission_for_records(&records, health, chrono::Utc::now());
+
+        assert_eq!(admission.blockers.len(), 2);
+        for blocker in &admission.blockers {
+            assert_eq!(blocker.liveness, "active", "{}", blocker.run_id);
+            assert_eq!(blocker.reason, "active_run", "{}", blocker.run_id);
+        }
+    });
+}
+
 #[test]
 fn upgrade_admission_keeps_ambiguous_controller_evidence_fail_closed_and_read_only() {
     with_isolated_home(|_| {

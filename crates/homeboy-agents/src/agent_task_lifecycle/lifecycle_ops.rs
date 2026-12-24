@@ -2508,7 +2508,7 @@ where
         // only sets it when the record it mutates is already `Running`.
         // Preserve that state here so the reclaim it is about to record stays
         // durable evidence instead of silently reading as a fresh start.
-        if existing.state() == RunExecutionState::Running && !existing.owner_process_is_running() {
+        if existing.running_owner_is_live() == Some(false) {
             set_run_state(&mut record, existing.state());
         }
         pre_execution_recovery =
@@ -2993,7 +2993,7 @@ pub fn mark_running_in_store(
                 ));
                 return None;
             }
-            if record.state() == RunExecutionState::Running && record.owner_process_is_running() {
+            if record.running_owner_is_live() == Some(true) {
                 error = Some(Error::validation_invalid_argument(
                     "run_id",
                     format!(
