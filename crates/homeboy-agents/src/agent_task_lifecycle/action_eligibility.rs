@@ -1027,7 +1027,11 @@ mod tests {
         recovered.set_runner_pid_for_test(std::process::id());
 
         let mut staging = record(RunExecutionState::Queued);
-        staging.metadata["lab_staging_controller_job_id"] = serde_json::json!("controller-job");
+        staging.controller_record_for_test().staging_job =
+            Some(crate::agent_task_lifecycle::LabStagingJob {
+                job_id: "controller-job".to_string(),
+                runner_id: "homeboy-lab".to_string(),
+            });
 
         let mut submission = record(RunExecutionState::Queued);
         submission.set_runner_binding_for_test(Some("homeboy-lab"), None);

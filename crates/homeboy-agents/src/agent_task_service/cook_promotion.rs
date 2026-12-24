@@ -5611,7 +5611,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
         });
     let controller_diagnostic = record
         .as_ref()
-        .and_then(|record| record.metadata.get("cook_controller_failure"))
+        .and_then(|record| Some(&record.controller_failure()?.diagnostic))
         .or(post_agent_failure)
         .cloned();
     let live_reserve_failure = record
@@ -6623,9 +6623,8 @@ pub(crate) fn stranded_gate_candidate(record: &agent_task_lifecycle::AgentTaskRu
             .flatten()
             .is_none()
         && record
-            .metadata
-            .get("cook_controller_failure")
-            .is_some_and(gate_non_execution_diagnostic)
+            .controller_failure()
+            .is_some_and(|failure| gate_non_execution_diagnostic(&failure.diagnostic))
 }
 
 /// Whether a recorded controller failure is a gate that never executed.

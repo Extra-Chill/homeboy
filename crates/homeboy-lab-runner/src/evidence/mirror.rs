@@ -701,7 +701,7 @@ pub fn mirror_connected_runner_run(run_id: &str) -> Result<Option<RunRecord>> {
         };
         let mut run = remote_detail_to_run_record(detail, &runner, None)?;
         if let Some(record) = run.metadata_json.get_mut("agent_task_run") {
-            store.accept_served_provider_ledger(record)?;
+            store.accept_served_run(record)?;
         }
         import_run_if_absent(&store, &run)?;
         for artifact in remote_detail_artifacts(detail, &runner, &run.id)? {

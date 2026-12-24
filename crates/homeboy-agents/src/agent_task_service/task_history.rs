@@ -750,10 +750,9 @@ fn history_entry(record: AgentTaskRunRecord, task_url: Option<String>) -> AgentT
         .and_then(|delivery| Some(delivery.blocker.as_ref()?.message.clone()))
         .or_else(|| {
             record
-                .metadata
-                .pointer("/cook_controller_failure/message")
-                .or_else(|| record.runner_phase().failure().get("message"))
-                .and_then(Value::as_str)
+                .controller_failure()
+                .map(|failure| failure.message.as_str())
+                .or_else(|| record.runner_phase().failure()["message"].as_str())
                 .map(str::to_string)
         });
     let pr_url = published_pr_url(&record).or_else(|| published_pr_url(&projected));

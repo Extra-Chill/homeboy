@@ -1254,11 +1254,11 @@ pub fn record_remote_dispatch_failure(
             let mut record_value = record_value.clone();
             let readable = lifecycle_store
                 .open_observation_initialized()?
-                .accept_served_provider_ledger(&mut record_value)?;
+                .accept_served_run(&mut record_value)?;
             if !readable {
                 return Err(Error::validation_invalid_argument(
                     "record",
-                    "the runner's provider executions cannot be read",
+                    "the runner's record holds a value that cannot be read",
                     Some(run_id),
                     None,
                 ));
@@ -1306,8 +1306,11 @@ pub fn record_remote_dispatch_failure(
             local_command: failure.local_command.clone(),
             exit_code: failure.exit_code,
         });
+        record
+            .controller_record_mut(write)
+            .remote_command
+            .clone_from(&failure.remote_command);
         let metadata = record.ensure_metadata_object();
-        metadata.insert("remote_command".to_string(), json!(failure.remote_command));
         metadata.insert("stdout".to_string(), json!(failure.stdout));
         metadata.insert("stderr".to_string(), json!(failure.stderr));
         true
@@ -2720,7 +2723,7 @@ pub(crate) fn apply_aggregate_to_record(
         // A controller failure is durable terminal evidence. Never project an
         // aggregate as successful while that evidence remains attached.
         let state = if terminal_state == RunExecutionState::Succeeded
-            && record.metadata.get("cook_controller_failure").is_some()
+            && record.controller_failure().is_some()
         {
             RunExecutionState::Failed
         } else {

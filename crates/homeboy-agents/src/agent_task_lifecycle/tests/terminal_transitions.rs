@@ -55,16 +55,16 @@ fn stale_terminal_projection_cannot_overwrite_a_concurrent_terminal_failure() {
 
     // Writer A terminalizes first.
     store
-        .mutate_record(RUN_ID, |record| {
-            record.metadata["cook_controller_failure"] = json!({
-                "reason": "writer A: provider exited with a controller failure",
-            });
+        .rewrite_record_for_test(RUN_ID, |record| {
+            record.controller_record_for_test().failure = Some(
+                crate::agent_task_lifecycle::CookControllerFailure::new(json!({
+                    "reason": "writer A: provider exited with a controller failure",
+                })),
+            );
             set_run_state(record, RunExecutionState::Failed);
             record.updated_at = Some("2026-10-09T00:00:01Z".to_string());
-            true
         })
-        .expect("writer A terminalizes")
-        .expect("writer A wrote");
+        .expect("writer A terminalizes");
 
     // Writer B projects its terminal aggregate from the stale snapshot.
     let aggregate = succeeded_aggregate(&plan);
@@ -84,7 +84,7 @@ fn stale_terminal_projection_cannot_overwrite_a_concurrent_terminal_failure() {
         "lost update: a stale terminal writer replaced writer A's terminal state"
     );
     assert_eq!(
-        stored.metadata["cook_controller_failure"]["reason"],
+        stored.controller_failure().unwrap().diagnostic["reason"],
         "writer A: provider exited with a controller failure",
         "lost update: writer A's terminal failure evidence was erased"
     );

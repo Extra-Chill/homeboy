@@ -31,13 +31,15 @@ pub fn cook_pre_provider_wait_at(record: &AgentTaskRunRecord, now: DateTime<Utc>
     {
         return None;
     }
-    let metadata = &record.metadata;
     let progress = record.cook_progress();
     if let Some(phase @ ("source_materialization" | "materializing")) =
         record.runner_phase().phase.as_deref()
     {
-        let runner = metadata["lab_staging_controller_runner_id"]
-            .as_str()
+        let runner = record
+            .controller_record()
+            .staging_job
+            .as_ref()
+            .map(|staging| staging.runner_id.as_str())
             .or_else(|| record.runner_id());
         let since = record
             .runner_phase()

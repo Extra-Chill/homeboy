@@ -701,7 +701,15 @@ mod tests {
                 source.state(),
                 homeboy_lifecycle_contract::RunExecutionState::Failed
             );
-            assert_eq!(source.metadata["recovered_by"]["run_id"], relaunch_id);
+            assert_eq!(
+                source
+                    .controller_record()
+                    .recovered_by
+                    .as_ref()
+                    .unwrap()
+                    .run_id,
+                relaunch_id
+            );
             assert_eq!(relaunch.metadata["recovered_from"]["run_id"], cook_id);
             // The relaunch admits the same request: its admission inputs equal
             // the source's except for the run identity.

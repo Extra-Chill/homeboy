@@ -6,8 +6,9 @@
 //! left behind into `terminal_evidence` (10), what the controller recorded
 //! about its provider into `runner_observation.provider_execution` (11), the
 //! source it was materialized from into `materialization` (12), what the
-//! Cook's controller last reported into `cook_progress` (13), and the ledger of
-//! provider runs into `provider_executions` (14).
+//! Cook's controller last reported into `cook_progress` (13), the ledger of
+//! provider runs into `provider_executions` (14), and what the controller
+//! decides from about the run into `controller_record` (15).
 
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -30,7 +31,8 @@ const EVIDENCE_VERSION: i64 = 10;
 const EXECUTION_VERSION: i64 = 11;
 const MATERIALIZATION_VERSION: i64 = 12;
 const PROGRESS_VERSION: i64 = 13;
-pub(super) const REPAIRED_VERSION: i64 = 14;
+const LEDGER_VERSION: i64 = 14;
+pub(super) const REPAIRED_VERSION: i64 = 15;
 const LEGACY_EVENTS: &str = "runner_job_events";
 const TERMINAL: &str = "runner_job_terminal";
 const RUN: &str = "$.agent_task_run";
@@ -118,12 +120,25 @@ const PROGRESS_KEYS: [(&str, &str); 4] = [
 pub(super) const LEDGER: &str = "provider_executions";
 /// The run metadata key and the `LEDGER` field that replaced it.
 pub(super) const LEDGER_KEYS: [(&str, &str); 1] = [("provider_executions", "entries")];
+pub(super) const CONTROLLER: &str = "controller_record";
+/// Run metadata keys and the `CONTROLLER` field that replaced each. The staging
+/// job and its runner are one binding, read from the first of them.
+pub(super) const CONTROLLER_KEYS: [(&str, &str); 8] = [
+    ("cook_controller_failure", "failure"),
+    ("runner_result_projection", "result_projection"),
+    ("lab_staging_controller_job_id", "staging_job"),
+    ("lab_staging_controller_runner_id", "staging_runner"),
+    ("remote_command", "remote_command"),
+    ("recovered_by", "recovered_by"),
+    ("client_context", "client"),
+    ("control_plane_references", "references"),
+];
 /// The runner observation of a run that has none, with every field an older
 /// process requires.
 const EMPTY_OBSERVATION: &str =
     r#"{"status":null,"disconnected":false,"execution":null,"synchronization":null}"#;
 /// SQL for a typed field of the run document `new`, which replaces `old`.
-type Restore = fn(&str, &str) -> String;
+pub(super) type Restore = fn(&str, &str) -> String;
 /// Until #20917 a gate that failed as its base did had a status, and a candidate
 /// it stopped a blocker, of its own. Both were gate failures, and the report in
 /// the artifacts still tells them apart.
@@ -199,8 +214,16 @@ impl ObservationStore {
         self.migrate_run_payload_batches(PROGRESS_VERSION, "agent-task", |document| {
             self.move_whole(document, "cook_progress", &PROGRESS_KEYS, cook_progress_sql)
         })?;
-        self.migrate_run_payload_batches(REPAIRED_VERSION, "agent-task", |document| {
+        self.migrate_run_payload_batches(LEDGER_VERSION, "agent-task", |document| {
             self.move_whole(document, LEDGER, &LEDGER_KEYS, provider_ledger_sql)
+        })?;
+        self.migrate_run_payload_batches(REPAIRED_VERSION, "agent-task", |document| {
+            self.move_whole(
+                document,
+                CONTROLLER,
+                &CONTROLLER_KEYS,
+                controller_record_sql,
+            )
         })
     }
 
@@ -405,6 +428,11 @@ impl ObservationStore {
         inline_reference(self, metadata)?;
         for (key, field) in keys {
             if let Some(value) = metadata.get_mut(*key) {
+                if target == CONTROLLER {
+                    // Decisions read inside these, down to a command's words.
+                    *value = resolve_metadata_payload(value, &self.artifact_root()?)?;
+                    continue;
+                }
                 inline_reference(self, value)?;
                 // Large reports inside stay references: the typed field holds
                 // them as such.
@@ -489,7 +517,7 @@ fn may_have_older_process(record: &Value) -> bool {
 /// repaired stores carry these triggers. They can go once no process that old
 /// can still be writing.
 fn typed_field_triggers() -> String {
-    let fields: [(&str, Restore); 9] = [
+    let fields: [(&str, Restore); 10] = [
         ("cook_membership", cook_membership_sql),
         ("submission", submission_sql),
         ("cook_delivery", cook_delivery_sql),
@@ -499,6 +527,7 @@ fn typed_field_triggers() -> String {
         ("materialization", materialization_sql),
         ("cook_progress", cook_progress_sql),
         (LEDGER, provider_ledger_sql),
+        (CONTROLLER, controller_record_sql),
     ];
     let mut triggers = String::new();
     for (field, restore) in fields {
@@ -1225,6 +1254,121 @@ pub(super) fn provider_ledger_sql(new: &str, old: &str) -> String {
         ),
     });
     moved_keys_sql(new, old, LEDGER, &columns)
+}
+
+/// SQL for the `CONTROLLER` record of the run document `new`, which replaces
+/// `old`.
+pub(super) fn controller_record_sql(new: &str, old: &str) -> String {
+    let kind =
+        |path: &str| format!("COALESCE(json_type({new}, '{RUN}.metadata.{path}'), 'absent')");
+    let value = |path: &str| format!("json_extract({new}, '{RUN}.metadata.{path}')");
+    let every = |paths: &[&str], kinds: &str| {
+        let checks: Vec<_> = paths
+            .iter()
+            .map(|path| format!("{} IN ({kinds})", kind(path)))
+            .collect();
+        checks.join(" AND ")
+    };
+    const TEXT: &str = "'text'";
+    const OPTIONAL_TEXT: &str = "'text', 'null', 'absent'";
+    const REFERENCE_TEXTS: [&str; 6] = [
+        "reference",
+        "kind",
+        "uri",
+        "registered_at",
+        "actor",
+        "idempotency_digest",
+    ];
+    let staging = [
+        "lab_staging_controller_job_id",
+        "lab_staging_controller_runner_id",
+    ];
+    let columns = CONTROLLER_KEYS.map(|(key, field)| MovedKey {
+        key,
+        field,
+        value: match key {
+            "cook_controller_failure" => format!(
+                "json_object('message', {}, 'promotion_pre_apply_refusal',
+                   json(CASE {} WHEN 'true' THEN 'true' ELSE 'false' END),
+                   'diagnostic', json({}))",
+                value("cook_controller_failure.message"),
+                kind("cook_controller_failure.details.promotion_pre_apply_refusal"),
+                json_text(new, &format!("{RUN}.metadata.{key}")),
+            ),
+            "lab_staging_controller_job_id" => format!(
+                "json_object('job_id', {}, 'runner_id', {})",
+                value(staging[0]),
+                value(staging[1])
+            ),
+            "lab_staging_controller_runner_id" => "NULL".to_string(),
+            // A run nobody asked for by name has an empty one.
+            "client_context" => format!(
+                "NULLIF(json_patch('{{}}', json_object('caller_context', {}, 'requester', {})), '{{}}')",
+                value("client_context.caller_context"),
+                value("client_context.requester")
+            ),
+            _ => json_text(new, &format!("{RUN}.metadata.{key}")),
+        },
+        readable: match key {
+            "cook_controller_failure" => format!(
+                "{} = 'object' AND {}",
+                kind(key),
+                every(&["cook_controller_failure.message"], TEXT)
+            ),
+            "runner_result_projection" => format!(
+                "{} AND {} AND {} AND COALESCE({}, 0) >= 0
+                 AND COALESCE({}, 'daemon_replay') = 'daemon_replay'",
+                every(&["runner_result_projection.reason"], TEXT),
+                every(
+                    &[
+                        "runner_result_projection.message",
+                        "runner_result_projection.source",
+                    ],
+                    OPTIONAL_TEXT,
+                ),
+                every(
+                    &["runner_result_projection.stdout_bytes"],
+                    "'integer', 'null', 'absent'",
+                ),
+                value("runner_result_projection.stdout_bytes"),
+                value("runner_result_projection.source"),
+            ),
+            "remote_command" => format!(
+                "{} = 'array' AND NOT EXISTS (
+                   SELECT 1 FROM json_each({new}, '{RUN}.metadata.{key}') AS item
+                   WHERE item.type <> 'text')",
+                kind(key)
+            ),
+            "recovered_by" => every(&["recovered_by.run_id", "recovered_by.recovered_at"], TEXT),
+            "client_context" => format!(
+                "{} = 'object' AND {}",
+                kind(key),
+                every(
+                    &["client_context.caller_context", "client_context.requester"],
+                    OPTIONAL_TEXT,
+                )
+            ),
+            "control_plane_references" => format!(
+                "{} = 'array' AND NOT EXISTS (
+                   SELECT 1 FROM json_each({new}, '{RUN}.metadata.{key}') AS entry
+                   WHERE COALESCE(json_extract({new}, entry.fullkey || '.reference_type'), '')
+                       NOT IN ('artifact', 'evidence', 'external_reference')
+                     OR {}
+                     OR EXISTS (SELECT 1 FROM json_each({new}, entry.fullkey) AS field
+                       WHERE field.key NOT IN ('reference_type', {})))",
+                kind(key),
+                REFERENCE_TEXTS
+                    .map(|name| format!(
+                        "json_type({new}, entry.fullkey || '.{name}') IS NOT 'text'"
+                    ))
+                    .join(" OR "),
+                REFERENCE_TEXTS.map(|name| format!("'{name}'")).join(", "),
+            ),
+            // The staging job and its runner are read together or not at all.
+            _ => every(&staging, TEXT),
+        },
+    });
+    moved_keys_sql(new, old, CONTROLLER, &columns)
 }
 
 /// One metadata key moving into a field of a typed object: SQL for the value it

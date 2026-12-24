@@ -287,7 +287,9 @@ fn run_list_rediscovers_lab_agent_task_lineage_from_canonical_metadata() {
                 },
                 "metadata": {
                     "runner_id": "homeboy-lab",
-                    "runner_job_id": "job-11958",
+                    "runner_job_id": "job-11958"
+                },
+                "controller_record": {
                     "remote_command": ["homeboy", "agent-task", "cook", "--goal", "ux-review"]
                 },
                 "provider_handles": [{ "provider": "pi", "session_id": "session-11958" }]
@@ -373,8 +375,10 @@ fn run_discovery_uses_named_provenance_and_normalized_workspace_boundaries() {
                         "run_id": "safe-provenance-run",
                         "plan_id": "safe-plan",
                         "workspace_identity": { "locator": "/work/team/../wp-build" },
+                        "controller_record": {
+                            "remote_command": ["homeboy", "agent-task", "cook"]
+                        },
                         "metadata": {
-                            "remote_command": ["homeboy", "agent-task", "cook"],
                             "unrelated_diagnostic": "super-secret-value"
                         },
                         "latest_executor_evidence": { "input": "super-secret-value" },

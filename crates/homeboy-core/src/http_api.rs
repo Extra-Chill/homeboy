@@ -1919,7 +1919,7 @@ fn show_run(store: &ObservationStore, run_id: &str, job_store: &JobStore) -> Res
         }
         if let Some(record) = run.metadata_json.get_mut("agent_task_run") {
             crate::runner_job_execution_context::RunnerJobExecutionContext::serve_evidence_to_older_controllers(record);
-            crate::observation::store::provider_ledger_exchange::serve_provider_ledger_to_older_controllers(record);
+            crate::observation::store::run_exchange::serve_run_to_older_controllers(record);
         }
         return Ok(RunDetail {
             summary: run_summary(run.clone()),

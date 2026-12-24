@@ -276,11 +276,12 @@ fn agent_task_failed_terminal_job_persists_diagnosable_cause_even_after_completi
         assert!(!diagnosis["root_cause"].is_null());
         let record = crate::agents::agent_task_lifecycle::exact_record(run_id).unwrap();
         assert_eq!(
-            record.metadata["cook_controller_failure"]["message"],
+            record.controller_failure().unwrap().diagnostic["message"],
             "publication transport unavailable"
         );
         assert!(
-            !record.metadata["cook_controller_failure"]["details"]["worker_log_tail"].is_null()
+            !record.controller_failure().unwrap().diagnostic["details"]["worker_log_tail"]
+                .is_null()
         );
     });
 }

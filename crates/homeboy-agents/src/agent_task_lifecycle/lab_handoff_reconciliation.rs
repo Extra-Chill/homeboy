@@ -60,12 +60,6 @@ pub(crate) fn recover_reserved_lab_runner_job_in_store(
         return Ok(false);
     };
     let remote_workspace = record.remote_workspace().unwrap_or_default();
-    let remote_command = record
-        .metadata
-        .get("remote_command")
-        .cloned()
-        .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
-        .unwrap_or_default();
     record_detached_lab_run_in_store(
         lifecycle_store,
         DetachedLabRunRecord {
@@ -73,7 +67,7 @@ pub(crate) fn recover_reserved_lab_runner_job_in_store(
             runner_id: &runner_id,
             runner_job_id: &runner_job_id,
             remote_workspace,
-            remote_command: &remote_command,
+            remote_command: &record.controller_record().remote_command,
         },
     )?;
     Ok(true)

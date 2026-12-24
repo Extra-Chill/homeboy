@@ -591,7 +591,13 @@ fn active_scope_original_owner_survives_metadata_updates_and_cannot_be_reassigne
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let store = AgentTaskLifecycleStore::new(context.path_roots());
     let mut owned = record(&store, "owned-scope", "original");
-    owned.metadata["client_context"] = json!({"caller_context": "source-A"});
+    let caller = |name: &str| {
+        Some(crate::agent_task_lifecycle::ClientContext {
+            caller_context: Some(name.to_string()),
+            requester: None,
+        })
+    };
+    owned.controller_record_for_test().client = caller("source-A");
     owned.cook_workspace_binding_for_test().caller_workspace = Some(CallerWorkspace {
         repository: "repo-A".into(),
         working_directory: store.roots().data().join("repo-A"),
@@ -605,17 +611,12 @@ fn active_scope_original_owner_survives_metadata_updates_and_cannot_be_reassigne
         })
         .unwrap();
     let preserved = store.read_record("owned-scope").unwrap();
-    assert_eq!(
-        preserved.metadata["client_context"]["caller_context"],
-        "source-A"
-    );
+    assert_eq!(preserved.controller_record().client, caller("source-A"));
     assert_eq!(preserved.caller_workspace().unwrap().repository, "repo-A");
-    owned.metadata["client_context"] = json!({"caller_context": "source-B"});
+    owned.controller_record_for_test().client = caller("source-B");
     assert!(store.write_record(&owned).is_err());
-    assert_eq!(
-        store.read_record("owned-scope").unwrap().metadata["client_context"]["caller_context"],
-        "source-A"
-    );
+    let stored = store.read_record("owned-scope").unwrap();
+    assert_eq!(stored.controller_record().client, caller("source-A"));
 }
 
 #[test]

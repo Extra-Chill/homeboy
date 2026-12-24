@@ -586,7 +586,11 @@ fn execution_step_handed_to_lab_staging_is_not_replayed() {
         prepare_empty_admission("staging-owned");
         let intent = current_intent(&store, "staging-owned");
         let mut record = store.read_record("staging-owned").unwrap();
-        record.metadata["lab_staging_controller_job_id"] = serde_json::json!("staging-job");
+        record.controller_record_for_test().staging_job =
+            Some(crate::agent_task_lifecycle::LabStagingJob {
+                job_id: "staging-job".to_string(),
+                runner_id: "homeboy-lab".to_string(),
+            });
         store.write_record(&record).unwrap();
         // The step exits 0 once detached staging is submitted, before the
         // staging job dispatches a runner job.
@@ -1364,8 +1368,11 @@ fn execution_step_delivery_leaves_controller_staged_lab_attempt_to_its_controlle
                 record.set_provider_execution_for_test(
                     crate::agent_task_lifecycle::ProviderExecutionState::Succeeded,
                 );
-                record.metadata["lab_staging_controller_job_id"] =
-                    serde_json::json!("controller-job");
+                record.controller_record_for_test().staging_job =
+                    Some(crate::agent_task_lifecycle::LabStagingJob {
+                        job_id: "controller-job".to_string(),
+                        runner_id: "homeboy-lab".to_string(),
+                    });
             })
             .unwrap();
         let before = store.read_record(child).unwrap();
@@ -1551,9 +1558,12 @@ fn execution_step_materialized_remote_zero_execution_is_not_replayed() {
         let delivery = published_interrupted_delivery(&store);
         let child = "lost-materialized-attempt-1";
         store
-            .mutate_record(child, |record| {
-                record.metadata["lab_staging_controller_job_id"] = serde_json::json!("staging-job");
-                true
+            .rewrite_record_for_test(child, |record| {
+                record.controller_record_for_test().staging_job =
+                    Some(crate::agent_task_lifecycle::LabStagingJob {
+                        job_id: "staging-job".to_string(),
+                        runner_id: "homeboy-lab".to_string(),
+                    });
             })
             .unwrap();
         let before = store.read_record(child).unwrap();
@@ -3557,14 +3567,14 @@ fn cook_step_missing_redirected_index_settles_and_acks_after_daemon_restart() {
         assert_eq!(record.state(), RunExecutionState::Failed);
         assert_eq!(record.revision, settled_revision);
         assert_eq!(
-            record.metadata["cook_controller_failure"]["retryable"],
+            record.controller_failure().unwrap().diagnostic["retryable"],
             false
         );
         assert_eq!(
-            record.metadata["cook_controller_failure"]["phase"],
+            record.controller_failure().unwrap().diagnostic["phase"],
             "step_terminal_missing_cook_index"
         );
-        assert!(record.metadata["cook_controller_failure"]["message"]
+        assert!(record.controller_failure().unwrap().diagnostic["message"]
             .as_str()
             .unwrap()
             .contains("canonical Cook alias projection not found"));

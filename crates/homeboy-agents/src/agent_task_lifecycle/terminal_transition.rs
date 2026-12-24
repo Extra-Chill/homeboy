@@ -31,7 +31,7 @@ pub enum AgentTaskTransition {
     /// Terminalize a detached admission with its typed outcome.
     EndDetachedHandoff {
         handoff: super::DetachedHandoff,
-        metadata: serde_json::Map<String, Value>,
+        failure: Option<super::CookControllerFailure>,
     },
     /// Terminalize the run. `metadata` entries replace the same top-level
     /// metadata keys (a `null` value removes the key); every other field of
@@ -143,6 +143,9 @@ pub enum AgentTaskAdvance {
     /// Project the phase, failure or recovery evidence of the run's runner
     /// without changing run state.
     RunnerPhase,
+    /// Record a controller failure, its replacement run or a registered
+    /// reference without changing run state.
+    ControllerRecord,
     /// Record Cook progress or delivery evidence without changing run state.
     CookDelivery,
     /// Record `recover`'s takeover from an owner that only waited for
@@ -180,6 +183,7 @@ impl AgentTaskAdvance {
             Self::BindRunnerExecution => "bind_runner_execution",
             Self::RecordDaemonOwner => "record_daemon_owner",
             Self::RunnerPhase => "runner_phase",
+            Self::ControllerRecord => "controller_record",
             Self::CookDelivery => "cook_delivery",
             Self::AdmissionWaitTakeover => "admission_wait_takeover",
             Self::GateReplacement => "gate_replacement",
@@ -274,6 +278,20 @@ impl AgentTaskAdvance {
             )
         {
             return Some("this transition cannot change the Cook workspace binding");
+        }
+        if prepared.controller_record() != stored.controller_record()
+            && !matches!(
+                self,
+                Self::Submit
+                    | Self::ControllerRecord
+                    | Self::CookContinuation
+                    | Self::BindRunnerExecution
+                    | Self::BindLabHandoff
+                    | Self::ReleaseLabHandoff
+                    | Self::RunnerPhase
+            )
+        {
+            return Some("this transition cannot change the controller record");
         }
         if prepared.cook_progress() != stored.cook_progress()
             && !matches!(self, Self::Submit | Self::CookDelivery)
@@ -390,6 +408,7 @@ impl AgentTaskAdvance {
             | Self::CandidateAdoption
             | Self::RecordDaemonOwner
             | Self::RunnerPhase
+            | Self::ControllerRecord
             | Self::CookDelivery
             | Self::AdmissionWaitTakeover
             | Self::GateReplacement => {
@@ -537,7 +556,7 @@ impl AgentTaskTransition {
         write: &SealedWrite,
     ) -> Result<(AgentTaskRunRecord, Option<AgentTaskAggregate>)> {
         match self {
-            Self::EndDetachedHandoff { handoff, metadata } => {
+            Self::EndDetachedHandoff { handoff, failure } => {
                 let outcome = RunExecutionState::Failed;
                 if !matches!(handoff.admission, super::DetachedAdmission::Failed { .. }) {
                     return Err(illegal_transition(
@@ -560,12 +579,16 @@ impl AgentTaskTransition {
                         "expected a live detached admission",
                     ));
                 }
+                let metadata = serde_json::Map::new();
                 let (mut record, aggregate) = Self::Terminate { outcome, metadata }.apply_record(
                     stored,
                     stored_aggregate,
                     write,
                 )?;
                 record.set_detached_handoff(write, Some(handoff));
+                if failure.is_some() {
+                    record.controller_record_mut(write).failure = failure;
+                }
                 Ok((record, aggregate))
             }
             Self::Terminate { outcome, metadata } => {

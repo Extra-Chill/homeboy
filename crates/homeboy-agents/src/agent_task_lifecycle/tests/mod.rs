@@ -347,6 +347,7 @@ pub(super) fn succeeded_aggregate(plan: &AgentTaskPlan) -> AgentTaskAggregate {
 mod aggregate_status;
 mod candidate_acceptance;
 mod continuation_boundary;
+mod controller_record;
 mod cook_delivery_writer;
 mod cook_effects;
 mod cook_handoff_events;

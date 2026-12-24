@@ -538,8 +538,11 @@ format!(
                 } else {
                     CookRecoveryStep::none(format!(
                         "{}; retry admission refused: {}",
-                        record.metadata["runner_result_projection"]["message"]
-                            .as_str()
+                        record
+                            .controller_record()
+                            .result_projection
+                            .as_ref()
+                            .and_then(|projection| projection.message.as_deref())
                             .unwrap_or("Runner result replay failed"),
                         inputs.retry_refusal.unwrap_or("retry is not admitted"),
                     ))
@@ -791,7 +794,13 @@ fn replay_runner_result_step(
 pub(super) fn runner_result_replay_failed(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> bool {
-    record.metadata["runner_result_projection"]["source"] == "daemon_replay"
+    record
+        .controller_record()
+        .result_projection
+        .as_ref()
+        .is_some_and(|projection| {
+            projection.source == Some(agent_task_lifecycle::RunnerResultSource::DaemonReplay)
+        })
 }
 
 /// Whether `recover` fences a stalled continuation owner before performing
@@ -1992,9 +2001,11 @@ fn unmaterialized_cook_recovery_plan(
             ),
         });
     }
-    let relaunch = record.metadata["recovered_by"]["run_id"]
-        .as_str()
-        .and_then(|run_id| agent_task_lifecycle::exact_record(run_id).ok());
+    let relaunch = record
+        .controller_record()
+        .recovered_by
+        .as_ref()
+        .and_then(|relaunch| agent_task_lifecycle::exact_record(&relaunch.run_id).ok());
     let (run_id, status) = relaunch.map_or_else(
         || {
             (
@@ -5603,7 +5614,15 @@ mod tests {
 
             let source = store.read_record(cook_id).unwrap();
             let relaunch = store.read_record(&relaunch_id).unwrap();
-            assert_eq!(source.metadata["recovered_by"]["run_id"], relaunch_id);
+            assert_eq!(
+                source
+                    .controller_record()
+                    .recovered_by
+                    .as_ref()
+                    .unwrap()
+                    .run_id,
+                relaunch_id
+            );
             assert_eq!(relaunch.metadata["recovered_from"]["run_id"], cook_id);
             assert_eq!(
                 relaunch.state(),

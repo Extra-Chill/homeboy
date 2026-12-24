@@ -126,6 +126,23 @@ pub(crate) fn reject_retired_run_workspace_evidence(
             ],
         )?;
     }
+    // So does what the controller recorded.
+    if !record.has_controller_record() {
+        reject_retired_workspace_evidence(
+            &record.metadata,
+            run_id,
+            &[
+                "cook_controller_failure",
+                "runner_result_projection",
+                "lab_staging_controller_job_id",
+                "lab_staging_controller_runner_id",
+                "remote_command",
+                "recovered_by",
+                "client_context",
+                "control_plane_references",
+            ],
+        )?;
+    }
     // So does the Cook progress.
     if !record.has_cook_progress() {
         reject_retired_workspace_evidence(

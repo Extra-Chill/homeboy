@@ -1078,9 +1078,7 @@ fn cook_recovery_replays_compacted_runner_result_or_falls_back() {
             .unwrap();
             let before = agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 record.compact_runner_job_result();
-                record
-                    .ensure_metadata_object()
-                    .remove("runner_result_projection");
+                record.controller_record_for_test().result_projection = None;
             })
             .unwrap();
             assert!(before.state().is_terminal());
@@ -1184,7 +1182,12 @@ fn cook_recovery_replays_compacted_runner_result_or_falls_back() {
                     reason
                 );
                 assert_eq!(
-                    record.metadata["runner_result_projection"]["reason"],
+                    record
+                        .controller_record()
+                        .result_projection
+                        .as_ref()
+                        .unwrap()
+                        .reason,
                     reason
                 );
                 assert!(aggregate.is_none());
@@ -1489,11 +1492,7 @@ fn promotion_owner_liveness_decides_terminal_disposition() {
             assert_eq!(result.value.status.as_str(), expected.0, "{case}");
             assert_eq!(result.value.disposition, expected.1, "{case}");
             assert_eq!(result.exit_code, expected.2, "{case}");
-            assert_eq!(
-                record.metadata.get("cook_controller_failure").is_none(),
-                live,
-                "{case}"
-            );
+            assert_eq!(record.controller_failure().is_none(), live, "{case}");
         });
     }
 }
@@ -1994,7 +1993,7 @@ fn red_gates_end_the_cook_gate_failed_without_finalizing_or_staying_active() {
                 .is_some_and(|output| output.contains("panicked at src/runner.rs:7")),
             "{blocker:#?}"
         );
-        assert!(attempt.metadata.get("cook_controller_failure").is_none());
+        assert!(attempt.controller_failure().is_none());
         assert!(attempt.state().is_terminal(), "{:?}", attempt.state());
         assert!(cook_observation_in_store(&lifecycle_store, cook_id)
             .unwrap()
@@ -7420,8 +7419,11 @@ fn recover_redispatches_a_cook_whose_controller_daemon_stopped() {
         agent_task_lifecycle::rewrite_record_for_test(&run, |record| {
             record.set_detached_handoff_for_test(None);
             record.runner_phase_for_test().phase = Some("source_materialization".into());
-            record.metadata["lab_staging_controller_job_id"] =
-                serde_json::json!(job_id.to_string());
+            record.controller_record_for_test().staging_job =
+                Some(crate::agent_task_lifecycle::LabStagingJob {
+                    job_id: job_id.to_string().to_string(),
+                    runner_id: "homeboy-lab".to_string(),
+                });
             record.updated_at = Some(chrono::Utc::now().to_rfc3339());
         })
         .unwrap();
@@ -7858,9 +7860,10 @@ fn recover_published_cook_from_feedback(reaped: bool) {
         .unwrap();
         let record = test_lifecycle_store().read_record(successor).unwrap();
         assert_eq!(
-            code, 0,
+            code,
+            0,
             "controller failure: {:#?}",
-            record.metadata["cook_controller_failure"]
+            record.controller_failure()
         );
         let delivery = delivery_of(successor);
         assert_eq!(delivery.gates.len(), 1);
@@ -8583,7 +8586,7 @@ fn failed_provider_retry_returns_terminal_successor_without_reexecution() {
         let completed = agent_task_lifecycle::exact_record(&successor_run_id).unwrap();
         assert_eq!(completed.provider_executions_consumed(), 1);
         assert_eq!(
-            completed.metadata["cook_controller_failure"]["details"]["field"],
+            completed.controller_failure().unwrap().diagnostic["details"]["field"],
             "source.candidate"
         );
 
@@ -12961,11 +12964,11 @@ fn stranded_candidate_after_gate_transport_failure_selects_regate() {
         agent_task_lifecycle::rewrite_record_for_test(run, |record| {
             record.candidate = Some(serde_json::from_value(candidate.clone()).unwrap());
             record.cook_delivery_for_test().artifacts_mut().promotion = None;
-            record.metadata["cook_controller_failure"] = serde_json::json!({
+            record.controller_record_for_test().failure = Some(crate::agent_task_lifecycle::CookControllerFailure::new(serde_json::json!({
                 "status": "failed",
                 "code": "ValidationInvalidArgument",
                 "message": "Lab gate transport did not produce verified passing evidence: Invalid argument 'at_file': failed to upload file",
-            });
+            })));
         })
         .unwrap();
         assert!(persisted_promotion_for_attempt(run).unwrap().is_none());
@@ -17396,7 +17399,7 @@ fn controller_failure_while_another_live_owner_gates_the_run_stays_in_flight() {
         );
         let record = lifecycle.read_record(&run_id).expect("record");
         assert!(
-            record.metadata.get("cook_controller_failure").is_none(),
+            record.controller_failure().is_none(),
             "a live run carries no controller failure"
         );
 
@@ -20181,7 +20184,7 @@ fn launch_exit_after_runtime_admission_deferral_keeps_attempt_queued_until_relea
         assert_eq!(queued.provider_executions_consumed(), 0);
         let parent = lifecycle.read_record(cook_id).expect("handoff parent");
         assert_ne!(parent.state(), RunExecutionState::Failed, "{parent:?}");
-        assert!(parent.metadata.get("cook_controller_failure").is_none());
+        assert!(parent.controller_failure().is_none());
 
         // The owner itself refuses to interrupt a queued, intent-held attempt.
         let untouched =
@@ -21741,11 +21744,11 @@ fn gated_policy_failure_candidate_publishes_instead_of_retrying() {
                     stop_reason: None,
                 },
             ));
-            record.metadata["cook_controller_failure"] = serde_json::json!({
+            record.controller_record_for_test().failure = Some(crate::agent_task_lifecycle::CookControllerFailure::new(serde_json::json!({
                 "code": "internal.unexpected",
                 "message": "terminal Cook continuation exited with status 1: Cook policy_failure: candidaterecoverable",
                 "phase": "terminal_continuation",
-            });
+            })));
             record.set_state_for_test(
                 homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
             );
@@ -22092,14 +22095,20 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
         assert_eq!(
             exit,
             i32::from(retained),
-            "{}",
-            store.read_record(&successor.run_id).unwrap().metadata["cook_controller_failure"]
+            "{:?}",
+            store
+                .read_record(&successor.run_id)
+                .unwrap()
+                .controller_failure()
         );
         assert_eq!(
             executed.load(Ordering::SeqCst),
             1,
             "{:?}",
-            store.read_record(&successor.run_id).unwrap().metadata["cook_controller_failure"]
+            store
+                .read_record(&successor.run_id)
+                .unwrap()
+                .controller_failure()
         );
         assert_eq!(
             recipe.finalization["task_base_sha"],
