@@ -668,7 +668,7 @@ pub(super) fn ensure_rooted_exact_cancellation_supported(
     }
     // Candidate adoption and runner-owned managed services still have no
     // lifecycle-rooted owner transport for the action-eligibility projection.
-    if record.candidate_adoption.as_ref().is_some_and(|attempt| {
+    if record.candidate_adoption().is_some_and(|attempt| {
         attempt.is_active()
             || attempt.state == "cancel_requested"
             || attempt.phase == "gate_orphaned"
@@ -885,8 +885,7 @@ fn cancel_resolved_run_in_store(
         })?;
     }
     if record
-        .candidate_adoption
-        .as_ref()
+        .candidate_adoption()
         .filter(|attempt| {
             attempt.is_active()
                 || attempt.state == "cancel_requested"
@@ -895,13 +894,13 @@ fn cancel_resolved_run_in_store(
         .is_some()
     {
         let process_group = record
-            .candidate_adoption
-            .as_ref()
+            .candidate_adoption()
             .and_then(|attempt| attempt.gate_process_group);
         let reason = reason.unwrap_or("cancel requested").to_string();
         let now = now_timestamp();
-        record = annotate_stored_record(lifecycle_store, &record.run_id, |stored| {
-            if let Some(attempt) = stored.candidate_adoption.as_mut() {
+        let kind = AgentTaskAdvance::CandidateAdoption;
+        let request = lifecycle_store.advance_when(&record.run_id, kind, |stored, write| {
+            if let Some(attempt) = stored.candidate_adoption_mut(write).as_mut() {
                 attempt.state = "cancel_requested".to_string();
                 attempt.phase = "cancelling_gate".to_string();
                 attempt.terminal_error = Some(reason.clone());
@@ -909,8 +908,10 @@ fn cancel_resolved_run_in_store(
                 attempt.heartbeat_at = now.clone();
                 attempt.cancel_requested_at = Some(now.clone());
             }
-            stored.updated_at = Some(now);
+            stored.updated_at = Some(now.clone());
+            true
         })?;
+        record = request.expect("an adoption cancellation request always prepares a transition");
 
         if let Some(process_group) = process_group {
             if homeboy_engine_primitives::command::process_group_is_running(process_group).map_err(
@@ -933,10 +934,9 @@ fn cancel_resolved_run_in_store(
             }
         }
         let now = now_timestamp();
-        let kind = super::AgentTaskAdvance::CandidateAdoption;
         record = lifecycle_store
             .advance_when(&record.run_id, kind, |stored, write| {
-                if let Some(attempt) = stored.candidate_adoption.as_mut() {
+                if let Some(attempt) = stored.candidate_adoption_mut(write).as_mut() {
                     attempt.state = "cancelled".to_string();
                     attempt.phase = "terminal".to_string();
                     attempt.terminal_error = Some(reason.clone());
@@ -1200,7 +1200,7 @@ fn cancel_resolved_run_in_store(
                 .as_ref()
                 .is_some_and(|value| value["cause"] == "reconcile")
                 && record.state() == RunExecutionState::Queued
-                && record.provider_handles.is_empty()
+                && record.provider_handles().is_empty()
                 && record.provider_execution().state == Some(ProviderState::Pending);
             let reason = if provider_launch_lost {
                 Some("provider_launch_lost")
@@ -1626,7 +1626,7 @@ pub(crate) fn stop_owned_gate_jobs(
     record: &AgentTaskRunRecord,
 ) -> Vec<String> {
     let mut pending = Vec::new();
-    for (job, owner) in &record.owned_gate_jobs {
+    for (job, owner) in record.owned_gate_jobs() {
         let runner = owner.runner_id.as_str();
         let child = owner.child_run_id.as_str();
         if store
@@ -1747,7 +1747,7 @@ fn cancel_record_with_opaque_provider_handles(
         RunExecutionState::Cancelled,
         ControlPlaneState::Cancelled,
     );
-    for handle in &mut record.provider_handles {
+    for handle in record.provider_handles_mut(write) {
         if !matches!(
             handle.state,
             Some(
@@ -1909,7 +1909,7 @@ mod tests {
                 let record = queued_step_owner(&store, &id, std::process::id());
                 if runner {
                     store
-                        .mutate_record(&id, |stored| {
+                        .rewrite_record_for_test(&id, |stored| {
                             stored.set_run_owner_for_test(super::super::StoredRunOwner::for_test(
                                 super::super::RunOwnerRole::Runner,
                                 std::process::id(),
@@ -1919,7 +1919,6 @@ mod tests {
                                     .process_start_identity
                                     .clone(),
                             ));
-                            true
                         })
                         .unwrap();
                 }
@@ -2324,7 +2323,7 @@ mod tests {
             )
             .expect("persist child identity");
             test_lifecycle_store()
-                .mutate_record(cook_id, |record| {
+                .rewrite_record_for_test(cook_id, |record| {
                     record
                         .detached_handoff_for_test()
                         .child
@@ -2334,7 +2333,6 @@ mod tests {
                         Some(homeboy_core::process::ProcessStartIdentity::Linux {
                             starttime_ticks: 0,
                         });
-                    true
                 })
                 .expect("replace identity with a mismatched fixture");
 

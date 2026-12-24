@@ -248,16 +248,20 @@ pub(crate) fn with_durable_promotion_progress<T>(
     let store = lifecycle_store.clone();
     let owner = run_id.to_owned();
     let submitted = std::rc::Rc::new(move |runner: &str, job: &str, child: &str| {
-        store.advance_when(&owner, AgentTaskAdvance::PromotionProgress, |record, _| {
-            record.owned_gate_jobs.insert(
-                job.to_owned(),
-                super::records::OwnedGateJob {
-                    runner_id: runner.to_owned(),
-                    child_run_id: child.to_owned(),
-                },
-            );
-            true
-        })?;
+        store.advance_when(
+            &owner,
+            AgentTaskAdvance::PromotionProgress,
+            |record, write| {
+                record.owned_gate_jobs_mut(write).insert(
+                    job.to_owned(),
+                    super::records::OwnedGateJob {
+                        runner_id: runner.to_owned(),
+                        child_run_id: child.to_owned(),
+                    },
+                );
+                true
+            },
+        )?;
         Ok(())
     });
     let result =

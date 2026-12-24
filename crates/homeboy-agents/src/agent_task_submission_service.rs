@@ -1383,10 +1383,9 @@ mod tests {
             .expect("bind killed attempt");
             let store = AgentTaskLifecycleStore::from_environment().expect("store");
             store
-                .mutate_record(run_id, |record| {
+                .rewrite_record_for_test(run_id, |record| {
                     record.set_state_for_test(RunExecutionState::Running);
                     record.set_runner_pid_for_test(u32::MAX);
-                    true
                 })
                 .expect("owner died while running");
 

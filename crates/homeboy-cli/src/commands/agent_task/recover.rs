@@ -636,7 +636,7 @@ mod tests {
             )
             .unwrap();
             store
-                .mutate_record(cook_id, |record| {
+                .rewrite_record_for_test(cook_id, |record| {
                     record.detached_handoff_for_test().admission = homeboy::agents::agent_task_lifecycle::DetachedAdmission::Failed { reason: String::new(), boundary: homeboy::agents::agent_task_lifecycle::DetachedFailureBoundary::Launch };
                     record.execution_step_for_test().failure = Some(serde_json::json!({
                         "code": "internal.io_error",
@@ -644,7 +644,6 @@ mod tests {
                     }));
                     record
                         .set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Failed);
-                    true
                 })
                 .unwrap();
 

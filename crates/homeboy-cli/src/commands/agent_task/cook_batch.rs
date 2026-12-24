@@ -1244,8 +1244,7 @@ pub(crate) fn child_run(cook_id: &str) -> Option<Vec<(&'static str, Value)>> {
     let delivery = record.cook_delivery().delivery();
     let pr_url = delivery.as_ref().and_then(|delivery| delivery.pr_url());
     let candidate = record
-        .candidate
-        .as_ref()
+        .candidate()
         .map(|candidate| json!(candidate))
         .or_else(|| verdict.candidate.as_ref().map(|state| json!(state)))
         .unwrap_or(Value::Null);

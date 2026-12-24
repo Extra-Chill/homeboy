@@ -47,7 +47,7 @@ pub fn cook_ship_status(record: &AgentTaskRunRecord) -> Option<Value> {
     let mut status = intent.payload;
     status["intent_id"] = json!(intent.id);
     let event =
-        record.landing_events.iter().rev().find(|event| {
+        record.landing_events().iter().rev().find(|event| {
             event.event["pr"] == status["pr"] && event.event["ship_intent"] == intent.id
         });
     let action = event.and_then(|event| event.event["action"].as_str());

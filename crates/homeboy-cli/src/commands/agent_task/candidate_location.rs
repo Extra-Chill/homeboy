@@ -21,8 +21,7 @@ struct CandidateRepoProbe {
 /// the promotion report's candidate.
 fn candidate_sha(record: &AgentTaskRunRecord) -> Option<String> {
     record
-        .candidate
-        .as_ref()
+        .candidate()
         .map(|candidate| candidate.candidate_sha.clone())
         .or_else(|| {
             promotion(record)
@@ -485,7 +484,7 @@ mod tests {
                 harvest_context: Default::default(),
             })
             .unwrap();
-            record.candidate = Some(
+            *record.candidate_for_test() = Some(
                 serde_json::from_value(json!({
                     "base_sha": sha, "candidate_sha": sha, "tree_sha": sha,
                 }))

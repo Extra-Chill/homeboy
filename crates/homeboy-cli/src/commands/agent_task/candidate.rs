@@ -94,8 +94,7 @@ pub(super) fn run(command: CandidateCommand) -> crate::commands::CmdResult<Value
         )?;
     }
     let gated_sha = record
-        .candidate
-        .as_ref()
+        .candidate()
         .map(|c| c.candidate_sha.as_str())
         .or_else(|| {
             promotion
@@ -141,7 +140,7 @@ pub(super) fn run(command: CandidateCommand) -> crate::commands::CmdResult<Value
                 .pointer("/agent_task/candidate/candidate_sha")
         })
         .and_then(Value::as_str)
-        .or_else(|| record.candidate.as_ref().map(|c| c.candidate_sha.as_str()))
+        .or_else(|| record.candidate().map(|c| c.candidate_sha.as_str()))
         .or_else(|| {
             promotion
                 .pointer("/candidate/candidate_sha")

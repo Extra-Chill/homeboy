@@ -24,14 +24,12 @@ fn annotation_cannot_replace_sealed_promotion_progress() {
     store
         .mutate_record(run_id, |record| {
             record.set_promotion_progress_for_test(None);
-            record.metadata_for_test()["test_annotation"] = json!(true);
             true
         })
-        .unwrap();
+        .expect_err("an annotation cannot change the promotion progress");
     let after = store.read_record(run_id).unwrap();
     assert_eq!(after.promotion_progress(), before.promotion_progress());
     assert!(after.promotion_progress().unwrap().active);
-    assert_eq!(after.metadata()["test_annotation"], true);
 }
 
 /// Persist a snapshot directly, bypassing the owning writer so no progress
@@ -131,14 +129,17 @@ fn lab_handoff_replayed_transport_snapshot_has_content_scoped_events() {
     for (timestamp, phase) in [(1000, "pressure_wait"), (2000, "lab_handoff")] {
         store
             .mutate_record(run_id, |record| {
-                record.observe_runner_job_events(&[homeboy_core::api_jobs::JobEvent {
-                    job_id: uuid::Uuid::from_u128(1),
-                    sequence: 1,
-                    kind: homeboy_core::api_jobs::JobEventKind::Progress,
-                    timestamp_ms: timestamp,
-                    message: None,
-                    data: Some(json!({ "phase": phase })),
-                }]);
+                record.observe_runner_job_events(
+                    &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                    &[homeboy_core::api_jobs::JobEvent {
+                        job_id: uuid::Uuid::from_u128(1),
+                        sequence: 1,
+                        kind: homeboy_core::api_jobs::JobEventKind::Progress,
+                        timestamp_ms: timestamp,
+                        message: None,
+                        data: Some(json!({ "phase": phase })),
+                    }],
+                );
                 true
             })
             .expect("rebuilt transport evidence must not collide");
@@ -552,7 +553,7 @@ fn live_runner_snapshot_projects_logs_and_appends_progress_once() {
 
     let before = durable_events(&lifecycle_store, &record.run_id).len();
     record.runner_phase_for_test().phase = Some("awaiting_runner_synchronization".into());
-    record.provider_handles.clear();
+    record.provider_handles_for_test().clear();
     record.tasks.clear();
     lifecycle_store
         .write_record(&record)

@@ -355,7 +355,7 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
                 reconciled.updated_at = Some(now_timestamp());
                 let last_seen_at = reconciled.updated_at.clone();
                 let had_provider_activity = reconciled.provider_activity.is_some();
-                reconciled.observe_runner_job_events(&snapshot.events);
+                reconciled.observe_runner_job_events(write, &snapshot.events);
                 reconciled.runner_observation_mut().status = Some(snapshot.job.status);
                 let queued = snapshot.job.status == homeboy_core::api_jobs::JobStatus::Queued;
                 let phase = snapshot.events.iter().rev().find_map(|event| {
@@ -415,7 +415,7 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
                     state: queue_state,
                     owner_runner_id: snapshot.job.target_runner_id.clone(),
                 });
-                merge_live_provider_handles(reconciled, &snapshot.events);
+                merge_live_provider_handles(reconciled, write, &snapshot.events);
             }
             homeboy_core::api_jobs::JobStatus::Succeeded
             | homeboy_core::api_jobs::JobStatus::Failed
@@ -704,7 +704,7 @@ fn record_pending_runner_synchronization(
     write: &SealedWrite,
     snapshot: &homeboy_core::api_jobs::RunnerJobLogSnapshot,
 ) {
-    record.observe_runner_job_events(&snapshot.events);
+    record.observe_runner_job_events(write, &snapshot.events);
     record.runner_observation_mut().status = Some(snapshot.job.status);
     record.runner_observation_mut().synchronization = Some(RunnerSynchronization::Pending);
     record.runner_phase_mut(write).enter(
@@ -723,7 +723,7 @@ fn verified_pre_provider_cancellation(
 ) -> bool {
     if snapshot.job.status != homeboy_core::api_jobs::JobStatus::Cancelled
         || !CookRunState::accepted_lab_handoff(record)
-        || !record.provider_handles.is_empty()
+        || !record.provider_handles().is_empty()
         || snapshot.job.target_runner_id.as_deref() != record.runner_id()
         || snapshot.job.event_count != snapshot.events.len()
         || snapshot.events.len() != 2
@@ -792,7 +792,13 @@ fn project_terminal_runner_job_snapshot(
     } else {
         RunnerJobTerminal::compact_from_events(&snapshot.events)
     };
-    record_runner_job_terminal_metadata(record, snapshot.job.status, &terminal, &snapshot.events);
+    record_runner_job_terminal_metadata(
+        record,
+        write,
+        snapshot.job.status,
+        &terminal,
+        &snapshot.events,
+    );
     record.runner_observation_mut().synchronization = Some(RunnerSynchronization::Projected {
         error_sequence: None,
     });
@@ -902,12 +908,15 @@ fn project_terminal_runner_lifecycle_event_in_store(
     }
     // The aggregate is the task result. A successful enclosing daemon job only
     // proves transport completion, not task success.
-    record_runner_job_terminal_metadata(
-        record,
-        snapshot.job.status,
-        &RunnerJobTerminal::compact_from_events(&snapshot.events),
-        &snapshot.events,
-    );
+    lifecycle_store.prepare_transition(record, |record, write| {
+        record_runner_job_terminal_metadata(
+            record,
+            write,
+            snapshot.job.status,
+            &RunnerJobTerminal::compact_from_events(&snapshot.events),
+            &snapshot.events,
+        );
+    });
     apply_aggregate_transition_in_store(
         lifecycle_store,
         AgentTaskAggregateTransition {
@@ -1011,7 +1020,7 @@ fn project_terminal_runner_pre_provider_failure_in_store(
                 data.clone(),
             )
             .is_ok_and(|failure| failure.retryable())
-            && record.provider_handles.is_empty();
+            && record.provider_handles().is_empty();
         (typed_child_failure || retryable_pre_spawn_failure)
             && event.job_id.to_string() == record.runner_job_id().unwrap_or_default()
     }) else {
@@ -1112,6 +1121,7 @@ fn annotate_runner_pre_provider_failure(
 ) {
     record_runner_job_terminal_metadata(
         record,
+        write,
         homeboy_core::api_jobs::JobStatus::Failed,
         terminal,
         observed,
@@ -1173,6 +1183,7 @@ fn projected_runner_aggregate(
 
 fn merge_live_provider_handles(
     record: &mut AgentTaskRunRecord,
+    write: &SealedWrite,
     events: &[homeboy_core::api_jobs::JobEvent],
 ) {
     for handle in events.iter().filter_map(|event| {
@@ -1186,21 +1197,23 @@ fn merge_live_provider_handles(
             .and_then(provider_handle_from_value)
     }) {
         if record
-            .provider_handles
+            .provider_handles()
             .iter()
             .any(|existing| existing.provider_run_id == handle.run_id)
         {
             continue;
         }
-        record.provider_handles.push(AgentTaskRunProviderHandle {
-            kind: handle.kind,
-            task_id: handle.task_id,
-            backend: handle.backend,
-            provider_run_id: handle.run_id,
-            stream_uri: handle.stream_uri,
-            state: Some(ControlPlaneState::Running),
-            metadata: handle.metadata,
-        });
+        record
+            .provider_handles_mut(write)
+            .push(AgentTaskRunProviderHandle {
+                kind: handle.kind,
+                task_id: handle.task_id,
+                backend: handle.backend,
+                provider_run_id: handle.run_id,
+                stream_uri: handle.stream_uri,
+                state: Some(ControlPlaneState::Running),
+                metadata: handle.metadata,
+            });
     }
 }
 

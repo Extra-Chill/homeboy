@@ -462,7 +462,7 @@ pub(crate) fn preflight_continue_cook(args: CookContinueArgs) -> CmdResult<Value
                     "execution_required": false,
                     "run_id": selected_run_id,
                     "selected_attempt": { "run_id": run_id },
-                    "candidate": record.candidate,
+                    "candidate": record.candidate(),
                     "candidate_fingerprint": candidate_fingerprint,
                     "finalization": finalization,
                     "continuation_command": continuation_command(),

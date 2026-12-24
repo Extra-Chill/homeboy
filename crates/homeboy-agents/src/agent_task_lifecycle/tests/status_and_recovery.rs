@@ -87,7 +87,7 @@ fn cook_alias_status_projects_active_adoption_from_earlier_attempt() {
         projected.adoption_run_id.as_deref(),
         Some(earlier.run_id.as_str())
     );
-    let adoption = projected.candidate_adoption.expect("projected adoption");
+    let adoption = projected.candidate_adoption().expect("projected adoption");
     assert_eq!(adoption.state, "verification_running");
     assert_eq!(
         adoption.candidate_sha,
@@ -122,7 +122,7 @@ fn cook_alias_status_has_no_adoption_projection_without_indexed_adoption() {
     .record;
     assert_eq!(projected.run_id, latest.run_id);
     assert!(projected.adoption_run_id.is_none());
-    assert!(projected.candidate_adoption.is_none());
+    assert!(projected.candidate_adoption().is_none());
 }
 
 #[test]
@@ -177,7 +177,7 @@ fn cook_alias_status_selects_latest_terminal_adoption_then_index_order() {
             );
             rewrite_record_for_test(&run.run_id, |record| {
                 record
-                    .candidate_adoption
+                    .candidate_adoption_for_test()
                     .as_mut()
                     .expect("terminal adoption")
                     .updated_at = timestamp.to_string();
@@ -199,7 +199,7 @@ fn cook_alias_status_selects_latest_terminal_adoption_then_index_order() {
         projected.adoption_run_id.as_deref(),
         Some(runs[2].run_id.as_str())
     );
-    let adoption = projected.candidate_adoption.expect("terminal projection");
+    let adoption = projected.candidate_adoption().expect("terminal projection");
     assert_eq!(adoption.state, "failed");
     assert_eq!(adoption.candidate_sha, format!("{:040}", 3));
 }
@@ -243,7 +243,7 @@ fn exact_run_id_status_keeps_its_own_adoption_without_alias_projection() {
     assert!(exact_earlier.adoption_run_id.is_none());
     assert_eq!(
         exact_earlier
-            .candidate_adoption
+            .candidate_adoption()
             .expect("own adoption")
             .candidate_sha,
         "2222222222222222222222222222222222222222"
@@ -259,7 +259,7 @@ fn exact_run_id_status_keeps_its_own_adoption_without_alias_projection() {
     .record;
     assert_eq!(exact_latest.run_id, latest.run_id);
     assert!(exact_latest.adoption_run_id.is_none());
-    assert!(exact_latest.candidate_adoption.is_none());
+    assert!(exact_latest.candidate_adoption().is_none());
 }
 
 #[test]
@@ -291,7 +291,7 @@ fn candidate_adoption_status_persists_running_stale_resume_and_completion() {
     .expect("status exposes active adoption")
     .record;
     let adoption = running
-        .candidate_adoption
+        .candidate_adoption()
         .expect("durable adoption attempt");
     assert_eq!(adoption.state, "verification_running");
     assert_eq!(adoption.candidate_sha, candidate);
@@ -332,7 +332,7 @@ fn candidate_adoption_status_persists_running_stale_resume_and_completion() {
     .expect("status reconciles stale owner")
     .record;
     assert_eq!(
-        interrupted.candidate_adoption.expect("attempt").state,
+        interrupted.candidate_adoption().expect("attempt").state,
         "interrupted"
     );
 
@@ -381,7 +381,7 @@ fn candidate_adoption_status_persists_running_stale_resume_and_completion() {
     )
     .expect("finalization status")
     .record;
-    let adoption = finalizing.candidate_adoption.expect("attempt");
+    let adoption = finalizing.candidate_adoption().expect("attempt");
     assert_eq!(adoption.phase, "finalization");
     assert_eq!(adoption.active_gate, "finalize pull request");
     finish_candidate_adoption_in_store(&lifecycle_store, &record.run_id, None, false)
@@ -399,7 +399,7 @@ fn candidate_adoption_status_persists_running_stale_resume_and_completion() {
         .run_owner(RunOwnerRole::CandidateAdoption)
         .is_none());
     let adoption = completed
-        .candidate_adoption
+        .candidate_adoption()
         .expect("terminal attempt retained");
     assert_eq!(adoption.state, "completed");
     assert_eq!(adoption.resume_count, 1);
@@ -472,7 +472,7 @@ fn candidate_adoption_start_reconciles_dead_owner_without_status_poll() {
         false,
     )
     .expect("same adoption resumes without a status poll");
-    let adoption = resumed.candidate_adoption.expect("adoption");
+    let adoption = resumed.candidate_adoption().expect("adoption");
     assert_eq!(adoption.state, "verification_running");
     assert_eq!(adoption.phase, "verification");
     assert_eq!(adoption.resume_count, 1);
@@ -543,10 +543,7 @@ fn interrupted_candidate_adoption_can_be_explicitly_replaced_with_audit_history(
     .expect("explicitly replace interrupted adoption");
 
     let replacements = &replaced.candidate_acceptance().adoption_replacements;
-    let current = replaced
-        .candidate_adoption
-        .as_ref()
-        .expect("replacement adoption");
+    let current = replaced.candidate_adoption().expect("replacement adoption");
     assert_eq!(current.candidate_sha, replacement);
     assert_eq!(current.ai_model, "openai/gpt-5.6-sol");
     assert_eq!(replacements.len(), 1);
@@ -614,7 +611,7 @@ fn public_candidate_adoption_gate_progress_is_durable() {
     )
     .expect("read running adoption")
     .record;
-    let adoption = running.candidate_adoption.expect("active adoption");
+    let adoption = running.candidate_adoption().expect("active adoption");
     assert_eq!(adoption.phase, "gate_running");
     assert_eq!(adoption.gate_process_group, Some(u32::MAX));
     assert_eq!(adoption.gate_timeout_seconds, Some(1800));
@@ -623,6 +620,7 @@ fn public_candidate_adoption_gate_progress_is_durable() {
     assert_eq!(
         adoption
             .gate_progress
+            .as_ref()
             .expect("public progress")
             .current
             .as_deref(),
@@ -693,7 +691,8 @@ fn private_candidate_adoption_gate_progress_is_redacted_before_persistence() {
     )
     .expect("read running adoption")
     .record
-    .candidate_adoption
+    .candidate_adoption()
+    .cloned()
     .expect("active adoption");
     assert_eq!(adoption.gate_output_tail, "private gate output withheld");
     assert!(adoption.gate_last_progress_ms_ago.is_none());
@@ -750,7 +749,7 @@ fn cook_alias_status_projects_active_adoption_remediation() {
     .expect("Cook alias status")
     .record;
     assert_eq!(projected.adoption_run_id.as_deref(), Some(source_run_id));
-    let adoption = projected.candidate_adoption.expect("projected adoption");
+    let adoption = projected.candidate_adoption().expect("projected adoption");
     assert_eq!(adoption.state, "verification_running");
     assert_eq!(adoption.phase, "provider_remediation");
     assert_eq!(
@@ -802,9 +801,8 @@ fn candidate_adoption_reconciles_and_cancels_an_orphaned_gate_group() {
     // Keep the fixture rooted in its own store. Waiting for the global
     // environment lock can outlive the fake gate under parallel test load.
     lifecycle_store
-        .mutate_record(&record.run_id, |record| {
+        .rewrite_record_for_test(&record.run_id, |record| {
             record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::CandidateAdoption);
-            true
         })
         .expect("simulate controller interruption");
 
@@ -817,7 +815,7 @@ fn candidate_adoption_reconciles_and_cancels_an_orphaned_gate_group() {
     .expect("reconcile orphaned gate")
     .record;
     assert_eq!(
-        interrupted.candidate_adoption.expect("adoption").phase,
+        interrupted.candidate_adoption().expect("adoption").phase,
         "gate_orphaned"
     );
     assert!(start_candidate_adoption_with_policy_in_store(
@@ -837,7 +835,7 @@ fn candidate_adoption_reconciles_and_cancels_an_orphaned_gate_group() {
     )
     .expect("cancel orphaned gate");
     assert_eq!(
-        cancelled.candidate_adoption.expect("adoption").state,
+        cancelled.candidate_adoption().expect("adoption").state,
         "cancelled"
     );
     assert!(
@@ -882,7 +880,7 @@ fn candidate_adoption_cancellation_persists_request_before_group_termination() {
 
     let cancelled = cancel_run_in_store(&lifecycle_store, &record.run_id, Some("operator cancel"))
         .expect("cancelled");
-    let adoption = cancelled.candidate_adoption.expect("adoption");
+    let adoption = cancelled.candidate_adoption().expect("adoption");
     assert!(adoption.cancel_requested_at.is_some());
     assert_eq!(adoption.state, "cancelled");
     reaper

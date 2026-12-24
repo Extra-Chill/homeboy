@@ -2786,7 +2786,7 @@ fn decide_cook_attempt(
         .find_map(crate::agent_task::AgentTaskOutcome::committed_harvest_git_failure)
         .filter(|_| {
             record.state() != homeboy_lifecycle_contract::RunExecutionState::Cancelled
-                && record.candidate_adoption.is_none()
+                && record.candidate_adoption().is_none()
         })
     {
         let pre_provider = record.provider_executions_consumed() == 0;
@@ -2948,7 +2948,7 @@ fn decide_cook_attempt(
     use agent_task_lifecycle::CookRunPhase::{Continuing, Succeeded};
     let state = agent_task_lifecycle::CookRunState::of(&record);
     if !(state.recoverable || matches!(state.phase, Succeeded | Continuing))
-        && (adopted_continuation.is_none() || record.candidate_adoption.is_none())
+        && (adopted_continuation.is_none() || record.candidate_adoption().is_none())
         && !review_form_unavailable
     {
         attempts.push(AgentTaskCookAttemptReport {

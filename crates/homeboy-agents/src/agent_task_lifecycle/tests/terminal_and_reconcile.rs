@@ -799,7 +799,7 @@ fn failed_lab_preacceptance_reconstructs_only_authenticated_zero_execution_recov
 
     let mut provider_handle = record.clone();
     provider_handle
-        .provider_handles
+        .provider_handles_for_test()
         .push(AgentTaskRunProviderHandle {
             kind: Default::default(),
             task_id: "task-a".to_string(),
@@ -1654,7 +1654,10 @@ fn status_recovers_evicted_terminal_runner_job_from_durable_observation_once() {
             json!(run_id);
         rewrite_record_for_test(run_id, |record| {
             record.set_runner_status_for_test(snapshot.job.status);
-            record.observe_runner_job_events(&snapshot.events);
+            record.observe_runner_job_events(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                &snapshot.events,
+            );
         })
         .expect("persist terminal daemon observation before controller restart");
 
@@ -1716,7 +1719,10 @@ fn lifecycle_runner_projection_compacts_remote_result_after_crash_recovery() {
         result.data = Some(json!({"stdout": stdout, "exit_code": 0, "status": "succeeded"}));
         rewrite_record_for_test(run_id, |record| {
             record.set_runner_status_for_test(snapshot.job.status);
-            record.observe_runner_job_events(std::slice::from_ref(&result));
+            record.observe_runner_job_events(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                std::slice::from_ref(&result),
+            );
         })
         .expect("persist terminal result before aggregate projection");
 
@@ -2165,15 +2171,17 @@ fn typed_runner_failure_preserves_existing_provider_progress() {
         },
     )
     .expect("accepted detached handoff");
-    record.provider_handles.push(AgentTaskRunProviderHandle {
-        kind: Default::default(),
-        task_id: "task-a".to_string(),
-        backend: "test".to_string(),
-        provider_run_id: "provider-already-started".to_string(),
-        stream_uri: None,
-        state: Some(ControlPlaneState::Running),
-        metadata: Value::Null,
-    });
+    record
+        .provider_handles_for_test()
+        .push(AgentTaskRunProviderHandle {
+            kind: Default::default(),
+            task_id: "task-a".to_string(),
+            backend: "test".to_string(),
+            provider_run_id: "provider-already-started".to_string(),
+            stream_uri: None,
+            state: Some(ControlPlaneState::Running),
+            metadata: Value::Null,
+        });
     lifecycle_store
         .write_record(&record)
         .expect("provider progress is durable");
@@ -2185,7 +2193,7 @@ fn typed_runner_failure_preserves_existing_provider_progress() {
 
     assert_eq!(record.state(), RunExecutionState::Running);
     assert_eq!(
-        record.provider_handles[0].provider_run_id,
+        record.provider_handles()[0].provider_run_id,
         "provider-already-started"
     );
     assert!(record.candidate_acceptance().candidate_preserved);
@@ -2203,7 +2211,7 @@ fn typed_runner_failure_preserves_existing_provider_progress() {
         .expect("repeated transport failure is a no-op");
     assert_eq!(record.state(), RunExecutionState::Running);
     assert_eq!(
-        record.provider_handles[0].provider_run_id,
+        record.provider_handles()[0].provider_run_id,
         "provider-already-started"
     );
     assert!(record.candidate_acceptance().candidate_preserved);
@@ -2231,7 +2239,10 @@ fn restart_recovers_persisted_typed_runner_failure_before_live_reconciliation() 
             typed_pre_provider_runner_failure_snapshot(homeboy_core::api_jobs::JobStatus::Queued);
         rewrite_record_for_test(run_id, |record| {
             record.set_runner_status_for_test(snapshot.job.status);
-            record.observe_runner_job_events(&snapshot.events);
+            record.observe_runner_job_events(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                &snapshot.events,
+            );
             record.runner_phase_for_test().phase = Some("provider_start".into());
         })
         .expect("persist contradictory pre-restart observation");
@@ -2591,7 +2602,10 @@ fn finished_lab_cook_attempt_fits_metadata_budget() {
         }));
         rewrite_record_for_test(run_id, |record| {
             record.set_runner_status_for_test(homeboy_core::api_jobs::JobStatus::Succeeded);
-            record.observe_runner_job_events(&snapshot.events);
+            record.observe_runner_job_events(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                &snapshot.events,
+            );
         })
         .expect("persist historical daemon events");
         let _provider = RunnerContinuationTestGuard::install(Box::new(TerminalSnapshotProvider {
@@ -2898,7 +2912,10 @@ fn terminal_transport_recovery_accepts_a_verified_older_controller_pin() {
         }));
         rewrite_record_for_test(run_id, |record| {
             record.set_runner_status_for_test(homeboy_core::api_jobs::JobStatus::Succeeded);
-            record.observe_runner_job_events(&snapshot.events);
+            record.observe_runner_job_events(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                &snapshot.events,
+            );
         })
         .expect("persist older controller daemon events");
         let _provider = RunnerContinuationTestGuard::install(Box::new(TerminalSnapshotProvider {
@@ -3553,7 +3570,7 @@ fn acceptance_is_created_after_green_promotion_and_persists_verifier_provenance(
         .submit_plan_with_runtime_admission(&plan, "acceptance-lifecycle", |_| Ok(json!({})))
         .expect("submitted");
     assert!(
-        submitted.acceptance.is_none(),
+        submitted.acceptance().is_none(),
         "submission is not acceptance-ready"
     );
 
@@ -3571,7 +3588,7 @@ fn acceptance_is_created_after_green_promotion_and_persists_verifier_provenance(
         before_gates.state(),
         RunExecutionState::CandidateRecoverable
     );
-    assert!(before_gates.acceptance.is_none());
+    assert!(before_gates.acceptance().is_none());
 
     let pending = record_promotion_in_store(
         &lifecycle_store,
@@ -3580,7 +3597,7 @@ fn acceptance_is_created_after_green_promotion_and_persists_verifier_provenance(
     )
     .expect("applied promotion recorded");
     assert_eq!(
-        pending.acceptance.expect("acceptance pending").verdict,
+        pending.acceptance().expect("acceptance pending").verdict,
         AgentTaskAcceptanceVerdict::Pending
     );
 
@@ -3593,11 +3610,12 @@ fn acceptance_is_created_after_green_promotion_and_persists_verifier_provenance(
         "fixture-token".to_string(),
     )
     .expect("acceptance recorded");
-    let acceptance = accepted.acceptance.expect("acceptance record");
+    let acceptance = accepted.acceptance().expect("acceptance record");
     assert_eq!(acceptance.verdict, AgentTaskAcceptanceVerdict::Accepted);
     assert_eq!(
         acceptance
             .verifier
+            .as_ref()
             .expect("verifier provenance")
             .configuration,
         "policy-revision-7"
@@ -3622,7 +3640,7 @@ fn acceptance_is_created_after_green_promotion_and_persists_verifier_provenance(
     )
     .expect("durable restart evidence")
     .record;
-    let restarted = restarted.acceptance.expect("durable acceptance");
+    let restarted = restarted.acceptance().expect("durable acceptance");
     assert_eq!(restarted.signature.as_deref(), Some("fixture-signature"));
     assert_eq!(restarted.key_id.as_deref(), Some("fixture-key"));
 
@@ -3634,7 +3652,7 @@ fn acceptance_is_created_after_green_promotion_and_persists_verifier_provenance(
         "fixture-token".to_string(),
     )
     .expect("idempotent acceptance replay");
-    assert!(replay.acceptance.expect("acceptance").history.is_empty());
+    assert!(replay.acceptance().expect("acceptance").history.is_empty());
 
     let invalidated = record_promotion_in_store(
         &lifecycle_store,
@@ -3642,7 +3660,7 @@ fn acceptance_is_created_after_green_promotion_and_persists_verifier_provenance(
         applied_acceptance_promotion("candidate-b", "base-a"),
     )
     .expect("changed candidate recorded");
-    let acceptance = invalidated.acceptance.expect("invalidated acceptance");
+    let acceptance = invalidated.acceptance().expect("invalidated acceptance");
     assert_eq!(acceptance.verdict, AgentTaskAcceptanceVerdict::Pending);
     assert_eq!(acceptance.candidate.head, "candidate-b");
     assert_eq!(acceptance.history.len(), 1);
@@ -3689,7 +3707,8 @@ fn acceptance_rejects_a_promotion_that_changes_during_authority_verification() {
     )
     .expect("durable status")
     .record
-    .acceptance
+    .acceptance()
+    .cloned()
     .expect("acceptance record");
     assert_eq!(acceptance.verdict, AgentTaskAcceptanceVerdict::Pending);
     assert_eq!(acceptance.candidate.head, "candidate-b");
@@ -3726,11 +3745,7 @@ fn rejection_allows_one_repair_and_restart_revalidates_before_finalization() {
     )
     .expect("rejection recorded");
     assert_eq!(
-        rejected
-            .acceptance
-            .as_ref()
-            .expect("acceptance")
-            .repair_attempts,
+        rejected.acceptance().expect("acceptance").repair_attempts,
         1
     );
 
@@ -3750,8 +3765,7 @@ fn rejection_allows_one_repair_and_restart_revalidates_before_finalization() {
     );
     assert_eq!(
         rejected
-            .acceptance
-            .as_ref()
+            .acceptance()
             .expect("acceptance")
             .rejection_feedback(),
         Some("Handle the reviewer concern."),
@@ -3782,7 +3796,7 @@ fn rejection_allows_one_repair_and_restart_revalidates_before_finalization() {
         "fixture-token".to_string(),
     )
     .expect("acceptance recorded");
-    let acceptance = accepted.acceptance.expect("acceptance");
+    let acceptance = accepted.acceptance().cloned().expect("acceptance");
     let attestation = acceptance
         .attestation
         .as_ref()
@@ -3841,7 +3855,7 @@ fn acceptance_invalidates_a_dirty_candidate_replacement_at_the_same_head() {
         ),
     )
     .expect("dirty replacement recorded");
-    let acceptance = replaced.acceptance.expect("acceptance record");
+    let acceptance = replaced.acceptance().expect("acceptance record");
     assert_eq!(acceptance.verdict, AgentTaskAcceptanceVerdict::Pending);
     assert_eq!(acceptance.candidate.head, "unchanged-head");
     assert_eq!(acceptance.candidate.tree, "dirty-replacement-tree");
@@ -3946,8 +3960,11 @@ fn aggregate_only_remote_dispatch_failure_preserves_lab_outcome_details() {
         assert_eq!(loaded.tasks[0].task_id, "cook-conductor");
         assert_eq!(loaded.tasks[0].state(), ControlPlaneState::Failed);
         assert_eq!(loaded.tasks[0].backend, "fixture.agent-task-executor");
-        assert_eq!(loaded.provider_handles.len(), 1);
-        assert_eq!(loaded.provider_handles[0].provider_run_id, "provider-run-1");
+        assert_eq!(loaded.provider_handles().len(), 1);
+        assert_eq!(
+            loaded.provider_handles()[0].provider_run_id,
+            "provider-run-1"
+        );
         assert_eq!(loaded.remote_run_id().unwrap_or_default(), "remote-run");
         assert!(
             log.events.iter().any(|event| event.data["message"].as_str()
@@ -3990,7 +4007,7 @@ fn completed_generic_executor_outcome_preserves_runtime_evidence_without_provide
             .next()
             .expect("canonical executor runtime evidence");
 
-        assert!(record.provider_handles.is_empty());
+        assert!(record.provider_handles().is_empty());
         assert_eq!(runtime.backend, "pi");
         assert_eq!(runtime.state, ProviderRuntimeState::Succeeded);
         // The task keeps what was requested; the runtime names what ran.
@@ -4147,9 +4164,8 @@ fn runner_cancellation_is_stored_and_every_read_agrees_without_writing() {
     running_run(&store, run_id);
     // The runner's job is gone; no read may need it.
     store
-        .mutate_record(run_id, |record| {
+        .rewrite_record_for_test(run_id, |record| {
             record.set_runner_binding_for_test(Some("missing-runner"), Some("pruned-job"));
-            true
         })
         .unwrap();
     assert_eq!(
@@ -4238,7 +4254,10 @@ fn append_runner_progress_events(store: &AgentTaskLifecycleStore, run_id: &str, 
         .collect::<Vec<_>>();
     store
         .mutate_record(run_id, |record| {
-            record.observe_runner_job_events(&events);
+            record.observe_runner_job_events(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                &events,
+            );
             true
         })
         .expect("runner progress events appended");
@@ -5994,11 +6013,10 @@ impl crate::agent_task_service::WorkJobHandler for PolledContinuation {
             _ => Some(CookContinuationStage::Completed),
         };
         if let Some(stage) = stage.filter(|_| poll % POLLS == 0) {
-            lifecycle.mutate_record("polled", |record| {
+            lifecycle.rewrite_record_for_test("polled", |record| {
                 let mut continuation = record.cook_continuation().cloned().unwrap();
                 continuation.work.as_mut().unwrap().stage = stage;
                 record.set_cook_continuation_for_test(Some(continuation));
-                true
             })?;
         }
         Ok(
@@ -6031,11 +6049,10 @@ fn polled_continuation_saves_progress_only_when_it_changes() {
             .submit_plan_with_runtime_admission(&test_plan(), "polled", |_| Ok(json!({})))
             .unwrap();
         lifecycle
-            .mutate_record("polled", |record| {
+            .rewrite_record_for_test("polled", |record| {
                 record.set_cook_continuation_for_test(Some(
                     CookContinuation::claimed_by_this_process_for_test("polled-cook"),
                 ));
-                true
             })
             .unwrap();
         let handler = Arc::new(PolledContinuation {

@@ -682,7 +682,7 @@ fn live_owner_past_the_continuation_deadline_is_fenced_and_settles_recoverable()
         })
         .unwrap();
         let before = store.read_record(run).unwrap();
-        assert!(before.candidate.is_some());
+        assert!(before.candidate().is_some());
         let verdict = agent_task_lifecycle::cook_continuation_stall(&before).expect("verdict");
         assert_eq!(
             verdict.reason,
@@ -694,7 +694,7 @@ fn live_owner_past_the_continuation_deadline_is_fenced_and_settles_recoverable()
         let _ = live_owner.wait();
 
         let record = store.read_record(run).unwrap();
-        assert_eq!(record.candidate, before.candidate, "candidate retained");
+        assert_eq!(record.candidate(), before.candidate(), "candidate retained");
         assert!(!record.promotion_progress().unwrap().active);
         let failure = &record.controller_failure().unwrap().diagnostic;
         assert_eq!(failure["error_code"], "deadline_exceeded", "{failure}");
@@ -807,7 +807,7 @@ fn refused_publication_ends_the_terminal_continuation_without_regating() {
         // proof cannot publish.
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.tasks.clear();
-            record.provider_handles.clear();
+            record.provider_handles_for_test().clear();
             record.provider_executions_for_test().clear();
         })
         .unwrap();

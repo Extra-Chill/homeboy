@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::CookRequest;
 use crate::agent_task_feedback::{CookFeedbackStore, FeedbackState};
-use crate::agent_task_lifecycle::AgentTaskLifecycleStore;
+use crate::agent_task_lifecycle::{AgentTaskAdvance, AgentTaskLifecycleStore};
 use crate::agent_task_promotion::AgentTaskPromotionReport;
 use crate::agent_task_self_review::{review_candidate, AgentTaskSelfReview};
 use homeboy_core::Result;
@@ -67,9 +67,9 @@ pub(super) fn review_green_candidate(
             .map(|reason| format!("; {reason}"))
             .unwrap_or_default()
     );
-    let recorded = review.clone();
-    lifecycle_store.mutate_record(run_id, move |record| {
-        record.self_review = Some(recorded);
+    let kind = AgentTaskAdvance::CookDelivery;
+    lifecycle_store.advance_when(run_id, kind, |record, write| {
+        *record.self_review_mut(write) = Some(review.clone());
         true
     })?;
     Ok(Some(review))

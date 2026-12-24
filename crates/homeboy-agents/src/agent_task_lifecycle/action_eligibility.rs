@@ -178,7 +178,7 @@ fn reconcile_availability(
 }
 
 fn dead_candidate_adoption_owner(record: &AgentTaskRunRecord) -> bool {
-    record.candidate_adoption.as_ref().is_some_and(|adoption| {
+    record.candidate_adoption().is_some_and(|adoption| {
         (adoption.state == "verification_running"
             && super::lifecycle_candidate_adoption::adoption_owner_is_missing(record))
             || (adoption.state == "interrupted"
@@ -336,7 +336,7 @@ fn retry_availability(
     if !state.retryable && !terminal_cook {
         return unavailable("retry requires a failed, cancelled, or partial-failure run");
     }
-    if record.acceptance.as_ref().is_some_and(|acceptance| {
+    if record.acceptance().is_some_and(|acceptance| {
         acceptance.repair_attempts > 1
             || (acceptance.repair_attempts > 0
                 && acceptance.verdict != super::AgentTaskAcceptanceVerdict::Rejected)

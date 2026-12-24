@@ -41,6 +41,7 @@ pub(crate) fn record_cook_delivery(
     mut record_step: impl FnMut(
         &mut AgentTaskRunRecord,
         &mut CookDeliveryDraft,
+        &SealedWrite,
     ) -> Option<CookDeliveryCommit>,
 ) -> Result<AgentTaskRunRecord> {
     let run_id = sanitize_run_id(run_id);
@@ -51,7 +52,7 @@ pub(crate) fn record_cook_delivery(
             artifacts: current.cook_delivery().artifacts().clone(),
             recorded: previous.clone(),
         };
-        let commit = record_step(&mut prepared, &mut draft)?;
+        let commit = record_step(&mut prepared, &mut draft, write)?;
         let delivery = CookDelivery::project(&draft.artifacts, draft.recorded.as_ref());
         let recorded = current.cook_delivery();
         let mut next = recorded.clone();
@@ -111,7 +112,7 @@ fn delivery_run_state(
         || next.published()
         || (run.state() == RunExecutionState::CandidateRecoverable
             && previous.is_some_and(CookDelivery::is_unverified)
-            && run.candidate_adoption.is_none()
+            && run.candidate_adoption().is_none()
             && crate::agent_task_service::live_cook_continuation(run).is_none()))
     .then_some(state)
 }

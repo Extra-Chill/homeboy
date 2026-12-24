@@ -982,6 +982,16 @@ mod admission_tests {
                 Some(&plan),
             )
             .expect("seed unaccepted proxy");
+            let reserved = record_lab_admission_reservation_in_store(
+                &AgentTaskLifecycleStore::from_environment().expect("lifecycle store"),
+                run_id,
+                "homeboy-lab",
+                "daemon-lease",
+                "reservation-job",
+                1,
+            )
+            .expect("reserve Lab admission");
+            assert!(reserved.run_owner(RunOwnerRole::LabAdmission).is_some());
 
             record_local_lab_identity_fallback(
                 run_id,
@@ -993,6 +1003,7 @@ mod admission_tests {
 
             let record = store::read_record(run_id).expect("fallback record");
             assert!(record.lab_handoff().is_none());
+            assert!(record.run_owner(RunOwnerRole::LabAdmission).is_none());
             assert_eq!(
                 record.metadata()["lab_identity_fallback"]["selected_runner"],
                 "homeboy-lab"

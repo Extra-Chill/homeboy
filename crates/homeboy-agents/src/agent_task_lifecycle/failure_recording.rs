@@ -2732,9 +2732,10 @@ pub(crate) fn apply_aggregate_to_record(
     record.totals = Some(aggregate.totals.clone());
     record.tasks = tasks_for_aggregate(plan, aggregate);
     record.artifact_refs = artifact_refs_for_outcomes(&aggregate.outcomes);
-    record.provider_handles = provider_handles_for_outcomes(&aggregate.outcomes);
-    record.latest_executor_evidence = latest_executor_evidence(&record.run_id, plan, aggregate);
-    record.candidate = aggregate
+    *record.provider_handles_mut(write) = provider_handles_for_outcomes(&aggregate.outcomes);
+    *record.latest_executor_evidence_mut(write) =
+        latest_executor_evidence(&record.run_id, plan, aggregate);
+    *record.candidate_mut(write) = aggregate
         .outcomes
         .iter()
         .rev()

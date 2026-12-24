@@ -3,14 +3,15 @@
 //! [`RunAnnotation`] is the only list of keys this build can write. Stored
 //! keys it does not name (older runs, keys kept for older processes) are read
 //! and written back unchanged. State that decides anything belongs in a typed
-//! record field instead; the two exceptions that still live in this JSON have
-//! their own writers below and no enum entry.
+//! record field instead. The two that still live in this JSON, the notification route
+//! and the runner's resource-guard stop, have no enum entry: they are sealed
+//! like those fields, and only a typed transition can write them.
 
-use homeboy_core::notification_route::NotificationRoute;
+use homeboy_core::notification_route::{NotificationRoute, NOTIFICATION_ROUTE_METADATA_KEY};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::AgentTaskRunRecord;
+use super::{AgentTaskRunRecord, SealedWrite};
 
 macro_rules! run_annotations {
     ($($name:ident => $key:expr,)*) => {
@@ -114,8 +115,16 @@ impl AgentTaskRunRecord {
     }
 
     /// Bind the route that decides where the run's notifications go.
-    pub(crate) fn set_notification_route(&mut self, route: &NotificationRoute) {
+    pub(crate) fn set_notification_route(&mut self, _: &SealedWrite, route: &NotificationRoute) {
         route.insert_into_metadata(&mut self.metadata.0);
+    }
+
+    pub(super) fn keep_notification_route_from(&mut self, stored: &Self) {
+        let metadata = self.metadata.object();
+        match stored.metadata().get(NOTIFICATION_ROUTE_METADATA_KEY) {
+            Some(route) => metadata.insert(NOTIFICATION_ROUTE_METADATA_KEY.into(), route.clone()),
+            None => metadata.remove(NOTIFICATION_ROUTE_METADATA_KEY),
+        };
     }
 
     pub fn notification_route(&self) -> Option<NotificationRoute> {
@@ -124,7 +133,7 @@ impl AgentTaskRunRecord {
 
     /// Keep a resource-guard stop found in a runner result. It decides whether
     /// the attempt is retried; see [`AgentTaskRunRecord::resource_guard_stop`].
-    pub(crate) fn record_runner_guard_diagnostic(&mut self, result: &Value) {
+    pub(crate) fn record_runner_guard_diagnostic(&mut self, _: &SealedWrite, result: &Value) {
         homeboy_core::api_jobs::record_runner_guard_diagnostic(self.metadata.object(), result);
     }
 

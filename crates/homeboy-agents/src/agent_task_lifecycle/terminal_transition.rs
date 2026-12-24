@@ -196,147 +196,14 @@ impl AgentTaskAdvance {
         prepared: &AgentTaskRunRecord,
     ) -> Option<&'static str> {
         let handoff_state = |record: &AgentTaskRunRecord| record.lab_handoff().map(|h| h.state);
-        if stored.execution_step_process() != prepared.execution_step_process()
-            && !matches!(self, Self::Submit | Self::Start | Self::Requeue)
-        {
-            return Some("this transition cannot change the execution-step process");
-        }
-        if stored.execution_supervisor() != prepared.execution_supervisor()
-            && !matches!(self, Self::Submit | Self::InheritExecutionSupervisor)
-        {
-            return Some("this transition cannot change the execution supervisor");
-        }
-        if stored.execution_step() != prepared.execution_step()
-            && !matches!(
-                self,
-                Self::Submit | Self::DetachedHandoff | Self::Requeue | Self::ProviderExecution
-            )
-        {
-            return Some("this transition cannot change the execution-step intents");
-        }
-        // A requeue returns an unmaterialized admission to the daemon queue,
-        // so it may move that admission's sub-state and nothing else.
-        let handoff_phase = |record: &AgentTaskRunRecord| {
-            record.detached_handoff().cloned().map(|mut handoff| {
-                handoff.unmaterialized = None;
-                handoff
-            })
-        };
-        if prepared.detached_handoff() != stored.detached_handoff()
-            && self != Self::DetachedHandoff
-            && !(self == Self::Requeue
-                && stored.unmaterialized_admission().is_some()
-                && prepared.unmaterialized_admission().is_some()
-                && handoff_phase(prepared) == handoff_phase(stored))
-        {
-            return Some("this transition cannot change detached admission");
-        }
-        if prepared.admission_wait_takeover() != stored.admission_wait_takeover()
-            && self != Self::AdmissionWaitTakeover
-        {
-            return Some("this transition cannot change the admission-wait takeover");
-        }
-        if (
-            prepared.execution_placement_decision(),
-            prepared.execution_placement_outcome(),
-            prepared.execution_placement_transition(),
-        ) != (
-            stored.execution_placement_decision(),
-            stored.execution_placement_outcome(),
-            stored.execution_placement_transition(),
-        ) && !matches!(self, Self::Submit | Self::ExecutionPlacement)
-        {
-            return Some("this transition cannot change the execution placement");
-        }
-        if prepared.execution_placement_invalidation() != stored.execution_placement_invalidation()
-            && self != Self::Submit
-        {
-            return Some("the placement invalidation is fixed at submission");
-        }
-        if prepared.admission_wait() != stored.admission_wait()
-            && !matches!(
-                self,
-                Self::Submit | Self::ExecutionPlacement | Self::AdmissionWaitTakeover
-            )
-        {
-            return Some("this transition cannot change the admission wait");
-        }
-        if prepared.gate_replacement() != stored.gate_replacement() && self != Self::GateReplacement
-        {
-            return Some("this transition cannot change the gate replacement");
-        }
-        if prepared.cook_continuation() != stored.cook_continuation()
-            && self != Self::CookContinuation
-        {
-            return Some("this transition cannot change the Cook continuation");
-        }
-        if prepared.cook_workspace_binding() != stored.cook_workspace_binding()
-            && !matches!(
-                self,
-                Self::CookWorkspace | Self::Submit | Self::DetachedHandoff
-            )
-        {
-            return Some("this transition cannot change the Cook workspace binding");
-        }
-        if prepared.controller_record() != stored.controller_record()
-            && !matches!(
-                self,
-                Self::Submit
-                    | Self::ControllerRecord
-                    | Self::CookContinuation
-                    | Self::BindRunnerExecution
-                    | Self::BindLabHandoff
-                    | Self::ReleaseLabHandoff
-                    | Self::RunnerPhase
-            )
-        {
-            return Some("this transition cannot change the controller record");
-        }
-        if prepared.cook_progress() != stored.cook_progress()
-            && !matches!(self, Self::Submit | Self::CookDelivery)
-        {
-            return Some("this transition cannot change the Cook progress");
-        }
-        if prepared.provider_executions() != stored.provider_executions()
-            && !matches!(
-                self,
-                Self::Submit | Self::ProviderExecution | Self::RunnerPhase
-            )
-        {
-            return Some("this transition cannot change the provider executions");
-        }
-        if prepared.cook_baseline() != stored.cook_baseline() && self != Self::CookBaseline {
-            return Some("this transition cannot change the Cook baseline");
-        }
-        if prepared.cook_membership() != stored.cook_membership()
-            && !matches!(
-                self,
-                Self::Submit | Self::CookMembership | Self::InheritExecutionSupervisor
-            )
-        {
-            return Some("this transition cannot change the Cook membership");
-        }
-        if prepared.submission() != stored.submission()
-            && !matches!(self, Self::Submit | Self::BindSubmission)
-        {
-            return Some("this transition cannot change the submission");
-        }
-        if prepared.retry_lineage() != stored.retry_lineage()
-            && !matches!(self, Self::Submit | Self::RetryLineage)
-        {
-            return Some("this transition cannot change the retry lineage");
-        }
-        if prepared.delivery_repair_base() != stored.delivery_repair_base() {
-            return Some("the delivery repair base is fixed at submission");
-        }
-        if prepared.cancellation() != stored.cancellation() && self != Self::RequestCancellation {
-            return Some("this transition cannot change cancellation");
+        if let Some(refusal) = super::records::advance_refusal(self, stored, prepared) {
+            return Some(refusal);
         }
         match self {
             Self::Submit => None,
             Self::BindRunnerExecution => (stored.state() != prepared.state())
                 .then_some("runner binding cannot change run state"),
-            Self::RequestCancellation => (ownership_change(stored, prepared).is_some()
+            Self::RequestCancellation => (prepared.state() != stored.state()
                 || cancellation_settlement_changed(stored, prepared))
                 .then_some("a cancellation request cannot change ownership, run state or settled evidence"),
             Self::DetachedHandoff => (stored.detached_handoff().is_none()
@@ -411,8 +278,7 @@ impl AgentTaskAdvance {
             | Self::CookDelivery
             | Self::AdmissionWaitTakeover
             | Self::GateReplacement => {
-                ownership_change(stored, prepared)
-                    .is_some()
+                (prepared.state() != stored.state())
                     .then_some("this transition cannot change run state or ownership")
             }
         }
@@ -424,38 +290,6 @@ fn accepted(record: &AgentTaskRunRecord) -> Option<&AgentTaskLabHandoff> {
     record
         .lab_handoff()
         .filter(|handoff| handoff.is_valid() && handoff.state == AgentTaskLabHandoffState::Accepted)
-}
-
-/// Why `prepared` changes something only a typed transition may change.
-pub(super) fn ownership_change(
-    stored: &AgentTaskRunRecord,
-    prepared: &AgentTaskRunRecord,
-) -> Option<&'static str> {
-    let lease_owner = |record: &AgentTaskRunRecord| {
-        record
-            .workspace_owner_lease
-            .as_ref()
-            .map(|lease| (lease.workspace.clone(), lease.owner_id.clone()))
-    };
-    if prepared.state() != stored.state() {
-        Some("the run state")
-    } else if prepared.lab_handoff() != stored.lab_handoff() {
-        Some("the Lab handoff")
-    } else if prepared.detached_handoff() != stored.detached_handoff() {
-        Some("detached admission")
-    } else if prepared.execution_step_process() != stored.execution_step_process()
-        || prepared.execution_supervisor() != stored.execution_supervisor()
-    {
-        // `violation` owns which transitions may change the intents beside these.
-        Some("execution custody")
-    } else if prepared.workspace_identity != stored.workspace_identity
-        || prepared.workspace_claim != stored.workspace_claim
-        || lease_owner(prepared) != lease_owner(stored)
-    {
-        Some("workspace ownership")
-    } else {
-        None
-    }
 }
 
 fn cancellation_settlement_changed(
@@ -635,8 +469,7 @@ impl AgentTaskTransition {
                     "project_aggregate",
                     "an aggregate projection",
                 )?;
-                let mut record = *prepared;
-                record.keep_sealed_state_from(write, Some(&stored));
+                let record = settle_sealed_fields(*prepared, &stored, "project_aggregate")?;
                 Ok((record, Some(*aggregate)))
             }
             Self::CommitRecord { prepared } => {
@@ -646,8 +479,7 @@ impl AgentTaskTransition {
                     "commit_record",
                     "a terminal record commit",
                 )?;
-                let mut record = *prepared;
-                record.keep_sealed_state_from(write, Some(&stored));
+                let record = settle_sealed_fields(*prepared, &stored, "commit_record")?;
                 Ok((record, stored_aggregate))
             }
             Self::SettleCancellation {
@@ -682,8 +514,7 @@ impl AgentTaskTransition {
                         committed.deferred_for_terminal_provider.clone();
                 }
                 cancellation.runner_pending = None;
-                let mut record = *prepared;
-                record.keep_sealed_state_from(write, Some(&stored));
+                let mut record = settle_sealed_fields(*prepared, &stored, "commit_record")?;
                 record.set_cancellation(write, Some(*cancellation));
                 Ok((
                     record,
@@ -711,6 +542,18 @@ impl AgentTaskTransition {
                 Ok((prepared, stored_aggregate))
             }
         }
+    }
+}
+
+/// `prepared` with the stored value of every sealed field it does not own.
+fn settle_sealed_fields(
+    mut prepared: AgentTaskRunRecord,
+    stored: &AgentTaskRunRecord,
+    name: &str,
+) -> Result<AgentTaskRunRecord> {
+    match prepared.settle_sealed_fields_from(stored) {
+        Some(problem) => Err(illegal_transition(stored, prepared.state(), name, problem)),
+        None => Ok(prepared),
     }
 }
 

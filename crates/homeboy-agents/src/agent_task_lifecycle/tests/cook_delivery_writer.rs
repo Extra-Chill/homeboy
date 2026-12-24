@@ -179,7 +179,7 @@ fn concurrent_delivery_writers_do_not_lose_an_update() {
 
     let mut interleaved = false;
     let mut decisions = 0;
-    let record = record_cook_delivery(&lifecycle_store, run_id, |_, draft| {
+    let record = record_cook_delivery(&lifecycle_store, run_id, |_, draft, _| {
         decisions += 1;
         if !interleaved {
             interleaved = true;
@@ -216,7 +216,7 @@ fn concurrent_delivery_writers_do_not_lose_an_update() {
     let writers = ["a", "b", "c", "d"].map(|key| {
         let lifecycle_store = lifecycle_store.clone();
         std::thread::spawn(move || {
-            record_cook_delivery(&lifecycle_store, run_id, |record, _| {
+            record_cook_delivery(&lifecycle_store, run_id, |record, _, _| {
                 record
                     .metadata_for_test()
                     .as_object_mut()

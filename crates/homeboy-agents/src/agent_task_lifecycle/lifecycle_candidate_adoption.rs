@@ -37,7 +37,7 @@ pub(crate) fn project_cook_alias_adoption_in_store(
             continue;
         };
         project_interrupted_adoption(&mut attempt_record);
-        let Some(adoption) = attempt_record.candidate_adoption else {
+        let Some(adoption) = attempt_record.candidate_adoption().cloned() else {
             continue;
         };
         let candidate = (
@@ -62,10 +62,10 @@ pub(crate) fn project_cook_alias_adoption_in_store(
 
     if let Some((_, _, _, adoption_run_id, adoption)) = selected {
         record.adoption_run_id = Some(adoption_run_id);
-        record.candidate_adoption = Some(adoption);
+        record.project_candidate_adoption(Some(adoption));
     } else {
         record.adoption_run_id = None;
-        record.candidate_adoption = None;
+        record.project_candidate_adoption(None);
     }
 }
 
@@ -125,7 +125,7 @@ pub fn start_candidate_adoption_with_policy_in_store(
         let mut replacement = None;
         let owner_live = live_run_owner_pid(record, CandidateAdoption).is_some();
         let superseded_recovery_intent = record.current_execution_intent_id().map(str::to_string);
-        if let Some(existing) = record.candidate_adoption.as_mut() {
+        if let Some(existing) = record.candidate_adoption_mut(write).as_mut() {
             if existing.gate_process_group.is_some_and(|pgid| {
                 homeboy_engine_primitives::command::process_group_is_running(pgid).unwrap_or(false)
             }) {
@@ -176,7 +176,7 @@ pub fn start_candidate_adoption_with_policy_in_store(
                 .adoption_replacements
                 .push(replacement);
         }
-        record.candidate_adoption = Some(AgentTaskCandidateAdoptionAttempt {
+        *record.candidate_adoption_mut(write) = Some(AgentTaskCandidateAdoptionAttempt {
             candidate_sha: candidate_sha.clone(),
             ai_model: ai_model.clone(),
             state: "verification_running".to_string(),
@@ -221,21 +221,25 @@ pub(crate) fn checkpoint_candidate_adoption_remediation_in_store(
 ) -> Result<()> {
     // Decided from the record read under the lock, so the checkpoint can never
     // replace adoption progress another writer committed (#15718).
-    let checkpointed = lifecycle_store.mutate_record(&sanitize_run_id(run_id), |record| {
-        let Some(attempt) = record.candidate_adoption.as_mut() else {
-            return false;
-        };
-        let now = now_timestamp();
-        attempt.state = "verification_running".to_string();
-        attempt.phase = "provider_remediation".to_string();
-        attempt.active_gate = "provider remediation".to_string();
-        attempt.updated_at = now.clone();
-        attempt.heartbeat_at = now;
-        attempt.remediation_run_id = Some(remediation_run_id.to_string());
-        attempt.remediation_status_command =
-            Some(format!("homeboy agent-task status {remediation_run_id}"));
-        true
-    })?;
+    let checkpointed = lifecycle_store.advance_when(
+        &sanitize_run_id(run_id),
+        AgentTaskAdvance::CandidateAdoption,
+        |record, write| {
+            let Some(attempt) = record.candidate_adoption_mut(write).as_mut() else {
+                return false;
+            };
+            let now = now_timestamp();
+            attempt.state = "verification_running".to_string();
+            attempt.phase = "provider_remediation".to_string();
+            attempt.active_gate = "provider remediation".to_string();
+            attempt.updated_at = now.clone();
+            attempt.heartbeat_at = now;
+            attempt.remediation_run_id = Some(remediation_run_id.to_string());
+            attempt.remediation_status_command =
+                Some(format!("homeboy agent-task status {remediation_run_id}"));
+            true
+        },
+    )?;
     if checkpointed.is_none() {
         return Err(Error::validation_invalid_argument(
             "run_id",
@@ -255,27 +259,31 @@ pub(crate) fn start_candidate_adoption_gate_in_store(
     timeout_seconds: u64,
 ) -> Result<()> {
     let run_id = sanitize_run_id(run_id);
-    lifecycle_store.mutate_record(&run_id, |record| {
-        let Some(attempt) = record.candidate_adoption.as_mut() else {
-            return false;
-        };
-        if attempt.state != "verification_running" {
-            return false;
-        }
-        let now = now_timestamp();
-        attempt.phase = "gate_running".to_string();
-        attempt.active_gate = command.to_string();
-        attempt.gate_process_group = Some(process_group);
-        attempt.gate_started_at = Some(now.clone());
-        attempt.gate_timeout_seconds = Some(timeout_seconds);
-        attempt.gate_output_tail.clear();
-        attempt.gate_last_progress_ms_ago = None;
-        attempt.gate_progress = None;
-        attempt.heartbeat_at = now.clone();
-        attempt.updated_at = now.clone();
-        record.updated_at = Some(now);
-        true
-    })?;
+    lifecycle_store.advance_when(
+        &run_id,
+        AgentTaskAdvance::CandidateAdoption,
+        |record, write| {
+            let Some(attempt) = record.candidate_adoption_mut(write).as_mut() else {
+                return false;
+            };
+            if attempt.state != "verification_running" {
+                return false;
+            }
+            let now = now_timestamp();
+            attempt.phase = "gate_running".to_string();
+            attempt.active_gate = command.to_string();
+            attempt.gate_process_group = Some(process_group);
+            attempt.gate_started_at = Some(now.clone());
+            attempt.gate_timeout_seconds = Some(timeout_seconds);
+            attempt.gate_output_tail.clear();
+            attempt.gate_last_progress_ms_ago = None;
+            attempt.gate_progress = None;
+            attempt.heartbeat_at = now.clone();
+            attempt.updated_at = now.clone();
+            record.updated_at = Some(now);
+            true
+        },
+    )?;
     Ok(())
 }
 
@@ -308,22 +316,26 @@ pub(crate) fn heartbeat_candidate_adoption_gate_in_store(
         _ => status.clone(),
     };
     let run_id = sanitize_run_id(run_id);
-    lifecycle_store.mutate_record(&run_id, |record| {
-        let Some(attempt) = record.candidate_adoption.as_mut() else {
-            return false;
-        };
-        if attempt.state != "verification_running" {
-            return false;
-        }
-        let now = now_timestamp();
-        attempt.heartbeat_at = now.clone();
-        attempt.updated_at = now.clone();
-        attempt.gate_output_tail = status.output_tail;
-        attempt.gate_last_progress_ms_ago = status.last_progress_ms_ago;
-        attempt.gate_progress = status.progress;
-        record.updated_at = Some(now);
-        true
-    })?;
+    lifecycle_store.advance_when(
+        &run_id,
+        AgentTaskAdvance::CandidateAdoption,
+        |record, write| {
+            let Some(attempt) = record.candidate_adoption_mut(write).as_mut() else {
+                return false;
+            };
+            if attempt.state != "verification_running" {
+                return false;
+            }
+            let now = now_timestamp();
+            attempt.heartbeat_at = now.clone();
+            attempt.updated_at = now.clone();
+            attempt.gate_output_tail = status.output_tail.clone();
+            attempt.gate_last_progress_ms_ago = status.last_progress_ms_ago;
+            attempt.gate_progress = status.progress.clone();
+            record.updated_at = Some(now);
+            true
+        },
+    )?;
     Ok(())
 }
 
@@ -333,8 +345,7 @@ pub(crate) fn candidate_adoption_cancel_requested_in_store(
 ) -> Result<bool> {
     Ok(lifecycle_store
         .read_record(&sanitize_run_id(run_id))?
-        .candidate_adoption
-        .as_ref()
+        .candidate_adoption()
         .is_some_and(|attempt| attempt.state == "cancel_requested" || attempt.state == "cancelled"))
 }
 
@@ -345,21 +356,25 @@ pub(crate) fn checkpoint_candidate_adoption_in_store(
     active_gate: &str,
 ) -> Result<()> {
     let run_id = sanitize_run_id(run_id);
-    lifecycle_store.mutate_record(&run_id, |record| {
-        let Some(attempt) = record.candidate_adoption.as_mut() else {
-            return false;
-        };
-        if attempt.state != "verification_running" {
-            return false;
-        }
-        let now = now_timestamp();
-        attempt.phase = phase.to_string();
-        attempt.active_gate = active_gate.to_string();
-        attempt.updated_at = now.clone();
-        attempt.heartbeat_at = now.clone();
-        record.updated_at = Some(now);
-        true
-    })?;
+    lifecycle_store.advance_when(
+        &run_id,
+        AgentTaskAdvance::CandidateAdoption,
+        |record, write| {
+            let Some(attempt) = record.candidate_adoption_mut(write).as_mut() else {
+                return false;
+            };
+            if attempt.state != "verification_running" {
+                return false;
+            }
+            let now = now_timestamp();
+            attempt.phase = phase.to_string();
+            attempt.active_gate = active_gate.to_string();
+            attempt.updated_at = now.clone();
+            attempt.heartbeat_at = now.clone();
+            record.updated_at = Some(now);
+            true
+        },
+    )?;
     Ok(())
 }
 
@@ -403,7 +418,7 @@ fn finish_candidate_adoption_attempt(
     write: &SealedWrite,
     error: &Option<String>,
 ) -> bool {
-    let Some(attempt) = record.candidate_adoption.as_mut() else {
+    let Some(attempt) = record.candidate_adoption_mut(write).as_mut() else {
         return false;
     };
     if attempt.state == "cancelled" || attempt.state == "cancel_requested" {
@@ -432,15 +447,19 @@ pub fn record_candidate_adoption_result_in_store(
     result: Value,
 ) -> Result<()> {
     let run_id = sanitize_run_id(run_id);
-    lifecycle_store.mutate_record(&run_id, |record| {
-        let Some(attempt) = record.candidate_adoption.as_mut() else {
-            return false;
-        };
-        attempt.result = Some(result);
-        attempt.updated_at = now_timestamp();
-        record.updated_at = Some(attempt.updated_at.clone());
-        true
-    })?;
+    lifecycle_store.advance_when(
+        &run_id,
+        AgentTaskAdvance::CandidateAdoption,
+        |record, write| {
+            let Some(attempt) = record.candidate_adoption_mut(write).as_mut() else {
+                return false;
+            };
+            attempt.result = Some(result.clone());
+            attempt.updated_at = now_timestamp();
+            record.updated_at = Some(attempt.updated_at.clone());
+            true
+        },
+    )?;
     Ok(())
 }
 
@@ -452,7 +471,7 @@ pub(crate) fn reconcile_candidate_adoption(
         return false;
     }
     let now = now_timestamp();
-    if let Some(attempt) = record.candidate_adoption.as_mut() {
+    if let Some(attempt) = record.candidate_adoption_mut(write).as_mut() {
         attempt.updated_at = now.clone();
     }
     record.release_run_owner(write, CandidateAdoption);
@@ -472,7 +491,7 @@ pub(crate) fn project_interrupted_adoption(record: &mut AgentTaskRunRecord) -> b
     if !adoption_owner_is_missing(record) {
         return false;
     }
-    let Some(attempt) = record.candidate_adoption.as_mut() else {
+    let Some(mut attempt) = record.candidate_adoption().cloned() else {
         return false;
     };
     if attempt.state != "verification_running" {
@@ -492,6 +511,7 @@ pub(crate) fn project_interrupted_adoption(record: &mut AgentTaskRunRecord) -> b
     } else {
         "adoption owner process is not running; rerun adopt with the recorded candidate SHA to resume"
     }.to_string());
+    record.project_candidate_adoption(Some(attempt));
     true
 }
 
@@ -503,8 +523,8 @@ pub fn candidate_adoption_recovery_outcome(
         record.state() == RunExecutionState::Cancelled
             && record.totals.is_none()
             && record.artifact_refs.is_empty()
-            && record.provider_handles.is_empty()
-            && record.latest_executor_evidence.is_none()
+            && record.provider_handles().is_empty()
+            && record.latest_executor_evidence().is_none()
             && record.lab_handoff_validation_error().is_none()
             && handoff.runner_job_id.is_none()
             && record.runner_phase().phase.as_deref() == Some("handoff_rejected")
@@ -532,7 +552,7 @@ pub fn candidate_adoption_recovery_outcome(
         record.state(),
         RunExecutionState::Failed | RunExecutionState::Succeeded
     ) && record.provider_executions_consumed() == 0
-        && record.provider_handles.is_empty()
+        && record.provider_handles().is_empty()
         && no_runner_job_recorded(record)
         && record.provider_runtime().iter().all(|runtime| {
             runtime.external_runtime_ids.is_empty()

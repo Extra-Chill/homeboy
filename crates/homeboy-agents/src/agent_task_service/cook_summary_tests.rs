@@ -331,7 +331,7 @@ fn declared_gate_without_evidence_never_reads_succeeded_or_verified() {
     lost_promotion["provenance"]["resume_contract"] =
         json!({ "gates": { "verify": [], "private_verify": [] } });
     let mut no_promotion = record(RunExecutionState::Succeeded, Default::default());
-    no_promotion.candidate = Some(crate::agent_task::AgentTaskCandidate {
+    *no_promotion.candidate_for_test() = Some(crate::agent_task::AgentTaskCandidate {
         excluded_dependency_paths: 0,
         base_sha: "base".to_string(),
         candidate_sha: "432244a4bfd3".to_string(),

@@ -256,7 +256,7 @@ fn cook_with_reviewer_at(
         .expect("Cook with self-review");
         let record = test_lifecycle_store().read_record(&run_id).unwrap();
         let review = record
-            .self_review
+            .self_review()
             .unwrap_or_else(|| panic!("self-review evidence on the attempt: {:#?}", report.value));
         if mode != "fail" {
             assert_eq!(review.reviewer, "fixture-reviewer/review");

@@ -27,7 +27,7 @@ pub fn cook_pre_provider_wait(record: &AgentTaskRunRecord) -> Option<Value> {
 pub fn cook_pre_provider_wait_at(record: &AgentTaskRunRecord, now: DateTime<Utc>) -> Option<Value> {
     if record.state().is_terminal()
         || record.runner_job_id().is_some()
-        || !record.provider_handles.is_empty()
+        || !record.provider_handles().is_empty()
     {
         return None;
     }

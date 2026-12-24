@@ -42,17 +42,15 @@ impl Drop for LifecycleLockGuard {
     }
 }
 
-/// Write access to a run record's sealed fields: its Lab handoff, execution
-/// custody, detached handoff, cancellation, run owners, Cook continuation,
-/// placement decision with its evidence, admission wait, Lab preacceptance
-/// and runner phase (#19768). Only this store mints one, and
+/// Write access to a run record's sealed fields, which `sealed_fields` lists
+/// with the transitions that may change each. Only this store mints one, and
 /// only for the closures of typed transitions
 /// ([`AgentTaskLifecycleStore::transition_when`],
 /// [`AgentTaskLifecycleStore::advance_record`],
 /// [`AgentTaskLifecycleStore::advance_cook_continuation`],
 /// [`AgentTaskLifecycleStore::advance_runner_phase`]) and the records
-/// prepared for one ([`AgentTaskLifecycleStore::prepare_transition`]), so a
-/// `mutate_record` caller cannot change those fields.
+/// prepared for one ([`AgentTaskLifecycleStore::prepare_transition`]). An
+/// annotation gets none, and the store refuses one that changed such a field.
 pub(crate) struct SealedWrite(());
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1454,6 +1452,7 @@ impl AgentTaskLifecycleStore {
                             &self.data_root(),
                         ),
                         &mut prepared,
+                        &SealedWrite(()),
                     )?;
                 }
             }
@@ -1691,6 +1690,7 @@ impl AgentTaskLifecycleStore {
                     &self.data_root(),
                 ),
                 &mut prepared,
+                &SealedWrite(()),
             )?;
         }
         let committed = self.with_store_lock(|| self.commit_advance_locked(&prepared, kind))?;
@@ -1913,48 +1913,12 @@ impl AgentTaskLifecycleStore {
         let record = self.with_store_lock(|| {
             let mut record = self.read_record(run_id)?;
             let guard = RecordWriteGuard::annotation(&record);
-            let workspace = record.cook_workspace_binding().cloned();
-            let baseline = record.cook_baseline().cloned();
-            let submission = record.submission().cloned();
-            let membership = record.cook_membership().cloned();
-            let retry_lineage = record.retry_lineage().cloned();
-            let cancellation = record.cancellation().cloned();
-            let runner_phase = record.runner_phase().clone();
-            let delivery = record.cook_delivery().clone();
-            let acceptance = record.candidate_acceptance().clone();
-            let evidence = record.terminal_evidence().clone();
-            let provider_execution = record.provider_execution().clone();
-            let materialization = record.materialization().clone();
-            let controller = record.controller_record().clone();
-            let progress = record.cook_progress().cloned();
-            let executions = record.provider_executions().to_vec();
+            let stored = record.clone();
             let mutation = mutate(&mut record).into();
-            let changed = if matches!(mutation, RecordMutation::Skip) {
-                None
-            } else if record.cancellation() != cancellation.as_ref() {
-                Some("only a typed transition can change cancellation")
-            } else if *record.runner_phase() != runner_phase {
-                Some("only a typed transition can change the runner phase")
-            } else if *record.cook_delivery() != delivery {
-                Some("only a typed transition can change the Cook delivery")
-            } else if *record.candidate_acceptance() != acceptance {
-                Some("only a typed transition can change the candidate acceptance")
-            } else if *record.terminal_evidence() != evidence {
-                Some("only a typed transition can change the terminal evidence")
-            } else if *record.provider_execution() != provider_execution {
-                Some("only a typed transition can change the provider execution")
-            } else if *record.materialization() != materialization {
-                Some("only a typed transition can change the materialization")
-            } else if *record.controller_record() != controller {
-                Some("only a typed transition can change the controller record")
-            } else if record.cook_progress() != progress.as_ref() {
-                Some("only a typed transition can change the Cook progress")
-            } else if record.provider_executions() != executions {
-                Some("only a typed transition can change the provider executions")
-            } else {
-                None
-            };
-            if let Some(reason) = changed {
+            if matches!(mutation, RecordMutation::Skip) {
+                return Ok(None);
+            }
+            if let Some(reason) = super::records::annotation_refusal(&stored, &record) {
                 return Err(super::terminal_transition::illegal_state_transition(
                     run_id,
                     guard.from,
@@ -1963,23 +1927,15 @@ impl AgentTaskLifecycleStore {
                     reason,
                 ));
             }
-            match mutation {
-                RecordMutation::Skip => return Ok(None),
-                RecordMutation::Write => {}
-                RecordMutation::RenewWorkspace => {
-                    super::workspace_claims::renew_record_workspace_owner_in_store(
-                        &homeboy_core::workspace_claim::WorkspaceClaimStore::in_data_root(
-                            &self.data_root(),
-                        ),
-                        &mut record,
-                    )?;
-                }
+            if matches!(mutation, RecordMutation::RenewWorkspace) {
+                super::workspace_claims::renew_record_workspace_owner_in_store(
+                    &homeboy_core::workspace_claim::WorkspaceClaimStore::in_data_root(
+                        &self.data_root(),
+                    ),
+                    &mut record,
+                    &SealedWrite(()),
+                )?;
             }
-            record.set_cook_workspace_binding(&SealedWrite(()), workspace);
-            record.set_cook_baseline(&SealedWrite(()), baseline);
-            record.set_submission(&SealedWrite(()), submission);
-            record.set_cook_membership(&SealedWrite(()), membership);
-            record.set_retry_lineage(&SealedWrite(()), retry_lineage);
             write_record_fenced(
                 self,
                 &record,
@@ -2283,6 +2239,7 @@ impl AgentTaskLifecycleStore {
         super::workspace_claims::renew_record_workspace_owner_in_store(
             &homeboy_core::workspace_claim::WorkspaceClaimStore::in_data_root(&self.data_root()),
             &mut record,
+            &SealedWrite(()),
         )?;
         let committed = self.with_store_lock(|| {
             write_record_with_aggregate_without_workspace_authority(self, &record, aggregate)
@@ -3462,9 +3419,9 @@ fn normalize_decoded_record(
             Some(format!("validate agent-task Lab handoff {}; incompatible record shape: re-cook this work with the current binary", run.id)),
         ));
     }
-    if let Some(identity) = record.workspace_identity.as_ref() {
+    if let Some(identity) = record.workspace_identity() {
         identity.verify()?;
-        if record.workspace_owner_lease.as_ref().is_some_and(|lease| {
+        if record.workspace_owner_lease().is_some_and(|lease| {
             lease.workspace != *identity
                 || lease.lifecycle_revision != record.workspace_lifecycle_revision
                 || lease.owner_id != record.run_id

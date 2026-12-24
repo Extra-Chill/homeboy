@@ -766,7 +766,7 @@ pub fn recovery_step_projection(
             .cook_delivery()
             .delivery()
             .is_some_and(|delivery| delivery.published())
-            || record.candidate_adoption.as_ref().is_some_and(|adoption| {
+            || record.candidate_adoption().is_some_and(|adoption| {
                 adoption.superseded_recovery_intent.as_deref() == Some(intent_id)
             })) {
         "superseded"

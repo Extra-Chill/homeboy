@@ -902,7 +902,7 @@ pub(super) fn adopted_attempt_is_ready_for_cook_continuation(
     else {
         return Ok(None);
     };
-    let Some(adoption) = record.candidate_adoption.as_ref() else {
+    let Some(adoption) = record.candidate_adoption() else {
         return Ok(None);
     };
     if adoption.state != "completed" {

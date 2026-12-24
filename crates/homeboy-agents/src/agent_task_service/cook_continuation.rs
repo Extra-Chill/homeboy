@@ -119,7 +119,7 @@ pub(super) fn external_candidate_publication(
 ) -> Option<serde_json::Value> {
     use homeboy_core::git;
 
-    let candidate = record.candidate.as_ref()?;
+    let candidate = record.candidate()?;
     if recipe.finalization["no_finalize"] != false
         || record
             .cook_delivery()

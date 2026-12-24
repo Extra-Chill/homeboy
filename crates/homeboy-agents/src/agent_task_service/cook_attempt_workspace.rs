@@ -333,7 +333,7 @@ pub(super) fn record_moved_destination(
         return Ok(());
     };
     let record = store.read_record_bounded(run_id)?;
-    let Some(candidate) = record.candidate.as_ref() else {
+    let Some(candidate) = record.candidate() else {
         return Ok(());
     };
     let (head, dirty) = head_and_dirty_paths(path)?;
@@ -450,8 +450,7 @@ pub(super) fn align_delivery_repair_destination(
     };
     let base = pin.sha.as_str();
     if !record
-        .candidate
-        .as_ref()
+        .candidate()
         .is_some_and(|candidate| candidate.base_sha == base)
     {
         return Ok(());

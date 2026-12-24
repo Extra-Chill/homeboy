@@ -338,7 +338,7 @@ pub(crate) fn reconcile_live_gate_job_in_store(
     let Some((job_id, owner)) = record
         .active_promotion_progress()
         .and_then(|progress| progress.runner_job_id.as_deref())
-        .and_then(|id| record.owned_gate_jobs.get_key_value(id))
+        .and_then(|id| record.owned_gate_jobs().get_key_value(id))
     else {
         return Ok(None);
     };
@@ -551,7 +551,10 @@ pub(crate) fn apply_runner_job_terminal_state(
         .runner_id()
         .zip(record.runner_job_id())
         .map(|(runner_id, runner_job_id)| (runner_id.to_string(), runner_job_id.to_string()));
-    record.observe_runner_job_events(events);
+    record.observe_runner_job_events(
+        &crate::agent_task_lifecycle::SealedWrite::for_test(),
+        events,
+    );
     record.runner_observation_mut().status = Some(status);
     if let Some((runner_id, runner_job_id)) = runner_identity {
         record.runner_observation_mut().execution = Some(
@@ -575,6 +578,7 @@ pub(crate) fn apply_runner_job_terminal_state(
 /// record. `observed` are the events this write saw, for its ledger replay.
 pub(crate) fn record_runner_job_terminal_metadata(
     record: &mut AgentTaskRunRecord,
+    write: &SealedWrite,
     status: homeboy_core::api_jobs::JobStatus,
     terminal: &RunnerJobTerminal,
     observed: &[homeboy_core::api_jobs::JobEvent],
@@ -583,7 +587,7 @@ pub(crate) fn record_runner_job_terminal_metadata(
         .runner_id()
         .zip(record.runner_job_id())
         .map(|(runner_id, runner_job_id)| (runner_id.to_string(), runner_job_id.to_string()));
-    record.record_runner_job_terminal(terminal, observed);
+    record.record_runner_job_terminal(write, terminal, observed);
     record.runner_observation_mut().status = Some(status);
     if let Some((runner_id, runner_job_id)) = runner_identity {
         record.runner_observation_mut().execution = Some(

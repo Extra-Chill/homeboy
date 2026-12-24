@@ -107,6 +107,9 @@ impl PartialEq for RunnerJobTerminal {
     }
 }
 
+/// Metadata slot of the guard evidence that decides whether a run is retried.
+pub const RUNNER_GUARD_METADATA_KEY: &str = "runner_failure_diagnostics";
+
 /// Keep actionable guard evidence in the same metadata slot as runner-exec
 /// diagnostics, independently of terminal stdout compaction.
 pub fn record_runner_guard_diagnostic(
@@ -115,7 +118,7 @@ pub fn record_runner_guard_diagnostic(
 ) {
     if let Some(stop) = homeboy_runner_contract::find_resource_guard_stop(events) {
         metadata
-            .entry("runner_failure_diagnostics")
+            .entry(RUNNER_GUARD_METADATA_KEY)
             .or_insert_with(|| {
                 json!({
                     "guard_violation": stop.violation,

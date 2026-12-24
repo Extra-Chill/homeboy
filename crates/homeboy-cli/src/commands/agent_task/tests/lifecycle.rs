@@ -1316,7 +1316,7 @@ fn lab_preacceptance_io_is_structured_in_diagnose_and_durable_evidence() {
         assert!(record.lab_handoff().is_none());
         assert!(record.runner_job_id().is_none());
         assert_eq!(record.runner_id(), Some("homeboy-lab"));
-        assert!(record.provider_handles.is_empty());
+        assert!(record.provider_handles().is_empty());
         assert_eq!(record.provider_executions_consumed(), 0);
         assert_eq!(
             record.runner_phase().failure()["details"]["lab_transport_attempt_receipt"]
@@ -8925,12 +8925,13 @@ fn cook_status_follows_recovery_attempt_instead_of_historical_candidate() {
         }
         for (run, sha) in [(first, "a".repeat(40)), (second, "b".repeat(40))] {
             agent_task_lifecycle::rewrite_record_for_test(run, |record| {
-                record.candidate = Some(homeboy::agents::agent_task::AgentTaskCandidate {
-                    excluded_dependency_paths: 0,
-                    base_sha: "c".repeat(40),
-                    candidate_sha: sha.clone(),
-                    tree_sha: "d".repeat(40),
-                });
+                *record.candidate_for_test() =
+                    Some(homeboy::agents::agent_task::AgentTaskCandidate {
+                        excluded_dependency_paths: 0,
+                        base_sha: "c".repeat(40),
+                        candidate_sha: sha.clone(),
+                        tree_sha: "d".repeat(40),
+                    });
             })
             .unwrap();
         }
@@ -9691,7 +9692,7 @@ fn succeeded_attempt_without_declared_gate_evidence_names_it_in_status_and_diagn
             .unwrap();
         agent_task_lifecycle::rewrite_record_for_test(run, |record| {
             record.set_state_for_test(RunExecutionState::Succeeded);
-            record.candidate = Some(homeboy::agents::agent_task::AgentTaskCandidate {
+            *record.candidate_for_test() = Some(homeboy::agents::agent_task::AgentTaskCandidate {
                 excluded_dependency_paths: 0,
                 base_sha: "c".repeat(40),
                 candidate_sha: "a".repeat(40),

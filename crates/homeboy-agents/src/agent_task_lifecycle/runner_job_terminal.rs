@@ -3,7 +3,7 @@
 use homeboy_core::api_jobs::JobEvent;
 pub(crate) use homeboy_core::api_jobs::RunnerJobTerminal;
 
-use super::AgentTaskRunRecord;
+use super::{AgentTaskRunRecord, SealedWrite};
 
 /// Key naming a [`RunnerJobTerminal`] nested in cancellation and retry
 /// evidence. The run record itself holds its projection in a typed field.
@@ -17,6 +17,7 @@ impl AgentTaskRunRecord {
     /// Store the projection and hand the newly observed events to ledger replay.
     pub(crate) fn record_runner_job_terminal(
         &mut self,
+        write: &SealedWrite,
         terminal: &RunnerJobTerminal,
         observed: &[JobEvent],
     ) {
@@ -26,7 +27,7 @@ impl AgentTaskRunRecord {
             .find(|event| event.kind == homeboy_core::api_jobs::JobEventKind::Result)
             .and_then(|event| event.data.as_ref())
         {
-            self.record_runner_guard_diagnostic(data);
+            self.record_runner_guard_diagnostic(write, data);
         }
         self.runner_job_terminal = Some(terminal.clone());
         self.observed_runner_job_events =
@@ -34,8 +35,8 @@ impl AgentTaskRunRecord {
     }
 
     /// Store the projection of a freshly observed runner job event log.
-    pub(crate) fn observe_runner_job_events(&mut self, events: &[JobEvent]) {
-        self.record_runner_job_terminal(&RunnerJobTerminal::from_events(events), events);
+    pub(crate) fn observe_runner_job_events(&mut self, write: &SealedWrite, events: &[JobEvent]) {
+        self.record_runner_job_terminal(write, &RunnerJobTerminal::from_events(events), events);
     }
 
     /// Compact the result without replaying events already observed.
