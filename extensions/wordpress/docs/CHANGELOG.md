@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.3.13] - 2026-12-24
+
+### Fixed
+- hydrate standalone smoke dependencies and keep failure causes
+
 ## [4.3.12] - 2026-12-23
 
 ### Fixed
