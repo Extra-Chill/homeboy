@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.566.1] - 2026-12-24
+
+### Fixed
+- drop triggers this version does not declare
+
 ## [0.566.0] - 2026-12-24
 
 ### Added
