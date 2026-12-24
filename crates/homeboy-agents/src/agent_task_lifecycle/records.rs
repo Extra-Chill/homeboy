@@ -459,6 +459,12 @@ pub struct AgentTaskRunRecord {
         deserialize_with = "crate::agent_task_service::inline_only"
     )]
     terminal_evidence: Option<Box<super::TerminalEvidence>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent_task_service::inline_only"
+    )]
+    materialization: Option<Box<super::Materialization>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_identity: Option<WorkspaceIdentity>,
     #[serde(default)]
@@ -1002,6 +1008,7 @@ impl AgentTaskRunRecord {
             acceptance: None,
             candidate_acceptance: None,
             terminal_evidence: None,
+            materialization: None,
             workspace_identity: None,
             workspace_lifecycle_revision: 0,
             workspace_owner_lease: None,
@@ -1388,6 +1395,36 @@ impl AgentTaskRunRecord {
 
     pub(crate) fn has_terminal_evidence(&self) -> bool {
         self.terminal_evidence.is_some()
+    }
+
+    /// Where the run's source and services were placed; empty when nothing is
+    /// recorded.
+    pub fn materialization(&self) -> &super::Materialization {
+        static EMPTY: std::sync::OnceLock<super::Materialization> = std::sync::OnceLock::new();
+        self.materialization
+            .as_deref()
+            .unwrap_or_else(|| EMPTY.get_or_init(Default::default))
+    }
+
+    pub(crate) fn materialization_mut(&mut self, _: &SealedWrite) -> &mut super::Materialization {
+        self.materialization.get_or_insert_with(Box::default)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn materialization_for_test(&mut self) -> &mut super::Materialization {
+        self.materialization_mut(&SealedWrite::for_test())
+    }
+
+    /// Replace `stored`'s materialization with this record's own, recording an
+    /// empty one when it has none.
+    pub(crate) fn replace_materialization_of(&mut self, _: &SealedWrite, stored: Option<&Self>) {
+        if stored.is_some_and(Self::has_materialization) {
+            self.materialization.get_or_insert_with(Box::default);
+        }
+    }
+
+    pub(crate) fn has_materialization(&self) -> bool {
+        self.materialization.is_some()
     }
 
     pub(crate) fn has_cook_delivery(&self) -> bool {
@@ -2003,6 +2040,7 @@ impl AgentTaskRunRecord {
             self.candidate_acceptance = Some(Box::default());
         }
         self.replace_terminal_evidence_of(write, Some(existing));
+        self.replace_materialization_of(write, Some(existing));
         self.replace_provider_execution_of(write, Some(existing));
     }
 

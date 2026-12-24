@@ -717,55 +717,69 @@ fn first_install_that_cannot_place_the_symlink_fails_closed() {
 // Garbage collection.
 // ---------------------------------------------------------------------------
 
+/// Real deploys record when each release was deactivated and prune by it: a
+/// release beyond the count stays while recent, and goes once it is old.
 #[test]
-fn gc_keeps_active_plus_newest_previous_after_deploys() {
+fn deploys_prune_releases_beyond_the_count_once_they_are_old() {
     let fixture = Fixture::new();
     let policy = fixture.policy(Some(DeployReleaseLayoutPolicy {
         keep_previous: 2,
-        keep_recent_minutes: 0,
-        ..Default::default()
-    }));
-    let mut activated = Vec::new();
-    for version in ["v1", "v2", "v3", "v4", "v5"] {
-        let result = fixture.deploy(version, &policy);
-        assert!(result.success, "{version}: {:?}", result.error);
-        activated.push(fixture.active_release());
-        // Distinct deactivation stamps (second resolution).
-        std::thread::sleep(Duration::from_millis(1100));
-    }
-    let mut expected = activated[2..].to_vec();
-    expected.sort();
-    assert_eq!(fixture.releases(), expected, "active + 2 newest previous");
-    assert_eq!(fixture.active_release(), activated[4]);
-    let markers: Vec<_> = fs::read_dir(fixture.release_base())
-        .expect("base")
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with(".deactivated-"))
-        .collect();
-    assert_eq!(
-        markers.len(),
-        2,
-        "markers of pruned releases are removed: {markers:?}"
-    );
-}
-
-#[test]
-fn gc_keeps_recently_deactivated_releases_beyond_the_count() {
-    let fixture = Fixture::new();
-    let policy = fixture.policy(Some(DeployReleaseLayoutPolicy {
-        keep_previous: 0,
         keep_recent_minutes: 15,
         ..Default::default()
     }));
-    for version in ["v1", "v2", "v3", "v4"] {
-        assert!(fixture.deploy(version, &policy).success);
-    }
+    let deploy = |version: &str| {
+        let result = fixture.deploy(version, &policy);
+        assert!(result.success, "{version}: {:?}", result.error);
+        fixture.active_release()
+    };
+    let sorted = |ids: &[String]| {
+        let mut ids = ids.to_vec();
+        ids.sort();
+        ids
+    };
+    let mut activated: Vec<_> = ["v1", "v2", "v3", "v4"].map(deploy).into();
     assert_eq!(
-        fixture.releases().len(),
-        4,
-        "all deactivated within 15 minutes"
+        fixture.releases(),
+        sorted(&activated),
+        "v1 is beyond the count, but was deactivated within 15 minutes"
     );
+
+    // v1 is the oldest deactivation, then v2, then v3; v4 is still active.
+    for (id, minutes) in activated.iter().zip([90, 60, 30]) {
+        age_marker(&fixture, id, minutes);
+    }
+    activated.push(deploy("v5"));
+
+    assert_eq!(
+        fixture.releases(),
+        sorted(&activated[2..]),
+        "active + 2 newest previous"
+    );
+    assert_eq!(read(&fixture.target().join("main.txt")), "v5");
+    let mut markers: Vec<_> = fs::read_dir(fixture.release_base())
+        .expect("base")
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.strip_prefix(".deactivated-").map(str::to_string)
+        })
+        .collect();
+    markers.sort();
+    assert_eq!(
+        markers,
+        sorted(&activated[2..4]),
+        "markers of pruned releases are removed"
+    );
+}
+
+/// Backdate the deactivation a deploy recorded; it must already exist.
+fn age_marker(fixture: &Fixture, id: &str, minutes: u64) {
+    fs::File::options()
+        .write(true)
+        .open(fixture.release_base().join(format!(".deactivated-{id}")))
+        .unwrap_or_else(|error| panic!("deactivation marker of {id}: {error}"))
+        .set_modified(SystemTime::now() - Duration::from_secs(minutes * 60))
+        .expect("marker mtime");
 }
 
 /// Exercise the GC fragment directly against hand-aged releases.
@@ -802,14 +816,12 @@ fn make_release(
         .set_modified(age(dir_age_minutes))
         .expect("dir mtime");
     if let Some(minutes) = deactivated_minutes_ago {
-        let marker = fixture.release_base().join(format!(".deactivated-{id}"));
-        fs::write(&marker, "").expect("marker");
-        fs::File::options()
-            .write(true)
-            .open(&marker)
-            .expect("marker")
-            .set_modified(age(minutes))
-            .expect("marker mtime");
+        fs::write(
+            fixture.release_base().join(format!(".deactivated-{id}")),
+            "",
+        )
+        .expect("marker");
+        age_marker(fixture, id, minutes);
     }
 }
 

@@ -1083,9 +1083,8 @@ pub(crate) struct LabOffloadDependencyHydration {
     pub(crate) record: LabWorkspaceHydrationRecord,
 }
 
-/// Hydration plus the runner execution identities durably recorded against an
-/// agent-task attempt. Both synchronous offload and controller staging use this
-/// boundary so recovery observes the same lifecycle authority.
+/// Hydration plus the runner jobs that ran it, which the controller's staging
+/// receipt records.
 pub(crate) struct RecordedLabDependencyHydration {
     pub(crate) hydration: LabOffloadDependencyHydration,
     pub(crate) execution_ids: Vec<String>,
@@ -1116,8 +1115,6 @@ pub(crate) fn hydrate_for_lab_workspace_exec_with_lifecycle_for_component(
     component_id: Option<&str>,
     review_subdirectory: Option<&Path>,
 ) -> Result<RecordedLabDependencyHydration> {
-    // The phase executions recorded here belong to the run this hydrates (#7505).
-    let lab_lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
     // Cook hydrates its detached provider worktree, where setup writes can
     // be attributed before harvest. Keep the staged source baseline pristine.
     let mut hydration = hydrate_for_lab_workspace_exec_internal(
@@ -1143,14 +1140,6 @@ pub(crate) fn hydrate_for_lab_workspace_exec_with_lifecycle_for_component(
             .collect(),
         LabWorkspaceHydrationRecord::NotApplied { .. } => Vec::new(),
     };
-    if let Some(run_id) = agent_task_run_id {
-        agent_task_lifecycle::record_lab_offload_phase_executions_in_store(
-            &lab_lifecycle_store,
-            run_id,
-            "hydrating",
-            execution_ids.clone(),
-        )?;
-    }
     Ok(RecordedLabDependencyHydration {
         hydration,
         execution_ids,

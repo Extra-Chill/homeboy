@@ -885,10 +885,7 @@ fn controller_proxy_records_pre_execution_phase_progress() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_store =
         crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
-    let source = json!({
-        "branch": "main",
-        "head": "abc123",
-    });
+    let source = SourceCheckout::at_path_for_test("/controller/repo");
     let materializing = record_lab_offload_phase_with_submission_in_store(
         &lifecycle_store,
         LabOffloadPhaseRecord {
@@ -912,7 +909,10 @@ fn controller_proxy_records_pre_execution_phase_progress() {
         materializing.provider_execution().state,
         Some(ProviderState::Pending)
     );
-    assert_eq!(materializing.metadata["source_checkout"]["head"], "abc123");
+    assert_eq!(
+        materializing.materialization().source_checkout.as_ref(),
+        Some(&source)
+    );
     assert!(materializing.runner_job_id().is_none());
 
     let hydrating = record_lab_offload_phase_with_submission_in_store(
@@ -3939,7 +3939,6 @@ fn aggregate_only_remote_dispatch_failure_preserves_lab_outcome_details() {
         assert_eq!(loaded.provider_handles.len(), 1);
         assert_eq!(loaded.provider_handles[0].provider_run_id, "provider-run-1");
         assert_eq!(loaded.remote_run_id().unwrap_or_default(), "remote-run");
-        assert_eq!(loaded.metadata["remote_plan_path"], "remote-plan");
         assert!(
             log.events.iter().any(|event| event.data["message"].as_str()
                 == Some("Remote provider agent task failed.")),

@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 #[cfg(test)]
 use super::AgentTaskManagedServiceLifecycle;
 use super::{AgentTaskEvidenceRef, AgentTaskManagedService, AgentTaskManagedServiceReadinessKind};
+use crate::agent_task_lifecycle::ServiceSupervisor;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AgentTaskManagedServiceRecord {
@@ -1074,7 +1075,7 @@ pub fn run_service_worker_operation(run_id: &str, operation: &str) -> Result<(),
 pub(crate) fn reconcile_run_services_on_owner_at(
     data_root: &Path,
     run_id: &str,
-    owner: Option<&Value>,
+    owner: Option<&ServiceSupervisor>,
     reason: &str,
 ) -> Result<Value, String> {
     let Some(owner) = owner else {
@@ -1083,12 +1084,7 @@ pub(crate) fn reconcile_run_services_on_owner_at(
             "services": reconcile_run_services_at(data_root, run_id, reason)?,
         }));
     };
-    let Some(runner_id) = owner.get("runner_id").and_then(Value::as_str) else {
-        return Ok(json!({
-            "transport": "local",
-            "services": reconcile_run_services_at(data_root, run_id, reason)?,
-        }));
-    };
+    let runner_id = owner.runner_id.as_str();
     let command = |operation: &str| {
         vec![
             "self".to_string(),
@@ -1099,10 +1095,7 @@ pub(crate) fn reconcile_run_services_on_owner_at(
             operation.to_string(),
         ]
     };
-    let cwd = owner
-        .get("remote_workspace")
-        .and_then(Value::as_str)
-        .unwrap_or(".");
+    let cwd = owner.remote_workspace.as_str();
     let status = crate::agent_task_lifecycle::with_runner_continuation(|provider| {
         provider.run_continuation_exec(runner_id, cwd, &command("status"), run_id)
     })
@@ -1118,7 +1111,7 @@ pub(crate) fn reconcile_run_services_on_owner_at(
     Ok(json!({
         "transport": "runner_command",
         "runner_id": runner_id,
-        "state_ref": owner.get("state_ref").cloned().unwrap_or(Value::Null),
+        "state_ref": owner.state_ref(run_id),
         "status_exit_code": status,
         "stop_exit_code": stop,
         "reconcile_exit_code": reconcile,

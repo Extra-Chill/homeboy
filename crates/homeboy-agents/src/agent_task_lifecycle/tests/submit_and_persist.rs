@@ -2960,18 +2960,6 @@ fn slow_materialization_remains_discoverable_with_source_identity_and_is_idempot
         persisted.tasks[0].source_refs[0].uri,
         "https://github.com/example/project/issues/42"
     );
-
-    let with_child = record_lab_offload_phase_executions_in_store(
-        &lifecycle_store,
-        "slow-materialization",
-        "hydrating",
-        ["runner-job-42".to_string()],
-    )
-    .expect("child staging job recorded");
-    assert_eq!(
-        with_child.metadata["materialization_execution_ids"],
-        json!(["runner-job-42"])
-    );
 }
 
 /// Rooted in an explicit store rather than a mutated process environment

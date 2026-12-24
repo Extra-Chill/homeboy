@@ -108,13 +108,6 @@ decisional current_phase
 decisional explicit_cwd_cleanliness_admission
 decisional fresh_attempt_workspace_reset
 decisional gate_guided_attempt_workspace
-decisional managed_service_supervisor
-decisional materialization_execution_ids
-decisional materialization_owner
-decisional materialization_resume
-decisional remote_plan_path
-decisional source_checkout
-decisional source_snapshot
 decisional worktree_provision
 other acceptance AgentTaskPlan
 other agent_task_terminal_state observation::RunRecord
@@ -176,6 +169,7 @@ other runner_exec_declaration_promotions observation::RunRecord
 other runner_exec_directory_promotions observation::RunRecord
 other runner_exec_phase observation::RunRecord
 other source_provenance AgentTaskOutcome, AgentTaskArtifact, Lab offload context
+other source_snapshot observation::RunRecord
 other stop_reason AgentTaskOutcome
 other timeout_recovery AgentTaskOutcome
 other workspace AgentTaskRequest

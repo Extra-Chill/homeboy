@@ -221,9 +221,10 @@ fn resolve_source_checkout(
         }
     }
     if let Some(source) = record
-        .metadata
-        .pointer("/source_checkout/local_path")
-        .and_then(Value::as_str)
+        .materialization()
+        .source_checkout
+        .as_ref()
+        .and_then(|checkout| checkout.local_path())
     {
         let path = Path::new(source);
         if usable(path) {
@@ -760,7 +761,11 @@ mod tests {
                 homeboy::core::component::inventory::write_standalone_registration(&component)
                     .unwrap();
                 homeboy::agents::agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                    record.metadata["source_checkout"] = json!({"local_path": removed});
+                    record.materialization_for_test().source_checkout = Some(
+                        homeboy::agents::agent_task_lifecycle::SourceCheckout::at_path_for_test(
+                            removed.display().to_string(),
+                        ),
+                    );
                     record.submission_for_test().repository = Some(
                         homeboy::agents::agent_task_lifecycle::CookRepositoryComponent {
                             component_id: "checkout-component".into(),
