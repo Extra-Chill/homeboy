@@ -231,6 +231,38 @@ function make_output_excerpt( array $lines ): string {
 }
 
 /**
+ * Keep the end of a failed script's output, where its fatal and marker are.
+ */
+function make_output_tail( string $output ): string {
+	$tail = trim( implode( "\n", array_slice( explode( "\n", $output ), -40 ) ) );
+
+	return strlen( $tail ) > 4000 ? '...' . substr( $tail, -3997 ) : $tail;
+}
+
+/**
+ * Output of one standalone smoke: everything between its begin and fail markers.
+ */
+function standalone_smoke_failure_context( string $raw, string $file, int $fail_offset ): string {
+	$before = "\n" . substr( $raw, 0, $fail_offset );
+	$begin  = "\nPHP_SMOKE_BEGIN:" . $file . "\n";
+	$start  = strrpos( $before, $begin );
+
+	return $start === false ? '' : substr( $before, $start + strlen( $begin ) );
+}
+
+/**
+ * Read the cause the runner selected. It prints that line directly before the
+ * fail marker; choosing one again from interleaved output could disagree.
+ */
+function standalone_smoke_failure_cause( string $context, string $file ): string {
+	$lines  = explode( "\n", rtrim( $context, "\n" ) );
+	$last   = (string) end( $lines );
+	$marker = 'PHP_SMOKE_CAUSE:' . $file . ':';
+
+	return strpos( $last, $marker ) === 0 ? substr( $last, strlen( $marker ) ) : '';
+}
+
+/**
  * Normalize host-smoke runner markers into Homeboy's failure sidecar shape.
  */
 function parse_host_smoke_test_results( string $raw ): array {
@@ -326,10 +358,12 @@ function host_smoke_failure_message( array $context, string $file, int $exit_cod
 // The outer runner's standalone scripts can fail alongside PHPUnit. Keep
 // their inventory identity, and append rather than replacing backend evidence.
 $smoke_passed = preg_match_all( '/^PHP_SMOKE_OK:.+$/m', $raw );
-$smoke_failed = preg_match_all( '/^PHP_SMOKE_FAIL:(.+):exit=(\d+)$/m', $raw, $smoke_matches, PREG_SET_ORDER );
+$smoke_failed = preg_match_all( '/^PHP_SMOKE_FAIL:(.+):exit=(\d+)$/m', $raw, $smoke_matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE );
 foreach ( $smoke_matches as $match ) {
-	$file = $match[1];
-	$message = 'standalone PHP smoke exited ' . $match[2];
+	$file    = $match[1][0];
+	$context = standalone_smoke_failure_context( $raw, $file, $match[0][1] );
+	$cause   = standalone_smoke_failure_cause( $context, $file );
+	$message = 'standalone PHP smoke exited ' . $match[2][0] . ( $cause === '' ? '' : ': ' . $cause );
 	$failures[] = [
 		'test_name' => $file,
 		'test_id' => $file,
@@ -340,8 +374,10 @@ foreach ( $smoke_matches as $match ) {
 		'message' => $message,
 		'error_type' => 'test_failure',
 		'failure_type' => 'test_failure',
-		'fingerprint' => make_failure_fingerprint( $file, $file, 0, 'test_failure', $message ),
-		'stdout_excerpt' => $match[0],
+		// The runner's own record of this failure, so both group together:
+		// namespace, test ID, suite, file, line, message, failure type.
+		'fingerprint' => hash( 'sha256', implode( "\0", [ 'standalone-php', $file, '', $file, '', $message, 'test_failure' ] ) ),
+		'stdout_excerpt' => make_output_tail( $context . $match[0][0] ),
 		'stderr_excerpt' => '',
 	];
 }
@@ -355,7 +391,9 @@ $output = [
 	'metadata' => phpunit_failure_metadata( $failures, $raw ),
 ];
 
-echo json_encode( normalize_failure_test_files( $output, $component_path ), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES ) . "\n";
+// Smoke output may hold any bytes, and one invalid sequence would otherwise
+// make json_encode() drop every record.
+echo json_encode( normalize_failure_test_files( $output, $component_path ), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE ) . "\n";
 
 /**
  * Normalize WP Codebox test artifacts into Homeboy's WordPress failure sidecar.

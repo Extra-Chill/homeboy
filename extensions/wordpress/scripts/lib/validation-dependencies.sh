@@ -2142,6 +2142,22 @@ homeboy_prepare_validation_dependency_for_wp_codebox_runtime() {
     homeboy_prepare_validation_dependency_for_wp_codebox_bench "$@"
 }
 
+# Both smoke routes hydrate through here, so they share one cache and report a
+# failure in the wording that gates classify as an environment failure. Prints
+# the dependency itself when it needs nothing, otherwise its prepared copy.
+homeboy_hydrate_validation_dependency_for_smoke() {
+    local dependency_path="${1:-}"
+    local dependency_slug="${2:-}"
+    local artifacts_dir="${3:-}"
+    local prepared_path
+
+    if ! prepared_path="$(homeboy_prepare_validation_dependency_for_wp_codebox_runtime "$dependency_path" "$artifacts_dir")" || [ ! -d "$prepared_path" ]; then
+        echo "Error: WordPress validation dependency hydration failed for '${dependency_slug}' at '${dependency_path}'." >&2
+        return 1
+    fi
+    printf '%s\n' "$prepared_path"
+}
+
 homeboy_prepare_validation_dependency_paths_for_wp_codebox_runtime() {
     local dependency_paths="${1:-}"
     local artifacts_dir="${2:-}"
