@@ -1221,6 +1221,10 @@ executions, same-provider retries, and cross-provider rotations. Configured
 rotation is funded by default; a total cap that would remove configured
 fallbacks is rejected before dispatch.
 
+Each provider run that starts counts as one execution, including a run stopped
+at its deadline. A Cargo admission refused before the provider starts does not
+count.
+
 Explicit budget objects require `version: 1`. Other versions are rejected on
 plan admission and readback; reading a plan never upgrades or rewrites it.
 Omitting the budget in an authored plan uses the current schedule default.
@@ -1887,7 +1891,7 @@ While a Cook attempt is still live, `status` and `diagnose` label the observatio
 
 A gate-passed candidate whose Cook driver is still alive but has not recorded a publication receipt or refusal is not `publication_not_attempted`: `status` and `diagnose` report it as running with `publication: queued` (or `in_progress` once finalization starts), and `recover` refuses while the driver holds the Cook. Only after the driver exits does an unpublished, gate-passed candidate read as `candidate_recoverable` with `agent_task.publication_not_attempted`.
 
-Terminal non-success status uses the current delivery/controller blocker, or, when none exists, the first non-success aggregate outcome's recorded `failure_classification` and first diagnostic. The existing `blocker.message` carries that cause and `blocker.reason` carries its matching next action (timeout/route retry, credential repair, or candidate recovery); no parallel reason record is written. Missing diagnostics are reported explicitly rather than presented as a failure cause. Status reads the record and its aggregate from the run's single SQLite row; there is no separate run-directory aggregate file.
+Terminal non-success status uses the current delivery/controller blocker, or, when none exists, the first non-success aggregate outcome's recorded `failure_classification` and first diagnostic. The existing `blocker.message` carries that cause and `blocker.reason` carries its matching next action (timeout/route retry, credential repair, or candidate recovery); no parallel reason record is written. When gates rejected the candidate, `blocker.message` names the failed gate and, once the Cook has ended, why no attempt follows; an incomplete reason from the agent's review form is kept in `blocker.details.incomplete_reason`. Missing diagnostics are reported explicitly rather than presented as a failure cause. Status reads the record and its aggregate from the run's single SQLite row; there is no separate run-directory aggregate file.
 
 A controller publication receipt proving `review_ready`, `draft_published` or `succeeded_partial` takes precedence over older terminal or promotion snapshots. Status reports success, the publication state and PR URL (number when no URL was recorded), with no stale failure blocker.
 
