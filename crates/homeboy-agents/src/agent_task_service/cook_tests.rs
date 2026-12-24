@@ -12241,6 +12241,10 @@ fn replacement_gate_fence(run_id: &str) -> serde_json::Value {
         )
 }
 
+/// A gate whose declaration is broken: its command refuses its own arguments,
+/// so no candidate can pass it.
+const INVALID_GATE: &str = "echo 'error: unexpected argument' >&2; exit 2";
+
 /// A candidate whose original gates failed, before any replacement gates run.
 fn with_corrected_gate_failure(lab: bool, test: impl FnOnce(CookRequest, PathBuf)) {
     homeboy_core::test_support::with_isolated_home(|_| {
@@ -12254,9 +12258,7 @@ fn with_corrected_gate_failure(lab: bool, test: impl FnOnce(CookRequest, PathBuf
         ] {
             homeboy_test_support::git::run(&target, &args);
         }
-        std::fs::write(target.join("Cargo.toml"), "[package]\nname = \"corrected-gate-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n").unwrap();
-        std::fs::write(target.join(".gitignore"), "target/\nCargo.lock\n").unwrap();
-        std::fs::write(target.join("lib.rs"), "#[cfg(test)] mod tests { #[test] fn provider_one() {} #[test] fn provider_two() {} }\n").unwrap();
+        std::fs::write(target.join(".gitignore"), "target/\n").unwrap();
         std::fs::write(target.join("tracked.txt"), "base\n").unwrap();
         for args in [
             vec!["add", "."],
@@ -12265,19 +12267,19 @@ fn with_corrected_gate_failure(lab: bool, test: impl FnOnce(CookRequest, PathBuf
         ] {
             homeboy_test_support::git::run(&target, &args);
         }
-        let invalid = "cargo test -p corrected-gate-fixture missing_provider";
         homeboy_test_support::git::run(
             &target,
             &["remote", "add", "origin", &target.to_string_lossy()],
         );
-        let invalid_gate = crate::agent_task_gate::run_gate_command(&target, 0, invalid).unwrap();
+        let invalid_gate =
+            crate::agent_task_gate::run_gate_command(&target, 0, INVALID_GATE).unwrap();
         assert_eq!(
             invalid_gate
                 .failure_evidence
                 .as_ref()
                 .unwrap()
                 .classification,
-            crate::agent_task_gate::AgentTaskGateFailureClassification::ZeroTestsSelected
+            crate::agent_task_gate::AgentTaskGateFailureClassification::GateDeclaration
         );
         std::fs::write(target.join("tracked.txt"), "promoted\n").unwrap();
         let mut options = batch_cook_options(
@@ -12291,7 +12293,7 @@ fn with_corrected_gate_failure(lab: bool, test: impl FnOnce(CookRequest, PathBuf
         options.workspace.source_worktree_path = Some(target.clone());
         options.finalization.head = Some("fix/8058".to_string());
         options.finalization.no_finalize = false;
-        options.gates.verify = vec![invalid.to_string()];
+        options.gates.verify = vec![INVALID_GATE.to_string()];
         persist_initial_recipe(&options).unwrap();
         record_tracked_promotion_continuation(&options, &target);
         let run_id = &options.identity.initial_run_id;
@@ -13198,15 +13200,17 @@ fn live_gate_owner_refuses_regate_and_plans_no_recovery() {
 fn recover_selects_regate_only_for_unjudged_complete_candidates() {
     use crate::agent_task_gate::AgentTaskGateStatus as Gate;
     use crate::agent_task_service::{CookRecoveryRequest, CookRecoveryStep};
-    for (status, expected) in [
-        (Gate::Unavailable, CookRecoveryStep::Regate),
-        (Gate::Deferred, CookRecoveryStep::Regate),
-        (Gate::Skipped, CookRecoveryStep::Regate),
-        (Gate::Failed, CookRecoveryStep::Continue { rearm: false }),
-    ] {
-        with_corrected_gate_failure(false, |options, _| {
-            let run = &options.identity.initial_run_id;
-            let store = test_lifecycle_store();
+    with_corrected_gate_failure(false, |options, _| {
+        let run = &options.identity.initial_run_id;
+        let store = test_lifecycle_store();
+        // Planning and preflight only read, so each status is recorded over
+        // the last one on the same candidate.
+        for (status, expected) in [
+            (Gate::Unavailable, CookRecoveryStep::Regate),
+            (Gate::Deferred, CookRecoveryStep::Regate),
+            (Gate::Skipped, CookRecoveryStep::Regate),
+            (Gate::Failed, CookRecoveryStep::Continue { rearm: false }),
+        ] {
             let mut promotion = persisted_promotion_for_attempt(run).unwrap().unwrap();
             promotion.deterministic_gates[0].status = status;
             promotion.normalize_gate_outcome();
@@ -13221,14 +13225,15 @@ fn recover_selects_regate_only_for_unjudged_complete_candidates() {
                 &plan.status,
             )
             .unwrap();
-            assert_eq!(context.recovery_step, Some(expected.clone()));
+            assert_eq!(context.recovery_step, Some(expected.clone()), "{status:?}");
             if expected == CookRecoveryStep::Regate {
-                assert!(context
-                    .next_actions
-                    .iter()
-                    .any(|action| action.action == "regate"));
-            }
-            if expected == CookRecoveryStep::Regate {
+                assert!(
+                    context
+                        .next_actions
+                        .iter()
+                        .any(|action| action.action == "regate"),
+                    "{status:?}"
+                );
                 let (report, exit) = crate::agent_task_service::recover_cook(
                     run,
                     CookRecoveryRequest {
@@ -13238,11 +13243,11 @@ fn recover_selects_regate_only_for_unjudged_complete_candidates() {
                     &ReplacementOnlyRecoveryPerformer,
                 )
                 .unwrap();
-                assert_eq!(exit, 0);
-                assert_eq!(report.step, CookRecoveryStep::Regate);
+                assert_eq!(exit, 0, "{status:?}");
+                assert_eq!(report.step, CookRecoveryStep::Regate, "{status:?}");
             }
-        });
-    }
+        }
+    });
 }
 
 /// #19788: a recovery step that reproduces the identical deterministic gate
@@ -14485,87 +14490,6 @@ fn deferred_recovery_supervises_declared_gate_and_persists_unavailability() {
     });
 }
 
-/// #18554 / #17958: a gate that supervision stops (here: silent and idle past
-/// its no-progress window) is re-gated on the same candidate, and a
-/// repeated stop ends the Cook terminal as unavailable verification with a
-/// re-gate next step: never `gate_failed`, never parked in `running`.
-#[cfg(unix)]
-#[test]
-fn supervision_stopped_gate_is_regated_once_and_ends_as_unavailable_verification() {
-    with_corrected_gate_failure(false, |mut options, _| {
-        let run_id = options.identity.initial_run_id.clone();
-        persist_deferred_fixture(&run_id);
-        let runs = tempfile::tempdir().unwrap();
-        let ledger = runs.path().join("runs");
-        // The machine-local ledger path travels as gate env so the visible
-        // gate stays reviewer-safe.
-        options
-            .gates
-            .gate_environment
-            .variables
-            .insert("GATE_RUN_LEDGER".to_string(), ledger.display().to_string());
-        options.gates.verify = vec!["pwd -P >> \"$GATE_RUN_LEDGER\"; exec sleep 30".to_string()];
-        options.gates.gate_timeout_seconds = 30;
-        options.gates.gate_no_progress_timeout_seconds = 1;
-        let recipes = CookRecipeStore::from_current_data_root().unwrap();
-        let mut recipe = recipes.load_recipe(&options.identity.cook_id).unwrap();
-        recipe.gate_policy = serde_json::to_value(&options.gates).unwrap();
-        recipes.persist_recipe(&recipe).unwrap();
-        let store = test_lifecycle_store();
-        let recipe_store = CookRecipeStore::from_current_data_root().unwrap();
-        let runtime = CookRuntime::with_finalizer(
-            Arc::new(UnusedExecutor),
-            &recipe_store,
-            &store,
-            |_, _, _, _| panic!("a supervision-stopped gate must not publish"),
-            &noop_cook_progress_observer,
-        );
-        let result =
-            CookService::run(options, runtime.replay_keeping_recorded_transport()).unwrap();
-        assert_eq!(
-            result.value.status.as_str(),
-            "gate_environment_unavailable",
-            "{:#?}",
-            result.value
-        );
-        assert_ne!(result.exit_code, 0);
-        let record = store.read_record(&run_id).unwrap();
-        assert!(record.state().is_terminal());
-        let promotion = persisted_promotion_for_attempt_in_store(&store, &run_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            promotion.status,
-            AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable)
-        );
-        let gate = &promotion.deterministic_gates[0];
-        assert_eq!(
-            gate.status,
-            crate::agent_task_gate::AgentTaskGateStatus::Unavailable
-        );
-        assert_eq!(
-            gate.termination,
-            crate::agent_task_gate::AgentTaskGateTermination::NoProgress
-        );
-        // The Cook re-gates the unavailable candidate a bounded number of
-        // times, one gate run per promotion (#19693). Base gates run lazily
-        // (#20058): an unavailable candidate gate is not a failure to
-        // classify, so the base checkout never runs it.
-        let ledger = std::fs::read_to_string(&ledger).unwrap();
-        let mut runs = std::collections::BTreeMap::<&str, usize>::new();
-        for dir in ledger.lines() {
-            *runs.entry(dir).or_default() += 1;
-        }
-        let mut counts: Vec<_> = runs.values().copied().collect();
-        counts.sort_unstable();
-        let candidate_runs = 1 + super::GATE_UNAVAILABLE_REGATES as usize;
-        assert_eq!(counts, [candidate_runs], "{ledger}");
-        let reason = result.value.stop_reason.as_deref().unwrap_or_default();
-        assert!(reason.contains("gate infrastructure timeout"), "{reason}");
-        assert!(reason.contains("homeboy agent-task recover"), "{reason}");
-    });
-}
-
 /// Publishes a regated candidate through the real recovery publication path
 /// against a captured forge, optionally into an already-open pull request.
 struct RegatePublishRecoveryPerformer {
@@ -14662,7 +14586,6 @@ fn assert_unavailable_gate_recovery(case: &str, unavailable_runs: usize, follow_
         variables.insert("GATE_RUN_LEDGER".into(), ledger.display().to_string());
         variables.insert("GATE_UNAVAILABLE_RUNS".into(), unavailable_runs.to_string());
         options.gates.verify = vec![concat!(
-                "test \"$(cat tracked.txt)\" = promoted || exit 0; ",
                 "echo run >> \"$GATE_RUN_LEDGER\"; ",
                 "test \"$(wc -l < \"$GATE_RUN_LEDGER\")\" -gt \"$GATE_UNAVAILABLE_RUNS\" || exec sleep 30"
             )
@@ -14768,7 +14691,8 @@ fn assert_unavailable_gate_recovery(case: &str, unavailable_runs: usize, follow_
         let gate_runs = || std::fs::read_to_string(&ledger).unwrap().lines().count();
         let feedback_state = || feedback_store.list(&cook_id).unwrap()[0].state.clone();
         // Each promotion runs the stalled gate once: the Cook owns the
-        // re-gate, so the gate does not also re-run itself (#19693).
+        // re-gate, so the gate does not also re-run itself (#19693), and
+        // no base checkout runs it either (#20058).
         let passes = unavailable_runs <= regates;
         let promotions = if passes {
             unavailable_runs + 1
@@ -14797,6 +14721,30 @@ fn assert_unavailable_gate_recovery(case: &str, unavailable_runs: usize, follow_
         assert!(
             reason.contains("homeboy agent-task recover"),
             "{case}: {reason}"
+        );
+        assert!(
+            reason.contains("gate infrastructure timeout"),
+            "{case}: {reason}"
+        );
+        assert_ne!(report.exit_code, 0, "{case}");
+        assert!(
+            store.read_record(&run_id).unwrap().state().is_terminal(),
+            "{case}"
+        );
+        let stopped = persisted_promotion_for_attempt(&run_id).unwrap().unwrap();
+        assert_eq!(
+            stopped.status,
+            AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable),
+            "{case}"
+        );
+        let gate = &stopped.deterministic_gates[0];
+        assert_eq!(
+            (gate.status, gate.termination),
+            (
+                crate::agent_task_gate::AgentTaskGateStatus::Unavailable,
+                crate::agent_task_gate::AgentTaskGateTermination::NoProgress
+            ),
+            "{case}"
         );
         assert_eq!(
             feedback_state(),
@@ -14954,18 +14902,24 @@ fn missing_playwright_browser_blocks_cook_without_another_agent_attempt() {
     });
 }
 
-/// #18556: a candidate whose gate supervision killed for no progress plans
-/// `regate` on a plain `recover`. `recover --regate` with the no-progress
-/// window disabled re-runs the same silent gate to green and publishes the
-/// candidate without a provider attempt; the budget override is recorded as
-/// operator authority on the replacement proof.
+/// #18556: `recover --regate` with the no-progress window disabled runs the
+/// recorded silent gate, which outlasts its declared window, to green and
+/// publishes the candidate without a provider attempt; the budget override is
+/// recorded as operator authority on the replacement proof.
+/// `assert_unavailable_gate_recovery` covers the kill that leads here.
 #[cfg(unix)]
 #[test]
-fn no_progress_killed_candidate_regates_under_operator_budget_and_publishes() {
+fn unavailable_candidate_regates_under_operator_no_progress_budget_and_publishes() {
     with_corrected_gate_failure(false, |mut options, _| {
         let cook_id = options.identity.cook_id.clone();
         let run_id = options.identity.initial_run_id.clone();
         persist_deferred_fixture(&run_id);
+        let mut stopped = persisted_promotion_for_attempt(&run_id).unwrap().unwrap();
+        stopped.deterministic_gates[0].termination =
+            crate::agent_task_gate::AgentTaskGateTermination::NoProgress;
+        test_lifecycle_store()
+            .record_promotion(&run_id, serde_json::to_value(stopped).unwrap())
+            .unwrap();
         let runs = tempfile::tempdir().unwrap();
         let ledger = runs.path().join("runs");
         // The machine-local ledger path travels as gate env so the visible
@@ -14986,25 +14940,6 @@ fn no_progress_killed_candidate_regates_under_operator_budget_and_publishes() {
         let mut recipe = recipes.load_recipe(&cook_id).unwrap();
         recipe.gate_policy = serde_json::to_value(&options.gates).unwrap();
         recipes.persist_recipe(&recipe).unwrap();
-        let store = test_lifecycle_store();
-        let recipe_store = CookRecipeStore::from_current_data_root().unwrap();
-        let runtime = CookRuntime::with_finalizer(
-            Arc::new(UnusedExecutor),
-            &recipe_store,
-            &store,
-            |_, _, _, _| panic!("a supervision-stopped gate must not publish"),
-            &noop_cook_progress_observer,
-        );
-        let result =
-            CookService::run(options, runtime.replay_keeping_recorded_transport()).unwrap();
-        assert_eq!(
-            result.value.status.as_str(),
-            "gate_environment_unavailable",
-            "{:#?}",
-            result.value
-        );
-        let gate_runs = || std::fs::read_to_string(&ledger).unwrap().lines().count();
-        let killed_runs = gate_runs();
 
         let plan = crate::agent_task_service::plan_cook_recovery(&run_id).unwrap();
         assert_eq!(
@@ -15039,7 +14974,7 @@ fn no_progress_killed_candidate_regates_under_operator_budget_and_publishes() {
                 .gate_no_progress_timeout_seconds,
             Some(0)
         );
-        assert!(gate_runs() > killed_runs, "the regate ran the gate again");
+        assert_eq!(std::fs::read_to_string(&ledger).unwrap().lines().count(), 1);
         let promotion = persisted_promotion_for_attempt(&run_id).unwrap().unwrap();
         assert!(promotion.finalization_eligible(), "{promotion:#?}");
         assert_eq!(
@@ -15282,9 +15217,7 @@ fn corrected_gate_guided_continuation_publishes_without_provider_redispatch_and_
         assert!(backend
             .body
             .contains("test \"$(cat tracked.txt)\" = promoted"));
-        assert!(!backend
-            .body
-            .contains("cargo test -p corrected-gate-fixture missing_provider"));
+        assert!(!backend.body.contains(INVALID_GATE));
     });
 }
 
