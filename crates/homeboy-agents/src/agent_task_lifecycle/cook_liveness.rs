@@ -130,10 +130,7 @@ pub fn cook_live_phase_at(
     if continuation_owner.is_none() && promotion.is_none() && !state.phase.is_in_flight() {
         return None;
     }
-    let cook = record
-        .metadata
-        .get("cook_progress")
-        .filter(|progress| progress.is_object());
+    let cook = record.cook_progress();
     if promotion.is_none()
         && cook.is_none()
         && continuation_owner.is_none()
@@ -147,12 +144,15 @@ pub fn cook_live_phase_at(
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
     };
-    let phase_text = |promotion_value, key: &str| match promotion {
+    let phase_text = |promotion_value, cook_value| match promotion {
         Some(_) => text(promotion_value),
-        None => text(cook.and_then(|p| p[key].as_str())),
+        None => text(cook_value),
     };
-    let raw_phase = phase_text(promotion.map(|p| p.phase.as_str()), "phase")
-        .unwrap_or_else(|| "continuing".into());
+    let raw_phase = phase_text(
+        promotion.map(|p| p.phase.as_str()),
+        cook.map(|p| p.phase.as_str()),
+    )
+    .unwrap_or_else(|| "continuing".into());
     let phase = match (promotion.is_some(), raw_phase.as_str()) {
         (false, _) if driver.is_some() => "waiting_for_cook_driver".to_string(),
         (true, "gate") => "gating".to_string(),
@@ -168,7 +168,7 @@ pub fn cook_live_phase_at(
     let gate_total = position.map(|p| p.total as u64);
     let phase_started_at = phase_text(
         promotion.and_then(|p| p.phase_started_at.as_deref()),
-        "phase_started_at",
+        cook.and_then(|p| p.phase_started_at.as_deref()),
     );
     // Claiming advances the record timestamp before promotion can report
     // progress, including while reconstructing the attempt request.
@@ -184,13 +184,16 @@ pub fn cook_live_phase_at(
         .map(|started| execution_clock.elapsed_seconds(started, now));
     let last_progress_at = [
         text(promotion.and_then(|p| p.updated_at.as_deref())),
-        text(cook.and_then(|p| p["updated_at"].as_str())),
+        text(cook.and_then(|p| Some(p.updated_at.as_str()))),
         claim_progress.filter(|_| promotion.is_none()).cloned(),
     ]
     .into_iter()
     .flatten()
     .max_by_key(|at| parse(at));
-    let last_progress = phase_text(promotion.and_then(|p| p.detail.as_deref()), "detail");
+    let last_progress = phase_text(
+        promotion.and_then(|p| p.detail.as_deref()),
+        cook.and_then(|p| p.detail.as_deref()),
+    );
     let owner = record
         .run_owner(RunOwnerRole::Promotion)
         .or_else(|| record.run_owner(RunOwnerRole::Runner));

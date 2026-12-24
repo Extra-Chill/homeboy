@@ -481,10 +481,10 @@ fn render_local_capacity(lines: &mut Vec<String>, local: &Value) {
         return;
     }
     let pressure = &local["pressure"];
-    let load = pressure["load_average_1m"]
+    let load = pressure["cpu_demand"]
         .as_f64()
-        .map(|load| format!("load {load:.2} of {}", pressure["max_load"]))
-        .unwrap_or_else(|| "load unknown".to_string());
+        .map(|load| format!("CPU demand {load:.2} of {}", pressure["max_load"]))
+        .unwrap_or_else(|| "CPU demand unknown".to_string());
     lines.push(format!("Local: pressure: {load}"));
     for kind in ["agents", "gates"] {
         let slots = &local[kind];
@@ -1338,7 +1338,7 @@ fn local_capacity_admission_summary_exposes_queue_and_holders() {
         "available": true,
         "agents": {"active_slots": 1, "free_slots": 7, "slot_limit": 8},
         "gates": {"active_slots": 1, "free_slots": 0, "slot_limit": 1},
-        "pressure": {"load_average_1m": 2.5, "max_load": 8.0, "blocked": false},
+        "pressure": {"cpu_demand": 2.5, "max_load": 8.0, "blocked": false},
         "holders": [
             {"owner": "cook-a", "cook_id": "cook-a", "kind": "gate", "gate": "gate-1", "elapsed_seconds": 50},
             {"owner": "cook-c", "cook_id": "cook-c", "kind": "agent", "gate": "provider", "elapsed_seconds": 90}],
@@ -1348,7 +1348,7 @@ fn local_capacity_admission_summary_exposes_queue_and_holders() {
     let capacity = serde_json::json!({"schema": "homeboy/agent-task-capacity/v1", "routes": [], "local_capacity": local});
     let summary = render_capacity_summary(&capacity).unwrap();
     for expected in [
-        "Local: pressure: load 2.50 of 8.0",
+        "Local: pressure: CPU demand 2.50 of 8.0",
         "Local agents: 1 active slots, 7 free slots (limit 8)",
         "Local gates: 1 active slots, 0 free slots (limit 1)",
     ] {
@@ -1380,20 +1380,20 @@ fn local_capacity_admission_summary_exposes_queue_and_holders() {
 #[test]
 fn local_pressure_hold_summary_names_the_winning_constraint() {
     let hold = serde_json::json!({"constraint": "pressure", "measured": 26.77, "threshold": 18.0,
-        "detail": "load 26.77 >= 18.00",
-        "clear_condition": "1-minute load average drops below 18.00, or all 1 running local gates finish",
+        "detail": "CPU demand 26.77 >= 18.00",
+        "clear_condition": "CPU demand drops below 18.00, or all 1 running local gates finish",
         "eta_seconds": 90, "recheck_seconds": 0.25});
     let local = serde_json::json!({
         "available": true,
         "agents": {"active_slots": 0, "free_slots": 0, "slot_limit": 8, "admissible": false, "hold": hold},
         "gates": {"active_slots": 1, "free_slots": 0, "slot_limit": 10, "admissible": false, "hold": hold},
-        "pressure": {"load_average_1m": 26.77, "max_load": 18.0, "blocked": true},
+        "pressure": {"cpu_demand": 26.77, "max_load": 18.0, "blocked": true},
         "holders": [{"cook_id": "cook-a", "gate": "gate-2", "elapsed_seconds": 30, "light": false}],
         "waiting": [{"cook_id": "cook-b", "queue_position": 1, "eta_seconds": 90, "priority": "normal", "light": false, "hold_detail": hold}]
     });
     let capacity = serde_json::json!({"schema": "homeboy/agent-task-capacity/v1", "routes": [], "local_capacity": local});
     let summary = render_capacity_summary(&capacity).unwrap();
-    let expected = "held by pressure: load 26.77 >= 18.00; clears when 1-minute load average drops below 18.00, or all 1 running local gates finish, ETA <= 90s; re-checked every 0.25s";
+    let expected = "held by pressure: CPU demand 26.77 >= 18.00; clears when CPU demand drops below 18.00, or all 1 running local gates finish, ETA <= 90s; re-checked every 0.25s";
     assert!(
         summary.contains("Local gates: 1 active slots, 0 free slots (limit 10)"),
         "{summary}"

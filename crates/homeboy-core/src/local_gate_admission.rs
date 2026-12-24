@@ -18,7 +18,8 @@
 //!
 //! Each gate reserves its [`GateWeight`] (#20171): running gates' reserved
 //! CPUs plus the candidate's must fit the host's CPUs, and light gates ride a
-//! lane that bypasses load and CPU weight holds but shares the gate slot limit.
+//! lane that bypasses CPU demand and weight holds but shares the gate slot limit.
+use crate::host_load::cpu_demand;
 use crate::lab_capacity::gate_weight::{light_lane_slots, GateWeight, GateWeightSource};
 use crate::lab_capacity::{
     admission_order, eta_upper_bound_seconds, owner_max_share_percent, owner_slot_cap, LabPriority,
@@ -37,16 +38,12 @@ use std::time::{Duration, Instant};
 pub const LOCAL_GATE_SLOTS_ENV: &str = "HOMEBOY_LOCAL_GATE_SLOTS";
 /// Positive slot limit for local Cook agents on this host.
 pub const LOCAL_AGENT_SLOTS_ENV: &str = "HOMEBOY_LOCAL_AGENT_SLOTS";
-/// Positive one-minute load at which agents and heavy local gates stop being
-/// admitted while other such work already holds a slot.
+/// Positive CPU demand ([`cpu_demand`]) at which agents and heavy local gates
+/// stop being admitted while other such work already holds a slot.
 pub const LOCAL_GATE_MAX_LOAD_ENV: &str = "HOMEBOY_LOCAL_GATE_MAX_LOAD";
 const REGISTRY_DIR: &str = "local-gate-admission";
 /// How often a queued request re-checks admission.
 const ADMISSION_POLL: Duration = Duration::from_millis(250);
-
-fn sample_load() -> Option<f64> {
-    crate::host_load::host_load_averages().map(|load| load[0])
-}
 
 /// What a queue entry runs; it selects the slot limit the entry draws from.
 /// Entries written before kinds were recorded load as gates, which keeps them
@@ -324,12 +321,15 @@ impl Registry {
 
     /// Read capacity and queue standing without acquiring or modifying a lease.
     pub fn snapshot(&self) -> serde_json::Value {
-        snapshot_for(self, sample_load())
+        snapshot_for(self, cpu_demand())
     }
 
     fn configured(root: PathBuf) -> Result<Self> {
         let cpus = crate::host_load::host_cpu_count();
-        let gate_limit = slot_limit(LOCAL_GATE_SLOTS_ENV, (cpus / 4).clamp(1, 4))?;
+        let gate_limit = slot_limit(
+            LOCAL_GATE_SLOTS_ENV,
+            crate::lab_capacity::cpu_share::default_cpu_shares(cpus),
+        )?;
         let agent_limit = slot_limit(LOCAL_AGENT_SLOTS_ENV, (cpus / 4).max(1))?;
         let max_load = std::env::var(LOCAL_GATE_MAX_LOAD_ENV)
             .ok()
@@ -423,7 +423,7 @@ impl Registry {
 
     fn pressure(&self, load: Option<f64>) -> serde_json::Value {
         serde_json::json!({
-            "load_average_1m": load,
+            "cpu_demand": load,
             "max_load": self.max_load,
             "blocked": load.is_some_and(|load| load >= self.max_load),
         })
@@ -445,17 +445,17 @@ impl Registry {
             "pressure" => {
                 let load = load.unwrap_or_default();
                 (
-                        serde_json::json!(load),
-                        serde_json::json!(self.max_load),
-                        format!("load {load:.2} >= {:.2}", self.max_load),
-                        format!(
-                            "1-minute load average drops below {:.2}, or all {} running local agents and heavy gates finish",
-                            self.max_load,
-                            held.heavy()
-                        ),
-                        // Every holder released admits the next gate under any load.
-                        eta_upper_bound_seconds(remaining, 1, 1),
-                    )
+                    serde_json::json!(load),
+                    serde_json::json!(self.max_load),
+                    format!("CPU demand {load:.2} >= {:.2}", self.max_load),
+                    format!(
+                        "CPU demand drops below {:.2}, or all {} running local agents and heavy gates finish",
+                        self.max_load,
+                        held.heavy()
+                    ),
+                    // Every holder released admits the next gate under any load.
+                    eta_upper_bound_seconds(remaining, 1, 1),
+                )
             }
             "light_lane" => (
                 serde_json::json!(held.light_gates),
@@ -601,7 +601,7 @@ impl LocalGatePermit {
 
     /// The same live wait evidence as capacity, selected by this permit's ticket.
     pub fn waiting(&self) -> serde_json::Value {
-        let load = sample_load();
+        let load = cpu_demand();
         let entries = live_entries(&self.registry.root);
         let queue = QueueView::new(&self.registry, &entries, load);
         let mut wait = self.standing(&queue);
@@ -673,13 +673,15 @@ impl LocalGatePermit {
     /// The CPUs this admitted gate is pinned to: its slot's disjoint share of
     /// the CPUs this process may use, so `nproc` inside the gate reports the
     /// share and aggregate gate parallelism stays within the slot budget.
-    /// `None` before admission or when the share would cover every CPU.
+    /// `None` before admission or when this process has no more CPUs than that.
     pub fn cpus(&self) -> Option<Vec<usize>> {
-        crate::lab_capacity::local_gate_cpu_slice(
-            &crate::lab_capacity::allowed_cpus(),
-            self.registry.gate_limit,
-            self.slot()?,
-        )
+        let slot = self.slot()?;
+        let allowed = crate::lab_capacity::allowed_cpus();
+        // An agent's own gate already runs inside the agent's CPU share.
+        if allowed.len() <= self.registry.cpus / self.registry.gate_limit {
+            return None;
+        }
+        crate::lab_capacity::local_gate_cpu_slice(&allowed, self.registry.gate_limit, slot)
     }
 
     /// Wait for admission. A caller may withdraw the still-queued gate before
@@ -696,7 +698,7 @@ impl LocalGatePermit {
             if cancelled() {
                 return Ok(ControlFlow::Continue(None));
             }
-            let load = sample_load();
+            let load = cpu_demand();
             if let Some(recheck) = &mut before_admission {
                 let redirect = recheck(self.queue_observation(load));
                 // Remote observations may take time; cancellation still wins.
@@ -1392,7 +1394,7 @@ mod tests {
         assert_eq!(hold["constraint"], "pressure");
         assert_eq!(hold["measured"], 26.77);
         assert_eq!(hold["threshold"], 4.0);
-        assert_eq!(hold["detail"], "load 26.77 >= 4.00");
+        assert_eq!(hold["detail"], "CPU demand 26.77 >= 4.00");
         assert!(hold["clear_condition"]
             .as_str()
             .unwrap()

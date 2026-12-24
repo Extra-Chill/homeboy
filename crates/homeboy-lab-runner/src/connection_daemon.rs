@@ -1062,11 +1062,9 @@ mod tests {
 
     #[test]
     fn unreachable_health_probe_is_bounded() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
-        let address = listener.local_addr().expect("address");
-        drop(listener);
+        let endpoint = crate::test_support::RefusedEndpoint::reserve();
         let daemon = RemoteDaemon {
-            address: address.to_string(),
+            address: endpoint.address().to_string(),
             pid: Some(7331),
             lease_id: Some("lease-live".to_string()),
             version: None,
@@ -1075,8 +1073,7 @@ mod tests {
         };
 
         let started = std::time::Instant::now();
-        let result =
-            probe_daemon_health_until_durable(&format!("http://{address}"), &daemon, None, None);
+        let result = probe_daemon_health_until_durable(&endpoint.url(), &daemon, None, None);
         assert!(matches!(
             result,
             Err(DaemonHealthProbeFailure::Unreachable { attempts, .. }) if attempts.len() == 4

@@ -693,7 +693,7 @@ fn human_summary_lists_blocking_checks_and_uses_first_error_remediation() {
             { "id": "lab_capacity", "status": "ok", "message": "Current Lab admission capacity" },
         ],
         "lab_capacity": { "runner_id": "homeboy-lab", "observation": { "capacity": {
-            "cpus": 16, "load_average_1m": 82.7, "concurrency_limit": 4, "effective_budget": 1,
+            "cpus": 16, "cpu_demand": 82.7, "concurrency_limit": 4, "effective_budget": 1,
             "active_slots_by_owner": { "cook-a": 1 },
         } } },
     });
@@ -710,13 +710,14 @@ fn human_summary_lists_blocking_checks_and_uses_first_error_remediation() {
     );
     assert!(!rendered.contains("lab_capacity:"), "{rendered}");
     assert!(
-        rendered
-            .contains("Pressure: cpu load over budget (load 82.7 vs 16 CPU(s), 1/1 slot(s) held)"),
+        rendered.contains(
+            "Pressure: CPU demand over budget (CPU demand 82.7 vs 16 CPU(s), 1/1 slot(s) held)"
+        ),
         "{rendered}"
     );
     assert!(rendered.contains("  Holders: cook-a (1)"), "{rendered}");
     assert!(
-        rendered.contains("  Clears when: 1m load falls below 15 or a holder releases its slot"),
+        rendered.contains("  Clears when: CPU demand falls to 16 or a holder releases its slot"),
         "{rendered}"
     );
     assert!(

@@ -2223,9 +2223,8 @@ fn older_build_live_job_completion_is_accepted_after_controller_upgrade() {
 
 #[test]
 fn daemon_polling_reloads_a_refreshed_session_endpoint() {
-    let unavailable = std::net::TcpListener::bind("127.0.0.1:0").expect("unavailable listener");
-    let stale_endpoint = format!("http://{}", unavailable.local_addr().expect("address"));
-    drop(unavailable);
+    let stopped = crate::test_support::RefusedEndpoint::reserve();
+    let stale_endpoint = stopped.url();
 
     let job = running_job();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("refreshed listener");
@@ -2292,16 +2291,10 @@ fn serve_one_job_poll(listener: std::net::TcpListener, job: Job) -> std::thread:
     })
 }
 
-fn closed_endpoint() -> String {
-    let unavailable = std::net::TcpListener::bind("127.0.0.1:0").expect("unavailable listener");
-    let endpoint = format!("http://{}", unavailable.local_addr().expect("address"));
-    drop(unavailable);
-    endpoint
-}
-
 #[test]
 fn daemon_polling_keeps_its_grace_window_when_a_reattach_cannot_reach_the_daemon_yet() {
-    let stale_endpoint = closed_endpoint();
+    let stopped = crate::test_support::RefusedEndpoint::reserve();
+    let stale_endpoint = stopped.url();
     let job = running_job();
     let job_id = job.id.to_string();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("refreshed listener");
@@ -2335,7 +2328,8 @@ fn daemon_polling_keeps_its_grace_window_when_a_reattach_cannot_reach_the_daemon
 
 #[test]
 fn daemon_polling_keeps_its_grace_window_when_a_reattach_waits_out_a_contended_runner_state_lock() {
-    let stale_endpoint = closed_endpoint();
+    let stopped = crate::test_support::RefusedEndpoint::reserve();
+    let stale_endpoint = stopped.url();
     let job = running_job();
     let job_id = job.id.to_string();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("refreshed listener");
@@ -2397,7 +2391,8 @@ fn daemon_polling_retries_a_request_the_daemon_dropped_without_responding() {
 
 #[test]
 fn daemon_polling_returns_an_authoritative_reattach_refusal_immediately() {
-    let stale_endpoint = closed_endpoint();
+    let stopped = crate::test_support::RefusedEndpoint::reserve();
+    let stale_endpoint = stopped.url();
     let job_id = running_job().id.to_string();
     let client = Client::builder().no_proxy().build().expect("client");
     let reloads = std::sync::atomic::AtomicUsize::new(0);

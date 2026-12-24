@@ -47,6 +47,9 @@
 //! keep the sampled process-tree guard and step jobs keep their process-tree
 //! stop.
 
+mod cpu_demand;
+pub use cpu_demand::cpu_demand;
+
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -95,10 +98,14 @@ fn delegated(cell: &OnceLock<Result<PathBuf, String>>) -> Option<&Path> {
     cell.get()?.as_deref().ok()
 }
 
-fn delegate(jobs_memory_max: u64) -> Result<PathBuf, String> {
-    let unit = std::env::var(JOB_TREE_UNIT_ENV)
+fn job_tree_unit() -> Option<String> {
+    std::env::var(JOB_TREE_UNIT_ENV)
         .ok()
         .filter(|unit| unit.ends_with(".service") && !unit.contains('/'))
+}
+
+fn delegate(jobs_memory_max: u64) -> Result<PathBuf, String> {
+    let unit = job_tree_unit()
         .ok_or_else(|| format!("{JOB_TREE_UNIT_ENV} does not name a job tree unit"))?;
     let own = own_cgroup_dir()
         .ok_or("cgroup v2 is not mounted or this process's cgroup is unreadable")?;
@@ -756,6 +763,11 @@ fn cpu_grant(dir: &Path, nr_throttled: Option<u64>, throttled_usec: Option<u64>)
         nr_throttled,
         throttled_usec,
     }
+}
+
+/// CPUs the job this process runs in was granted with `--cpus`.
+pub fn own_cpu_grant() -> Option<usize> {
+    quota_cpus(&own_cgroup_dir()?).map(|cpus| cpus as usize)
 }
 
 fn quota_cpus(dir: &Path) -> Option<u64> {

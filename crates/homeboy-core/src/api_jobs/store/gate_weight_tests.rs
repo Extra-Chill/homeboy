@@ -94,7 +94,7 @@ fn unseen_gates_reserve_the_default_weight_and_wait_by_priority_then_arrival() {
     crate::test_support::with_isolated_home(|home| {
         std::env::set_var(
             crate::lab_capacity::GATE_HOST_SAMPLE_ENV,
-            r#"{"cpus":32,"load_average_1m":4.0}"#,
+            r#"{"cpus":32,"cpu_demand":4.0}"#,
         );
         let store = JobStore::open_without_reconciliation(
             home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
@@ -157,17 +157,17 @@ fn unseen_gates_reserve_the_default_weight_and_wait_by_priority_then_arrival() {
         assert_eq!(admitted(&store), gates[1..11].to_vec());
         assert_eq!(reason(&store, gates[11]), "gate_cpu_weight");
 
-        // Measured load above the CPU count holds a gate that would fit.
+        // CPU demand above the CPU count holds a gate that would fit.
         store.fail(gates[1], "gate finished").unwrap();
         std::env::set_var(
             crate::lab_capacity::GATE_HOST_SAMPLE_ENV,
-            r#"{"cpus":32,"load_average_1m":166.0}"#,
+            r#"{"cpus":32,"cpu_demand":166.0}"#,
         );
         assert!(!admit(&store, gates[11]));
         assert_eq!(reason(&store, gates[11]), "gate_load");
         std::env::set_var(
             crate::lab_capacity::GATE_HOST_SAMPLE_ENV,
-            r#"{"cpus":32,"load_average_1m":20.0}"#,
+            r#"{"cpus":32,"cpu_demand":20.0}"#,
         );
         assert!(admit(&store, gates[11]));
 
@@ -240,14 +240,14 @@ fn lab_capacity_gate_weight_light_gate_admits_beside_heavy_gates_up_to_its_cap()
         // Four heavy gates fill the runner's 32 CPUs, then the host runs hot.
         std::env::set_var(
             crate::lab_capacity::GATE_HOST_SAMPLE_ENV,
-            r#"{"cpus":32,"load_average_1m":4.0}"#,
+            r#"{"cpus":32,"cpu_demand":4.0}"#,
         );
         for id in &heavy[..4] {
             assert!(admit(&store, *id));
         }
         std::env::set_var(
             crate::lab_capacity::GATE_HOST_SAMPLE_ENV,
-            r#"{"cpus":32,"load_average_1m":166.0}"#,
+            r#"{"cpus":32,"cpu_demand":166.0}"#,
         );
         assert!(!admit(&store, heavy[4]));
         assert_eq!(reason(&store, heavy[4]), "gate_cpu_weight");
@@ -268,6 +268,7 @@ fn lab_capacity_gate_weight_light_gate_admits_beside_heavy_gates_up_to_its_cap()
             true
         );
         let capacity = store.gate_capacity()["cpu_weight"].clone();
+        assert_eq!(capacity["cpu_demand"], 166.0, "the value that held above");
         assert_eq!(capacity["reserved"], 32, "light gates hold no heavy weight");
         assert_eq!(capacity["light_lane"]["active"], 2);
         assert_eq!(capacity["light_lane"]["slots"], 2);

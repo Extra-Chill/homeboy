@@ -358,7 +358,7 @@ fn resume_turn(
         command.arg("--no-tools");
     }
     // The confirming turn runs tools, so the turn owns its whole process tree.
-    let Ok(containment) = AgentTaskProcessContainment::prepare(&mut command) else {
+    let Ok(containment) = AgentTaskProcessContainment::prepare_agent(&mut command) else {
         return false;
     };
     let Ok(child) = command

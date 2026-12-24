@@ -1432,15 +1432,16 @@ mod tests {
                 "harvest_context": {},
             }))
             .expect("recipe");
-        let evidence = workspace::prepare_gate_guided_attempt_workspace(
-            &recipe,
-            &request,
-            dir.path(),
-            "cook-1-attempt-2",
-        )
-        .unwrap()
-        .expect("the reset destination is moved onto the candidate");
-        assert_eq!(evidence["candidate"], candidate_sha.as_str());
+        assert!(
+            workspace::prepare_gate_guided_attempt_workspace(
+                &recipe,
+                &request,
+                dir.path(),
+                "cook-1-attempt-2",
+            )
+            .unwrap(),
+            "the reset destination is moved onto the candidate"
+        );
         // HEAD stays the Cook base; the candidate is the working tree's change.
         assert_eq!(git(&["rev-parse", "HEAD"]), base);
         assert_eq!(
@@ -1454,27 +1455,27 @@ mod tests {
             "tracked changes are measured against the Cook base"
         );
         // Re-preparing a workspace that already holds the candidate is a no-op.
-        assert!(workspace::prepare_gate_guided_attempt_workspace(
+        assert!(!workspace::prepare_gate_guided_attempt_workspace(
             &recipe,
             &request,
             dir.path(),
             "cook-1-attempt-2b",
         )
-        .unwrap()
-        .is_none());
+        .unwrap());
 
         // A fresh (not gate-guided) retry keeps the #16292 reset to the base.
-        assert!(workspace::prepare_gate_guided_attempt_workspace(
+        assert!(!workspace::prepare_gate_guided_attempt_workspace(
             &recipe,
             &source_request(),
             dir.path(),
             "cook-1-attempt-3",
         )
-        .unwrap()
-        .is_none());
-        workspace::reset_attempt_workspace_to_base(dir.path(), &base, "cook-1-attempt-3")
-            .unwrap()
-            .expect("a fresh retry resets the candidate away");
+        .unwrap());
+        assert!(
+            workspace::reset_attempt_workspace_to_base(dir.path(), &base, "cook-1-attempt-3")
+                .unwrap(),
+            "a fresh retry resets the candidate away"
+        );
         workspace::assert_attempt_workspace_at_base(dir.path(), &base).unwrap();
         assert!(!dir.path().join("Capture.php").exists());
     }

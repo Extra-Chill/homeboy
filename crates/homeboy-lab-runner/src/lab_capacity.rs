@@ -117,7 +117,7 @@ mod tests {
     fn capacity_and_queue_share_configured_budget_despite_self_load() {
         for (limit, expected) in [(Some(24), 24), (None, 32)] {
             let mut snapshot = json!({
-                "capacity": {"cpus": 32, "load_average_1m": 80.0, "effective_budget": 1},
+                "capacity": {"cpus": 32, "cpu_demand": 80.0, "effective_budget": 1},
                 "step_queue": {"effective_budget": 9, "owner_max_share_percent": 50,
                     "holders": [], "waiting": []}
             });

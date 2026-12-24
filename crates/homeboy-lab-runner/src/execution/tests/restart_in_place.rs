@@ -295,6 +295,8 @@ struct RestartFixture {
     systemctl_log: PathBuf,
     lease_file: PathBuf,
     previous: crate::RunnerSession,
+    /// Where `previous` points: the stopped daemon, dead for the whole test.
+    _stale_endpoint: crate::test_support::RefusedEndpoint,
     job_id: String,
 }
 
@@ -402,9 +404,8 @@ fn connected_runner_with_re_adoptable_job(
     )
     .expect("enable local runner");
 
-    let stale_endpoint = std::net::TcpListener::bind("127.0.0.1:0").expect("stale endpoint");
-    let stale_address = stale_endpoint.local_addr().expect("stale address");
-    drop(stale_endpoint);
+    let stale_endpoint = crate::test_support::RefusedEndpoint::reserve();
+    let stale_address = stale_endpoint.address();
     let controller_id = crate::connection::controller_id();
     let previous = crate::RunnerSession {
         runner_id: RUNNER.to_string(),
@@ -415,7 +416,7 @@ fn connected_runner_with_re_adoptable_job(
         broker_url: None,
         remote_daemon_address: Some(stale_address.to_string()),
         local_port: Some(stale_address.port()),
-        local_url: Some(format!("http://{stale_address}")),
+        local_url: Some(stale_endpoint.url()),
         tunnel_pid: None,
         tunnel_process_start_identity: None,
         proxy_forward: None,
@@ -456,6 +457,7 @@ fn connected_runner_with_re_adoptable_job(
         systemctl_log,
         lease_file,
         previous,
+        _stale_endpoint: stale_endpoint,
         job_id,
     }
 }

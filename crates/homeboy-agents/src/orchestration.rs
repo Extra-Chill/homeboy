@@ -3838,12 +3838,7 @@ impl CancellationAttempt {
                     record
                         .promotion_progress()
                         .map(|progress| progress.phase.as_str())
-                        .or_else(|| {
-                            record
-                                .metadata
-                                .pointer("/cook_progress/phase")
-                                .and_then(Value::as_str)
-                        })
+                        .or_else(|| record.cook_progress_phase())
                         .map(str::to_owned)
                 });
         let gate_job = record
@@ -5348,14 +5343,12 @@ pub(crate) fn phase(record: &AgentTaskRunRecord) -> Option<String> {
         if let Some(progress) = record.promotion_progress() {
             return Some(bounded(&progress.phase, STATE_BOUND));
         }
-        if record.metadata["cook_progress"]["phase"] == "provider_execution" {
+        if record.cook_progress_phase() == Some("provider_execution") {
             return Some("provider_execution".to_string());
         }
     }
     record
-        .metadata
-        .pointer("/cook_progress/phase")
-        .and_then(|value| value.as_str())
+        .cook_progress_phase()
         .filter(|value| !value.trim().is_empty())
         .map(|value| bounded(value, STATE_BOUND))
         .or_else(|| {
@@ -6126,10 +6119,8 @@ fn heartbeat_at(record: &AgentTaskRunRecord) -> Option<String> {
         })
         .or_else(|| {
             record
-                .metadata
-                .pointer("/cook_progress/updated_at")
-                .and_then(Value::as_str)
-                .map(str::to_string)
+                .cook_progress()
+                .map(|progress| progress.updated_at.clone())
         })
         .or_else(|| {
             record
@@ -7498,8 +7489,10 @@ mod tests {
                 "backend": "claude",
                 "provider_run_id": "sess-1"
             }],
+            "cook_progress": { "current": {
+                "phase": "terminal", "updated_at": "2026-01-01T00:01:00Z"
+            }},
             "metadata": {
-                "cook_progress": { "phase": "terminal" },
                 "controller_runtime": {
                     "originating": { "build_identity": "homeboy 0.1.0+test" }
                 },
@@ -7862,7 +7855,7 @@ mod tests {
         let mut active = record.clone();
         record.set_state_for_test(RunExecutionState::Failed);
         record.runner_phase_for_test().phase = Some("in_flight".into());
-        record.metadata["cook_progress"] = json!({"phase": "in_flight"});
+        record.cook_progress_for_test().phase = "in_flight".into();
         record.runner_phase_for_test().pre_execution_failure = Some(json!({
             "phase": "lab_staging_controller",
             "error_code": "checkpoint.stage_intent",
@@ -7877,7 +7870,7 @@ mod tests {
         assert_eq!(blocker.message, "checkpoint.stage_intent failed closed");
 
         active.set_state_for_test(RunExecutionState::Running);
-        active.metadata["cook_progress"] = json!({"phase": "in_flight"});
+        active.cook_progress_for_test().phase = "in_flight".into();
         let resource = project_record(&active, None, None).expect("project staging attempt");
         assert_eq!(resource.phase.as_deref(), Some("in_flight"));
     }
@@ -7893,10 +7886,10 @@ mod tests {
             "updated_at": chrono::Utc::now().to_rfc3339(),
             "plan_path": "/plan",
             "runner_phase": {"phase": "source_materialization"},
-            "metadata": {
-                "runner_id": "selected-lab",
-                "cook_progress": {"phase": "provider_start", "updated_at": "1970-01-01T00:00:01Z"}
-            }
+            "cook_progress": {"current": {
+                "phase": "provider_start", "updated_at": "1970-01-01T00:00:01Z"
+            }},
+            "metadata": {"runner_id": "selected-lab"}
         }))
         .expect("pre-handoff record");
         let projected = project_record(&record, None, None).expect("materializing status");
@@ -10138,12 +10131,6 @@ mod tests {
                     .state(),
                 RunExecutionState::Cancelled
             );
-            assert!(store
-                .read_record(AGENT_TASK_RUN)
-                .expect("record")
-                .metadata
-                .get("cook_operation_claims")
-                .is_none());
             assert_eq!(
                 service
                     .execute_action(&run, &request)

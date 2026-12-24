@@ -173,15 +173,13 @@ mod tests {
 
     #[test]
     fn refused_get_connection_has_structured_recoverable_evidence() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind endpoint");
-        let address = listener.local_addr().expect("endpoint");
-        drop(listener);
+        let endpoint = crate::test_support::RefusedEndpoint::reserve();
         let client = Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(1))
             .build()
             .unwrap();
-        let error = daemon_get(&client, &format!("http://{address}"), "/jobs/accepted-job")
+        let error = daemon_get(&client, &endpoint.url(), "/jobs/accepted-job")
             .expect_err("endpoint is unavailable");
         assert_eq!(error.details["daemon_transport_error"]["kind"], "connect");
         assert_eq!(
