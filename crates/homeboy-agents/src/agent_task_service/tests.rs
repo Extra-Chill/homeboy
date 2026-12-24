@@ -1686,6 +1686,57 @@ fn cook_usage_reads_scheduler_rotation_metadata_and_decrements_budget() {
     assert_eq!(remaining.deadline_unix_ms, budget.deadline_unix_ms);
 }
 
+/// One execution is one started attempt of a task, whatever it logged.
+#[test]
+fn cook_usage_counts_started_attempts_not_events() {
+    const RETRY: &str = "agent_task.retry_attempt";
+    const REFUSED: &str = crate::agent_task_provider::CARGO_CACHE_UNAVAILABLE;
+    for (name, running, diagnostics, executions, retries) in [
+        ("one execution", &[("a", 1)][..], &[][..], 1, 0),
+        ("deadline expired", &[("a", 1), ("a", 1)], &[], 1, 0),
+        (
+            "timed out, then retried",
+            &[("a", 1), ("a", 1), ("a", 2)],
+            &[RETRY],
+            2,
+            1,
+        ),
+        ("two tasks", &[("a", 1), ("b", 1)], &[], 2, 0),
+        ("refused Cargo admission", &[("a", 1)], &[REFUSED], 0, 0),
+        (
+            "retried, then refused",
+            &[("a", 1), ("a", 2)],
+            &[RETRY, REFUSED],
+            1,
+            1,
+        ),
+    ] {
+        let aggregate: crate::agent_task_schedule::AgentTaskAggregate =
+            serde_json::from_value(serde_json::json!({
+                "plan_id": "usage",
+                "totals": {"succeeded": 0, "failed": 1, "cancelled": 0, "skipped": 0},
+                "outcomes": [{
+                    "task_id": "a",
+                    "status": "failed",
+                    "diagnostics": diagnostics
+                        .iter()
+                        .map(|class| serde_json::json!({"class": class, "message": "fixture"}))
+                        .collect::<Vec<_>>(),
+                }],
+                "events": running
+                    .iter()
+                    .map(|(task, attempt)| {
+                        serde_json::json!({"task_id": task, "state": "running", "attempt": attempt})
+                    })
+                    .collect::<Vec<_>>(),
+            }))
+            .unwrap();
+        let usage = execution_budget_usage(&aggregate);
+        assert_eq!(usage.executions, executions, "{name}");
+        assert_eq!(usage.same_provider_retries, retries, "{name}");
+    }
+}
+
 #[test]
 fn terminal_executor_matches_the_authoritative_terminal_identity() {
     let rotated_outcome = serde_json::json!({

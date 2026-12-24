@@ -4543,6 +4543,22 @@ fn project_snapshot_with_recovery_plan(
                 .as_ref()
                 .map(|id| id.as_str())
                 .unwrap_or(&snapshot.record.run_id);
+            let review_form_command = format!("homeboy agent-task review {id}");
+            // Red gates are what stopped the Cook; the agent's own verdict is
+            // detail on that blocker.
+            if let Some(blocker) = resource
+                .blocker
+                .as_mut()
+                .filter(|_| gates_failed(snapshot.record.cook_delivery().delivery().as_ref()))
+            {
+                blocker.details.get_or_insert_with(|| {
+                    serde_json::json!({
+                        "incomplete_reason": homeboy_core::redaction::redact_string(&reason),
+                        "review_form": review_form_command,
+                    })
+                });
+                return Ok((resource, recovery_plan));
+            }
             // A candidate whose gates never passed can be re-gated first;
             // the review-form path stays available either way (#17802).
             let review_form = crate::agent_task_service::incomplete_review_recovery_command(id);
@@ -4564,9 +4580,7 @@ fn project_snapshot_with_recovery_plan(
                 )),
                 reason: Some(next),
                 // Bounded readers point here for the complete form.
-                details: Some(serde_json::json!({
-                    "review_form": format!("homeboy agent-task review {id}"),
-                })),
+                details: Some(serde_json::json!({ "review_form": review_form_command })),
                 state: None,
                 retry: None,
                 daemon: None,
@@ -5538,7 +5552,23 @@ fn blocker(
     // The current delivery blocker outranks controller failure history, as
     // it does in `diagnose`.
     if let Some(blocker) = delivery.and_then(|delivery| delivery.blocker.as_ref()) {
-        return Some(delivery_blocker(blocker));
+        let mut projected = delivery_blocker(blocker);
+        // A settled Cook also recorded why no attempt follows the red gate.
+        if gates_failed(delivery) {
+            if let Some(reason) = record
+                .cook_delivery()
+                .outcome()
+                .filter(|outcome| outcome.is_settled())
+                .and_then(|outcome| outcome.stop_reason.as_deref())
+                .filter(|reason| !reason.contains(&blocker.message))
+            {
+                projected.message = homeboy_core::redaction::redact_string(&format!(
+                    "{}; no attempt follows: {reason}",
+                    blocker.message
+                ));
+            }
+        }
+        return Some(projected);
     }
     // Retain the original failure message even when agent evidence disproves
     // a legacy pre-execution classification.
@@ -6099,6 +6129,14 @@ fn heartbeat_at(record: &AgentTaskRunRecord) -> Option<String> {
                 .map(|adoption| adoption.heartbeat_at.clone())
                 .filter(|value| !value.trim().is_empty())
         })
+}
+
+/// Deterministic gates rejected the delivery's candidate.
+fn gates_failed(delivery: Option<&CookDelivery>) -> bool {
+    delivery.and_then(CookDelivery::blocker_code)
+        == Some(crate::agent_task_service::CookDeliveryBlockerCode::Gate(
+            homeboy_core::cook_status::GateVerdict::GateFailed,
+        ))
 }
 
 /// The delivery blocker projected into the existing contract field: `reason`
