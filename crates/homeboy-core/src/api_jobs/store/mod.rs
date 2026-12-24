@@ -3619,8 +3619,8 @@ impl JobStore {
     }
 
     pub(crate) fn gate_capacity(&self) -> Value {
-        let inner = self.inner.lock().expect("job store mutex poisoned");
         let host = crate::lab_capacity::GateHost::observe();
+        let inner = self.inner.lock().expect("job store mutex poisoned");
         serde_json::json!({ "cpu_weight": Self::gate_weight_capacity(&inner, &host) })
     }
 
@@ -3665,6 +3665,7 @@ impl JobStore {
     }
 
     pub(crate) fn pending_admission_report(&self, job_id: Uuid) -> Result<Value> {
+        let gate_host = crate::lab_capacity::GateHost::observe();
         let inner = self.inner.lock().expect("job store mutex poisoned");
         let stored = self.read_stored_job(&inner, job_id, false)?;
         let reason = stored.pending_admission_reason.as_ref().or_else(|| {
@@ -3682,7 +3683,6 @@ impl JobStore {
                     && PendingAdmission::reason_of(data) == reason.map(String::as_str)
             })
         });
-        let gate_host = crate::lab_capacity::GateHost::observe();
         let mut queued = inner
             .jobs
             .values()

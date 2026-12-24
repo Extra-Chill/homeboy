@@ -166,7 +166,7 @@ impl JobStore {
             .count();
         serde_json::json!({
             "cpus": host.cpus,
-            "load_average_1m": host.load_average_1m,
+            "cpu_demand": host.cpu_demand,
             "reserved": reserved,
             "light_lane": {"active": light_active, "slots": light_lane_slots()},
             "gates": gates

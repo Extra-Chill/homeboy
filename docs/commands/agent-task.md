@@ -1553,7 +1553,7 @@ remediation commands rather than claiming Lab placement is unsupported. Use
 When `--placement auto` resolves a Cook to the controller, Homeboy can still
 send an eligible heavy gate to a ready remote Lab runner with free slots. It
 checks before local admission and again while the gate is queued. Either the
-local load reaching `HOMEBOY_LOCAL_GATE_MAX_LOAD` (by default, the number of
+local CPU demand reaching `HOMEBOY_LOCAL_GATE_MAX_LOAD` (by default, the number of
 logical CPUs) or a local queue ETA above five minutes can trigger the move.
 The gate report records the runner and `environment.placement_reason`. Without
 a trigger or eligible Lab capacity the gate stays local. Explicit local

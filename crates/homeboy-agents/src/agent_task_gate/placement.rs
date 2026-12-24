@@ -876,7 +876,7 @@ pub(super) fn auto_lab_placement(
         .load
         .filter(|load| *load >= observation.max_load)
     {
-        format!("controller load {load:.1} ≥ {}", observation.max_load)
+        format!("controller CPU demand {load:.1} ≥ {}", observation.max_load)
     } else {
         let eta = observation
             .eta_seconds
@@ -2292,6 +2292,9 @@ fn execute_with_context_and_resources(
         })
     } else {
         let started = Instant::now();
+        // The runner admitted this gate; it gets a CPU share as a local gate
+        // gets its slot's, so its tools do not size to the whole host (#21172).
+        let share = homeboy_core::lab_capacity::cpu_share::CpuShare::acquire();
         run_gate_argv_local(
             cwd,
             request.index,
@@ -2304,7 +2307,7 @@ fn execute_with_context_and_resources(
                 timeout: Some(budget.limit),
                 supervision: Some(&supervision),
                 baseline_timeout_diagnostic: false,
-                cpus: None,
+                cpus: share.as_ref().map(|share| share.cpus()),
                 queued: setup_elapsed,
             },
             &environment,
@@ -2833,7 +2836,7 @@ mod tests {
                     31.66,
                     None,
                     true,
-                    Some("auto: controller load 31.7 ≥ 18, lab free 31 → lab"),
+                    Some("auto: controller CPU demand 31.7 ≥ 18, lab free 31 → lab"),
                 ),
                 (
                     1.0,

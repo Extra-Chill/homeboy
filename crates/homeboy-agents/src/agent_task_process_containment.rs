@@ -47,6 +47,7 @@ use homeboy_core::engine::command::{
     ExecutionCleanup, ExecutionIdentity, ExecutionOwner, ExecutionOwnerPrep,
 };
 use homeboy_core::job_cgroup::JobCgroup;
+use homeboy_core::lab_capacity::{cpu_share::CpuShare, pin_command};
 
 use crate::agent_task_process_sweep::{DescendantSweep, SweepMatch, SweptProcess};
 
@@ -64,9 +65,24 @@ pub(crate) struct AgentTaskProcessContainment {
     sweep: DescendantSweep,
     swept: Vec<SweptProcess>,
     swept_done: bool,
+    /// The CPUs an agent's tree is pinned to, held while it runs.
+    _cpu_share: Option<CpuShare>,
 }
 
 impl AgentTaskProcessContainment {
+    /// [`Self::prepare`] for a command that runs an agent: its tree is also
+    /// pinned to one CPU share, so the tools it starts size themselves to that
+    /// instead of the whole host (#21172).
+    pub(crate) fn prepare_agent(command: &mut Command) -> std::io::Result<Self> {
+        let share = CpuShare::acquire();
+        if let Some(share) = &share {
+            pin_command(command, share.cpus());
+        }
+        let mut containment = Self::prepare(command)?;
+        containment._cpu_share = share;
+        Ok(containment)
+    }
+
     /// Install process-group isolation and the controller death guard on
     /// `command`. Must be called before `command.spawn()`.
     pub(crate) fn prepare(command: &mut Command) -> std::io::Result<Self> {
@@ -90,6 +106,7 @@ impl AgentTaskProcessContainment {
             sweep: DescendantSweep::default(),
             swept: Vec::new(),
             swept_done: false,
+            _cpu_share: None,
         })
     }
 
@@ -435,6 +452,42 @@ mod tests {
         let descendant_pid: u32 = line.trim().parse().expect("descendant pid");
 
         (containment, descendant_pid)
+    }
+
+    /// #21172: an agent on a 32-CPU Lab saw every CPU and its test runner
+    /// started 64 workers. A declared weight widens the share.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_agents_tools_see_its_cpu_share_not_the_whole_host() {
+        use homeboy_core::lab_capacity::{allowed_cpus, cpu_share, LAB_GATE_CPU_WEIGHT_ENV};
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let visible = || {
+                let mut command = Command::new("sh");
+                command
+                    .args(["-c", "nproc"])
+                    .env_remove("OMP_NUM_THREADS")
+                    .env_remove("OMP_THREAD_LIMIT")
+                    .stdout(Stdio::piped());
+                let mut containment = AgentTaskProcessContainment::prepare_agent(&mut command)
+                    .expect("prepare containment");
+                let child = command.spawn().expect("spawn agent");
+                let stdout = containment.attach(child).expect("attach").take_stdout();
+                let mut line = String::new();
+                BufReader::new(stdout.expect("piped stdout"))
+                    .read_line(&mut line)
+                    .expect("read nproc");
+                line.trim().parse::<usize>().expect("CPU count")
+            };
+            let allowed = allowed_cpus().len();
+            let share = homeboy_core::job_cgroup::own_cpu_grant().unwrap_or_else(|| {
+                cpu_share::default_cpu_share(homeboy_core::host_load::host_cpu_count())
+            });
+            std::env::remove_var(LAB_GATE_CPU_WEIGHT_ENV);
+            assert_eq!(visible(), share.min(allowed));
+            std::env::set_var(LAB_GATE_CPU_WEIGHT_ENV, (share + 1).to_string());
+            assert_eq!(visible(), (share + 1).min(allowed));
+            std::env::remove_var(LAB_GATE_CPU_WEIGHT_ENV);
+        });
     }
 
     /// The #11477 regression: the provider exits cleanly and its build/test

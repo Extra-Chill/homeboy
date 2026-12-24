@@ -20,6 +20,14 @@ pub fn jobs_dir() -> Option<&'static Path> {
     None
 }
 
+pub fn cpu_demand() -> Option<f64> {
+    None
+}
+
+pub fn own_cpu_grant() -> Option<usize> {
+    None
+}
+
 #[derive(Debug)]
 pub struct JobCgroup;
 

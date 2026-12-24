@@ -36,23 +36,25 @@ limits, both positive integers:
 
 Set the same values in all controller processes. An agent never takes a gate
 slot, a gate never takes an agent slot, and a waiter of one kind does not hold
-back the other. The gate limit also sizes each heavy gate's CPU slice; agents
-have no slice. A Cook releases its agent slot before its gates request theirs.
-`HOMEBOY_LOCAL_GATE_MAX_LOAD` sets a positive one-minute load threshold (default:
-available CPUs). Agents and heavy gates wait while every slot of their own kind
-is held (`agent_slots`, `gate_slots`), or while host load is at the threshold
-and another agent or heavy gate is running (`pressure`).
+back the other. The gate limit also sizes each heavy gate's CPU slice; an agent
+gets a [CPU share](lab-capacity.md#cpu-demand-and-cpu-shares) instead. A Cook
+releases its agent slot before its gates request theirs.
+`HOMEBOY_LOCAL_GATE_MAX_LOAD` sets a positive threshold for the host's
+[CPU demand](lab-capacity.md#cpu-demand-and-cpu-shares) (default: the host's
+CPUs). Agents and heavy gates wait while every slot of their own kind is held
+(`agent_slots`, `gate_slots`), or while CPU demand is at the threshold and
+another agent or heavy gate is running (`pressure`).
 Each agent reserves one CPU. Each gate reserves its CPU weight, the same
 measured, declared, or default weight that Lab admission uses
 (see [Lab capacity](lab-capacity.md#weighted-gate-admission)).
 An agent or heavy gate waits (`cpu_weight`) while the weight of the running
 agents and heavy gates plus its own would exceed the host's CPUs. Light gates
-(measured weight 1, p90 wall time under 60 s) bypass load and the heavy queue but still consume gate slots.
+(measured weight 1, p90 wall time under 60 s) bypass CPU demand and the heavy queue but still consume gate slots.
 `HOMEBOY_GATE_LIGHT_SLOTS` (default 2) also bounds the light lane. `agent-task capacity` reports
 `reserved_cpu_weight`, `light_lane`, and each holder's and waiter's
 `cpu_weight`, `weight_source`, `light`, and current `hold`.
-Hosts without load telemetry still enforce slots; capacity reports the missing
-load. Waiters rank like the Lab step queue: `HOMEBOY_LAB_PRIORITY` lane, then the
+Hosts without CPU demand or load telemetry still enforce slots; capacity reports
+the missing value. Waiters rank like the Lab step queue: `HOMEBOY_LAB_PRIORITY` lane, then the
 least-occupied owner (the `HOMEBOY_WORKFLOW_INSTANCE` when set, else the Cook),
 then arrival, with the `HOMEBOY_LAB_OWNER_MAX_SHARE` cap while another owner
 waits. `HOMEBOY_LAB_BUDGET_SECONDS` feeds the upper-bound ETA.
